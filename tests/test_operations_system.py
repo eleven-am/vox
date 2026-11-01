@@ -16,6 +16,8 @@ from vox.operations.system import (
     ListLoadedModelsRequest,
     ListLoadedModelsResult,
     MemoryStatusRequest,
+    ReadinessStatusRequest,
+    ReadinessStatusResult,
     TrimIdleMemoryRequest,
     TrimIdleResult,
     TrimModelRequest,
@@ -24,6 +26,7 @@ from vox.operations.system import (
     UnloadIdleResult,
     get_health_status,
     get_memory_status,
+    get_readiness_status,
     health_status_payload,
     health_status_request_from_fields,
     list_loaded_models,
@@ -32,6 +35,8 @@ from vox.operations.system import (
     memory_snapshot_payload,
     memory_status_payload,
     memory_status_request_from_fields,
+    readiness_status_payload,
+    readiness_status_request_from_fields,
     trim_idle_memory,
     trim_idle_memory_request_from_fields,
     trim_idle_payload,
@@ -71,6 +76,7 @@ class FakeSystemScheduler:
         self.trim_calls: list[str] = []
         self.unload_calls: list[str] = []
         self.trim_result = True
+        self.unhealthy: list[str] = []
 
     def list_loaded(self):
         return self.loaded
@@ -96,6 +102,9 @@ class FakeSystemScheduler:
             estimated_loaded_vram_bytes=3_072,
             active_model_count=1,
         )
+
+    def unhealthy_loaded_models(self):
+        return self.unhealthy
 
     async def trim(self, model_name: str) -> bool:
         self.trim_calls.append(model_name)
@@ -158,6 +167,22 @@ def test_health_status_payload_preserves_http_contract_shape():
     assert health_status_payload(result) == {"status": "ok"}
 
 
+def test_readiness_status_reports_unhealthy_loaded_models():
+    scheduler = FakeSystemScheduler()
+    scheduler.unhealthy = ["parakeet-stt:tdt-0.6b-v3"]
+
+    result = get_readiness_status(scheduler=scheduler, request=ReadinessStatusRequest())
+
+    assert result == ReadinessStatusResult(
+        status="unavailable",
+        unhealthy_models=("parakeet-stt:tdt-0.6b-v3",),
+    )
+    assert readiness_status_payload(result) == {
+        "status": "unavailable",
+        "unhealthy_models": ["parakeet-stt:tdt-0.6b-v3"],
+    }
+
+
 def test_list_loaded_models_payload_preserves_existing_contract_shape():
     scheduler = FakeSystemScheduler()
 
@@ -210,6 +235,7 @@ def test_memory_snapshot_loaded_model_payload_extends_loaded_model_summary_shape
 
 def test_system_operation_request_builders_preserve_transport_values():
     assert health_status_request_from_fields() == HealthStatusRequest()
+    assert readiness_status_request_from_fields() == ReadinessStatusRequest()
     assert memory_status_request_from_fields() == MemoryStatusRequest()
     assert list_loaded_models_request_from_fields() == ListLoadedModelsRequest()
     assert trim_idle_memory_request_from_fields(

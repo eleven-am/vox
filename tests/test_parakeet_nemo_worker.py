@@ -346,23 +346,7 @@ def test_diagnostic_module_health_captures_first_forward_output(monkeypatch: pyt
     assert model.encoder.hooks == []
 
 
-def test_handler_trim_returns_before_and_after_memory():
-    handle = worker.build_handler(_FakeNemoModel())
-    result = {
-        "before": {"rss_bytes": 2_000},
-        "after": {"rss_bytes": 1_000},
-        "gc_collected": 3,
-        "malloc_trimmed": True,
-    }
-
-    with patch.object(worker, "trim_process_memory", return_value=result) as trim:
-        response = handle({"op": "trim"})
-
-    assert response == {"memory_trim": result}
-    trim.assert_called_once_with(device="cuda")
-
-
-@pytest.mark.parametrize("op", ["synthesize", "status"])
+@pytest.mark.parametrize("op", ["synthesize", "status", "trim"])
 def test_handler_rejects_unknown_op(op: str):
     handle = worker.build_handler(_FakeNemoModel())
 

@@ -32,7 +32,7 @@ from vox.core.types import (
     TranscriptSegment,
     WordTimestamp,
 )
-from vox.core.worker_host import WorkerHost
+from vox.core.worker_host import WorkerError, WorkerHost
 from vox_parakeet.nemo_worker import DEGRADED_OUTPUT_MARKER, RUNTIME_IMPORT_ERROR_MARKER
 
 logger = logging.getLogger(__name__)
@@ -42,7 +42,6 @@ DEFAULT_MODEL_ID = "nvidia/parakeet-tdt-0.6b-v3"
 DEFAULT_VRAM_BYTES = 2_500_000_000
 DEFAULT_STARTUP_TIMEOUT_SECONDS = 1800.0
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 600.0
-DEFAULT_MAINTENANCE_TIMEOUT_SECONDS = 60.0
 DEFAULT_RUNTIME_INSTALL_TIMEOUT_SECONDS = 3600.0
 STARTUP_TIMEOUT_ENV = "VOX_PARAKEET_STARTUP_TIMEOUT_S"
 REQUEST_TIMEOUT_ENV = "VOX_PARAKEET_REQUEST_TIMEOUT_S"
@@ -235,7 +234,6 @@ class ParakeetNemoAdapter(STTAdapter):
         self._device: str = "cuda"
         self._lock = threading.RLock()
         self._worker_memory: dict[str, Any] = {}
-        self._last_trim: dict[str, Any] | None = None
         self._worker_argv_value: list[str] | None = None
         self._worker_env_value: dict[str, str] | None = None
         self._worker_startup_timeout = DEFAULT_STARTUP_TIMEOUT_SECONDS
@@ -312,36 +310,74 @@ class ParakeetNemoAdapter(STTAdapter):
         except Exception:
             logger.exception("Failed to close quarantined Parakeet NeMo worker")
 
+    def _recover_and_retry_locked(
+        self,
+        *,
+        failed_host: WorkerHost,
+        payload: dict[str, Any],
+        timeout: float,
+        trigger: str,
+    ) -> dict[str, Any]:
+        logger.error("Recycling Parakeet NeMo worker after %s", trigger)
+        self._worker_recycle_count += 1
+        self._close_host_locked(failed_host)
+        try:
+            self._start_worker_locked()
+        except Exception as error:
+            raise RuntimeError("Parakeet NeMo recovery could not start a replacement worker") from error
+
+        replacement = self._host
+        if replacement is None:
+            raise RuntimeError("Parakeet NeMo recovery did not create a replacement worker")
+        try:
+            response = replacement.request(payload, timeout=timeout)
+        except WorkerError as error:
+            self._close_host_locked(replacement)
+            raise RuntimeError("Parakeet NeMo replacement worker failed during recovery retry") from error
+
+        self._worker_request_count += 1
+        retry_degradation = response.get("degraded")
+        if isinstance(retry_degradation, dict) and retry_degradation.get("marker") == DEGRADED_OUTPUT_MARKER:
+            logger.critical("Replacement Parakeet NeMo worker also produced degraded output: %s", retry_degradation)
+            self._close_host_locked(replacement)
+            raise RuntimeError("Parakeet NeMo remained degraded after one worker recycle")
+        return response
+
     def _request_with_recovery_locked(self, payload: dict[str, Any], timeout: float) -> tuple[dict[str, Any], str]:
         with self._lock:
             host = self._host
-            if host is None or not host.alive:
+            if host is None:
                 raise RuntimeError("Parakeet NeMo model is not loaded — call load() first")
-            response = host.request(payload, timeout=timeout)
+            if not host.alive:
+                response = self._recover_and_retry_locked(
+                    failed_host=host,
+                    payload=payload,
+                    timeout=timeout,
+                    trigger="worker was not alive before request",
+                )
+                return response, self._model_id
+            try:
+                response = host.request(payload, timeout=timeout)
+            except WorkerError as error:
+                response = self._recover_and_retry_locked(
+                    failed_host=host,
+                    payload=payload,
+                    timeout=timeout,
+                    trigger=f"worker failure: {error}",
+                )
+                return response, self._model_id
             self._worker_request_count += 1
             degradation = response.get("degraded")
             if not isinstance(degradation, dict) or degradation.get("marker") != DEGRADED_OUTPUT_MARKER:
                 return response, self._model_id
 
-            logger.error("Quarantining degraded Parakeet NeMo worker: %s", degradation)
-            self._worker_recycle_count += 1
-            self._close_host_locked(host)
-            try:
-                self._start_worker_locked()
-            except Exception as error:
-                raise RuntimeError("Parakeet NeMo degradation recovery could not start a replacement worker") from error
-
-            replacement = self._host
-            if replacement is None:
-                raise RuntimeError("Parakeet NeMo degradation recovery did not create a replacement worker")
-            retry_response = replacement.request(payload, timeout=timeout)
-            self._worker_request_count += 1
-            retry_degradation = retry_response.get("degraded")
-            if isinstance(retry_degradation, dict) and retry_degradation.get("marker") == DEGRADED_OUTPUT_MARKER:
-                logger.critical("Replacement Parakeet NeMo worker also produced degraded output: %s", retry_degradation)
-                self._close_host_locked(replacement)
-                raise RuntimeError("Parakeet NeMo remained degraded after one worker recycle")
-            return retry_response, self._model_id
+            response = self._recover_and_retry_locked(
+                failed_host=host,
+                payload=payload,
+                timeout=timeout,
+                trigger=f"degraded output: {degradation}",
+            )
+            return response, self._model_id
 
     def unload(self) -> None:
         with self._lock:
@@ -350,7 +386,6 @@ class ParakeetNemoAdapter(STTAdapter):
             self._model_id = DEFAULT_MODEL_ID
             self._device = "cuda"
             self._worker_memory = {}
-            self._last_trim = None
             self._worker_argv_value = None
             self._worker_env_value = None
             self._worker_startup_timeout = DEFAULT_STARTUP_TIMEOUT_SECONDS
@@ -377,7 +412,7 @@ class ParakeetNemoAdapter(STTAdapter):
     ) -> TranscribeResult:
         with self._lock:
             host = self._host
-            if host is None or not host.alive:
+            if host is None:
                 raise RuntimeError("Parakeet NeMo model is not loaded — call load() first")
             loaded_model_id = self._model_id
 
@@ -473,18 +508,6 @@ class ParakeetNemoAdapter(STTAdapter):
             model=model_id,
         )
 
-    def trim(self) -> None:
-        with self._lock:
-            host = self._host
-            if host is None or not host.alive:
-                return
-            response = host.request({"op": "trim"}, timeout=DEFAULT_MAINTENANCE_TIMEOUT_SECONDS)
-            trim_status = response.get("memory_trim")
-            if isinstance(trim_status, dict):
-                self._last_trim = dict(trim_status)
-                if isinstance(trim_status.get("after"), dict):
-                    self._worker_memory = dict(trim_status["after"])
-
     def memory_status(self) -> dict[str, Any]:
         host = self._host
         if host is None or not host.alive:
@@ -500,8 +523,6 @@ class ParakeetNemoAdapter(STTAdapter):
             "worker_request_count": self._worker_request_count,
             "worker_recycle_count": self._worker_recycle_count,
         }
-        if self._last_trim is not None:
-            status["last_trim"] = self._last_trim
         return status
 
     def estimate_vram_bytes(self, **kwargs: Any) -> int:

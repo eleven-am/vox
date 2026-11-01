@@ -10,6 +10,7 @@ from vox.operations.errors import InvalidConfigError, ModelInUseError
 
 class SystemScheduler(Protocol):
     def list_loaded(self) -> list[LoadedModelInfo]: ...
+    def unhealthy_loaded_models(self) -> list[str]: ...
     def memory_snapshot(self) -> VramSnapshot: ...
     async def trim(self, model_name: str) -> bool: ...
     async def trim_idle(self, *, min_idle_seconds: int = 0) -> list[str]: ...
@@ -29,6 +30,17 @@ class HealthStatusRequest:
 @dataclass(frozen=True)
 class HealthStatusResult:
     status: str = "ok"
+
+
+@dataclass(frozen=True)
+class ReadinessStatusRequest:
+    pass
+
+
+@dataclass(frozen=True)
+class ReadinessStatusResult:
+    status: str
+    unhealthy_models: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -67,6 +79,10 @@ def memory_status_request_from_fields() -> MemoryStatusRequest:
 
 def health_status_request_from_fields() -> HealthStatusRequest:
     return HealthStatusRequest()
+
+
+def readiness_status_request_from_fields() -> ReadinessStatusRequest:
+    return ReadinessStatusRequest()
 
 
 def list_loaded_models_request_from_fields() -> ListLoadedModelsRequest:
@@ -163,6 +179,13 @@ def health_status_payload(result: HealthStatusResult) -> dict[str, str]:
     return {"status": result.status}
 
 
+def readiness_status_payload(result: ReadinessStatusResult) -> dict[str, Any]:
+    payload: dict[str, Any] = {"status": result.status}
+    if result.unhealthy_models:
+        payload["unhealthy_models"] = list(result.unhealthy_models)
+    return payload
+
+
 def trim_idle_payload(result: TrimIdleResult) -> dict[str, Any]:
     return {
         "trimmed": result.trimmed,
@@ -193,6 +216,19 @@ def get_memory_status(
 def get_health_status(*, request: HealthStatusRequest) -> HealthStatusResult:
     _ = request
     return HealthStatusResult()
+
+
+def get_readiness_status(
+    *,
+    scheduler: SystemScheduler,
+    request: ReadinessStatusRequest,
+) -> ReadinessStatusResult:
+    _ = request
+    unhealthy_models = tuple(scheduler.unhealthy_loaded_models())
+    return ReadinessStatusResult(
+        status="ok" if not unhealthy_models else "unavailable",
+        unhealthy_models=unhealthy_models,
+    )
 
 
 def list_loaded_models(

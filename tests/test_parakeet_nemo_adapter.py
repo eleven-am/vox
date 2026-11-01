@@ -182,9 +182,7 @@ def test_prepare_runtime_installs_without_importing_nemo_or_touching_sys_path(
     assert (runtime_dir / module._RUNTIME_SENTINEL).is_file()
 
 
-def test_prepare_runtime_install_timeout_is_configurable(
-    runtime_dir: Path, monkeypatch: pytest.MonkeyPatch
-):
+def test_prepare_runtime_install_timeout_is_configurable(runtime_dir: Path, monkeypatch: pytest.MonkeyPatch):
     install = MagicMock(return_value=True)
     monkeypatch.setattr(module, "install_target_runtime_requirements", install)
     monkeypatch.setenv(module.RUNTIME_INSTALL_TIMEOUT_ENV, "4200")
@@ -575,16 +573,36 @@ def test_transcribe_empty_audio_short_circuits_without_worker_request(ready_runt
     assert result.model == "nvidia/parakeet-tdt-0.6b-v3"
 
 
-def test_transcribe_deletes_temp_wav_when_worker_request_fails(ready_runtime: Path, fake_host_cls):
+def test_transcribe_deletes_temp_wav_when_worker_recovery_fails(ready_runtime: Path, fake_host_cls):
     adapter, host = _loaded_adapter(fake_host_cls)
     host.request_error = WorkerError("parakeet-nemo worker killed: timed out after 600.0s (exit code -9)")
+    adapter._start_worker_locked = MagicMock(side_effect=RuntimeError("reload failed"))
 
-    with pytest.raises(WorkerError, match="timed out"):
+    with pytest.raises(RuntimeError, match="recovery could not start"):
         adapter.transcribe(np.zeros(16000, dtype=np.float32))
 
     observation = host.requests[0]
     assert observation["wav_existed"] is True
     assert not os.path.exists(observation["payload"]["path"])
+
+
+def test_transcribe_recycles_killed_worker_and_retries_once(ready_runtime: Path, fake_host_cls):
+    adapter, first = _loaded_adapter(fake_host_cls)
+    first.request_error = WorkerError("parakeet-nemo worker killed: protocol stream closed (exit code -6)")
+    fake_host_cls.response_batches.append(
+        [{"text": "recovered speech", "language": "en", "words": [], "memory": {"rss_bytes": 321}}]
+    )
+
+    result = adapter.transcribe(np.zeros(16_000, dtype=np.float32))
+
+    assert result.text == "recovered speech"
+    assert first.closed is True
+    assert len(fake_host_cls.instances) == 2
+    replacement = fake_host_cls.instances[-1]
+    assert replacement.requests[0]["payload"]["path"] == first.requests[0]["payload"]["path"]
+    assert replacement.requests[0]["payload"]["duration_ms"] == 1000
+    assert adapter.is_loaded is True
+    assert adapter.memory_status()["worker_recycle_count"] == 1
 
 
 def test_transcribe_recycles_degraded_worker_and_retries_once(ready_runtime: Path, fake_host_cls):
@@ -667,62 +685,23 @@ def test_concurrent_transcribes_share_one_degradation_recycle(ready_runtime: Pat
     assert adapter.memory_status()["worker_recycle_count"] == 1
 
 
-def test_dead_worker_reads_as_unloaded_and_transcribe_raises(ready_runtime: Path, fake_host_cls):
+def test_transcribe_recycles_worker_that_died_between_requests(ready_runtime: Path, fake_host_cls):
     adapter, host = _loaded_adapter(fake_host_cls)
     host._alive = False
+    fake_host_cls.response_batches.append([{"text": "recovered", "language": "en", "words": []}])
 
     assert adapter.is_loaded is False
-    with pytest.raises(RuntimeError, match="not loaded"):
-        adapter.transcribe(np.zeros(16000, dtype=np.float32))
+    result = adapter.transcribe(np.zeros(16000, dtype=np.float32))
+
+    assert result.text == "recovered"
     assert host.requests == []
-
-
-def test_trim_releases_live_nemo_worker_caches(ready_runtime: Path, fake_host_cls):
-    adapter, host = _loaded_adapter(fake_host_cls)
-    host.responses.append(
-        {
-            "memory_trim": {
-                "after": {
-                    "pid": 42,
-                    "rss_bytes": 1_000,
-                    "peak_rss_bytes": 2_000,
-                    "torch_allocated_bytes": 3_000,
-                    "torch_reserved_bytes": 4_000,
-                }
-            }
-        }
-    )
-
-    adapter.trim()
-
+    assert host.closed is True
     assert adapter.is_loaded is True
-    assert host.requests == [
-        {
-            "payload": {"op": "trim"},
-            "timeout": module.DEFAULT_MAINTENANCE_TIMEOUT_SECONDS,
-        }
-    ]
-    status = adapter.memory_status()
-    assert status["worker_alive"] is True
-    assert status["torch_allocated_bytes"] == 3_000
-    assert status["torch_reserved_bytes"] == 4_000
+    assert adapter.memory_status()["worker_recycle_count"] == 1
 
 
-def test_trim_is_noop_when_not_loaded(fake_host_cls):
-    adapter = ParakeetNemoAdapter()
-
-    adapter.trim()
-
-    assert fake_host_cls.instances == []
-
-
-def test_trim_is_noop_when_worker_dead(ready_runtime: Path, fake_host_cls):
-    adapter, host = _loaded_adapter(fake_host_cls)
-    host._alive = False
-
-    adapter.trim()
-
-    assert host.requests == []
+def test_parakeet_disables_live_worker_memory_trim():
+    assert ParakeetNemoAdapter().supports_trim is False
 
 
 def test_unload_closes_host_and_resets_state(ready_runtime: Path, fake_host_cls):

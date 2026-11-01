@@ -89,6 +89,19 @@ class FakeSTTAdapter(STTAdapter):
         return int(kwargs.get("vram_bytes", 0))
 
 
+@pytest.mark.asyncio
+async def test_unhealthy_loaded_models_reports_dead_adapter(registry: FakeRegistry):
+    registry.add_model("readiness", "latest", adapter_cls=FakeSTTAdapter)
+    sched = Scheduler(registry, default_device="cpu", max_loaded=3)
+
+    await sched.preload("readiness:latest")
+    assert sched.unhealthy_loaded_models() == []
+
+    sched._models["readiness:latest"].adapter._loaded = False
+
+    assert sched.unhealthy_loaded_models() == ["readiness:latest"]
+
+
 class FakeRegistry:
     """Implements RegistryProtocol for testing."""
 

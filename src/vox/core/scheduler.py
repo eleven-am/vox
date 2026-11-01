@@ -928,6 +928,13 @@ class Scheduler:
             for m in self._models.values()
         ]
 
+    def unhealthy_loaded_models(self) -> list[str]:
+        return [
+            full_name
+            for full_name, loaded in self._models.items()
+            if loaded.lifecycle_error is not None or not loaded.adapter.is_loaded
+        ]
+
     def memory_snapshot(self) -> VramSnapshot:
         loaded = tuple(self.list_loaded())
         process = process_memory_status()

@@ -12,7 +12,7 @@ from collections import Counter
 from collections.abc import Callable
 from typing import Any
 
-from vox.core.process_memory import runtime_memory_status, trim_process_memory
+from vox.core.process_memory import runtime_memory_status
 from vox.core.worker_host import (
     WORKER_FD_ENV,
     install_parent_death_signal,
@@ -405,8 +405,6 @@ def build_handler(model: Any) -> Callable[[dict[str, Any]], dict[str, Any]]:
                 response["words"] = []
                 response["degraded"] = degradation
             return response
-        if op == "trim":
-            return {"memory_trim": trim_process_memory(device="cuda")}
         raise RuntimeError(f"unknown Parakeet NeMo worker op: {op}")
 
     return handle

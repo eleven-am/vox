@@ -119,6 +119,7 @@ class MockScheduler(FakeScheduler):
         self._acquire_error: Exception | None = None
         self.preloaded: list[str] = []
         self.trimmed: list[str] = []
+        self.unhealthy: list[str] = []
 
     def list_loaded(self):
         return self._loaded
@@ -168,6 +169,9 @@ class MockScheduler(FakeScheduler):
             active_model_count=0,
         )
 
+    def unhealthy_loaded_models(self):
+        return self.unhealthy
+
 
 def _build_app(scheduler: MockScheduler | None = None, registry: Any = None, store: Any = None) -> FastAPI:
     app = FastAPI()
@@ -206,12 +210,31 @@ class TestHealth:
         assert resp.status_code == 200
         assert resp.json() == {"status": "ok"}
 
-    @pytest.mark.parametrize("path", ["/health", "/healthz", "/readyz"])
+    @pytest.mark.parametrize("path", ["/health", "/healthz"])
     def test_health_aliases_match_canonical_endpoint(self, client: TestClient, path: str):
         response = client.get(path)
 
         assert response.status_code == 200
         assert response.json() == {"status": "ok"}
+
+    def test_readiness_returns_200_when_loaded_models_are_healthy(self, client: TestClient):
+        response = client.get("/readyz")
+
+        assert response.status_code == 200
+        assert response.json() == {"status": "ok"}
+
+    def test_readiness_returns_503_for_dead_loaded_model(self):
+        scheduler = MockScheduler()
+        scheduler.unhealthy = ["parakeet-stt:tdt-0.6b-v3"]
+        client = TestClient(_build_app(scheduler=scheduler))
+
+        response = client.get("/readyz")
+
+        assert response.status_code == 503
+        assert response.json() == {
+            "status": "unavailable",
+            "unhealthy_models": ["parakeet-stt:tdt-0.6b-v3"],
+        }
 
     def test_ps_no_models_loaded(self, client: TestClient):
         resp = client.get("/v1/models/loaded")
