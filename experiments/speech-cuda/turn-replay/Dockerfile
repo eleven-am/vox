@@ -1,4 +1,4 @@
-FROM rust:1.93-bookworm AS build
+FROM rust:1.99-bookworm AS build
 ARG SHERPA_SHA256=240afaa2788151d03be43da257c90c95400f298b8bc81e6934534cb97a25b483
 ARG SHERPA_ARCHIVE=sherpa-onnx-v2.0.3-cuda-12.x-cudnn-9.x-onnxruntime1.28.2-linux-x64-gpu.tar.bz2
 ENV SHERPA_ONNX_LIB_DIR=/opt/sherpa/lib
@@ -6,7 +6,6 @@ ENV LD_LIBRARY_PATH=/opt/sherpa/lib
 ENV ORT_LIB_PATH=/opt/sherpa/lib
 ENV ORT_PREFER_DYNAMIC_LINK=1
 ENV ORT_SKIP_DOWNLOAD=1
-ENV PIPECAT_SMARTTURN_MODEL_PATH=/tmp/turn-reference/smart-turn.onnx
 RUN apt-get update && apt-get install -y --no-install-recommends bzip2 curl jq ca-certificates libssl-dev pkg-config
 RUN mkdir -p /opt/sherpa && \
     curl -fsSL --retry 2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/$SHERPA_ARCHIVE" -o /tmp/sherpa.tar.bz2 && \
@@ -17,7 +16,6 @@ WORKDIR /work
 COPY rust/ rust/
 COPY src/vox/streaming/assets/silero_vad.onnx src/vox/streaming/assets/silero_vad.onnx
 COPY experiments/speech-cuda/turn-replay/ experiments/speech-cuda/turn-replay/
-RUN bash experiments/speech-cuda/turn-replay/stage.sh reference /tmp/turn-reference
 RUN cargo test --manifest-path rust/Cargo.toml -p vox-stt --release --locked --features turn-replay --no-run && \
     cargo build --manifest-path rust/Cargo.toml --release --locked -p vox-stt --bin vox-stt-cuda-worker && \
     cargo build --manifest-path experiments/speech-cuda/turn-replay/Cargo.toml --release && \
@@ -33,7 +31,6 @@ COPY --from=build /opt/sherpa/lib/ /opt/sherpa/lib/
 COPY --from=build /work/rust/target/release/vox-stt-cuda-worker /usr/local/bin/vox-stt-cuda-worker
 COPY --from=build /work/experiments/speech-cuda/turn-replay/target/release/vox-turn-replay /usr/local/bin/vox-turn-replay
 COPY --from=build /work/src/vox/streaming/assets/silero_vad.onnx /usr/local/share/vox-turn-replay/silero.onnx
-COPY --from=build /tmp/turn-reference/ /usr/local/share/vox-turn-replay/
 COPY experiments/speech-cuda/replay-clips.tsv experiments/speech-cuda/fetch-replay.sh experiments/speech-cuda/fetch-model.sh experiments/speech-cuda/replay_fixtures.py experiments/speech-cuda/rust-turn-fixtures.py /work/fixtures/
 COPY experiments/speech-cuda/turn-replay/fixtures.json experiments/speech-cuda/turn-replay/stage.sh experiments/speech-cuda/turn-replay/parity.py experiments/speech-cuda/turn-replay/run.sh /work/fixtures/turn-replay/
 
@@ -50,7 +47,6 @@ ENV SHERPA_ONNX_LIB_DIR=/opt/sherpa/lib
 ENV ORT_LIB_PATH=/opt/sherpa/lib
 ENV ORT_PREFER_DYNAMIC_LINK=1
 ENV ORT_SKIP_DOWNLOAD=1
-ENV PIPECAT_SMARTTURN_MODEL_PATH=/usr/local/share/vox-turn-replay/smart-turn.onnx
 RUN cargo test --manifest-path rust/Cargo.toml --workspace --release --locked --features vox-stt/turn-replay && \
     cargo test --manifest-path experiments/speech-cuda/turn-replay/Cargo.toml --release --locked
 

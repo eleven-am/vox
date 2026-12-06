@@ -12,7 +12,7 @@ gpu_free() {
 case "${1:-}" in
     stage)
         [[ "$#" == 2 ]]
-        bash "$scripts/stage.sh" fixtures "$2"
+        bash "$scripts/stage.sh" "$2"
         bash /work/fixtures/fetch-model.sh parakeet "$2/parakeet"
         PYTHONPATH="$2" python3 -B "$scripts/parity.py" /usr/local/bin/vox-turn-replay \
             "$2/smart-turn.onnx" "$2/replay"

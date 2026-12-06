@@ -4,11 +4,9 @@ use std::{
     error::Error,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
     time::Duration,
 };
 
-use ort::{inputs, session::Session, value::Tensor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::time::{sleep_until, timeout, Instant};
@@ -16,14 +14,12 @@ use vox_stt::{
     turn_replay::{self, Detector, Observation},
     Config, Limits, LiveEvent, LiveFormat, LiveSession, Stt, SAMPLE_RATE,
 };
-use wavekat_turn::{audio::PipecatSmartTurn, AudioFrame, AudioTurnDetector, TurnState};
 
-const MODEL_HASH: &str = "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f";
+mod smart_turn;
+
 const FRAME: usize = 320;
 const TAIL: usize = SAMPLE_RATE as usize * 5;
 const MAX_SPEECH: usize = SAMPLE_RATE as usize * 13;
-const SMART_WINDOW: usize = SAMPLE_RATE as usize * 8;
-const SMART_FEATURE_SHAPE: [usize; 3] = [1, 80, 800];
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Clone, Copy)]
@@ -114,14 +110,14 @@ fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).map(PathBuf::from).collect();
     match args.as_slice() {
         [command, model, input] if command == Path::new("score") => {
-            let detector = detector(model)?;
+            let detector = smart_turn::detector(model)?;
             let audio = read_pcm(input)?;
             let audio: Vec<_> = audio.into_iter().map(|sample| f32::from(sample) / 32768.0).collect();
             println!("{}", detector(&audio)?);
             Ok(())
         }
         [command, model, input] if command == Path::new("score-features") => {
-            println!("{}", score_reference_features(model, input)?);
+            println!("{}", smart_turn::score_reference_features(model, input)?);
             Ok(())
         }
         [command, baseline, smart] if command == Path::new("compare") => compare(baseline, smart),
@@ -134,7 +130,7 @@ fn main() -> Result<()> {
             let cases = load_cases(fixtures)?;
             let detector = match arm {
                 Arm::Baseline => None,
-                Arm::SmartTurn => Some(detector(model)?),
+                Arm::SmartTurn => Some(smart_turn::detector(model)?),
             };
             let stt = Stt::start(Config {
                 cuda_worker: worker.to_path_buf(),
@@ -163,81 +159,6 @@ fn main() -> Result<()> {
         )
         .into()),
     }
-}
-
-fn verify_model(model: &Path) -> Result<()> {
-    let digest = format!("{:x}", Sha256::digest(fs::read(model)?));
-    if digest != MODEL_HASH {
-        return Err("Smart Turn checksum mismatch".into());
-    }
-    Ok(())
-}
-
-fn score_reference_features(model: &Path, path: &Path) -> Result<f32> {
-    verify_model(model)?;
-    let bytes = fs::read(path)?;
-    if bytes.len() != SMART_FEATURE_SHAPE.iter().product::<usize>() * size_of::<f32>() {
-        return Err("Smart Turn feature tensor has the wrong length".into());
-    }
-    let features: Vec<_> = bytes
-        .chunks_exact(size_of::<f32>())
-        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
-        .collect();
-    let mut session = Session::builder()?.with_intra_threads(1)?.commit_from_file(model)?;
-    let input = Tensor::from_array((SMART_FEATURE_SHAPE, features))?;
-    let outputs = session.run(inputs!["input_features" => input])?;
-    let (_, values) = outputs
-        .get("logits")
-        .ok_or("Smart Turn returned no logits tensor")?
-        .try_extract_tensor::<f32>()?;
-    match values {
-        [probability] if (0.0..=1.0).contains(probability) => Ok(*probability),
-        _ => Err("Smart Turn returned an invalid probability".into()),
-    }
-}
-
-fn detector(model: &Path) -> Result<Detector> {
-    verify_model(model)?;
-    let detector = Mutex::new(PipecatSmartTurn::from_file(model)?);
-    Ok(Arc::new(move |audio| {
-        let mut detector = detector.lock().unwrap();
-        let audio = normalized_window(audio);
-        detector.reset();
-        detector.push_audio(&AudioFrame::new(audio.as_slice(), SAMPLE_RATE));
-        let result = detector
-            .predict()
-            .map_err(|error| vox_stt::Error::Model(error.to_string()))?;
-        completion_probability(result.state, result.confidence)
-    }))
-}
-
-fn completion_probability(state: TurnState, confidence: f32) -> vox_stt::Result<f32> {
-    if !confidence.is_finite() || !(0.5..=1.0).contains(&confidence) {
-        return Err(vox_stt::Error::Model("invalid Smart Turn confidence".into()));
-    }
-    match state {
-        TurnState::Finished => Ok(confidence),
-        TurnState::Unfinished => Ok(1.0 - confidence),
-        _ => Err(vox_stt::Error::Model(
-            "Smart Turn returned no binary verdict".into(),
-        )),
-    }
-}
-
-fn normalized_window(audio: &[f32]) -> Vec<f32> {
-    let tail = &audio[audio.len().saturating_sub(SMART_WINDOW)..];
-    let mut padded = vec![0.0; SMART_WINDOW];
-    padded[SMART_WINDOW - tail.len()..].copy_from_slice(tail);
-    let mean =
-        (padded.iter().map(|&sample| f64::from(sample)).sum::<f64>() / SMART_WINDOW as f64) as f32;
-    let variance = (padded
-        .iter()
-        .map(|sample| f64::from((sample - mean).powi(2)))
-        .sum::<f64>()
-        / SMART_WINDOW as f64) as f32;
-    let divisor = (variance + 1e-7).sqrt();
-    padded.iter_mut().for_each(|sample| *sample = (*sample - mean) / divisor);
-    padded
 }
 
 fn load_cases(root: &Path) -> Result<Cases> {
@@ -593,12 +514,6 @@ mod tests {
         assert!(valid_case_set(&trials));
         trials.last_mut().unwrap().pause_ms = 1400;
         assert!(!valid_case_set(&trials));
-    }
-
-    #[test]
-    fn unfinished_confidence_is_not_completion_probability() {
-        assert!(completion_probability(TurnState::Unfinished, 0.9).unwrap() < 0.5);
-        assert!(completion_probability(TurnState::Finished, 0.9).unwrap() > 0.5);
     }
 
     #[test]
