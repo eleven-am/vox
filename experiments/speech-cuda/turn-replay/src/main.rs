@@ -72,8 +72,34 @@ struct CaseResult<'a> {
 fn valid_case_set(trials: &[Trial]) -> bool {
     let original = trials.iter().filter(|trial| trial.cohort == "original").count();
     let short = trials.iter().filter(|trial| trial.cohort == "short_reply").count();
-    let holds = trials.iter().filter(|trial| trial.cohort == "natural_hold").count();
-    original == 34 && short == 12 && holds == 16 && trials.len() == 62
+    let mut holds = BTreeMap::new();
+    for trial in trials.iter().filter(|trial| trial.cohort == "natural_hold") {
+        if !(1000..=3000).contains(&trial.pause_ms) || trial.resume_sample.is_none() {
+            return false;
+        }
+        let bucket = (trial.pause_ms / 500 * 500).min(2500);
+        *holds.entry(bucket).or_insert(0) += 1;
+    }
+    let fixtures: FixturePlan = serde_json::from_str(include_str!("../fixtures.json"))
+        .expect("pinned replay fixture plan must be valid");
+    let targets: BTreeMap<_, _> = fixtures
+        .natural_holds
+        .into_iter()
+        .map(|bucket| (bucket.min_pause_ms, bucket.count))
+        .collect();
+    original == 34 && short == 12 && trials.len() == original + short + holds.values().sum::<usize>()
+        && holds == targets
+}
+
+#[derive(Deserialize)]
+struct FixturePlan {
+    natural_holds: Vec<HoldBucket>,
+}
+
+#[derive(Deserialize)]
+struct HoldBucket {
+    min_pause_ms: u32,
+    count: usize,
 }
 
 struct Final {
@@ -512,6 +538,27 @@ fn percentile(values: &mut [f64], fraction: f64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixture_validation_accepts_the_pinned_pause_distribution_only() {
+        let fixture = |cohort: &str, pause_ms| Trial {
+            id: "fixture".into(),
+            cohort: cohort.into(),
+            last_word: 10,
+            expected: "Call Alex".into(),
+            pause_ms,
+            resume_sample: (pause_ms != 0).then_some(5),
+        };
+        let mut trials = Vec::new();
+        trials.extend((0..34).map(|_| fixture("original", 0)));
+        trials.extend((0..12).map(|_| fixture("short_reply", 0)));
+        for (pause, count) in [(1000, 4), (1500, 4), (2000, 3), (3000, 1)] {
+            trials.extend((0..count).map(|_| fixture("natural_hold", pause)));
+        }
+        assert!(valid_case_set(&trials));
+        trials.last_mut().unwrap().pause_ms = 1400;
+        assert!(!valid_case_set(&trials));
+    }
 
     #[test]
     fn unfinished_confidence_is_not_completion_probability() {

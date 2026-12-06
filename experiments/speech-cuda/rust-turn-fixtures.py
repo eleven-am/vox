@@ -12,7 +12,7 @@ from replay_fixtures import LEADING_SAMPLES, RATE, load_trials
 
 MAX_TRIAL_SAMPLES = RATE * 12
 PAUSES_MS = (500, 700, 1000, 1500, 2000, 2500, 3000)
-HOLD_BUCKETS = (1000, 1500, 2000, 2500)
+FIXTURE_PLAN = Path(__file__).with_name("turn-replay") / "fixtures.json"
 
 
 def reference_words(row):
@@ -20,7 +20,9 @@ def reference_words(row):
 
 
 def natural_rows(paths):
-    hold_counts = dict.fromkeys(HOLD_BUCKETS, 0)
+    buckets = json.loads(FIXTURE_PLAN.read_text())["natural_holds"]
+    hold_targets = {bucket["min_pause_ms"]: bucket["count"] for bucket in buckets}
+    hold_counts = dict.fromkeys(hold_targets, 0)
     short_count = 0
     columns = ["id", "audio", "duration", "silence_spans", "words", "cohort"]
     for path in paths:
@@ -42,12 +44,12 @@ def natural_rows(paths):
                 hold = max(eligible, key=lambda span: span["end"] - span["start"])
                 duration = round((hold["end"] - hold["start"]) * 1000)
                 bucket = min(2500, duration // 500 * 500)
-                if hold_counts[bucket] < 4:
+                if hold_counts[bucket] < hold_targets[bucket]:
                     hold_counts[bucket] += 1
                     yield row, hold
-            if short_count == 12 and all(count == 4 for count in hold_counts.values()):
+            if short_count == 12 and hold_counts == hold_targets:
                 return
-    if short_count != 12 or any(count != 4 for count in hold_counts.values()):
+    if short_count != 12 or hold_counts != hold_targets:
         raise ValueError(f"insufficient EOT-Bench coverage: short={short_count}, holds={hold_counts}")
 
 
