@@ -54,7 +54,10 @@ pub struct FixtureAudio {
 pub fn load_fixture_audio(directory: &Path) -> Result<Vec<FixtureAudio>, String> {
     let clips = read_fixture_audio(directory)?;
     if clips.len() != CLIP_COUNT {
-        return Err(format!("expected {CLIP_COUNT} clips, found {}", clips.len()));
+        return Err(format!(
+            "expected {CLIP_COUNT} clips, found {}",
+            clips.len()
+        ));
     }
     if clips.iter().any(|clip| clip.reference.is_empty()) {
         return Err("labeled replay requires reference words for every clip".into());

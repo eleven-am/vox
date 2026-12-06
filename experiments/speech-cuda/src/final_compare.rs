@@ -52,7 +52,8 @@ fn report_disagreements(
         let nemo_text = &nemo[clip.id.as_str()][0].text;
         let onnx_text = &onnx[clip.id.as_str()][0].text;
         let samples = clip.wave.samples().len();
-        if let Some(disagreement) = disagreement_payload(corpus, clip, offset, nemo_text, onnx_text) {
+        if let Some(disagreement) = disagreement_payload(corpus, clip, offset, nemo_text, onnx_text)
+        {
             println!("final_disagreement={disagreement}");
         }
         offset += samples;
