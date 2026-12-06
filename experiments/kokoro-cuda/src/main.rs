@@ -159,9 +159,8 @@ fn validate_audio(audio: &GeneratedAudio) -> Result<(), String> {
 }
 
 fn write_cuda_options(provider_file: &Path, profile_prefix: Option<&Path>) -> Result<(), String> {
-    let mut options = format!(
-        "gpu_mem_limit={CUDA_ARENA_LIMIT_BYTES}\narena_extend_strategy=kSameAsRequested\n"
-    );
+    let mut options =
+        format!("gpu_mem_limit={CUDA_ARENA_LIMIT_BYTES}\narena_extend_strategy=kSameAsRequested\n");
     if let Some(prefix) = profile_prefix {
         options.push_str(&format!("ProfilingFilePrefix={}\n", prefix.display()));
     }
