@@ -171,7 +171,10 @@ fn verify_cuda_synthesis(mut config: OfflineTtsConfig) -> Result<usize, String> 
         .map_err(|error| error.to_string())?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .find(|path| path.extension().is_some_and(|extension| extension == "json"))
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
         .ok_or("ONNX Runtime did not produce an inference trace")?;
     let trace = fs::read(profile_path).map_err(|error| error.to_string())?;
     fs::write("kokoro-cuda-trace.json", &trace).map_err(|error| error.to_string())?;
@@ -197,7 +200,9 @@ fn validate_cuda_trace(trace: &[u8]) -> Result<usize, String> {
         }
         let provider = args["provider"].as_str().unwrap_or("unknown provider");
         if provider != "CUDAExecutionProvider" {
-            return Err(format!("Kokoro compute operation {operator} ran on {provider}"));
+            return Err(format!(
+                "Kokoro compute operation {operator} ran on {provider}"
+            ));
         }
         cuda_operations += 1;
     }
