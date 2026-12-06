@@ -8,21 +8,27 @@ use std::{
 };
 
 pub const SAMPLE_RATE: i32 = 16000;
-const FRAME_SAMPLES: usize = 320;
+pub const FRAME_SAMPLES: usize = 320;
 const CLIP_COUNT: usize = 24;
 const MAX_SPEECH_RMS_THRESHOLD: f32 = 0.01;
 const SPEECH_RMS_FRACTION_OF_PEAK: f32 = 0.25;
+const PREROLL_MS: usize = 300;
 
 pub struct Clip {
     id: String,
     corpus: String,
     reference: Vec<String>,
     pub samples: Vec<f32>,
+    preroll: Vec<f32>,
 }
 
 pub trait ReplayStream {
+    fn set_preroll(&mut self, _: &[f32]) {}
     fn update(&mut self, audio: &[f32], frame: &[f32]) -> Result<Option<String>, String>;
     fn finish(&mut self, audio: &[f32]) -> Result<String, String>;
+    fn decoded_partial_audio_ms(&self) -> Option<usize> {
+        None
+    }
 }
 
 pub fn load_clips(directory: &Path) -> Result<Vec<Clip>, String> {
@@ -56,17 +62,20 @@ fn load_clip(directory: &Path, line: &str) -> Result<Clip, String> {
     if reference.is_empty() {
         return Err(format!("missing reference words for {id}"));
     }
-    let samples = spoken_frames(wave.samples())
+    let spoken = spoken_frame_bounds(wave.samples())
         .ok_or_else(|| format!("{id} contains no frames above the speech threshold"))?;
+    let preroll_start = spoken.start.saturating_sub(samples_for_ms(PREROLL_MS));
+    let preroll = wave.samples()[preroll_start..spoken.start].to_vec();
     Ok(Clip {
         id: id.to_string(),
         corpus: corpus.to_string(),
         reference,
-        samples: samples.to_vec(),
+        samples: wave.samples()[spoken].to_vec(),
+        preroll,
     })
 }
 
-fn spoken_frames(samples: &[f32]) -> Option<&[f32]> {
+fn spoken_frame_bounds(samples: &[f32]) -> Option<std::ops::Range<usize>> {
     let frame_rms: Vec<_> = samples
         .chunks(FRAME_SAMPLES)
         .map(root_mean_square)
@@ -83,10 +92,14 @@ fn spoken_frames(samples: &[f32]) -> Option<&[f32]> {
         .filter(|&(_, rms)| rms >= threshold);
     let (first, _) = audible.next()?;
     let (last, _) = audible.next_back().unwrap_or((first, peak_rms));
-    Some(&samples[first * FRAME_SAMPLES..samples.len().min((last + 1) * FRAME_SAMPLES)])
+    Some(first * FRAME_SAMPLES..samples.len().min((last + 1) * FRAME_SAMPLES))
 }
 
-fn root_mean_square(frame: &[f32]) -> f32 {
+pub fn samples_for_ms(milliseconds: usize) -> usize {
+    milliseconds * SAMPLE_RATE as usize / 1000
+}
+
+pub fn root_mean_square(frame: &[f32]) -> f32 {
     let energy = frame.iter().map(|sample| sample * sample).sum::<f32>();
     (energy / frame.len() as f32).sqrt()
 }
@@ -98,6 +111,7 @@ pub fn measure<Stream: ReplayStream>(
 ) -> Result<(), String> {
     let warmup = &clips[0];
     let mut stream = make_stream();
+    stream.set_preroll(&warmup.preroll);
     for (end, frame) in frames(&warmup.samples) {
         stream.update(&warmup.samples[..end], frame)?;
     }
@@ -105,7 +119,9 @@ pub fn measure<Stream: ReplayStream>(
     drop(stream);
 
     for clip in clips {
-        let result = replay(clip, make_stream())?;
+        let mut stream = make_stream();
+        stream.set_preroll(&clip.preroll);
+        let result = replay(clip, stream)?;
         println!(
             "clip_result={}",
             json!({
@@ -118,6 +134,7 @@ pub fn measure<Stream: ReplayStream>(
                 "final_compute_ms": result.final_compute_ms,
                 "audio_ms": millis(audio_duration(clip.samples.len())),
                 "asr_updates": result.updates,
+                "decoded_partial_audio_ms": result.decoded_partial_audio_ms,
                 "peak_update_ms": result.peak_update_ms,
                 "update_compute_ms": result.update_compute_ms
             })
@@ -131,6 +148,7 @@ struct ClipResult {
     final_errors: usize,
     final_compute_ms: f64,
     updates: usize,
+    decoded_partial_audio_ms: Option<usize>,
     peak_update_ms: f64,
     update_compute_ms: f64,
 }
@@ -164,6 +182,7 @@ fn replay(clip: &Clip, mut recognizer: impl ReplayStream) -> Result<ClipResult, 
         final_errors: word_errors(&clip.reference, &final_words),
         final_compute_ms,
         updates,
+        decoded_partial_audio_ms: recognizer.decoded_partial_audio_ms(),
         peak_update_ms,
         update_compute_ms,
     })
@@ -241,7 +260,7 @@ fn word_errors(reference: &[String], hypothesis: &[String]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{spoken_frames, word_errors, words, StableFirstWord, FRAME_SAMPLES};
+    use super::{spoken_frame_bounds, word_errors, words, StableFirstWord, FRAME_SAMPLES};
     use std::time::Duration;
 
     #[test]
@@ -281,10 +300,10 @@ mod tests {
         clip[FRAME_SAMPLES..2 * FRAME_SAMPLES].fill(0.1);
         clip[3 * FRAME_SAMPLES..4 * FRAME_SAMPLES].fill(0.1);
         assert_eq!(
-            spoken_frames(&clip),
-            Some(&clip[FRAME_SAMPLES..4 * FRAME_SAMPLES])
+            spoken_frame_bounds(&clip),
+            Some(FRAME_SAMPLES..4 * FRAME_SAMPLES)
         );
-        assert_eq!(spoken_frames(&[0.0; FRAME_SAMPLES]), None);
+        assert_eq!(spoken_frame_bounds(&[0.0; FRAME_SAMPLES]), None);
     }
 
     #[test]
@@ -292,8 +311,8 @@ mod tests {
         let mut clip = vec![0.0; FRAME_SAMPLES * 3];
         clip[FRAME_SAMPLES..2 * FRAME_SAMPLES].fill(0.003);
         assert_eq!(
-            spoken_frames(&clip),
-            Some(&clip[FRAME_SAMPLES..2 * FRAME_SAMPLES])
+            spoken_frame_bounds(&clip),
+            Some(FRAME_SAMPLES..2 * FRAME_SAMPLES)
         );
     }
 }

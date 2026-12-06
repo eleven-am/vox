@@ -9,6 +9,10 @@ use std::path::Path;
 const EXPECTED: &str =
     "ask not what your country can do for you ask what you can do for your country";
 const STAGES: &[&str] = &["encoder", "decoder", "joiner"];
+const OPENING_FIRST_MS: usize = 500;
+const OPENING_RETRY_MS: usize = 850;
+const RETRY_SPEECH_WINDOW_MS: usize = 160;
+const RETRY_SPEECH_MIN_MS: usize = 60;
 
 pub fn run(directory: &Path) -> Result<(), String> {
     let cuda = CudaRun::new(1664)?;
@@ -84,6 +88,9 @@ pub fn run_replay(directory: &Path, fixtures: &Path) -> Result<(), String> {
         replay::measure("parakeet-320", &clips, || {
             RollingWindow::new(&engine, PartialCadence::SHORT)
         })?;
+        replay::measure("parakeet-500-850", &clips, || {
+            RollingWindow::new(&engine, PartialCadence::OPENING)
+        })?;
     }
 
     config.model_config.provider = Some(cuda.provider(true)?);
@@ -98,54 +105,144 @@ pub fn run_replay(directory: &Path, fixtures: &Path) -> Result<(), String> {
 struct PartialCadence {
     initial_ms: usize,
     stride_ms: usize,
+    opening_retry: bool,
 }
 
 impl PartialCadence {
     const CURRENT: Self = Self {
         initial_ms: 1500,
         stride_ms: 700,
+        opening_retry: false,
     };
     const SHORT: Self = Self {
         initial_ms: 320,
         stride_ms: 160,
+        opening_retry: false,
     };
+    const OPENING: Self = Self {
+        initial_ms: OPENING_FIRST_MS,
+        opening_retry: true,
+        ..Self::CURRENT
+    };
+}
+
+struct PartialSchedule {
+    cadence: PartialCadence,
+    next_scan_ms: usize,
+    retry_pending: bool,
+    peak_rms: f32,
+}
+
+impl PartialSchedule {
+    fn new(cadence: PartialCadence) -> Self {
+        Self {
+            cadence,
+            next_scan_ms: cadence.initial_ms,
+            retry_pending: false,
+            peak_rms: 0.0,
+        }
+    }
+
+    fn should_decode(&mut self, elapsed_ms: usize, audio: &[f32], frame: &[f32]) -> bool {
+        if self.cadence.opening_retry {
+            self.peak_rms = self.peak_rms.max(replay::root_mean_square(frame));
+            if self.retry_pending && elapsed_ms >= OPENING_RETRY_MS {
+                self.retry_pending = false;
+                if self.has_recent_speech(audio) {
+                    return true;
+                }
+            }
+        }
+        elapsed_ms >= self.next_scan_ms
+    }
+
+    fn decoded(&mut self, elapsed_ms: usize, words: usize) {
+        if self.cadence.opening_retry && self.next_scan_ms == OPENING_FIRST_MS {
+            self.retry_pending = words < 2;
+        }
+        let next_ms = elapsed_ms + self.cadence.stride_ms;
+        self.next_scan_ms = if self.cadence.opening_retry {
+            next_ms.max(PartialCadence::CURRENT.initial_ms)
+        } else {
+            next_ms
+        };
+    }
+
+    fn has_recent_speech(&self, audio: &[f32]) -> bool {
+        let tail = &audio[audio.len().saturating_sub(replay::samples_for_ms(
+            RETRY_SPEECH_WINDOW_MS,
+        ))..];
+        let threshold = (self.peak_rms * 0.25).clamp(0.0001, 0.01);
+        let active_samples: usize = tail
+            .chunks(replay::FRAME_SAMPLES)
+            .filter(|frame| replay::root_mean_square(frame) >= threshold)
+            .map(<[f32]>::len)
+            .sum();
+        active_samples >= replay::samples_for_ms(RETRY_SPEECH_MIN_MS)
+    }
 }
 
 struct RollingWindow<'a> {
     engine: &'a OfflineRecognizer,
-    cadence: PartialCadence,
-    next_scan_ms: usize,
+    schedule: PartialSchedule,
     leading_word: Option<String>,
+    decoded_audio_ms: usize,
+    preroll: Vec<f32>,
 }
 
 impl<'a> RollingWindow<'a> {
     fn new(engine: &'a OfflineRecognizer, cadence: PartialCadence) -> Self {
         Self {
             engine,
-            cadence,
-            next_scan_ms: cadence.initial_ms,
+            schedule: PartialSchedule::new(cadence),
             leading_word: None,
+            decoded_audio_ms: 0,
+            preroll: Vec::new(),
         }
     }
 }
 
 impl ReplayStream for RollingWindow<'_> {
-    fn update(&mut self, audio: &[f32], _: &[f32]) -> Result<Option<String>, String> {
+    fn set_preroll(&mut self, audio: &[f32]) {
+        if self.schedule.cadence.opening_retry {
+            self.preroll.extend_from_slice(audio);
+        }
+    }
+
+    fn update(&mut self, audio: &[f32], frame: &[f32]) -> Result<Option<String>, String> {
         let elapsed_ms = audio.len() * 1000 / SAMPLE_RATE as usize;
-        if elapsed_ms < self.next_scan_ms {
+        if !self.schedule.should_decode(elapsed_ms, audio, frame) {
             return Ok(None);
         }
-        let start = elapsed_ms.saturating_sub(1800) * SAMPLE_RATE as usize / 1000;
-        let hypothesis = infer(self.engine, &audio[start..])?;
-        self.next_scan_ms = elapsed_ms + self.cadence.stride_ms;
+        let start = replay::samples_for_ms(elapsed_ms.saturating_sub(1800));
+        let context_samples = replay::samples_for_ms(1800).saturating_sub(audio.len());
+        let preroll_start = self.preroll.len().saturating_sub(context_samples);
+        let prefix = &self.preroll[preroll_start..];
+        let mut window = Vec::new();
+        let samples = if prefix.is_empty() {
+            &audio[start..]
+        } else {
+            window.reserve(prefix.len() + audio.len());
+            window.extend_from_slice(prefix);
+            window.extend_from_slice(audio);
+            &window
+        };
+        let hypothesis = infer(self.engine, samples)?;
+        self.decoded_audio_ms += samples.len() * 1000 / SAMPLE_RATE as usize;
+        let words = replay::words(&hypothesis.text);
+        self.schedule.decoded(elapsed_ms, words.len());
         if start == 0 {
-            self.leading_word = replay::words(&hypothesis.text).into_iter().next();
+            self.leading_word = words.into_iter().next();
         }
         Ok(Some(self.leading_word.clone().unwrap_or_default()))
     }
 
     fn finish(&mut self, audio: &[f32]) -> Result<String, String> {
         Ok(infer(self.engine, audio)?.text)
+    }
+
+    fn decoded_partial_audio_ms(&self) -> Option<usize> {
+        Some(self.decoded_audio_ms)
     }
 }
 
@@ -182,7 +279,8 @@ fn valid_timestamps(timestamps: &[f32], tokens: usize, duration: f64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize, valid_timestamps, EXPECTED};
+    use super::{normalize, valid_timestamps, PartialCadence, PartialSchedule, EXPECTED};
+    use crate::replay::{samples_for_ms, FRAME_SAMPLES};
 
     #[test]
     fn normalizes_case_and_punctuation_without_ignoring_words() {
@@ -198,5 +296,33 @@ mod tests {
         assert!(!valid_timestamps(&[0.4, 0.0], 2, 1.0));
         assert!(!valid_timestamps(&[0.0, 1.9], 2, 1.0));
         assert!(!valid_timestamps(&[0.0], 2, 1.0));
+    }
+
+    fn scheduled_decodes(first_words: usize, extra_speech: bool) -> Vec<usize> {
+        let mut audio = vec![0.06; samples_for_ms(3000)];
+        if !extra_speech {
+            audio[samples_for_ms(500)..samples_for_ms(900)].fill(0.0);
+        }
+        let mut schedule = PartialSchedule::new(PartialCadence::OPENING);
+        let mut attempts = Vec::new();
+        for (index, frame) in audio.chunks(FRAME_SAMPLES).enumerate() {
+            let elapsed_ms = (index + 1) * 20;
+            if schedule.should_decode(elapsed_ms, &audio[..samples_for_ms(elapsed_ms)], frame) {
+                schedule.decoded(elapsed_ms, if attempts.is_empty() { first_words } else { 0 });
+                attempts.push(elapsed_ms);
+            }
+        }
+        attempts
+    }
+
+    #[test]
+    fn unresolved_speech_gets_one_retry_then_steady_cadence() {
+        assert_eq!(scheduled_decodes(1, true), [500, 860, 1560, 2260, 2960]);
+    }
+
+    #[test]
+    fn silence_or_sufficient_evidence_skips_the_retry() {
+        assert_eq!(scheduled_decodes(0, false), [500, 1500, 2200, 2900]);
+        assert_eq!(scheduled_decodes(2, true), [500, 1500, 2200, 2900]);
     }
 }
