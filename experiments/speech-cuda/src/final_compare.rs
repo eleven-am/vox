@@ -52,13 +52,19 @@ pub fn read_pass_count(fixtures: &Path) -> Result<usize, String> {
 
 type ClipDecodes = BTreeMap<String, Vec<FinalDecode>>;
 
-fn read_decodes(path: &Path, clips: &[FixtureAudio], pass_count: usize) -> Result<ClipDecodes, String> {
-    let output = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+fn read_decodes(
+    path: &Path,
+    clips: &[FixtureAudio],
+    pass_count: usize,
+) -> Result<ClipDecodes, String> {
+    let output =
+        fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let expected = clips
         .iter()
         .map(|clip| (clip.id.as_str(), clip.wave.samples().len()))
         .collect();
-    parse_decodes(&output, &expected, pass_count).map_err(|error| format!("{}: {error}", path.display()))
+    parse_decodes(&output, &expected, pass_count)
+        .map_err(|error| format!("{}: {error}", path.display()))
 }
 
 fn parse_decodes(
@@ -81,7 +87,8 @@ fn parse_decodes(
         }
         passes.push(row);
     }
-    if decodes.len() != expected.len() || decodes.values().any(|passes| passes.len() != pass_count) {
+    if decodes.len() != expected.len() || decodes.values().any(|passes| passes.len() != pass_count)
+    {
         return Err("results do not cover every clip and pass".into());
     }
     Ok(decodes)
