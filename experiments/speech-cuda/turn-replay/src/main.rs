@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use ort::{inputs, session::Session, value::Tensor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::time::{sleep_until, timeout, Instant};
@@ -22,6 +23,7 @@ const FRAME: usize = 320;
 const TAIL: usize = SAMPLE_RATE as usize * 5;
 const MAX_SPEECH: usize = SAMPLE_RATE as usize * 13;
 const SMART_WINDOW: usize = SAMPLE_RATE as usize * 8;
+const SMART_FEATURE_SHAPE: [usize; 3] = [1, 80, 800];
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Clone, Copy)]
@@ -118,6 +120,10 @@ fn main() -> Result<()> {
             println!("{}", detector(&audio)?);
             Ok(())
         }
+        [command, model, input] if command == Path::new("score-features") => {
+            println!("{}", score_reference_features(model, input)?);
+            Ok(())
+        }
         [command, baseline, smart] if command == Path::new("compare") => compare(baseline, smart),
         [arm, fixtures, checkpoint, warmup, silero, worker, model] => {
             let arm = match arm.to_str() {
@@ -152,17 +158,46 @@ fn main() -> Result<()> {
         _ => Err(concat!(
             "usage: vox-turn-replay <baseline|smart-turn> <fixtures> <checkpoint> ",
             "<warmup.wav> <silero.onnx> <worker> <smart-turn.onnx>; ",
-            "or score <smart-turn.onnx> <16k.wav>; or compare <baseline.log> <smart-turn.log>"
+            "or score <smart-turn.onnx> <16k.wav>; or score-features <smart-turn.onnx> <features.f32le>; ",
+            "or compare <baseline.log> <smart-turn.log>"
         )
         .into()),
     }
 }
 
-fn detector(model: &Path) -> Result<Detector> {
+fn verify_model(model: &Path) -> Result<()> {
     let digest = format!("{:x}", Sha256::digest(fs::read(model)?));
     if digest != MODEL_HASH {
         return Err("Smart Turn checksum mismatch".into());
     }
+    Ok(())
+}
+
+fn score_reference_features(model: &Path, path: &Path) -> Result<f32> {
+    verify_model(model)?;
+    let bytes = fs::read(path)?;
+    if bytes.len() != SMART_FEATURE_SHAPE.iter().product::<usize>() * size_of::<f32>() {
+        return Err("Smart Turn feature tensor has the wrong length".into());
+    }
+    let features: Vec<_> = bytes
+        .chunks_exact(size_of::<f32>())
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .collect();
+    let mut session = Session::builder()?.with_intra_threads(1)?.commit_from_file(model)?;
+    let input = Tensor::from_array((SMART_FEATURE_SHAPE, features))?;
+    let outputs = session.run(inputs!["input_features" => input])?;
+    let (_, values) = outputs
+        .get("logits")
+        .ok_or("Smart Turn returned no logits tensor")?
+        .try_extract_tensor::<f32>()?;
+    match values {
+        [probability] if (0.0..=1.0).contains(probability) => Ok(*probability),
+        _ => Err("Smart Turn returned an invalid probability".into()),
+    }
+}
+
+fn detector(model: &Path) -> Result<Detector> {
+    verify_model(model)?;
     let detector = Mutex::new(PipecatSmartTurn::from_file(model)?);
     Ok(Arc::new(move |audio| {
         let mut detector = detector.lock().unwrap();

@@ -13,21 +13,28 @@ RATE = 16000
 WINDOW = 8 * RATE
 
 
-def reference_score(session, audio):
+def reference_features(audio):
     samples = audio[-WINDOW:]
     audio = np.pad(samples, (WINDOW - len(samples), 0))
-    features = compute_whisper_log_mel_features(audio, do_normalize=True)
-    return session.run(None, {"input_features": features[np.newaxis]})[0].item()
+    return compute_whisper_log_mel_features(audio, do_normalize=True)
 
 
-def check_snapshot(session, binary, model, path, audio):
+def check_snapshot(session, binary, model, path, audio, label):
     sf.write(path, audio, RATE, subtype="PCM_16")
     samples = audio.astype(np.float32) / 32768
-    expected = reference_score(session, samples)
+    features = reference_features(samples)
+    expected = session.run(None, {"input_features": features[np.newaxis]})[0].item()
     actual = float(subprocess.check_output([binary, "score", model, path], text=True).strip())
     delta = abs(expected - actual)
-    if not np.isfinite(actual) or delta > 0.02 or (actual > 0.5) != (expected > 0.5):
-        raise ValueError(f"Smart Turn parity failed: reference={expected:.5f}, rust={actual:.5f}")
+    if not np.isfinite([expected, actual]).all() or delta > 0.02 or (actual > 0.5) != (expected > 0.5):
+        feature_path = path.with_suffix(".f32le")
+        features.astype("<f4", copy=False).tofile(feature_path)
+        same_input = float(subprocess.check_output([binary, "score-features", model, feature_path], text=True))
+        raise ValueError(
+            f"Smart Turn parity failed: {label} reference={expected:.8f} rust={actual:.8f} "
+            f"rust_with_reference_features={same_input:.8f} "
+            f"runtime_delta={abs(expected - same_input):.8f} frontend_delta={abs(actual - same_input):.8f}"
+        )
     return delta
 
 
@@ -49,16 +56,17 @@ def main():
             audio, rate = sf.read(args.fixtures / f"{trial['id']}.wav", dtype="int16")
             if rate != RATE or audio.ndim != 1:
                 raise ValueError(f"unexpected fixture format: {trial['id']}")
-            boundaries = [len(audio)]
+            boundaries = [("end", len(audio))]
             if trial.get("resume_sample"):
                 before_pause = trial["resume_sample"] - round(trial["pause_ms"] * RATE / 1000)
-                boundaries.append(before_pause)
-            for boundary in boundaries:
+                boundaries.append(("hold", before_pause))
+            for kind, boundary in boundaries:
                 if boundary <= 0:
                     raise ValueError(f"missing speech at cut point: {trial['id']}")
                 for tail_ms in (400, 432):
                     snapshot = np.pad(audio[:boundary], (0, tail_ms * RATE // 1000))
-                    differences.append(check_snapshot(session, args.binary, args.model, path, snapshot))
+                    label = f"fixture={trial['id']} boundary={kind} sample={boundary} tail_ms={tail_ms}"
+                    differences.append(check_snapshot(session, args.binary, args.model, path, snapshot, label))
     if not differences:
         raise ValueError("no parity snapshots")
     print(json.dumps({"parity_snapshots": len(differences), "maximum_probability_delta": max(differences)}))
