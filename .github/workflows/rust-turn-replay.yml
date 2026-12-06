@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - codex/rust-turn-replay
+    tags:
+      - rust-turn-replay-v1
     paths:
       - rust/**
       - experiments/speech-cuda/**
@@ -12,6 +14,10 @@ on:
 
 permissions:
   contents: read
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   linux:
@@ -25,3 +31,38 @@ jobs:
         run: docker build --platform linux/amd64 --tag vox-turn-replay:ci --file experiments/speech-cuda/turn-replay/Dockerfile .
       - name: Verify the fixture set and reference-model parity without a GPU
         run: docker run --rm --env NVIDIA_VISIBLE_DEVICES=void vox-turn-replay:ci stage /tmp/replay-assets
+      - name: Export the verified replay image
+        if: &publish_replay github.event_name == 'push' && github.ref == 'refs/tags/rust-turn-replay-v1'
+        run: docker save vox-turn-replay:ci | gzip -1 > "$RUNNER_TEMP/vox-turn-replay.tar.gz"
+      - uses: actions/upload-artifact@v4
+        if: *publish_replay
+        with:
+          name: verified-rust-turn-replay
+          path: ${{ runner.temp }}/vox-turn-replay.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    if: *publish_replay
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      packages: write
+    env:
+      IMAGE: ghcr.io/eleven-am/speech-cuda-probes:${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-rust-turn-replay
+          path: ${{ runner.temp }}
+      - name: Publish only the verified replay image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          docker load --input "$RUNNER_TEMP/vox-turn-replay.tar.gz"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker tag vox-turn-replay:ci "$IMAGE"
+          docker push "$IMAGE"
+          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE"
