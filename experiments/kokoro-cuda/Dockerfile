@@ -30,6 +30,7 @@ RUN mkdir -p /opt/kokoro && \
     tar -xjf /tmp/kokoro.tar.bz2 -C /opt/kokoro --strip-components=1
 
 FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04
+LABEL org.opencontainers.image.source="https://github.com/eleven-am/vox"
 ENV LD_LIBRARY_PATH=/opt/sherpa/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
 ENV KOKORO_MODEL_DIR=/opt/kokoro

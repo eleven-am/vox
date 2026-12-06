@@ -4,6 +4,7 @@ use sherpa_onnx::{
     OfflineTtsModelConfig,
 };
 use std::{
+    collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
@@ -13,6 +14,7 @@ use std::{
 const SENTENCE: &str = "The quick brown fox jumps over the lazy dog.";
 const HEART_SPEAKER_ID: i32 = 3;
 const WARM_RUNS: usize = 10;
+const CUDA_ARENA_LIMIT_BYTES: u64 = 1280 * 1024 * 1024;
 
 struct SynthesisMeasurement {
     audio: GeneratedAudio,
@@ -35,9 +37,13 @@ fn run_probe() -> Result<(), String> {
     let model_dir = env::var_os("KOKORO_MODEL_DIR")
         .map(PathBuf::from)
         .ok_or("set KOKORO_MODEL_DIR to the Kokoro v1.0 bundle")?;
-    let config = kokoro_config(&model_dir)?;
+    let working_dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let provider_file = working_dir.path().join("cuda.conf");
+    let mut config = kokoro_config(&model_dir)?;
+    config.model.provider = Some(format!("cuda:{}", provider_file.display()));
+    write_cuda_options(&provider_file, None)?;
     let measurement = measure_synthesis(&config)?;
-    let cuda_operations = verify_cuda_synthesis(config)?;
+    let cuda_operations = verify_cuda_synthesis(&config, &provider_file, working_dir.path())?;
 
     if !measurement.audio.save("kokoro.wav") {
         return Err("could not write kokoro.wav".into());
@@ -55,7 +61,9 @@ fn run_probe() -> Result<(), String> {
         "warm_realtime_factor={:.3}",
         measurement.warm_median.as_secs_f64() / audio_duration
     );
-    println!("cuda_compute_events={cuda_operations}");
+    for (operator, count) in cuda_operations {
+        println!("cuda_operation={operator} count={count}");
+    }
     println!("audio=kokoro.wav trace=kokoro-cuda-trace.json");
     Ok(())
 }
@@ -86,7 +94,6 @@ fn kokoro_config(model_dir: &Path) -> Result<OfflineTtsConfig, String> {
                 ..Default::default()
             },
             num_threads: 2,
-            provider: Some("cuda".into()),
             ..Default::default()
         },
         ..Default::default()
@@ -151,23 +158,30 @@ fn validate_audio(audio: &GeneratedAudio) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_cuda_synthesis(mut config: OfflineTtsConfig) -> Result<usize, String> {
-    let profile_dir = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let profile_prefix = profile_dir.path().join("onnxruntime");
-    let provider_file = profile_dir.path().join("cuda.conf");
-    fs::write(
-        &provider_file,
-        format!("ProfilingFilePrefix={}\n", profile_prefix.display()),
-    )
-    .map_err(|error| error.to_string())?;
-    config.model.provider = Some(format!("cuda:{}", provider_file.display()));
+fn write_cuda_options(provider_file: &Path, profile_prefix: Option<&Path>) -> Result<(), String> {
+    let mut options = format!(
+        "gpu_mem_limit={CUDA_ARENA_LIMIT_BYTES}\narena_extend_strategy=kSameAsRequested\n"
+    );
+    if let Some(prefix) = profile_prefix {
+        options.push_str(&format!("ProfilingFilePrefix={}\n", prefix.display()));
+    }
+    fs::write(provider_file, options).map_err(|error| error.to_string())
+}
+
+fn verify_cuda_synthesis(
+    config: &OfflineTtsConfig,
+    provider_file: &Path,
+    profile_dir: &Path,
+) -> Result<BTreeMap<String, usize>, String> {
+    let profile_prefix = profile_dir.join("onnxruntime");
+    write_cuda_options(provider_file, Some(&profile_prefix))?;
 
     {
-        let tts = load_kokoro(&config)?;
+        let tts = load_kokoro(config)?;
         validate_audio(&synthesize(&tts)?)?;
     }
 
-    let profile_path = fs::read_dir(profile_dir.path())
+    let profile_path = fs::read_dir(profile_dir)
         .map_err(|error| error.to_string())?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
@@ -181,9 +195,9 @@ fn verify_cuda_synthesis(mut config: OfflineTtsConfig) -> Result<usize, String> 
     validate_cuda_trace(&trace)
 }
 
-fn validate_cuda_trace(trace: &[u8]) -> Result<usize, String> {
+fn validate_cuda_trace(trace: &[u8]) -> Result<BTreeMap<String, usize>, String> {
     let events: Vec<Value> = serde_json::from_slice(trace).map_err(|error| error.to_string())?;
-    let mut cuda_operations = 0;
+    let mut cuda_operations = BTreeMap::new();
     for event in events {
         if event["cat"] != "Node" {
             continue;
@@ -204,9 +218,9 @@ fn validate_cuda_trace(trace: &[u8]) -> Result<usize, String> {
                 "Kokoro compute operation {operator} ran on {provider}"
             ));
         }
-        cuda_operations += 1;
+        *cuda_operations.entry(operator.to_owned()).or_default() += 1;
     }
-    if cuda_operations == 0 {
+    if cuda_operations.is_empty() {
         return Err("the trace contains no Kokoro compute operations on CUDA".into());
     }
     Ok(cuda_operations)
@@ -227,7 +241,10 @@ mod tests {
             {"cat":"Node","args":{"op_name":"MatMul","provider":"CUDAExecutionProvider"}},
             {"cat":"Node","args":{"op_name":"Shape","provider":"CPUExecutionProvider"}}
         ]"#;
-        assert_eq!(validate_cuda_trace(trace), Ok(2));
+        let operations = validate_cuda_trace(trace).unwrap();
+        assert_eq!(operations.get("FusedConv"), Some(&1));
+        assert_eq!(operations.get("MatMul"), Some(&1));
+        assert_eq!(operations.len(), 2);
     }
 
     #[test]
