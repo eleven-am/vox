@@ -7,6 +7,7 @@ use std::{
 };
 
 use sherpa_onnx::{LinearResampler, Wave};
+use tokio::time::{sleep_until, timeout, Instant};
 use vox_stt::{Config, Error, Limits, LiveEvent, LiveFormat, LiveSession, Stt, SAMPLE_RATE};
 
 fn settings() -> (Config, PathBuf) {
@@ -106,6 +107,97 @@ async fn speak(session: LiveSession, samples: &[i16]) -> (String, u64) {
     tokio::join!(send, receive).1
 }
 
+fn split_at_quietest_frame(samples: &[i16]) -> usize {
+    let start = samples.len() * 35 / 100;
+    let end = samples.len() * 7 / 10;
+    (start..end)
+        .step_by(320)
+        .min_by_key(|index| {
+            samples[index - 320..index + 320]
+                .iter()
+                .map(|&sample| i64::from(sample).pow(2))
+                .sum::<i64>()
+        })
+        .expect("public speech fixture must have a continuation")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated NVIDIA CUDA and pinned public model/fixture"]
+async fn resumed_speech_keeps_one_final_without_finishing_input() {
+    let (config, speech) = settings();
+    let stt = Stt::start(config).unwrap();
+    let mut pcm = pcm16(&speech);
+    let split = split_at_quietest_frame(&pcm);
+    let pause = SAMPLE_RATE as usize * 7 / 10;
+    pcm.splice(split..split, std::iter::repeat_n(0, pause));
+    let last_audio = pcm.len();
+    pcm.resize(last_audio + SAMPLE_RATE as usize * 2, 0);
+    let LiveSession {
+        mut input,
+        mut output,
+    } = stt
+        .open_live(LiveFormat {
+            sample_rate: SAMPLE_RATE,
+            channels: 1,
+        })
+        .unwrap();
+    let started = Instant::now();
+    let last_audio_at = started + samples_duration(last_audio);
+    let (completed, wait_for_final) = tokio::sync::oneshot::channel();
+    let send = async {
+        let mut delivered = 0;
+        for frame in pcm.chunks(320) {
+            delivered += frame.len();
+            sleep_until(started + samples_duration(delivered)).await;
+            input.send_pcm16(frame).await.unwrap();
+        }
+        timeout(Duration::from_secs(5), wait_for_final)
+            .await
+            .expect("no completion before EOF")
+            .unwrap();
+        input.finish().await.unwrap();
+    };
+    let receive = async {
+        let mut words = Vec::new();
+        let mut completion = Some(completed);
+        while let Some(event) = output.next_event().await.unwrap() {
+            match event {
+                LiveEvent::Transcript(segment) => {
+                    assert!(completion.is_some(), "text after turn completion");
+                    words.push(segment.text);
+                }
+                LiveEvent::UtteranceCompleted { end_sample } => {
+                    assert!(end_sample > (split + pause) as u64);
+                    assert!(Instant::now() >= last_audio_at);
+                    println!(
+                        "resumed_speech_input_end_to_final_ms={:.1}",
+                        last_audio_at.elapsed().as_secs_f64() * 1000.0
+                    );
+                    completion
+                        .take()
+                        .expect("second completion")
+                        .send(())
+                        .unwrap();
+                }
+            }
+        }
+        assert!(completion.is_none());
+        normalized_words(&words.join(" "))
+    };
+    let (_, transcript) = timeout(Duration::from_secs(30), async { tokio::join!(send, receive) })
+        .await
+        .unwrap();
+    assert_eq!(
+        transcript,
+        "ask not what your country can do for you ask what you can do for your country"
+    );
+    stt.shutdown();
+}
+
+fn samples_duration(samples: usize) -> Duration {
+    Duration::from_secs_f64(samples as f64 / f64::from(SAMPLE_RATE))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires isolated NVIDIA CUDA and pinned public model/fixture"]
 async fn two_live_sessions_and_long_recording_share_cuda_without_losing_final_text() {
@@ -125,7 +217,7 @@ async fn two_live_sessions_and_long_recording_share_cuda_without_losing_final_te
         segments.push(segment);
         Ok(())
     });
-    let (first, second, recording) = tokio::time::timeout(Duration::from_secs(120), async {
+    let (first, second, recording) = timeout(Duration::from_secs(120), async {
         tokio::join!(speak(left, &pcm), speak(right, &pcm), file_request)
     })
     .await

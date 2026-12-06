@@ -3,9 +3,10 @@ use std::{
     fs::File,
     io::Write,
     path::PathBuf,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
+use tokio::time::{sleep_until, Instant};
 use vox::Vox;
 use vox_stt::{LiveEvent, LiveFormat, LiveSession, SAMPLE_RATE};
 use vox_tts::{Event, Request, Usage, Voice};
@@ -76,21 +77,40 @@ async fn speak(live: LiveSession, pcm: &[i16]) -> (String, Duration) {
         mut output,
     } = live;
     let (last_frame, end_time) = tokio::sync::oneshot::channel();
+    let (release_input, wait_for_final) = tokio::sync::oneshot::channel();
     let send = async {
-        for packet in pcm.chunks(320) {
+        let origin = Instant::now();
+        let mut delivered = 0;
+        let trailing = vec![0; SAMPLE_RATE as usize * 2];
+        for packet in pcm.chunks(320).chain(trailing.chunks(320)) {
+            delivered += packet.len();
+            sleep_until(origin + Duration::from_secs_f64(delivered as f64 / f64::from(SAMPLE_RATE)))
+                .await;
             input.send_pcm16(packet).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        last_frame.send(Instant::now()).unwrap();
+        last_frame
+            .send(origin + Duration::from_secs_f64(pcm.len() as f64 / f64::from(SAMPLE_RATE)))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), wait_for_final)
+            .await
+            .expect("live final required without EOF")
+            .unwrap();
         input.finish().await.unwrap();
     };
     let receive = async {
         let mut words = Vec::new();
         let mut completed = None;
+        let mut release_input = Some(release_input);
         while let Some(event) = output.next_event().await.unwrap() {
             match event {
-                LiveEvent::Transcript(segment) => words.push(segment.text),
-                LiveEvent::UtteranceCompleted { .. } => completed = Some(Instant::now()),
+                LiveEvent::Transcript(segment) => {
+                    assert!(completed.is_none(), "text after turn completion");
+                    words.push(segment.text);
+                }
+                LiveEvent::UtteranceCompleted { .. } => {
+                    assert!(completed.replace(Instant::now()).is_none());
+                    release_input.take().unwrap().send(()).unwrap();
+                }
             }
         }
         let transcript = words
@@ -106,7 +126,8 @@ async fn speak(live: LiveSession, pcm: &[i16]) -> (String, Duration) {
             transcript,
             completed
                 .expect("missing live final")
-                .saturating_duration_since(end_time.await.unwrap()),
+                .checked_duration_since(end_time.await.unwrap())
+                .expect("turn completed before fixture speech ended"),
         )
     };
     tokio::join!(send, receive).1
@@ -176,8 +197,13 @@ async fn both_engines_share_cuda_under_recording_and_article_load() {
             recording.unwrap().duration_samples,
             20 * u64::from(SAMPLE_RATE)
         );
-        println!("run={} stt_eof_to_final_ms={:.1} reply_first_audio_ms={:.1} article_first_audio_ms={:.1}",
-            iteration + 1, live_result.1.as_secs_f64() * 1000.0, reply.as_secs_f64() * 1000.0, article.as_secs_f64() * 1000.0);
+        println!(
+            "run={} stt_input_end_to_final_ms={:.1} reply_first_audio_ms={:.1} article_first_audio_ms={:.1}",
+            iteration + 1,
+            live_result.1.as_secs_f64() * 1000.0,
+            reply.as_secs_f64() * 1000.0,
+            article.as_secs_f64() * 1000.0,
+        );
     }
     vox.shutdown();
 }
