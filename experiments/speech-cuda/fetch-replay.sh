@@ -25,7 +25,7 @@ while IFS=$'\t' read -r corpus row id digest reference; do
     printf '%s  %s\n' "$digest" "$target/source" | sha256sum --check --status
     sox -D -t "$format" "$target/source" -r 16000 -c 1 -b 16 "$target/$id.wav"
     printf '%s\t%s\t%s\n' "$id" "$corpus" "$reference" >> "$manifest"
-done < /usr/local/share/speech-replay/clips.tsv
+done < "${SPEECH_REPLAY_MANIFEST:-/usr/local/share/speech-replay/clips.tsv}"
 rm "$target/source"
 cd "$target"
 sha256sum clips.tsv ./*.wav | sha256sum

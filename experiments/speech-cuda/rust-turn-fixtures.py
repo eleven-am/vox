@@ -1,0 +1,147 @@
+import argparse
+import io
+import json
+import subprocess
+import wave
+from pathlib import Path
+
+import numpy as np
+import pyarrow.parquet as pq
+import soundfile as sf
+from replay_fixtures import LEADING_SAMPLES, RATE, load_trials
+
+MAX_TRIAL_SAMPLES = RATE * 12
+PAUSES_MS = (500, 700, 1000, 1500, 2000, 2500, 3000)
+HOLD_BUCKETS = (1000, 1500, 2000, 2500)
+
+
+def reference_words(row):
+    return " ".join(word["word"].strip() for word in row["words"])
+
+
+def natural_rows(paths):
+    hold_counts = dict.fromkeys(HOLD_BUCKETS, 0)
+    short_count = 0
+    columns = ["id", "audio", "duration", "silence_spans", "words", "cohort"]
+    for path in paths:
+        for batch in pq.ParquetFile(path).iter_batches(batch_size=64, columns=columns):
+            for row in batch.to_pylist():
+                if not row["words"] or not row["silence_spans"] or row["duration"] > 12:
+                    continue
+                endpoint = row["silence_spans"][-1]
+                if endpoint["label"] != "eot" or not reference_words(row):
+                    continue
+                holds = [span for span in row["silence_spans"] if span["label"] == "hold"]
+                if row["cohort"] == "short_turns" and short_count < 12 and len(row["words"]) <= 4 and not holds:
+                    short_count += 1
+                    yield row, None
+                    continue
+                eligible = [span for span in holds if 1 <= span["end"] - span["start"] <= 3]
+                if not eligible:
+                    continue
+                hold = max(eligible, key=lambda span: span["end"] - span["start"])
+                duration = round((hold["end"] - hold["start"]) * 1000)
+                bucket = min(2500, duration // 500 * 500)
+                if hold_counts[bucket] < 4:
+                    hold_counts[bucket] += 1
+                    yield row, hold
+            if short_count == 12 and all(count == 4 for count in hold_counts.values()):
+                return
+    if short_count != 12 or any(count != 4 for count in hold_counts.values()):
+        raise ValueError(f"insufficient EOT-Bench coverage: short={short_count}, holds={hold_counts}")
+
+
+def natural_pcm(row):
+    pcm, rate = sf.read(io.BytesIO(row["audio"]["bytes"]), dtype="int16", always_2d=True)
+    if rate == RATE and pcm.shape[1] == 1:
+        return pcm[:, 0]
+    source = pcm.astype("<i2", copy=False).tobytes()
+    output = subprocess.run(
+        [
+            "sox",
+            "-D",
+            "-r",
+            str(rate),
+            "-b",
+            "16",
+            "-e",
+            "signed-integer",
+            "-L",
+            "-c",
+            str(pcm.shape[1]),
+            "-t",
+            "raw",
+            "-",
+            "-r",
+            str(RATE),
+            "-c",
+            "1",
+            "-t",
+            "raw",
+            "-",
+        ],
+        input=source,
+        check=True,
+        capture_output=True,
+    )
+    return np.frombuffer(output.stdout, dtype="<i2")
+
+
+def save(target, manifest, scenario_id, cohort, pcm, last_word, expected, hold=None):
+    if not 0 < last_word <= min(len(pcm), MAX_TRIAL_SAMPLES) or not expected.strip():
+        raise ValueError(f"invalid trial: {scenario_id}")
+    audio = np.concatenate((np.zeros(LEADING_SAMPLES, dtype="<i2"), pcm[:last_word]))
+    with wave.open(str(target / f"{scenario_id}.wav"), "wb") as writer:
+        writer.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
+        writer.writeframes(audio.astype("<i2", copy=False).tobytes())
+    row = {"id": scenario_id, "cohort": cohort, "last_word": len(audio), "expected": expected}
+    if hold:
+        if not 0 < hold["resume_sample"] < last_word:
+            raise ValueError(f"pause is not mid-turn: {scenario_id}")
+        row["pause_ms"] = hold["pause_ms"]
+        row["resume_sample"] = hold["resume_sample"] + LEADING_SAMPLES
+    manifest.write(json.dumps(row) + "\n")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("original", type=Path)
+    parser.add_argument("target", type=Path)
+    parser.add_argument("parquet", nargs=2, type=Path)
+    args = parser.parse_args()
+    args.target.mkdir(parents=True, exist_ok=True)
+    with (args.target / "manifest.jsonl").open("w") as manifest:
+        for trial in load_trials(args.original, PAUSES_MS):
+            hold = {"pause_ms": trial.pause_ms, "resume_sample": trial.resume_sample} if trial.pause_ms else None
+            save(
+                args.target,
+                manifest,
+                f"original-{trial.clip}-{trial.pause_ms}",
+                "original",
+                trial.speech,
+                len(trial.speech),
+                trial.expected,
+                hold,
+            )
+        for row, pause in natural_rows(args.parquet):
+            pcm = natural_pcm(row)
+            last_word = min(len(pcm), round(row["silence_spans"][-1]["start"] * RATE))
+            hold = (
+                {"pause_ms": round(1000 * (pause["end"] - pause["start"])), "resume_sample": round(pause["end"] * RATE)}
+                if pause
+                else None
+            )
+            save(
+                args.target,
+                manifest,
+                f"eot-{row['id']}",
+                "natural_hold" if pause else "short_reply",
+                pcm,
+                last_word,
+                reference_words(row),
+                hold,
+            )
+
+
+if __name__ == "__main__":
+    main()

@@ -5,6 +5,9 @@ use vox_runtime::{Class, Engine, Gpu, Outcome};
 
 use crate::{parakeet::Recognition, Error, Limits, Result, MAX_WINDOW_SAMPLES};
 
+#[cfg(feature = "turn-replay")]
+use crate::turn_replay::PauseTrace;
+
 #[derive(Clone, Copy)]
 pub(crate) enum Work {
     Live,
@@ -127,6 +130,28 @@ impl Admission {
     }
 
     pub async fn decode(&mut self, audio: Vec<f32>) -> Result<Recognition> {
+        self.decode_inner(
+            audio,
+            #[cfg(feature = "turn-replay")]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(feature = "turn-replay")]
+    pub(crate) async fn decode_replay(
+        &mut self,
+        audio: Vec<f32>,
+        trace: Option<PauseTrace>,
+    ) -> Result<Recognition> {
+        self.decode_inner(audio, trace).await
+    }
+
+    async fn decode_inner(
+        &mut self,
+        audio: Vec<f32>,
+        #[cfg(feature = "turn-replay")] trace: Option<PauseTrace>,
+    ) -> Result<Recognition> {
         if audio.is_empty() || audio.len() > MAX_WINDOW_SAMPLES {
             return Err(Error::InvalidAudio("invalid inference window length"));
         }
@@ -144,7 +169,15 @@ impl Admission {
                 let Some(decode) = decode else {
                     return Outcome::success(Err(Error::Closed));
                 };
+                #[cfg(feature = "turn-replay")]
+                if let Some(trace) = &trace {
+                    trace.parakeet_started();
+                }
                 let result = decode(audio).await;
+                #[cfg(feature = "turn-replay")]
+                if let Some(trace) = &trace {
+                    trace.parakeet_finished();
+                }
                 if result.is_err() {
                     Outcome::then(result, move || scheduler.close())
                 } else {

@@ -12,6 +12,9 @@ use crate::stitch::{Stitcher, Window, OVERLAP_SAMPLES};
 use crate::{MAX_WINDOW_SAMPLES, SAMPLE_RATE};
 use vox_runtime::cuda::checked_asset;
 
+#[cfg(feature = "turn-replay")]
+use crate::turn_replay::{PauseTrace, ReplayTurn, AUDIO_LIMIT};
+
 const VAD_FRAME: usize = 512;
 const VAD_CONTEXT_SAMPLES: usize = 64;
 const INPUT_FRAMES: usize = 4;
@@ -47,13 +50,46 @@ pub enum LiveEvent {
 
 impl LiveSession {
     pub(crate) fn new(admission: Admission, silero: &Silero, format: LiveFormat) -> Result<Self> {
+        Self::start(
+            admission,
+            silero,
+            format,
+            #[cfg(feature = "turn-replay")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "turn-replay")]
+    pub(crate) fn with_replay(
+        admission: Admission,
+        silero: &Silero,
+        format: LiveFormat,
+        replay: ReplayTurn,
+    ) -> Result<Self> {
+        Self::start(admission, silero, format, Some(replay))
+    }
+
+    fn start(
+        admission: Admission,
+        silero: &Silero,
+        format: LiveFormat,
+        #[cfg(feature = "turn-replay")] replay: Option<ReplayTurn>,
+    ) -> Result<Self> {
         let runtime = Handle::try_current()
             .map_err(|_| Error::Configuration("live STT needs a Tokio runtime"))?;
         let audio = LiveAudio::new(format)?;
         let (samples, frames) = mpsc::channel(INPUT_FRAMES);
         let (transcripts, segments) = mpsc::channel(OUTPUT_SEGMENTS);
         let silero = silero.clone();
-        let worker = runtime.spawn(run(admission, audio, silero, frames, transcripts));
+        let worker = runtime.spawn(run(
+            admission,
+            audio,
+            silero,
+            frames,
+            transcripts,
+            #[cfg(feature = "turn-replay")]
+            replay,
+        ));
         Ok(Self {
             input: LiveInput {
                 samples,
@@ -151,11 +187,20 @@ async fn run(
     silero: Silero,
     frames: mpsc::Receiver<Input>,
     transcripts: mpsc::Sender<LiveEvent>,
+    #[cfg(feature = "turn-replay")] replay: Option<ReplayTurn>,
 ) -> Result<()> {
     let mut closed = admission.closed();
     tokio::select! {
         biased;
-        result = run_live(admission, audio, silero, frames, transcripts) => result,
+        result = run_live(
+            admission,
+            audio,
+            silero,
+            frames,
+            transcripts,
+            #[cfg(feature = "turn-replay")]
+            replay,
+        ) => result,
         _ = closed.wait_for(|closed| *closed) => Err(Error::Closed),
     }
 }
@@ -166,14 +211,18 @@ async fn run_live(
     silero: Silero,
     mut frames: mpsc::Receiver<Input>,
     transcripts: mpsc::Sender<LiveEvent>,
+    #[cfg(feature = "turn-replay")] replay: Option<ReplayTurn>,
 ) -> Result<()> {
     let slot = admission.hold_slot();
     let mut processor = tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        Ok::<_, Error>(LiveProcessor {
-            audio,
-            segmenter: silero.segmenter()?,
-        })
+        let segmenter = silero.segmenter()?;
+        #[cfg(feature = "turn-replay")]
+        let segmenter = Segmenter {
+            replay,
+            ..segmenter
+        };
+        Ok::<_, Error>(LiveProcessor { audio, segmenter })
     })
     .await
     .map_err(live_cpu_error)??;
@@ -425,7 +474,10 @@ impl LiveDecoder {
         *self = Self::Running(InFlightDecode {
             span,
             work: Box::pin(async move {
+                #[cfg(not(feature = "turn-replay"))]
                 let result = admission.decode(window.samples).await;
+                #[cfg(feature = "turn-replay")]
+                let result = admission.decode_replay(window.samples, window.trace).await;
                 (admission, result)
             }),
         });
@@ -540,6 +592,8 @@ impl Silero {
             tail_start: None,
             pause_from: None,
             rollover_end: None,
+            #[cfg(feature = "turn-replay")]
+            replay: None,
         })
     }
 }
@@ -553,6 +607,8 @@ struct Segmenter {
     tail_start: Option<u64>,
     pause_from: Option<u64>,
     rollover_end: Option<u64>,
+    #[cfg(feature = "turn-replay")]
+    replay: Option<ReplayTurn>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -564,6 +620,8 @@ enum Boundary {
 struct AudioWindow {
     start_sample: u64,
     samples: Vec<f32>,
+    #[cfg(feature = "turn-replay")]
+    trace: Option<PauseTrace>,
 }
 
 impl AudioWindow {
@@ -593,12 +651,16 @@ impl Segmenter {
         }
         pending.drain(..processed);
         if end {
+            #[cfg(feature = "turn-replay")]
+            if let Some(replay) = &mut self.replay {
+                replay.check_end_of_input()?;
+            }
             self.retain_audio(&pending);
             pending.resize(VAD_FRAME, 0.0);
             self.detector.accept_waveform(&pending);
             self.detector.accept_waveform(&[0.0; VAD_CONTEXT_SAMPLES]);
             self.detector.flush();
-            self.drain(&mut events, Boundary::Silence, self.real_samples)?;
+            self.drain(&mut events, Boundary::Silence, self.real_samples, true)?;
             pending.clear();
             events.push(SegmenterEvent::Ended);
         }
@@ -616,6 +678,10 @@ impl Segmenter {
         self.detector.accept_waveform(frame);
         let boundary = if self.detector.detected() {
             if self.pause_from.take().is_some() {
+                #[cfg(feature = "turn-replay")]
+                if let Some(replay) = &mut self.replay {
+                    replay.resume();
+                }
                 events.push(SegmenterEvent::Resumed);
             }
             self.active_samples += VAD_FRAME;
@@ -636,21 +702,28 @@ impl Segmenter {
             }
             Boundary::Silence
         };
-        self.drain(events, boundary, cursor)?;
-        self.finish_silent_turn(cursor, events);
+        self.drain(events, boundary, cursor, false)?;
+        self.finish_silent_turn(cursor, events)?;
         Ok(())
     }
 
-    fn finish_silent_turn(&mut self, cursor: u64, events: &mut Vec<SegmenterEvent>) {
-        if self
-            .pause_from
-            .is_some_and(|end| can_finish_pause(end, cursor))
-        {
-            self.tail_start = None;
-            self.pause_from = None;
-            self.rollover_end = None;
-            events.push(SegmenterEvent::Ended);
+    fn finish_silent_turn(&mut self, cursor: u64, events: &mut Vec<SegmenterEvent>) -> Result<()> {
+        let Some(end) = self.pause_from.filter(|end| can_finish_pause(*end, cursor)) else {
+            return Ok(());
+        };
+        #[cfg(feature = "turn-replay")]
+        if let Some(replay) = &mut self.replay {
+            if !replay.allows_finish(cursor.saturating_sub(end))? {
+                return Ok(());
+            }
+            replay.resume();
         }
+        let _ = end;
+        self.tail_start = None;
+        self.pause_from = None;
+        self.rollover_end = None;
+        events.push(SegmenterEvent::Ended);
+        Ok(())
     }
 
     fn retain_audio(&mut self, audio: &[f32]) {
@@ -664,6 +737,7 @@ impl Segmenter {
         events: &mut Vec<SegmenterEvent>,
         boundary: Boundary,
         cursor: u64,
+        eof: bool,
     ) -> Result<()> {
         while let Some(segment) = self.detector.front() {
             self.detector.pop();
@@ -679,6 +753,9 @@ impl Segmenter {
             }
             let start_sample = *self.tail_start.get_or_insert(start);
             let window = self.window(start_sample, end, cursor)?;
+            #[cfg(feature = "turn-replay")]
+            let window = self.score_replay(window, boundary, eof, cursor)?;
+            let _ = eof;
             match boundary {
                 Boundary::Silence => {
                     self.rollover_end = None;
@@ -696,6 +773,29 @@ impl Segmenter {
         Ok(())
     }
 
+    #[cfg(feature = "turn-replay")]
+    fn score_replay(
+        &mut self,
+        mut window: AudioWindow,
+        boundary: Boundary,
+        eof: bool,
+        cursor: u64,
+    ) -> Result<AudioWindow> {
+        let Some(replay) = &mut self.replay else {
+            return Ok(window);
+        };
+        if boundary == Boundary::Window {
+            return Err(Error::InvalidAudio("turn replay exceeded the single decode window"));
+        }
+        if !eof {
+            let samples = (cursor - window.start_sample).min(AUDIO_LIMIT);
+            let start = self.audio.len() - samples as usize;
+            let snapshot: Vec<_> = self.audio.range(start..).copied().collect();
+            window.trace = Some(replay.score(snapshot)?);
+        }
+        Ok(window)
+    }
+
     fn window(&self, start_sample: u64, end_sample: u64, cursor: u64) -> Result<AudioWindow> {
         let head = cursor - self.audio.len() as u64;
         if start_sample < head
@@ -709,6 +809,8 @@ impl Segmenter {
         Ok(AudioWindow {
             start_sample,
             samples: self.audio.range(range).copied().collect(),
+            #[cfg(feature = "turn-replay")]
+            trace: None,
         })
     }
 }
@@ -880,6 +982,8 @@ mod tests {
         AudioWindow {
             start_sample: 200,
             samples: vec![0.1; samples],
+            #[cfg(feature = "turn-replay")]
+            trace: None,
         }
     }
 

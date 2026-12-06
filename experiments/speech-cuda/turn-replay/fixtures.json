@@ -1,0 +1,16 @@
+{
+  "dataset": "https://huggingface.co/datasets/livekit/eot-bench-data",
+  "revision": "ae834af9e9bddf73d1f550c190aaeb99bf31f523",
+  "license": "CC-BY-4.0",
+  "parquet": {
+    "validation-00000-of-00002.parquet": "52bf7ff71e83d0214d744693839f8a6b14e78e0f26db20dfdb7f589453a50103",
+    "validation-00001-of-00002.parquet": "9737b395ee1ee3479cbbc9ee58490e9526b82412d8e1827b5084c4d876f04a8b"
+  },
+  "smart_turn": {
+    "model": "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/f766f81d3cfdf7737ac64aad813d91bbfd56bf93/smart-turn-v3.2-cpu.onnx",
+    "sha256": "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f",
+    "license": "BSD-2-Clause",
+    "extractor": "https://raw.githubusercontent.com/pipecat-ai/pipecat/3b2dccd843c65d1632631ceac248a5128fb32242/src/pipecat/audio/turn/smart_turn/_whisper_features.py",
+    "extractor_sha256": "139b047d10dee42ad5b4894489012e515a882d8f5e2bffe8ad27b30728fc9968"
+  }
+}

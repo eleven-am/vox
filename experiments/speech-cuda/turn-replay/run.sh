@@ -1,0 +1,46 @@
+set -euo pipefail
+
+scripts=/work/fixtures/turn-replay
+assets=/usr/local/share/vox-turn-replay
+gpu_free() {
+    local free
+    free=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits) || return 1
+    [[ "$free" =~ ^[0-9]+$ ]] || return 1
+    (( free >= "$1" ))
+}
+
+case "${1:-}" in
+    stage)
+        [[ "$#" == 2 ]]
+        bash "$scripts/stage.sh" fixtures "$2"
+        bash /work/fixtures/fetch-model.sh parakeet "$2/parakeet"
+        PYTHONPATH="$2" python3 -B "$scripts/parity.py" /usr/local/bin/vox-turn-replay \
+            "$2/smart-turn.onnx" "$2/replay"
+        ;;
+    baseline|smart-turn)
+        [[ "$#" == 2 ]]
+        gpu_free 4096 || { echo 'Less than 4 GiB free GPU memory' >&2; exit 75; }
+        vox-turn-replay "$1" "$2/replay" "$2/parakeet" "$2/parakeet/source.wav" \
+            "$assets/silero.onnx" /usr/local/bin/vox-stt-cuda-worker "$2/smart-turn.onnx" &
+        replay_pid=$!
+        trap 'kill -TERM "$replay_pid" 2>/dev/null || true' TERM INT
+        while kill -0 "$replay_pid" 2>/dev/null; do
+            if ! gpu_free 768 && kill -0 "$replay_pid" 2>/dev/null; then
+                echo 'Benchmark stopped: less than 768 MiB GPU headroom or telemetry unavailable' >&2
+                kill -TERM "$replay_pid" 2>/dev/null || true
+                wait "$replay_pid" || true
+                exit 75
+            fi
+            sleep 1
+        done
+        wait "$replay_pid"
+        ;;
+    compare)
+        [[ "$#" == 3 ]]
+        exec vox-turn-replay compare "$2" "$3"
+        ;;
+    *)
+        echo 'Usage: stage|baseline|smart-turn <asset-directory>; or compare <baseline.log> <smart-turn.log>' >&2
+        exit 2
+        ;;
+esac

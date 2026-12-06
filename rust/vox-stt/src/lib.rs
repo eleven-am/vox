@@ -5,6 +5,8 @@ mod parakeet;
 mod recording;
 mod scheduler;
 mod stitch;
+#[cfg(feature = "turn-replay")]
+pub mod turn_replay;
 
 use std::{fmt, fs::File, io, path::PathBuf, sync::Arc};
 

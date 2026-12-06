@@ -1,0 +1,27 @@
+name: Rust Vox turn replay build
+
+on:
+  push:
+    branches:
+      - codex/rust-turn-replay
+    paths:
+      - rust/**
+      - experiments/speech-cuda/**
+      - .github/workflows/rust-turn-replay.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and verify the isolated replay image
+        run: docker build --platform linux/amd64 --tag vox-turn-replay:ci --file experiments/speech-cuda/turn-replay/Dockerfile .
+      - name: Verify the fixture set and reference-model parity without a GPU
+        run: docker run --rm --env NVIDIA_VISIBLE_DEVICES=void vox-turn-replay:ci stage /tmp/replay-assets
