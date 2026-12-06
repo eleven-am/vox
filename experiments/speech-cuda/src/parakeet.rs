@@ -149,7 +149,12 @@ impl PartialSchedule {
         }
     }
 
-    fn next_scan(&mut self, elapsed_ms: usize, audio: &[f32], frame: &[f32]) -> Option<PartialScan> {
+    fn next_scan(
+        &mut self,
+        elapsed_ms: usize,
+        audio: &[f32],
+        frame: &[f32],
+    ) -> Option<PartialScan> {
         if self.cadence.opening_retry {
             self.peak_rms = self.peak_rms.max(replay::root_mean_square(frame));
             if self.retry_pending && elapsed_ms >= OPENING_RETRY_MS {
