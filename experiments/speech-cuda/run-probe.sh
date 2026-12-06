@@ -17,7 +17,7 @@ case "$1" in
     pocket) startup_mib=2600 ;;
     parakeet) startup_mib=3200 ;;
     nemotron-replay|parakeet-replay) startup_mib=3200 ;;
-    parakeet-final) startup_mib=3200 ;;
+    parakeet-final|parakeet-final-file) startup_mib=3200 ;;
     parakeet-final-nemo)
         startup_mib=6144
         runner=(python "$(dirname "$0")/parakeet-final-nemo.py")

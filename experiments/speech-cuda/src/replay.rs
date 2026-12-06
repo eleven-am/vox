@@ -52,19 +52,31 @@ pub struct FixtureAudio {
 }
 
 pub fn load_fixture_audio(directory: &Path) -> Result<Vec<FixtureAudio>, String> {
-    let manifest = fs::read_to_string(directory.join("clips.tsv"))
-        .map_err(|error| format!("cannot read replay manifest: {error}"))?;
-    let clips: Vec<_> = manifest
-        .lines()
-        .map(|line| load_audio(directory, line))
-        .collect::<Result<_, _>>()?;
+    let clips = read_fixture_audio(directory)?;
     if clips.len() != CLIP_COUNT {
-        return Err(format!(
-            "expected {CLIP_COUNT} clips, found {}",
-            clips.len()
-        ));
+        return Err(format!("expected {CLIP_COUNT} clips, found {}", clips.len()));
+    }
+    if clips.iter().any(|clip| clip.reference.is_empty()) {
+        return Err("labeled replay requires reference words for every clip".into());
     }
     Ok(clips)
+}
+
+pub fn load_file_audio(directory: &Path) -> Result<Vec<FixtureAudio>, String> {
+    let clips = read_fixture_audio(directory)?;
+    if clips.is_empty() || clips.iter().any(|clip| !clip.reference.is_empty()) {
+        return Err("file comparison requires unlabeled audio segments".into());
+    }
+    Ok(clips)
+}
+
+fn read_fixture_audio(directory: &Path) -> Result<Vec<FixtureAudio>, String> {
+    let manifest = fs::read_to_string(directory.join("clips.tsv"))
+        .map_err(|error| format!("cannot read replay manifest: {error}"))?;
+    manifest
+        .lines()
+        .map(|line| load_audio(directory, line))
+        .collect()
 }
 
 fn load_audio(directory: &Path, line: &str) -> Result<FixtureAudio, String> {
@@ -79,9 +91,6 @@ fn load_audio(directory: &Path, line: &str) -> Result<FixtureAudio, String> {
         return Err(format!("{id} must contain audio at {SAMPLE_RATE} Hz"));
     }
     let reference = words(transcript);
-    if reference.is_empty() {
-        return Err(format!("missing reference words for {id}"));
-    }
     Ok(FixtureAudio {
         id: id.to_string(),
         corpus: corpus.to_string(),

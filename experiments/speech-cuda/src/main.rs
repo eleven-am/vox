@@ -5,6 +5,7 @@ mod pocket;
 mod probe;
 mod replay;
 
+use final_compare::FinalCorpus;
 use std::{env, path::Path, process::ExitCode};
 
 fn main() -> ExitCode {
@@ -38,13 +39,28 @@ fn run() -> Result<(), String> {
         }
         [model, directory, fixtures] if model == "parakeet-final" => {
             probe::require_gpu()?;
-            parakeet::run_final(Path::new(directory), Path::new(fixtures))
+            parakeet::run_final(
+                Path::new(directory),
+                Path::new(fixtures),
+                FinalCorpus::Labeled,
+            )
+        }
+        [model, directory, fixtures] if model == "parakeet-final-file" => {
+            probe::require_gpu()?;
+            parakeet::run_final(
+                Path::new(directory),
+                Path::new(fixtures),
+                FinalCorpus::PrivateFile,
+            )
         }
         [model, fixtures, nemo, onnx] if model == "parakeet-score-final" => {
-            final_compare::report(Path::new(fixtures), Path::new(nemo), Path::new(onnx))
+            FinalCorpus::Labeled.report(Path::new(fixtures), Path::new(nemo), Path::new(onnx))
+        }
+        [model, fixtures, nemo, onnx] if model == "parakeet-score-file" => {
+            FinalCorpus::PrivateFile.report(Path::new(fixtures), Path::new(nemo), Path::new(onnx))
         }
         _ => Err(
-            "usage: speech-cuda-probes <pocket|parakeet|nemotron-replay|parakeet-replay|parakeet-final> <model-directory> [fixture-directory], or parakeet-score-final <fixture-directory> <nemo-log> <onnx-log>"
+            "usage: speech-cuda-probes <pocket|parakeet|nemotron-replay|parakeet-replay|parakeet-final|parakeet-final-file> <model-directory> [fixture-directory], or <parakeet-score-final|parakeet-score-file> <fixture-directory> <nemo-log> <onnx-log>"
                 .into(),
         ),
     }

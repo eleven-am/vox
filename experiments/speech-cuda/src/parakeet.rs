@@ -1,4 +1,4 @@
-use crate::final_compare::{read_pass_count, FinalDecode};
+use crate::final_compare::{read_pass_count, FinalCorpus, FinalDecode};
 use crate::probe::{self, CudaRun};
 use crate::replay::{self, PartialWork, ReplayStream, SAMPLE_RATE};
 use sherpa_onnx::{
@@ -102,9 +102,9 @@ pub fn run_replay(directory: &Path, fixtures: &Path) -> Result<(), String> {
     cuda.verify(STAGES)
 }
 
-pub fn run_final(directory: &Path, fixtures: &Path) -> Result<(), String> {
+pub fn run_final(directory: &Path, fixtures: &Path, corpus: FinalCorpus) -> Result<(), String> {
     let cuda = CudaRun::new(1664)?;
-    let clips = replay::load_fixture_audio(fixtures)?;
+    let clips = corpus.load(fixtures)?;
     let pass_count = read_pass_count(fixtures)?;
     let mut config = parakeet_config(directory)?;
     config.model_config.provider = Some(cuda.provider(false)?);
