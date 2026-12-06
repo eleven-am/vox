@@ -23,11 +23,13 @@ FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04
 LABEL org.opencontainers.image.source="https://github.com/eleven-am/vox"
 ENV LD_LIBRARY_PATH=/opt/sherpa/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl sox && \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl jq libarchive-tools sox && \
     apt-get clean
 COPY --from=build /opt/sherpa/lib/ /opt/sherpa/lib/
 COPY --from=build /work/target/release/speech-cuda-probes /usr/local/bin/speech-cuda-probes
 COPY --chmod=755 fetch-model.sh /usr/local/bin/fetch-speech-model
+COPY --chmod=755 fetch-replay.sh /usr/local/bin/fetch-speech-replay
+COPY replay-clips.tsv /usr/local/share/speech-replay/clips.tsv
 COPY --chmod=755 run-probe.sh /usr/local/bin/run-speech-probe
 WORKDIR /output
 ENTRYPOINT ["/usr/local/bin/run-speech-probe"]

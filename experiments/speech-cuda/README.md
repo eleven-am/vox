@@ -1,4 +1,4 @@
-# Pocket and Parakeet CUDA probes
+# Standalone speech CUDA probes
 
 The probe image runs either model alone in Rust with Sherpa-ONNX 2.0.3 and ONNX Runtime 1.28.2. It contains no model weights, Python, PyTorch, or Vox dependencies. GitHub CI builds it; only a `speech-cuda-probes-vX.Y.Z` tag publishes the standalone GHCR package.
 
@@ -8,3 +8,13 @@ The job fetches the selected model into a temporary volume using `fetch-speech-m
 - Parakeet uses the [community FP16 export of NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/Yiivgeny/parakeet-tdt-0.6b-v3-sherpa-onnx-fp16) and Sherpa's [public example fixture](https://k2-fsa.github.io/sherpa/onnx/pretrained_models/offline-transducer/nemo-transducer-models.html), converted to 16 kHz. The probe checks the normalized transcript and the count, ordering, and bounds of token timestamps. This is offline transcription, not first-partial latency.
 
 The probe reports model load, first inference, and the median of ten warm runs before profiling a separate inference. Each ONNX session must produce its own trace in the pinned Sherpa session creation order. Checked compute includes convolutions, matrix multiplies, attention, and recurrent operations. Small shape and bookkeeping operations need not run on the GPU. Missing traces or checked compute outside CUDA fail verification.
+
+## Real-time STT replay
+
+`nemotron-replay` and `parakeet-replay` run separately, each with a model and fixture directory. CI converts the pinned [Nemotron 3.5 0.6B 160 ms export](https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-160ms-2026-06-11) to FP16 while preserving Sherpa's FP32 tensor interfaces. The tagged CI run stores this conversion in a short-lived Actions artifact, not in GHCR. Verify its SHA256SUMS before launching the probe.
+
+Both runs use the same individually hash-pinned clips from [LibriSpeech test-clean and test-other](https://huggingface.co/datasets/openslr/librispeech_asr) and [AMI headset recordings](https://huggingface.co/datasets/edinburghcstr/ami), eight each. Fixture preparation prints a combined hash of the rendered WAVs and their references; it must match across jobs. A 20 ms RMS threshold defines onset and end, preserving interior pauses. The harness delivers each frame at the corresponding real-time deadline and measures wall time to the first matching leading word that is not subsequently revised and agrees with the final transcript. Only pre-end emissions count. Report miss counts alongside median and p90 on clips with a qualifying partial. Final word error rate sums word insertions, deletions, and substitutions across the reference words; it ignores case and punctuation except internal apostrophes.
+
+Parakeet's baseline uses the default 1,500 ms opening window and a 700 ms stride. The aggressive schedule uses 320 ms then 160 ms, keeping the same 1,800 ms rolling tail after it fills. The replay scores the first word only; it retains the latest leading word after that region has left the rolling tail. Both schedules decode the whole clip at its end. Nemotron maintains streaming state and flushes its last chunk after the final frame. This measures the recognizers and Parakeet's opening/stride policy; it does not include Vox's VAD, endpointing, RTC, worker queue, or time to interruption.
+
+The wrapper samples per-process GPU memory via NVML and peak RSS via procfs and records the container cgroup memory high-water mark. It covers warmup, replay, and the separate CUDA placement check. Per-process VRAM is sampled rather than an exact hardware high-water counter.

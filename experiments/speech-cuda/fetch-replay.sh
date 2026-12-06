@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "$#" != 1 ]]; then
+    echo 'Usage: fetch-speech-replay <fixture-directory>' >&2
+    exit 2
+fi
+
+target=$1
+mkdir -p "$target"
+manifest="$target/clips.tsv"
+: > "$manifest"
+while IFS=$'\t' read -r corpus row id digest reference; do
+    case "$corpus" in
+        clean|other) dataset='openslr%2Flibrispeech_asr' ;;
+        ihm) dataset='edinburghcstr%2Fami' ;;
+        *) echo "Unsupported corpus: $corpus" >&2; exit 1 ;;
+    esac
+    metadata=$(curl -fsSL --retry 2 --max-time 30 \
+        "https://datasets-server.huggingface.co/rows?dataset=$dataset&config=$corpus&split=test&offset=$row&length=1")
+    printf '%s' "$metadata" | jq -e --arg id "$id" --arg reference "$reference" \
+        '.rows[0].row | ((.id // .audio_id) == $id) and (.text == $reference)' > /dev/null
+    url=$(printf '%s' "$metadata" | jq -er '.rows[0].row.audio[0].src')
+    curl -fsSL --retry 2 --max-time 30 "$url" --output "$target/source.wav"
+    printf '%s  %s\n' "$digest" "$target/source.wav" | sha256sum --check --status
+    sox "$target/source.wav" -r 16000 -c 1 -b 16 "$target/$id.wav"
+    printf '%s\t%s\t%s\n' "$id" "$corpus" "$reference" >> "$manifest"
+done < /usr/local/share/speech-replay/clips.tsv
+rm "$target/source.wav"
+cd "$target"
+sha256sum clips.tsv ./*.wav | sha256sum

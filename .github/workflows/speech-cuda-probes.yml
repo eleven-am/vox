@@ -1,4 +1,4 @@
-name: Pocket and Parakeet CUDA probes
+name: Standalone speech CUDA probes
 
 on:
   push:
@@ -39,6 +39,15 @@ jobs:
               exit 1
             }
           done
+          for model in nemotron-replay parakeet-replay; do
+            probe_output="${RUNNER_TEMP}/${model}-no-gpu.log"
+            if docker run --rm --runtime=runc --env NVIDIA_VISIBLE_DEVICES=void \
+              --entrypoint /usr/local/bin/speech-cuda-probes speech-cuda-probes:ci "$model" /unused /unused >"$probe_output" 2>&1; then
+              echo "$model unexpectedly succeeded without a GPU" >&2
+              exit 1
+            fi
+            grep -F 'Speech CUDA probe failed: an NVIDIA GPU is required' "$probe_output"
+          done
       - name: Publish only the tagged probes
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/speech-cuda-probes-v')
         env:
@@ -51,3 +60,32 @@ jobs:
           docker tag speech-cuda-probes:ci "$probe_image"
           docker push "$probe_image"
           docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$probe_image"
+
+  nemotron-model:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/speech-cuda-probes-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare and check the exact 160 ms model
+        working-directory: experiments/speech-cuda
+        run: |
+          python -m pip install numpy==2.2.6 onnx==1.20.1 onnxconverter-common==1.16.0
+          bash fetch-model.sh nemotron-source "${RUNNER_TEMP}/source"
+          python prepare-nemotron.py "${RUNNER_TEMP}/source" "${RUNNER_TEMP}/nemotron"
+          cd "${RUNNER_TEMP}/nemotron"
+          sha256sum -- *.onnx *.weights tokens.txt > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nemotron-160-fp16
+          path: ${{ runner.temp }}/nemotron/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error

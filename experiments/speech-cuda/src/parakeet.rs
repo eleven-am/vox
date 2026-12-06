@@ -1,4 +1,5 @@
 use crate::probe::{self, CudaRun};
+use crate::replay::{self, ReplayStream, SAMPLE_RATE};
 use sherpa_onnx::{
     OfflineRecognizer, OfflineRecognizerConfig, OfflineRecognizerResult,
     OfflineTransducerModelConfig, Wave,
@@ -7,7 +8,6 @@ use std::path::Path;
 
 const EXPECTED: &str =
     "ask not what your country can do for you ask what you can do for your country";
-const SAMPLE_RATE: i32 = 16000;
 const STAGES: &[&str] = &["encoder", "decoder", "joiner"];
 
 pub fn run(directory: &Path) -> Result<(), String> {
@@ -59,12 +59,94 @@ fn load(config: &OfflineRecognizerConfig) -> Result<OfflineRecognizer, String> {
 }
 
 fn transcribe(engine: &OfflineRecognizer, wave: &Wave) -> Result<OfflineRecognizerResult, String> {
+    infer(engine, wave.samples())
+}
+
+fn infer(engine: &OfflineRecognizer, samples: &[f32]) -> Result<OfflineRecognizerResult, String> {
     let stream = engine.create_stream();
-    stream.accept_waveform(wave.sample_rate(), wave.samples());
+    stream.accept_waveform(SAMPLE_RATE, samples);
     engine.decode(&stream);
     stream
         .get_result()
         .ok_or_else(|| "Parakeet returned no result".into())
+}
+
+pub fn run_replay(directory: &Path, fixtures: &Path) -> Result<(), String> {
+    let clips = replay::load_clips(fixtures)?;
+    let cuda = CudaRun::new(1664)?;
+    let mut config = parakeet_config(directory)?;
+    config.model_config.provider = Some(cuda.provider(false)?);
+    {
+        let engine = load(&config)?;
+        replay::measure("parakeet-1500", &clips, || {
+            RollingWindow::new(&engine, PartialCadence::CURRENT)
+        })?;
+        replay::measure("parakeet-320", &clips, || {
+            RollingWindow::new(&engine, PartialCadence::SHORT)
+        })?;
+    }
+
+    config.model_config.provider = Some(cuda.provider(true)?);
+    {
+        let engine = load(&config)?;
+        infer(&engine, &clips[0].samples)?;
+    }
+    cuda.verify(STAGES)
+}
+
+#[derive(Clone, Copy)]
+struct PartialCadence {
+    initial_ms: usize,
+    stride_ms: usize,
+}
+
+impl PartialCadence {
+    const CURRENT: Self = Self {
+        initial_ms: 1500,
+        stride_ms: 700,
+    };
+    const SHORT: Self = Self {
+        initial_ms: 320,
+        stride_ms: 160,
+    };
+}
+
+struct RollingWindow<'a> {
+    engine: &'a OfflineRecognizer,
+    cadence: PartialCadence,
+    next_scan_ms: usize,
+    leading_word: Option<String>,
+}
+
+impl<'a> RollingWindow<'a> {
+    fn new(engine: &'a OfflineRecognizer, cadence: PartialCadence) -> Self {
+        Self {
+            engine,
+            cadence,
+            next_scan_ms: cadence.initial_ms,
+            leading_word: None,
+        }
+    }
+}
+
+impl ReplayStream for RollingWindow<'_> {
+    fn update(&mut self, audio: &[f32], _: &[f32]) -> Result<Option<String>, String> {
+        let elapsed_ms = audio.len() * 1000 / SAMPLE_RATE as usize;
+        if elapsed_ms < self.next_scan_ms {
+            return Ok(None);
+        }
+        let start = elapsed_ms.saturating_sub(1800) * SAMPLE_RATE as usize / 1000;
+        let hypothesis = infer(self.engine, &audio[start..])?;
+        self.next_scan_ms = elapsed_ms + self.cadence.stride_ms;
+        if start == 0 {
+            self.leading_word = replay::words(&hypothesis.text).into_iter().next();
+        }
+        Ok(Some(self.leading_word.clone().unwrap_or_default()))
+    }
+
+    fn finish(&mut self, audio: &[f32]) -> Result<String, String> {
+        Ok(infer(self.engine, audio)?.text)
+    }
 }
 
 fn validate_result(result: &OfflineRecognizerResult, audio_seconds: f64) -> Result<(), String> {
