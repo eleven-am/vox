@@ -1,0 +1,149 @@
+#![forbid(unsafe_code)]
+
+mod audio;
+mod live;
+mod parakeet;
+mod recording;
+mod scheduler;
+mod stitch;
+
+use std::{fmt, fs::File, io, path::PathBuf, sync::Arc};
+
+pub use live::{LiveEvent, LiveFormat, LiveInput, LiveOutput, LiveSession};
+pub use parakeet::run_cuda_worker;
+pub use recording::RecordingSummary;
+pub use scheduler::Load;
+
+use parakeet::CudaWorker;
+use scheduler::Scheduler;
+
+pub const SAMPLE_RATE: u32 = 16_000;
+const MAX_WINDOW_SAMPLES: usize = SAMPLE_RATE as usize * 15;
+
+#[derive(Debug)]
+pub enum Error {
+    Configuration(&'static str),
+    Busy,
+    Closed,
+    Cancelled,
+    InvalidAudio(&'static str),
+    RecordingDecode(io::Error),
+    Resource(io::Error),
+    Model(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Configuration(reason) => write!(formatter, "Invalid STT configuration: {reason}"),
+            Self::Busy => formatter.write_str("STT is at capacity"),
+            Self::Closed => formatter.write_str("STT service or session is closed"),
+            Self::Cancelled => formatter.write_str("STT output consumer closed"),
+            Self::InvalidAudio(reason) => write!(formatter, "Invalid audio: {reason}"),
+            Self::RecordingDecode(error) => write!(formatter, "Recording decoder failed: {error}"),
+            Self::Resource(error) => write!(formatter, "STT resource error: {error}"),
+            Self::Model(reason) => write!(formatter, "STT model error: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::RecordingDecode(error) | Self::Resource(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TranscriptSegment {
+    pub text: String,
+    pub start_sample: u64,
+    pub end_sample: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub live_sessions: usize,
+    pub recordings: usize,
+    pub recording_bytes: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            live_sessions: 8,
+            recordings: 2,
+            recording_bytes: 16 * 1024 * 1024 * 1024,
+        }
+    }
+}
+
+pub struct Config {
+    pub cuda_worker: PathBuf,
+    pub cuda_device: u32,
+    pub parakeet_directory: PathBuf,
+    pub silero_model: PathBuf,
+    pub cuda_warmup_wav: PathBuf,
+    pub limits: Limits,
+}
+
+#[derive(Clone)]
+pub struct Stt {
+    scheduler: Arc<Scheduler>,
+    live: Arc<live::Silero>,
+    recording_byte_limit: u64,
+}
+
+impl Stt {
+    pub fn start(config: Config) -> Result<Self> {
+        if !(1..=64).contains(&config.limits.live_sessions)
+            || !(1..=16).contains(&config.limits.recordings)
+            || config.limits.recording_bytes == 0
+        {
+            return Err(Error::Configuration(
+                "limits are outside their supported ranges",
+            ));
+        }
+        let live = Arc::new(live::Silero::load(&config.silero_model)?);
+        let recording_byte_limit = config.limits.recording_bytes;
+        Ok(Self {
+            scheduler: Scheduler::start(config.limits, move || {
+                let mut engine = CudaWorker::start(&config)?;
+                Ok(move |audio: &[f32]| engine.recognize(audio))
+            })?,
+            live,
+            recording_byte_limit,
+        })
+    }
+
+    pub fn load(&self) -> Load {
+        self.scheduler.load()
+    }
+
+    pub fn shutdown(&self) {
+        self.scheduler.close();
+    }
+
+    pub fn open_live(&self, format: LiveFormat) -> Result<LiveSession> {
+        let admission = self.scheduler.admit(scheduler::Work::Live)?;
+        LiveSession::new(admission, &self.live, format)
+    }
+
+    pub async fn transcribe_recording(
+        &self,
+        file: File,
+        emit: impl FnMut(TranscriptSegment) -> Result<()>,
+    ) -> Result<RecordingSummary> {
+        let admission = self.scheduler.admit(scheduler::Work::Recording)?;
+        let mut closed = admission.closed();
+        tokio::select! {
+            biased;
+            result = recording::transcribe(admission, file, self.recording_byte_limit, emit) => result,
+            _ = closed.wait_for(|closed| *closed) => Err(Error::Closed),
+        }
+    }
+}

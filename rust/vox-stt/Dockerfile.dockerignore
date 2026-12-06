@@ -1,0 +1,14 @@
+**
+!rust/
+!rust/vox-stt/
+!rust/vox-stt/Cargo.toml
+!rust/vox-stt/Cargo.lock
+!rust/vox-stt/src/
+!rust/vox-stt/src/**
+!rust/vox-stt/tests/
+!rust/vox-stt/tests/**
+!src/
+!src/vox/
+!src/vox/streaming/
+!src/vox/streaming/assets/
+!src/vox/streaming/assets/silero_vad.onnx

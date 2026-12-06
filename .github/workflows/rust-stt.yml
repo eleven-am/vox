@@ -1,0 +1,38 @@
+name: Rust STT
+
+on:
+  push:
+    branches:
+      - codex/rust-stt
+    paths:
+      - rust/vox-stt/**
+      - .github/workflows/rust-stt.yml
+  pull_request:
+    paths:
+      - rust/vox-stt/**
+      - .github/workflows/rust-stt.yml
+      - src/vox/streaming/assets/silero_vad.onnx
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test and build Rust STT for Linux
+        run: docker build --platform linux/amd64 --tag vox-stt:ci --file rust/vox-stt/Dockerfile .
+      - name: Verify the worker refuses to start without NVIDIA CUDA
+        run: |
+          output="${RUNNER_TEMP}/vox-stt-no-cuda.log"
+          if docker run --rm --runtime=runc --env NVIDIA_VISIBLE_DEVICES=void \
+            vox-stt:ci /unused /unused 0 /unused >"$output" 2>&1; then
+            echo 'CUDA worker unexpectedly started without a GPU' >&2
+            exit 1
+          fi
+          grep -F 'an NVIDIA GPU is required' "$output"
