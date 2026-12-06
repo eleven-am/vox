@@ -1,0 +1,96 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: vox-parakeet-final-compare
+  namespace: default
+  labels:
+    app.kubernetes.io/part-of: speech-cuda-probes
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 2400
+  ttlSecondsAfterFinished: 1800
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      runtimeClassName: nvidia
+      nodeSelector:
+        kubernetes.io/hostname: talos-cluster-cp-0
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+      volumes:
+        - name: output
+          emptyDir:
+            sizeLimit: 15Gi
+      initContainers:
+        - name: fixtures
+          image: PROBE_IMAGE_BY_DIGEST
+          command: [/bin/bash, -euo, pipefail, -c]
+          args:
+            - |
+              fetch-speech-replay /output/fixtures
+              printf '%s\n' 5 > /output/fixtures/final-passes
+              fetch-speech-model parakeet /output/onnx
+              fetch-speech-model parakeet-nemo /output/nemo
+              cp /usr/local/bin/run-speech-probe /usr/local/share/speech-replay/parakeet-final-nemo.py /output/
+          env:
+            - name: NVIDIA_VISIBLE_DEVICES
+              value: void
+          volumeMounts:
+            - name: output
+              mountPath: /output
+        - name: nemo
+          image: ghcr.io/eleven-am/vox:v0.2.137@sha256:3e35d9eb1b92966cd9ee0b0f33b1b4aedddce758de7b7b049108abf72a883e71
+          workingDir: /output
+          command: [/bin/bash, -euo, pipefail, -c]
+          args:
+            - |
+              /bin/uv pip install --no-deps --target /output/adapter vox-parakeet==0.2.38
+              python -c 'from vox_parakeet.nemo_adapter import _install_nemo_runtime; _install_nemo_runtime()'
+              export PYTHONPATH="/output/vox/runtime/parakeet-nemo:$PYTHONPATH"
+              /output/run-speech-probe parakeet-final-nemo /output/nemo/parakeet-tdt-0.6b-v3.nemo /output/fixtures |
+                tee /output/nemo.log
+          env:
+            - name: PYTHONPATH
+              value: /output/adapter
+            - name: VOX_HOME
+              value: /output/vox
+            - name: UV_CACHE_DIR
+              value: /output/uv-cache
+            - name: HF_HOME
+              value: /output/hf
+            - name: HUGGINGFACE_HUB_CACHE
+              value: /output/hf/hub
+            - name: HF_XET_CACHE
+              value: /output/hf/xet
+          resources:
+            requests:
+              memory: 2Gi
+              ephemeral-storage: 9Gi
+            limits:
+              memory: 12Gi
+              ephemeral-storage: 18Gi
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: output
+              mountPath: /output
+      containers:
+        - name: onnx
+          image: PROBE_IMAGE_BY_DIGEST
+          command: [/bin/bash, -euo, pipefail, -c]
+          args:
+            - |
+              run-speech-probe parakeet-final /output/onnx /output/fixtures | tee /output/onnx.log
+              speech-cuda-probes parakeet-score-final /output/fixtures /output/nemo.log /output/onnx.log
+          resources:
+            requests:
+              memory: 2Gi
+              ephemeral-storage: 9Gi
+            limits:
+              memory: 6Gi
+              ephemeral-storage: 18Gi
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: output
+              mountPath: /output

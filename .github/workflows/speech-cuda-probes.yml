@@ -7,6 +7,7 @@ on:
     tags:
       - speech-cuda-probes-v*
       - parakeet-replay-v*
+      - parakeet-final-compare-v*
     paths:
       - experiments/speech-cuda/**
       - .github/workflows/speech-cuda-probes.yml
@@ -40,7 +41,7 @@ jobs:
               exit 1
             }
           done
-          for model in nemotron-replay parakeet-replay; do
+          for model in nemotron-replay parakeet-replay parakeet-final; do
             probe_output="${RUNNER_TEMP}/${model}-no-gpu.log"
             if docker run --rm --runtime=runc --env NVIDIA_VISIBLE_DEVICES=void \
               --entrypoint /usr/local/bin/speech-cuda-probes speech-cuda-probes:ci "$model" /unused /unused >"$probe_output" 2>&1; then
@@ -49,8 +50,11 @@ jobs:
             fi
             grep -F 'Speech CUDA probe failed: an NVIDIA GPU is required' "$probe_output"
           done
+      - name: Check the NeMo benchmark driver
+        if: startsWith(github.ref, 'refs/tags/parakeet-final-compare-v')
+        run: python3 -c 'import ast, pathlib; ast.parse(pathlib.Path("experiments/speech-cuda/parakeet-final-nemo.py").read_text())'
       - name: Verify reproducible replay fixtures on tagged builds
-        if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/speech-cuda-probes-v') || startsWith(github.ref, 'refs/tags/parakeet-replay-v'))
+        if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/speech-cuda-probes-v') || startsWith(github.ref, 'refs/tags/parakeet-replay-v') || startsWith(github.ref, 'refs/tags/parakeet-final-compare-v'))
         run: |
           mkdir -p "${RUNNER_TEMP}/fixtures"
           docker run --rm --runtime=runc --env NVIDIA_VISIBLE_DEVICES=void \
@@ -81,16 +85,17 @@ jobs:
           python -m pip install numpy==2.2.6 soxr==0.5.0.post1
           PYTHONPATH=src python -B experiments/speech-cuda/check-interruptions.py "${RUNNER_TEMP}/fixtures"
       - name: Publish only the tagged probes
-        if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/speech-cuda-probes-v') || startsWith(github.ref, 'refs/tags/parakeet-replay-v'))
+        if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/speech-cuda-probes-v') || startsWith(github.ref, 'refs/tags/parakeet-replay-v') || startsWith(github.ref, 'refs/tags/parakeet-final-compare-v'))
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           probe_version="${GITHUB_REF_NAME##*-v}"
           [[ "$probe_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           image_tag="$probe_version"
-          if [[ "$GITHUB_REF_NAME" == parakeet-replay-v* ]]; then
-            image_tag="parakeet-replay-$probe_version"
-          fi
+          case "$GITHUB_REF_NAME" in
+            parakeet-replay-v*) image_tag="parakeet-replay-$probe_version" ;;
+            parakeet-final-compare-v*) image_tag="parakeet-final-compare-$probe_version" ;;
+          esac
           probe_image="ghcr.io/eleven-am/speech-cuda-probes:${image_tag}"
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           docker tag speech-cuda-probes:ci "$probe_image"

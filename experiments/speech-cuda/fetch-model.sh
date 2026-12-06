@@ -31,6 +31,15 @@ fetch_parakeet() {
     sox "$1/source.wav" -r 16000 "$1/speech.wav"
 }
 
+fetch_parakeet_nemo() {
+    local source='https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/resolve/1b6821cbe889fcf82347cb95c3f8f0c7515a60e9'
+    local checkpoint='parakeet-tdt-0.6b-v3.nemo'
+    curl --fail --silent --show-error --location --retry 2 --max-time 600 \
+        "$source/$checkpoint" --output "$1/$checkpoint"
+    printf '%s  %s\n' 3cbdc85877e668ca7b82d0d56770eb1fac76691f55d6b97545e8d61ca588d10d "$1/$checkpoint" |
+        sha256sum --check --status
+}
+
 fetch_nemotron_source() {
     local source='https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-160ms-2026-06-11/resolve/44d1e59cb0f8d6f91dc32cb2af4a76b6130393f6'
     download "$source/encoder.onnx" e714a7cdd4a804dba85aea4cb0cffa5c0daef46752050d2738d1b502d4b4ab58 "$1/encoder.onnx"
@@ -41,7 +50,7 @@ fetch_nemotron_source() {
 }
 
 if [[ "$#" != 2 ]]; then
-    echo 'Usage: fetch-speech-model <pocket|parakeet|nemotron-source> <model-directory>' >&2
+    echo 'Usage: fetch-speech-model <pocket|parakeet|parakeet-nemo|nemotron-source> <model-directory>' >&2
     exit 2
 fi
 
@@ -49,6 +58,7 @@ mkdir -p "$2"
 case "$1" in
     pocket) fetch_pocket "$2" ;;
     parakeet) fetch_parakeet "$2" ;;
+    parakeet-nemo) fetch_parakeet_nemo "$2" ;;
     nemotron-source) fetch_nemotron_source "$2" ;;
     *) echo "Unsupported probe model: $1" >&2; exit 2 ;;
 esac

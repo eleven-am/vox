@@ -8,14 +8,21 @@ check_headroom() {
 }
 
 if [[ "$#" != 2 && "$#" != 3 ]]; then
-    echo 'Usage: run-speech-probe <pocket|parakeet|nemotron-replay|parakeet-replay> <model-directory> [fixture-directory]' >&2
+    echo 'Usage: run-speech-probe <model> <model-directory-or-checkpoint> [fixture-directory]' >&2
     exit 2
 fi
 
+runner=(speech-cuda-probes)
 case "$1" in
     pocket) startup_mib=2600 ;;
     parakeet) startup_mib=3200 ;;
     nemotron-replay|parakeet-replay) startup_mib=3200 ;;
+    parakeet-final) startup_mib=3200 ;;
+    parakeet-final-nemo)
+        startup_mib=6144
+        runner=(python "$(dirname "$0")/parakeet-final-nemo.py")
+        shift
+        ;;
     *) echo "Unsupported probe model: $1" >&2; exit 2 ;;
 esac
 
@@ -24,7 +31,7 @@ if ! check_headroom "$startup_mib"; then
     exit 1
 fi
 
-speech-cuda-probes "$@" &
+"${runner[@]}" "$@" &
 probe_pid=$!
 trap 'kill -TERM "$probe_pid" 2>/dev/null || true' TERM INT
 peak_gpu_mib=0

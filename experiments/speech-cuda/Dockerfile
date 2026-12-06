@@ -31,5 +31,6 @@ COPY --chmod=755 fetch-model.sh /usr/local/bin/fetch-speech-model
 COPY --chmod=755 fetch-replay.sh /usr/local/bin/fetch-speech-replay
 COPY replay-clips.tsv /usr/local/share/speech-replay/clips.tsv
 COPY --chmod=755 run-probe.sh /usr/local/bin/run-speech-probe
+COPY parakeet-final-nemo.py /usr/local/share/speech-replay/parakeet-final-nemo.py
 WORKDIR /output
 ENTRYPOINT ["/usr/local/bin/run-speech-probe"]

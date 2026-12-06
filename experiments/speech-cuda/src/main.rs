@@ -1,3 +1,4 @@
+mod final_compare;
 mod nemotron;
 mod parakeet;
 mod pocket;
@@ -35,8 +36,15 @@ fn run() -> Result<(), String> {
             probe::require_gpu()?;
             parakeet::run_replay(Path::new(directory), Path::new(fixtures))
         }
+        [model, directory, fixtures] if model == "parakeet-final" => {
+            probe::require_gpu()?;
+            parakeet::run_final(Path::new(directory), Path::new(fixtures))
+        }
+        [model, fixtures, nemo, onnx] if model == "parakeet-score-final" => {
+            final_compare::report(Path::new(fixtures), Path::new(nemo), Path::new(onnx))
+        }
         _ => Err(
-            "usage: speech-cuda-probes <pocket|parakeet|nemotron-replay|parakeet-replay> <model-directory> [fixture-directory]"
+            "usage: speech-cuda-probes <pocket|parakeet|nemotron-replay|parakeet-replay|parakeet-final> <model-directory> [fixture-directory], or parakeet-score-final <fixture-directory> <nemo-log> <onnx-log>"
                 .into(),
         ),
     }

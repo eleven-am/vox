@@ -1,10 +1,11 @@
+use crate::final_compare::{read_pass_count, FinalDecode};
 use crate::probe::{self, CudaRun};
 use crate::replay::{self, PartialWork, ReplayStream, SAMPLE_RATE};
 use sherpa_onnx::{
     OfflineRecognizer, OfflineRecognizerConfig, OfflineRecognizerResult,
     OfflineTransducerModelConfig, Wave,
 };
-use std::path::Path;
+use std::{path::Path, time::Instant};
 
 const EXPECTED: &str =
     "ask not what your country can do for you ask what you can do for your country";
@@ -99,6 +100,51 @@ pub fn run_replay(directory: &Path, fixtures: &Path) -> Result<(), String> {
         infer(&engine, &clips[0].samples)?;
     }
     cuda.verify(STAGES)
+}
+
+pub fn run_final(directory: &Path, fixtures: &Path) -> Result<(), String> {
+    let cuda = CudaRun::new(1664)?;
+    let clips = replay::load_fixture_audio(fixtures)?;
+    let pass_count = read_pass_count(fixtures)?;
+    let mut config = parakeet_config(directory)?;
+    config.model_config.provider = Some(cuda.provider(false)?);
+    {
+        let engine = load(&config)?;
+        measure_final(&clips, &engine, pass_count)?;
+    }
+
+    config.model_config.provider = Some(cuda.provider(true)?);
+    {
+        let engine = load(&config)?;
+        infer(&engine, clips[0].wave.samples())?;
+    }
+    cuda.verify(STAGES)
+}
+
+fn measure_final(
+    clips: &[replay::FixtureAudio],
+    engine: &OfflineRecognizer,
+    pass_count: usize,
+) -> Result<(), String> {
+    infer(engine, clips[0].wave.samples())?;
+    for pass in 1..=pass_count {
+        for clip in clips {
+            let samples = clip.wave.samples();
+            let start = Instant::now();
+            let transcript = infer(engine, samples)?.text;
+            let decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let result = FinalDecode {
+                id: clip.id.clone(),
+                pass,
+                samples: samples.len(),
+                decode_ms,
+                text: transcript,
+            };
+            let payload = serde_json::to_string(&result).map_err(|error| error.to_string())?;
+            println!("final_decode={payload}");
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

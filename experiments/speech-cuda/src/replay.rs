@@ -38,11 +38,25 @@ pub struct PartialWork {
 }
 
 pub fn load_clips(directory: &Path) -> Result<Vec<Clip>, String> {
+    load_fixture_audio(directory)?
+        .into_iter()
+        .map(create_replay_clip)
+        .collect()
+}
+
+pub struct FixtureAudio {
+    pub id: String,
+    pub wave: Wave,
+    corpus: String,
+    pub reference: Vec<String>,
+}
+
+pub fn load_fixture_audio(directory: &Path) -> Result<Vec<FixtureAudio>, String> {
     let manifest = fs::read_to_string(directory.join("clips.tsv"))
         .map_err(|error| format!("cannot read replay manifest: {error}"))?;
     let clips: Vec<_> = manifest
         .lines()
-        .map(|line| load_clip(directory, line))
+        .map(|line| load_audio(directory, line))
         .collect::<Result<_, _>>()?;
     if clips.len() != CLIP_COUNT {
         return Err(format!(
@@ -53,7 +67,7 @@ pub fn load_clips(directory: &Path) -> Result<Vec<Clip>, String> {
     Ok(clips)
 }
 
-fn load_clip(directory: &Path, line: &str) -> Result<Clip, String> {
+fn load_audio(directory: &Path, line: &str) -> Result<FixtureAudio, String> {
     let fields = line.splitn(3, '\t').collect::<Vec<_>>();
     let [id, corpus, transcript] = fields.as_slice() else {
         return Err(format!("invalid fixture manifest entry: {line}"));
@@ -61,22 +75,32 @@ fn load_clip(directory: &Path, line: &str) -> Result<Clip, String> {
     let path = directory.join(format!("{id}.wav"));
     let path = path.to_str().ok_or("invalid fixture path")?;
     let wave = Wave::read(path).ok_or_else(|| format!("could not read {path}"))?;
-    if wave.sample_rate() != SAMPLE_RATE {
-        return Err(format!("{id} is not sampled at {SAMPLE_RATE} Hz"));
+    if wave.sample_rate() != SAMPLE_RATE || wave.samples().is_empty() {
+        return Err(format!("{id} must contain audio at {SAMPLE_RATE} Hz"));
     }
     let reference = words(transcript);
     if reference.is_empty() {
         return Err(format!("missing reference words for {id}"));
     }
-    let spoken = spoken_frame_bounds(wave.samples())
-        .ok_or_else(|| format!("{id} contains no frames above the speech threshold"))?;
-    let preroll_start = spoken.start.saturating_sub(samples_for_ms(PREROLL_MS));
-    let preroll = wave.samples()[preroll_start..spoken.start].to_vec();
-    Ok(Clip {
+    Ok(FixtureAudio {
         id: id.to_string(),
         corpus: corpus.to_string(),
         reference,
-        samples: wave.samples()[spoken].to_vec(),
+        wave,
+    })
+}
+
+fn create_replay_clip(audio: FixtureAudio) -> Result<Clip, String> {
+    let samples = audio.wave.samples();
+    let spoken = spoken_frame_bounds(samples)
+        .ok_or_else(|| format!("{} contains no frames above the speech threshold", audio.id))?;
+    let preroll_start = spoken.start.saturating_sub(samples_for_ms(PREROLL_MS));
+    let preroll = samples[preroll_start..spoken.start].to_vec();
+    Ok(Clip {
+        id: audio.id,
+        corpus: audio.corpus,
+        reference: audio.reference,
+        samples: samples[spoken].to_vec(),
         preroll,
     })
 }
@@ -250,7 +274,7 @@ pub fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn word_errors(reference: &[String], hypothesis: &[String]) -> usize {
+pub fn word_errors(reference: &[String], hypothesis: &[String]) -> usize {
     let mut previous: Vec<_> = (0..=hypothesis.len()).collect();
     for (index, expected) in reference.iter().enumerate() {
         let mut current = vec![index + 1];
