@@ -32,7 +32,10 @@ pub fn load_clips(directory: &Path) -> Result<Vec<Clip>, String> {
         .map(|line| load_clip(directory, line))
         .collect::<Result<_, _>>()?;
     if clips.len() != CLIP_COUNT {
-        return Err(format!("expected {CLIP_COUNT} clips, found {}", clips.len()));
+        return Err(format!(
+            "expected {CLIP_COUNT} clips, found {}",
+            clips.len()
+        ));
     }
     Ok(clips)
 }
