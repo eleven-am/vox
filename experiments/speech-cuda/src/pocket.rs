@@ -75,7 +75,10 @@ fn load(config: &OfflineTtsConfig) -> Result<OfflineTts, String> {
     OfflineTts::create(config).ok_or_else(|| "could not load Pocket TTS".into())
 }
 
-fn synthesize(engine: &OfflineTts, generation: &GenerationConfig) -> Result<GeneratedAudio, String> {
+fn synthesize(
+    engine: &OfflineTts,
+    generation: &GenerationConfig,
+) -> Result<GeneratedAudio, String> {
     engine
         .generate_with_config(SENTENCE, generation, None::<fn(&[f32], f32) -> bool>)
         .ok_or_else(|| "Pocket returned no audio".into())

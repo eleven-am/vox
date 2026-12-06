@@ -9,7 +9,16 @@ use std::{
 use tempfile::TempDir;
 
 const WARM_RUNS: usize = 10;
-const COMPUTE_FAMILIES: &[&str] = &["MatMul", "Conv", "Gemm", "Attention", "LSTM", "GRU", "RNN", "Fft"];
+const COMPUTE_FAMILIES: &[&str] = &[
+    "MatMul",
+    "Conv",
+    "Gemm",
+    "Attention",
+    "LSTM",
+    "GRU",
+    "RNN",
+    "Fft",
+];
 
 pub fn require_gpu() -> Result<(), String> {
     let gpu = Command::new("nvidia-smi")
@@ -176,7 +185,10 @@ pub fn measure<Engine, Output>(
 
 impl Measurement {
     pub fn report(&self, audio_seconds: f64) {
-        println!("model_load_ms={:.1}", self.model_load.as_secs_f64() * 1000.0);
+        println!(
+            "model_load_ms={:.1}",
+            self.model_load.as_secs_f64() * 1000.0
+        );
         println!(
             "first_inference_ms={:.1}",
             self.first_inference.as_secs_f64() * 1000.0
@@ -209,7 +221,9 @@ mod tests {
         assert_eq!(placement.cuda_count, 1);
         assert_eq!(placement.fallback_count, 1);
         assert_eq!(
-            placement.fallback_operators.get("LSTM on CPUExecutionProvider"),
+            placement
+                .fallback_operators
+                .get("LSTM on CPUExecutionProvider"),
             Some(&1)
         );
     }
