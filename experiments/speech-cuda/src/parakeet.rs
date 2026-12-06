@@ -160,12 +160,7 @@ impl PartialSchedule {
         if self.cadence.opening_retry && self.next_scan_ms == OPENING_FIRST_MS {
             self.retry_pending = words < 2;
         }
-        let next_ms = elapsed_ms + self.cadence.stride_ms;
-        self.next_scan_ms = if self.cadence.opening_retry {
-            next_ms.max(PartialCadence::CURRENT.initial_ms)
-        } else {
-            next_ms
-        };
+        self.next_scan_ms = elapsed_ms + self.cadence.stride_ms;
     }
 
     fn has_recent_speech(&self, audio: &[f32]) -> bool {
@@ -322,7 +317,7 @@ mod tests {
 
     #[test]
     fn silence_or_sufficient_evidence_skips_the_retry() {
-        assert_eq!(scheduled_decodes(0, false), [500, 1500, 2200, 2900]);
-        assert_eq!(scheduled_decodes(2, true), [500, 1500, 2200, 2900]);
+        assert_eq!(scheduled_decodes(0, false), [500, 1200, 1900, 2600]);
+        assert_eq!(scheduled_decodes(2, true), [500, 1200, 1900, 2600]);
     }
 }

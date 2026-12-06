@@ -27,6 +27,16 @@ class Trial:
     partial: str
     final: str
     should_interrupt: bool
+    retry: str | None = None
+
+
+@dataclass(frozen=True)
+class Outcome:
+    confirmed: bool
+    partial_cancel_ms: int | None
+    echo: bool
+    held: bool
+    resumed: bool
 
 
 def load_pcm(path: Path):
@@ -64,10 +74,22 @@ def decision_trials(fixtures: Path):
         Trial("one_word_backchannel", talking, assistant, assistant_text, "mm-hmm", "", False),
         Trial("two_word_backchannel", talking, assistant, assistant_text, "yeah okay", "yeah okay", False),
         Trial("cough_with_hallucinated_partial", brief_noise, assistant, assistant_text, "hold on", "", False),
+        Trial("genuine_retry", overlap, assistant, assistant_text, "please", "please stop now", True, "please stop"),
+        Trial("echo_retry", echo, assistant, assistant_text, "they", "they drew back", False, "they drew"),
     )
 
 
-async def evaluate(trial, *, protect_partial, early=True):
+async def observe_partial(detector, candidate, trial, echo, text, at_ms):
+    return await detector.observe_partial(
+        StreamTranscript(text=text, is_partial=True, utterance_id=candidate.utterance_id, audio_duration_ms=at_ms),
+        cumulative_transcript=text,
+        assistant_text=trial.assistant_text,
+        output_echo=echo,
+        now=at_ms / 1000,
+    )
+
+
+async def evaluate(trial: Trial, *, protect_partial: bool, early: bool) -> Outcome:
     policy = resolve_turn_policy("browser_default")[1]
     detector = EvidenceBasedInterruptDetector(policy=policy, classifier=HeuristicInterruptClassifier())
     history = ConversationAudioHistory()
@@ -77,35 +99,30 @@ async def evaluate(trial, *, protect_partial, early=True):
     candidate = detector.begin(utterance_id=1, started_at=0.0, assistant_text=trial.assistant_text)
     output = ResponseAudioOutput()
     held = output.pause(owner=candidate.candidate_id)
-    partial = None
-    if early and trial.partial and not (protect_partial and echo):
-        partial = await detector.observe_partial(
-            StreamTranscript(
-                text=trial.partial, is_partial=True, utterance_id=candidate.utterance_id, audio_duration_ms=500
-            ),
-            cumulative_transcript=trial.partial,
-            assistant_text=trial.assistant_text,
-            output_echo=echo,
-            now=0.50,
-        )
-        if partial.action is InterruptionDecisionAction.CONFIRM:
-            output.flush()
-            return True, True, echo, held, False
-    detector.mark_speech_stopped(utterance_id=candidate.utterance_id, stopped_at=0.50, expects_transcript=True)
+    if early and not (protect_partial and echo):
+        for at_ms, text in ((500, trial.partial), (850, trial.retry)):
+            if not text:
+                continue
+            partial = await observe_partial(detector, candidate, trial, echo, text, at_ms)
+            if partial.action is InterruptionDecisionAction.CONFIRM:
+                output.flush()
+                return Outcome(True, at_ms, echo, held, False)
+    stop_ms = 850 if trial.retry is not None else 500
+    detector.mark_speech_stopped(utterance_id=candidate.utterance_id, stopped_at=stop_ms / 1000, expects_transcript=True)
     final = await detector.observe_final(
-        StreamTranscript(text=trial.final, utterance_id=candidate.utterance_id, audio_duration_ms=500),
+        StreamTranscript(text=trial.final, utterance_id=candidate.utterance_id, audio_duration_ms=stop_ms),
         assistant_text=trial.assistant_text,
         output_echo=echo,
         audio=trial.microphone,
         sample_rate=TARGET_SAMPLE_RATE,
-        now=1.30,
+        now=(stop_ms + policy.vad_min_silence_ms) / 1000,
     )
     confirmed = final.action is InterruptionDecisionAction.CONFIRM
     if confirmed:
         output.flush()
-        return True, False, echo, held, False
+        return Outcome(True, None, echo, held, False)
     resumed = output.finish_resume(owner=candidate.candidate_id)
-    return False, False, echo, held, resumed
+    return Outcome(False, None, echo, held, resumed)
 
 
 async def main(fixtures: Path):
@@ -118,17 +135,18 @@ async def main(fixtures: Path):
         reversible_holds = 0
         resumes = 0
         for trial in trials:
-            confirmed, early_cancel, echo, held, resumed = await evaluate(trial, protect_partial=guard, early=early)
-            reversible_holds += held
-            resumes += resumed
-            if confirmed and not trial.should_interrupt:
+            outcome = await evaluate(trial, protect_partial=guard, early=early)
+            reversible_holds += outcome.held
+            resumes += outcome.resumed
+            if outcome.confirmed and not trial.should_interrupt:
                 false_cancels.append(trial.name)
-            if not confirmed and trial.should_interrupt:
+            if not outcome.confirmed and trial.should_interrupt:
                 misses.append(trial.name)
-            if early_cancel and trial.should_interrupt:
+            if outcome.partial_cancel_ms is not None and trial.should_interrupt:
                 early_cancels.append(trial.name)
             print("interruption_case=" + json.dumps({
-                "mode": mode, "case": trial.name, "echo": echo, "cancel": confirmed, "early_cancel": early_cancel
+                "mode": mode, "case": trial.name, "echo": outcome.echo,
+                "cancel": outcome.confirmed, "partial_cancel_ms": outcome.partial_cancel_ms
             }))
         summary[mode] = {
             "false_cancels": false_cancels,
@@ -141,10 +159,10 @@ async def main(fixtures: Path):
         }
     guarded = summary["early_echo_guard"]
     unguarded = summary["early_unguarded"]
-    for echo_case in ("two_word_echo", "mistranscribed_echo"):
+    for echo_case in ("two_word_echo", "mistranscribed_echo", "echo_retry"):
         if echo_case not in unguarded["false_cancels"] or echo_case in guarded["false_cancels"]:
             raise AssertionError(f"{echo_case}: failed to exercise the echo regression")
-    if "genuine_overlap" not in guarded["genuine_early_cancels"]:
+    if not {"genuine_overlap", "genuine_retry"} <= set(guarded["genuine_early_cancels"]):
         raise AssertionError("genuine overlap did not produce an early cancellation")
     print("interruption_summary=" + json.dumps(summary))
 
