@@ -29,7 +29,7 @@ jobs:
             echo 'The CUDA probe unexpectedly succeeded without a GPU.' >&2
             exit 1
           fi
-          rg -F 'Kokoro CUDA probe failed: an NVIDIA GPU is required' "$output_file" || {
+          grep -F 'Kokoro CUDA probe failed: an NVIDIA GPU is required' "$output_file" || {
             cat "$output_file" >&2
             exit 1
           }
