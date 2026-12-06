@@ -1,0 +1,3 @@
+[workspace]
+members = ["vox-runtime", "vox-runtime/vox", "vox-stt", "vox-tts"]
+resolver = "2"

@@ -1,0 +1,15 @@
+[package]
+name = "vox"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.93"
+publish = false
+
+[dependencies]
+vox-runtime = { path = ".." }
+vox-stt = { path = "../../vox-stt" }
+vox-tts = { path = "../../vox-tts" }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

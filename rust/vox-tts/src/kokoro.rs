@@ -1,0 +1,399 @@
+use std::{io, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+
+use serde::{Deserialize, Serialize};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    sync::Mutex,
+    time::timeout,
+};
+use vox_runtime::{cuda::Worker, Engine, Gpu};
+
+use crate::{Capabilities, Error, Pcm, Request, Result, Synthesizer, Tts, Voice, VoiceInfo};
+
+pub(crate) const SAMPLE_RATE: u32 = 24_000;
+pub(crate) const MAX_PCM_SAMPLES: usize = 30 * SAMPLE_RATE as usize;
+const MAX_IPA: usize = 220;
+const MAX_IPA_BYTES: u64 = 8192;
+const PHONEMIZE_DEADLINE: Duration = Duration::from_secs(3);
+const SYNTHESIS_DEADLINE: Duration = Duration::from_secs(10);
+const DEFAULT: &str = "af_heart";
+
+const ENGLISH_VOICES: &[VoiceInfo] = &[
+    VoiceInfo {
+        id: "af_alloy",
+        language: "en-us",
+    },
+    VoiceInfo {
+        id: "af_aoede",
+        language: "en-us",
+    },
+    VoiceInfo {
+        id: "af_bella",
+        language: "en-us",
+    },
+    VoiceInfo {
+        id: "af_heart",
+        language: "en-us",
+    },
+    VoiceInfo {
+        id: "af_jessica",
+        language: "en-us",
+    },
+    VoiceInfo {
+        id: "af_kore",
+        language: "en-us",
+    },
+    VoiceInfo {
+        id: "af_nicole",
+        language: "en-us",
+    },
+    VoiceInfo {
+        id: "af_nova",
+        language: "en-us",
+    },
+    VoiceInfo {
+        id: "af_river",
+        language: "en-us",
+    },
+    VoiceInfo {
+        id: "af_sarah",
+        language: "en-us",
+    },
+    VoiceInfo {
+        id: "af_sky",
+        language: "en-us",
+    },
+    VoiceInfo {
+        id: "am_adam",
+        language: "en-us",
+    },
+    VoiceInfo {
+        id: "am_echo",
+        language: "en-us",
+    },
+    VoiceInfo {
+        id: "am_eric",
+        language: "en-us",
+    },
+    VoiceInfo {
+        id: "am_fenrir",
+        language: "en-us",
+    },
+    VoiceInfo {
+        id: "am_liam",
+        language: "en-us",
+    },
+    VoiceInfo {
+        id: "am_michael",
+        language: "en-us",
+    },
+    VoiceInfo {
+        id: "am_onyx",
+        language: "en-us",
+    },
+    VoiceInfo {
+        id: "am_puck",
+        language: "en-us",
+    },
+    VoiceInfo {
+        id: "am_santa",
+        language: "en-us",
+    },
+    VoiceInfo {
+        id: "bf_alice",
+        language: "en-gb",
+    },
+    VoiceInfo {
+        id: "bf_emma",
+        language: "en-gb",
+    },
+    VoiceInfo {
+        id: "bf_isabella",
+        language: "en-gb",
+    },
+    VoiceInfo {
+        id: "bf_lily",
+        language: "en-gb",
+    },
+    VoiceInfo {
+        id: "bm_daniel",
+        language: "en-gb",
+    },
+    VoiceInfo {
+        id: "bm_fable",
+        language: "en-gb",
+    },
+    VoiceInfo {
+        id: "bm_george",
+        language: "en-gb",
+    },
+    VoiceInfo {
+        id: "bm_lewis",
+        language: "en-gb",
+    },
+];
+
+pub struct KokoroConfig {
+    pub cuda_worker: PathBuf,
+    pub model_directory: PathBuf,
+    pub cuda_device: u32,
+}
+
+pub struct Kokoro {
+    worker: Mutex<Option<Worker>>,
+}
+
+impl Tts<Kokoro> {
+    pub fn start_on(gpu: Gpu, config: KokoroConfig) -> Result<Self> {
+        let kokoro =
+            gpu.prepare(Engine::Synthesis, async move { Kokoro::load(config).await })??;
+        Self::new(gpu, kokoro)
+    }
+}
+
+impl Kokoro {
+    async fn load(config: KokoroConfig) -> Result<Self> {
+        validate_frontend().await?;
+        let worker = Worker::start(
+            &config.cuda_worker,
+            vec![
+                config.model_directory.into_os_string(),
+                config.cuda_device.to_string().into(),
+            ],
+        )
+        .await
+        .map_err(model_error)?;
+        Ok(Self {
+            worker: Mutex::new(Some(worker)),
+        })
+    }
+}
+
+async fn validate_frontend() -> Result<()> {
+    for dialect in ["en-us", "en-gb"] {
+        if pieces("Kokoro reads July 4, 2026 at 3:15 p.m.", 3, dialect, 1.0)
+            .await?
+            .is_empty()
+        {
+            return Err(Error::Model(format!(
+                "eSpeak NG did not produce phonemes for {dialect}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct KokoroPiece {
+    speaker: i32,
+    speed: f32,
+    phonemes: String,
+}
+
+impl Synthesizer for Kokoro {
+    type Prepared = KokoroPiece;
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            model: "kokoro-tts:v1.0",
+            sample_rate: SAMPLE_RATE,
+            presets: ENGLISH_VOICES,
+            default_voice: Some(DEFAULT),
+            reference_voice: false,
+        }
+    }
+
+    fn validate(&self, request: &Request) -> Result<()> {
+        speaker(request).map(|_| ())
+    }
+
+    async fn prepare(&self, text: String, request: Arc<Request>) -> Result<Vec<Self::Prepared>> {
+        let (speaker, language) = speaker(&request)?;
+        pieces(&text, speaker, language, request.speed).await
+    }
+
+    async fn synthesize(&self, chunk: Self::Prepared) -> Result<Pcm> {
+        let mut payload =
+            serde_json::to_vec(&chunk).map_err(|error| Error::Model(error.to_string()))?;
+        payload.push(b'\n');
+        let mut state = self.worker.lock().await;
+        let worker = state.as_mut().ok_or(Error::Closed)?;
+        let output = timeout(
+            SYNTHESIS_DEADLINE,
+            worker.request_audio(&payload, MAX_PCM_SAMPLES),
+        )
+        .await;
+        let error = match output {
+            Ok(Ok(samples)) if valid_pcm(&samples) => {
+                return Ok(Pcm {
+                    samples: samples
+                        .into_iter()
+                        .map(|sample| sample.clamp(-1.0, 1.0))
+                        .collect(),
+                    sample_rate: SAMPLE_RATE,
+                })
+            }
+            Ok(Ok(_)) => Error::Model("Kokoro returned invalid audio".into()),
+            Ok(Err(error)) => model_error(error),
+            Err(_) => Error::Model("Kokoro exceeded its synthesis deadline".into()),
+        };
+        if let Some(mut worker) = state.take() {
+            worker.stop().await;
+        }
+        Err(error)
+    }
+}
+
+fn speaker(request: &Request) -> Result<(i32, &'static str)> {
+    let id = match &request.voice {
+        Voice::Default => DEFAULT,
+        Voice::Preset(id) => id,
+        Voice::Reference(_) => return Err(Error::Unsupported("Kokoro does not clone voices")),
+    };
+    let (index, voice) = ENGLISH_VOICES
+        .iter()
+        .enumerate()
+        .find(|(_, voice)| voice.id == id)
+        .ok_or(Error::Unsupported("unknown Kokoro preset voice"))?;
+    if let Some(language) = &request.language {
+        if !language.eq_ignore_ascii_case("en") && !language.eq_ignore_ascii_case(voice.language) {
+            return Err(Error::Unsupported(
+                "requested language does not match the Kokoro voice",
+            ));
+        }
+    }
+    Ok((index as i32, voice.language))
+}
+
+async fn pieces(text: &str, speaker: i32, language: &str, speed: f32) -> Result<Vec<KokoroPiece>> {
+    let ipa = timeout(PHONEMIZE_DEADLINE, phonemize(text, language))
+        .await
+        .map_err(|_| Error::Model("eSpeak NG exceeded its deadline".into()))??;
+    let mut pieces = split_ipa(&ipa, speaker, speed)?;
+    if let Some((last, terminal)) = pieces.last_mut().zip(terminal_punctuation(text)) {
+        if last.phonemes.chars().count() < MAX_IPA {
+            last.phonemes.push(terminal);
+        }
+    }
+    Ok(pieces)
+}
+
+fn terminal_punctuation(text: &str) -> Option<char> {
+    text.trim_end()
+        .trim_end_matches(['"', '”', '’', ')', ']'])
+        .chars()
+        .last()
+        .filter(|symbol| matches!(symbol, '.' | '?' | '!' | ',' | ':' | ';' | '…'))
+}
+
+fn split_ipa(ipa: &str, speaker: i32, speed: f32) -> Result<Vec<KokoroPiece>> {
+    let mut pieces = Vec::new();
+    for line in ipa.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let mut piece = String::new();
+        let mut size = 0;
+        for word in line.split_whitespace() {
+            let length = word.chars().count();
+            if length > MAX_IPA {
+                return Err(Error::Invalid(
+                    "one spoken token exceeds Kokoro's input limit",
+                ));
+            }
+            if size > 0 && size + 1 + length > MAX_IPA {
+                pieces.push(KokoroPiece {
+                    speaker,
+                    speed,
+                    phonemes: std::mem::take(&mut piece),
+                });
+                size = 0;
+            }
+            if size > 0 {
+                piece.push(' ');
+                size += 1;
+            }
+            piece.push_str(word);
+            size += length;
+        }
+        if !piece.is_empty() {
+            pieces.push(KokoroPiece {
+                speaker,
+                speed,
+                phonemes: piece,
+            });
+        }
+    }
+    Ok(pieces)
+}
+
+async fn phonemize(text: &str, language: &str) -> Result<String> {
+    let mut child = Command::new("espeak-ng")
+        .args(["-q", "--ipa", "-v", language, "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(model_error)?;
+    let mut input = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap().take(MAX_IPA_BYTES + 1);
+    let mut output = String::new();
+    let input_bytes = text.as_bytes();
+    tokio::try_join!(
+        async move { input.write_all(input_bytes).await },
+        stdout.read_to_string(&mut output)
+    )
+    .map_err(model_error)?;
+    if output.len() as u64 > MAX_IPA_BYTES {
+        return Err(Error::Invalid("phoneme expansion exceeds its buffer limit"));
+    }
+    if !child.wait().await.map_err(model_error)?.success() {
+        return Err(Error::Model("eSpeak NG failed to phonemize input".into()));
+    }
+    Ok(output)
+}
+
+fn valid_pcm(samples: &[f32]) -> bool {
+    !samples.is_empty()
+        && samples.len() <= MAX_PCM_SAMPLES
+        && samples.iter().all(|sample| sample.is_finite())
+        && samples.iter().any(|sample| sample.abs() > 0.0001)
+}
+
+fn model_error(error: io::Error) -> Error {
+    Error::Model(error.to_string())
+}
+
+#[path = "kokoro_worker.rs"]
+mod worker;
+
+#[doc(hidden)]
+pub use worker::run_kokoro_worker;
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn packaged_frontend_handles_both_dialects() {
+        validate_frontend().await.unwrap();
+        let question = pieces("Can Kokoro say 3.14?", 3, "en-us", 1.0)
+            .await
+            .unwrap();
+        assert!(question.last().unwrap().phonemes.ends_with('?'));
+    }
+
+    #[test]
+    fn default_and_named_voices_use_pinned_english_speaker_ids() {
+        let mut request = Request {
+            usage: crate::Usage::Reply,
+            voice: Voice::Default,
+            speed: 1.0,
+            language: None,
+        };
+        assert_eq!(speaker(&request).unwrap(), (3, "en-us"));
+        request.voice = Voice::Preset("bf_emma".into());
+        assert_eq!(speaker(&request).unwrap(), (21, "en-gb"));
+        request.language = Some("fr".into());
+        assert!(matches!(speaker(&request), Err(Error::Unsupported(_))));
+    }
+}

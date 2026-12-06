@@ -1,0 +1,119 @@
+#![forbid(unsafe_code)]
+
+mod kokoro;
+mod service;
+mod text;
+
+use std::{fmt, future::Future, sync::Arc};
+
+pub use kokoro::{run_kokoro_worker, Kokoro, KokoroConfig};
+pub use service::{Load, Synthesis, TextInput, Tts};
+
+#[derive(Debug)]
+pub enum Error {
+    Busy,
+    Closed,
+    Cancelled,
+    Invalid(&'static str),
+    Unsupported(&'static str),
+    Model(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Busy => formatter.write_str("TTS is at capacity"),
+            Self::Closed => formatter.write_str("TTS is closed"),
+            Self::Cancelled => formatter.write_str("TTS request was cancelled"),
+            Self::Invalid(reason) => write!(formatter, "Invalid synthesis request: {reason}"),
+            Self::Unsupported(reason) => {
+                write!(formatter, "Unsupported synthesis request: {reason}")
+            }
+            Self::Model(reason) => write!(formatter, "TTS model error: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<vox_runtime::GpuError> for Error {
+    fn from(error: vox_runtime::GpuError) -> Self {
+        match error {
+            vox_runtime::GpuError::Busy => Self::Busy,
+            vox_runtime::GpuError::Closed => Self::Closed,
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Usage {
+    Reply,
+    Article,
+}
+
+#[derive(Clone, Debug)]
+pub enum Voice {
+    Default,
+    Preset(String),
+    Reference(ReferenceVoice),
+}
+
+#[derive(Clone, Debug)]
+pub struct ReferenceVoice {
+    pub samples: Arc<[f32]>,
+    pub sample_rate: u32,
+    pub transcript: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct VoiceInfo {
+    pub id: &'static str,
+    pub language: &'static str,
+}
+
+#[derive(Clone, Debug)]
+pub struct Capabilities {
+    pub model: &'static str,
+    pub sample_rate: u32,
+    pub presets: &'static [VoiceInfo],
+    pub default_voice: Option<&'static str>,
+    pub reference_voice: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub usage: Usage,
+    pub voice: Voice,
+    pub speed: f32,
+    pub language: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct Pcm {
+    pub samples: Vec<f32>,
+    pub sample_rate: u32,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Audio(Pcm),
+    Completed { samples: u64 },
+}
+
+pub trait Synthesizer: Send + Sync + 'static {
+    type Prepared: Send + 'static;
+
+    fn capabilities(&self) -> Capabilities;
+
+    fn validate(&self, request: &Request) -> Result<()>;
+
+    fn prepare(
+        &self,
+        text: String,
+        request: Arc<Request>,
+    ) -> impl Future<Output = Result<Vec<Self::Prepared>>> + Send;
+
+    fn synthesize(&self, chunk: Self::Prepared) -> impl Future<Output = Result<Pcm>> + Send;
+}

@@ -1,31 +1,25 @@
 use std::{
-    env, fs,
+    env,
     io::{self, Read, Write},
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
+    path::Path,
 };
 
-use serde_json::Value;
 use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig, OfflineTransducerModelConfig, Wave};
+use vox_runtime::cuda::{
+    checked_asset, provider, require_gpu, verify_placement, write_reply, Reply, STARTUP_MARKER,
+};
 
-use crate::{audio::checked_asset, Error, Result, MAX_WINDOW_SAMPLES, SAMPLE_RATE};
+use crate::{Error, Result, MAX_WINDOW_SAMPLES, SAMPLE_RATE};
 
-use super::{valid_result, Recognition, Reply, STARTUP_MARKER};
+use super::{valid_result, Recognition};
 
 const CUDA_ARENA_BYTES: u64 = 1664 * 1024 * 1024;
 const WAV_SHA256: &str = "148b936b43ce7c546a866e64da059f0458aee2d65e617f16e9d94f06e8d99ed6";
 const WARMUP_TEXT: &str =
     "ask not what your country can do for you ask what you can do for your country";
-const COMPUTE_FAMILIES: &[&str] = &[
-    "MatMul",
-    "Conv",
-    "Gemm",
-    "Attention",
-    "LSTM",
-    "GRU",
-    "RNN",
-    "Fft",
-];
+fn model_error(error: io::Error) -> Error {
+    Error::Model(error.to_string())
+}
 
 pub fn run_cuda_worker() -> Result<()> {
     let mut output = io::stdout().lock();
@@ -33,7 +27,7 @@ pub fn run_cuda_worker() -> Result<()> {
     if let Err(error) = &result {
         let _ = write_reply(
             &mut output,
-            &Reply::Failed {
+            &Reply::<Recognition>::Failed {
                 reason: error.to_string(),
             },
         );
@@ -59,7 +53,7 @@ fn run(input: &mut impl Read, output: &mut impl Write) -> Result<()> {
         Path::new(startup),
     )?;
     eprintln!("{STARTUP_MARKER}");
-    write_reply(output, &Reply::Ready)?;
+    write_reply(output, &Reply::<Recognition>::Ready).map_err(model_error)?;
     let mut pcm = Vec::new();
     let mut audio = Vec::new();
     while let Some(samples) = window_size(input)? {
@@ -70,7 +64,13 @@ fn run(input: &mut impl Read, output: &mut impl Write) -> Result<()> {
             pcm.chunks_exact(4)
                 .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap())),
         );
-        write_reply(output, &Reply::Transcript(recognize(&recognizer, &audio)?))?;
+        write_reply(
+            output,
+            &Reply::Output {
+                output: recognize(&recognizer, &audio)?,
+            },
+        )
+        .map_err(model_error)?;
     }
     Ok(())
 }
@@ -90,33 +90,36 @@ fn window_size(input: &mut impl Read) -> Result<Option<usize>> {
     Ok(Some(samples))
 }
 
-fn write_reply(output: &mut impl Write, reply: &Reply) -> Result<()> {
-    serde_json::to_writer(&mut *output, reply)
-        .map_err(|error| Error::Model(format!("could not encode CUDA worker reply: {error}")))?;
-    output.write_all(b"\n").map_err(Error::Resource)?;
-    output.flush().map_err(Error::Resource)
-}
-
 fn load(directory: &Path, warmup: &Path, device: u32, startup: &Path) -> Result<OfflineRecognizer> {
-    require_gpu()?;
+    require_gpu().map_err(model_error)?;
     let transducer = OfflineTransducerModelConfig {
-        encoder: Some(checked_asset(
-            &directory.join("encoder.onnx"),
-            "f0dafda301c6524b5aaef10323179915802811d44f9b39471c64d2e3eea2742d",
-        )?),
-        decoder: Some(checked_asset(
-            &directory.join("decoder.onnx"),
-            "4ce6dc314db45c8c89e07b91eb1ab99415936f4c8ae158e827bb3a1e4ea2d286",
-        )?),
-        joiner: Some(checked_asset(
-            &directory.join("joiner.onnx"),
-            "453533b4f6ce029c184cdd75d73038d4f811094201a6467126a9df7e11b18b1f",
-        )?),
+        encoder: Some(
+            checked_asset(
+                &directory.join("encoder.onnx"),
+                "f0dafda301c6524b5aaef10323179915802811d44f9b39471c64d2e3eea2742d",
+            )
+            .map_err(model_error)?,
+        ),
+        decoder: Some(
+            checked_asset(
+                &directory.join("decoder.onnx"),
+                "4ce6dc314db45c8c89e07b91eb1ab99415936f4c8ae158e827bb3a1e4ea2d286",
+            )
+            .map_err(model_error)?,
+        ),
+        joiner: Some(
+            checked_asset(
+                &directory.join("joiner.onnx"),
+                "453533b4f6ce029c184cdd75d73038d4f811094201a6467126a9df7e11b18b1f",
+            )
+            .map_err(model_error)?,
+        ),
     };
     let tokens = checked_asset(
         &directory.join("tokens.txt"),
         "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
-    )?;
+    )
+    .map_err(model_error)?;
     let warmup = warmup_audio(warmup)?;
     let mut config = OfflineRecognizerConfig::default();
     config.model_config.transducer = transducer;
@@ -125,44 +128,18 @@ fn load(directory: &Path, warmup: &Path, device: u32, startup: &Path) -> Result<
     config.model_config.num_threads = 2;
 
     {
-        config.model_config.provider = Some(cuda_provider(startup, device, true)?);
+        config.model_config.provider =
+            Some(provider(startup, device, CUDA_ARENA_BYTES, true).map_err(model_error)?);
         let recognizer = create_recognizer(&config)?;
         verify_warmup(&recognizer, &warmup)?;
     }
-    verify_placement(startup)?;
+    verify_placement(startup, 3).map_err(model_error)?;
 
-    config.model_config.provider = Some(cuda_provider(startup, device, false)?);
+    config.model_config.provider =
+        Some(provider(startup, device, CUDA_ARENA_BYTES, false).map_err(model_error)?);
     let recognizer = create_recognizer(&config)?;
     verify_warmup(&recognizer, &warmup)?;
     Ok(recognizer)
-}
-
-fn require_gpu() -> Result<()> {
-    let status = Command::new("nvidia-smi")
-        .arg("-L")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|error| Error::Model(format!("an NVIDIA GPU is required: {error}")))?;
-    if !status.success() {
-        return Err(Error::Model(
-            "an NVIDIA GPU is required: no usable NVIDIA driver".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn cuda_provider(directory: &Path, device: u32, profile: bool) -> Result<String> {
-    let mut options = format!("device_id={device}\ngpu_mem_limit={CUDA_ARENA_BYTES}\narena_extend_strategy=kSameAsRequested\n");
-    if profile {
-        options.push_str(&format!(
-            "ProfilingFilePrefix={}\n",
-            directory.join("placement").display()
-        ));
-    }
-    let path = directory.join("cuda.conf");
-    fs::write(&path, options).map_err(Error::Resource)?;
-    Ok(format!("cuda:{}", path.display()))
 }
 
 fn create_recognizer(config: &OfflineRecognizerConfig) -> Result<OfflineRecognizer> {
@@ -170,7 +147,7 @@ fn create_recognizer(config: &OfflineRecognizerConfig) -> Result<OfflineRecogniz
 }
 
 fn warmup_audio(path: &Path) -> Result<Vec<f32>> {
-    let path = checked_asset(path, WAV_SHA256)?;
+    let path = checked_asset(path, WAV_SHA256).map_err(model_error)?;
     let wave = Wave::read(&path).ok_or(Error::InvalidAudio("could not read CUDA warm-up WAV"))?;
     let rate = wave.sample_rate();
     if rate == SAMPLE_RATE as i32 {
@@ -237,53 +214,4 @@ fn token_offset(seconds: f32, samples: usize) -> Result<u32> {
         ));
     }
     Ok((offset as usize).min(samples) as u32)
-}
-
-fn verify_placement(directory: &Path) -> Result<()> {
-    let mut traces = 0;
-    for entry in fs::read_dir(directory).map_err(Error::Resource)? {
-        let path: PathBuf = entry.map_err(Error::Resource)?.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-            continue;
-        }
-        let file = fs::File::open(&path).map_err(Error::Resource)?;
-        verify_trace(
-            serde_json::from_reader(file)
-                .map_err(|error| Error::Model(format!("invalid CUDA trace: {error}")))?,
-        )?;
-        traces += 1;
-    }
-    if traces != 3 {
-        return Err(Error::Model(format!(
-            "expected three CUDA stage traces, found {traces}"
-        )));
-    }
-    Ok(())
-}
-
-fn verify_trace(events: Vec<Value>) -> Result<()> {
-    let mut cuda_compute = false;
-    for event in events.iter().filter(|event| event["cat"] == "Node") {
-        let Some(operator) = event["args"]["op_name"].as_str() else {
-            continue;
-        };
-        if !COMPUTE_FAMILIES
-            .iter()
-            .any(|family| operator.contains(family))
-        {
-            continue;
-        }
-        if event["args"]["provider"] != "CUDAExecutionProvider" {
-            return Err(Error::Model(format!(
-                "Parakeet operator {operator} fell back from CUDA"
-            )));
-        }
-        cuda_compute = true;
-    }
-    if !cuda_compute {
-        return Err(Error::Model(
-            "Parakeet stage did not run compute on CUDA".into(),
-        ));
-    }
-    Ok(())
 }

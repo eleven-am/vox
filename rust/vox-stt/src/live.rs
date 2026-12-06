@@ -8,8 +8,9 @@ use tokio::{
 };
 
 use crate::stitch::{Stitcher, Window, OVERLAP_SAMPLES};
-use crate::{audio::checked_asset, scheduler::Admission, Error, Result, TranscriptSegment};
+use crate::{scheduler::Admission, Error, Result, TranscriptSegment};
 use crate::{MAX_WINDOW_SAMPLES, SAMPLE_RATE};
+use vox_runtime::cuda::checked_asset;
 
 const VAD_FRAME: usize = 512;
 const INPUT_FRAMES: usize = 4;
@@ -351,7 +352,8 @@ pub(crate) struct Silero(VadModelConfig);
 
 impl Silero {
     pub fn load(path: &Path) -> Result<Self> {
-        let model = checked_asset(path, SILERO_SHA256)?;
+        let model =
+            checked_asset(path, SILERO_SHA256).map_err(|error| Error::Model(error.to_string()))?;
         let silero = Self(VadModelConfig {
             silero_vad: SileroVadModelConfig {
                 model: Some(model),

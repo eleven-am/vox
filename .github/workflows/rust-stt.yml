@@ -1,15 +1,16 @@
-name: Rust STT
+name: Rust Vox
 
 on:
   push:
     branches:
       - codex/rust-stt
+      - codex/rust-tts
     paths:
-      - rust/vox-stt/**
+      - rust/**
       - .github/workflows/rust-stt.yml
   pull_request:
     paths:
-      - rust/vox-stt/**
+      - rust/**
       - .github/workflows/rust-stt.yml
       - src/vox/streaming/assets/silero_vad.onnx
   workflow_dispatch:
@@ -25,14 +26,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Test and build Rust STT for Linux
-        run: docker build --platform linux/amd64 --tag vox-stt:ci --file rust/vox-stt/Dockerfile .
-      - name: Verify the worker refuses to start without NVIDIA CUDA
+      - name: Test and build the combined Rust Vox image for Linux
+        run: docker build --platform linux/amd64 --tag vox-rust:ci --file rust/Dockerfile .
+      - name: Verify both workers refuse to start without NVIDIA CUDA
         run: |
-          output="${RUNNER_TEMP}/vox-stt-no-cuda.log"
-          if docker run --rm --runtime=runc --env NVIDIA_VISIBLE_DEVICES=void \
-            vox-stt:ci /unused /unused 0 /unused >"$output" 2>&1; then
-            echo 'CUDA worker unexpectedly started without a GPU' >&2
-            exit 1
-          fi
-          grep -F 'an NVIDIA GPU is required' "$output"
+          check_worker() {
+            local binary="$1"; shift
+            local output="${RUNNER_TEMP}/${binary##*/}-no-cuda.log"
+            if docker run --rm --runtime=runc --env NVIDIA_VISIBLE_DEVICES=void \
+              --entrypoint "$binary" vox-rust:ci "$@" >"$output" 2>&1; then
+              echo "$binary unexpectedly started without a GPU" >&2
+              exit 1
+            fi
+            grep -F 'an NVIDIA GPU is required' "$output"
+          }
+          check_worker /usr/local/bin/vox-stt-cuda-worker /unused /unused 0 /unused
+          check_worker /usr/local/bin/vox-kokoro-cuda-worker /unused 0 /unused

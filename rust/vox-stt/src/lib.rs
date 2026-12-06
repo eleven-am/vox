@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
-mod audio;
 mod live;
 mod parakeet;
 mod recording;
@@ -16,6 +15,7 @@ pub use scheduler::Load;
 
 use parakeet::CudaWorker;
 use scheduler::Scheduler;
+use vox_runtime::{Gpu, GpuError};
 
 pub const SAMPLE_RATE: u32 = 16_000;
 const MAX_WINDOW_SAMPLES: usize = SAMPLE_RATE as usize * 15;
@@ -57,6 +57,15 @@ impl std::error::Error for Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<GpuError> for Error {
+    fn from(error: GpuError) -> Self {
+        match error {
+            GpuError::Busy => Self::Busy,
+            GpuError::Closed => Self::Closed,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TranscriptSegment {
@@ -100,6 +109,11 @@ pub struct Stt {
 
 impl Stt {
     pub fn start(config: Config) -> Result<Self> {
+        let gpu = Gpu::start().map_err(Error::Resource)?;
+        Self::start_on(gpu, config)
+    }
+
+    pub fn start_on(gpu: Gpu, config: Config) -> Result<Self> {
         if !(1..=64).contains(&config.limits.live_sessions)
             || !(1..=16).contains(&config.limits.recordings)
             || config.limits.recording_bytes == 0
@@ -110,11 +124,12 @@ impl Stt {
         }
         let live = Arc::new(live::Silero::load(&config.silero_model)?);
         let recording_byte_limit = config.limits.recording_bytes;
+        let limits = config.limits;
+        let engine = gpu.prepare(vox_runtime::Engine::Recognition, async move {
+            CudaWorker::start(&config).await
+        })??;
         Ok(Self {
-            scheduler: Scheduler::start(config.limits, move || {
-                let mut engine = CudaWorker::start(&config)?;
-                Ok(move |audio: &[f32]| engine.recognize(audio))
-            })?,
+            scheduler: Scheduler::start_on(gpu, limits, move |audio| engine.recognize(audio)),
             live,
             recording_byte_limit,
         })

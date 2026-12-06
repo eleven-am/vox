@@ -1,19 +1,23 @@
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Condvar, Mutex},
-    thread,
-};
+use std::{future::Future, pin::Pin, sync::Arc};
 
-use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use vox_runtime::{Class, Engine, Gpu, Outcome};
 
 use crate::{parakeet::Recognition, Error, Limits, Result, MAX_WINDOW_SAMPLES};
-
-const MAX_LIVE_BURST: usize = 3;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Work {
     Live,
     Recording,
+}
+
+impl Work {
+    fn class(self) -> Class {
+        match self {
+            Self::Live => Class::LiveFinal,
+            Self::Recording => Class::Background,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,68 +30,49 @@ pub struct Load {
     pub available: bool,
 }
 
+type Decode =
+    dyn Fn(Vec<f32>) -> Pin<Box<dyn Future<Output = Result<Recognition>> + Send>> + Send + Sync;
+
 pub(crate) struct Scheduler {
-    queue: Arc<Queue>,
+    gpu: Gpu,
+    closed: watch::Sender<bool>,
+    decode: std::sync::Mutex<Option<Arc<Decode>>>,
     live: Arc<Semaphore>,
     recordings: Arc<Semaphore>,
     limits: Limits,
 }
 
 impl Scheduler {
-    pub fn start<D>(
-        limits: Limits,
-        initialize: impl FnOnce() -> Result<D> + Send + 'static,
-    ) -> Result<Arc<Self>>
+    pub fn start_on<F, D>(gpu: Gpu, limits: Limits, decode: D) -> Arc<Self>
     where
-        D: FnMut(&[f32]) -> Result<Recognition> + 'static,
+        F: Future<Output = Result<Recognition>> + Send + 'static,
+        D: Fn(Vec<f32>) -> F + Send + Sync + 'static,
     {
-        let queue = Arc::new(Queue::default());
-        let worker_queue = Arc::clone(&queue);
-        let (ready, readiness) = std::sync::mpsc::sync_channel(0);
-        thread::Builder::new()
-            .name("vox-stt-cuda".into())
-            .spawn(move || {
-                let decode = match initialize() {
-                    Ok(decode) => decode,
-                    Err(error) => {
-                        let _ = ready.send(Err(error));
-                        return;
-                    }
-                };
-                if ready.send(Ok(())).is_ok() {
-                    run_worker(worker_queue, decode);
-                }
-            })
-            .map_err(Error::Resource)?;
-        readiness.recv().map_err(|_| Error::Closed)??;
-        Ok(Arc::new(Self {
-            queue,
-            limits,
+        let decode: Arc<Decode> = Arc::new(move |audio| Box::pin(decode(audio)));
+        Arc::new(Self {
+            gpu,
+            closed: watch::channel(false).0,
+            decode: std::sync::Mutex::new(Some(decode)),
             live: Arc::new(Semaphore::new(limits.live_sessions)),
             recordings: Arc::new(Semaphore::new(limits.recordings)),
-        }))
+            limits,
+        })
     }
 
     pub fn load(&self) -> Load {
-        let state = self.queue.state.lock().unwrap();
-        let pending_samples = state
-            .live
-            .iter()
-            .chain(&state.recordings)
-            .map(|job| job.audio.len())
-            .sum();
+        let load = self.gpu.load(Engine::Recognition);
         Load {
             live_sessions: self.limits.live_sessions - self.live.available_permits(),
             recordings: self.limits.recordings - self.recordings.available_permits(),
-            pending_windows: state.live.len() + state.recordings.len(),
-            pending_samples,
-            decoding_samples: state.decoding_samples,
-            available: !state.closed,
+            pending_windows: load.pending_jobs,
+            pending_samples: load.pending_units,
+            decoding_samples: load.running_units,
+            available: load.available && !*self.closed.borrow(),
         }
     }
 
     pub fn admit(self: &Arc<Self>, work: Work) -> Result<Admission> {
-        if self.queue.state.lock().unwrap().closed {
+        if *self.closed.borrow() {
             return Err(Error::Closed);
         }
         let semaphore = match work {
@@ -108,13 +93,21 @@ impl Scheduler {
     }
 
     pub fn close(&self) {
-        self.queue.close();
+        self.closed.send_replace(true);
+        self.decode.lock().unwrap().take();
     }
-}
 
-impl Drop for Scheduler {
-    fn drop(&mut self) {
-        self.queue.close();
+    #[cfg(test)]
+    pub fn start<D>(limits: Limits, initialize: impl FnOnce() -> Result<D>) -> Result<Arc<Self>>
+    where
+        D: FnMut(&[f32]) -> Result<Recognition> + Send + 'static,
+    {
+        let gpu = Gpu::start().map_err(Error::Resource)?;
+        let decode = Arc::new(std::sync::Mutex::new(initialize()?));
+        Ok(Self::start_on(gpu, limits, move |audio| {
+            let decode = Arc::clone(&decode);
+            async move { (decode.lock().unwrap())(&audio) }
+        }))
     }
 }
 
@@ -126,7 +119,7 @@ pub(crate) struct Admission {
 
 impl Admission {
     pub fn closed(&self) -> watch::Receiver<bool> {
-        self.scheduler.queue.closed.subscribe()
+        self.scheduler.closed.subscribe()
     }
 
     pub fn hold_slot(&self) -> Arc<OwnedSemaphorePermit> {
@@ -137,165 +130,39 @@ impl Admission {
         if audio.is_empty() || audio.len() > MAX_WINDOW_SAMPLES {
             return Err(Error::InvalidAudio("invalid inference window length"));
         }
-        let queue = &self.scheduler.queue;
-        let (reply, result) = oneshot::channel();
-        queue.push(
-            self.work,
-            Decode {
-                slot: Arc::clone(&self.slot),
-                audio,
-                reply,
-            },
-        )?;
-        let _pending = Pending {
-            queue,
-            slot: &self.slot,
-            work: self.work,
-        };
-        result.await.map_err(|_| Error::Closed)?
-    }
-}
-
-struct Decode {
-    slot: Arc<OwnedSemaphorePermit>,
-    audio: Vec<f32>,
-    reply: oneshot::Sender<Result<Recognition>>,
-}
-
-struct Pending<'a> {
-    queue: &'a Queue,
-    slot: &'a Arc<OwnedSemaphorePermit>,
-    work: Work,
-}
-
-impl Drop for Pending<'_> {
-    fn drop(&mut self) {
-        self.queue
-            .state
-            .lock()
-            .unwrap()
-            .jobs(self.work)
-            .retain(|job| !Arc::ptr_eq(self.slot, &job.slot));
-    }
-}
-
-struct Queue {
-    state: Mutex<QueueState>,
-    ready: Condvar,
-    closed: watch::Sender<bool>,
-}
-
-impl Default for Queue {
-    fn default() -> Self {
-        Self {
-            state: Mutex::default(),
-            ready: Condvar::new(),
-            closed: watch::channel(false).0,
-        }
-    }
-}
-
-impl Queue {
-    fn push(&self, work: Work, job: Decode) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
-        if state.closed {
-            return Err(Error::Closed);
-        }
-        state.jobs(work).push_back(job);
-        self.ready.notify_one();
-        Ok(())
-    }
-
-    fn next(&self) -> Option<Decode> {
-        let mut state = self.state.lock().unwrap();
-        loop {
-            if state.closed {
-                return None;
-            }
-            if let Some(job) = state.pop() {
-                state.decoding_samples = job.audio.len();
-                return Some(job);
-            }
-            state = self.ready.wait(state).unwrap();
-        }
-    }
-
-    fn close(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.close();
-        self.closed.send_replace(true);
-        self.ready.notify_all();
-    }
-}
-
-#[derive(Default)]
-struct QueueState {
-    live: VecDeque<Decode>,
-    recordings: VecDeque<Decode>,
-    consecutive_live: usize,
-    decoding_samples: usize,
-    closed: bool,
-}
-
-impl QueueState {
-    fn jobs(&mut self, work: Work) -> &mut VecDeque<Decode> {
-        match work {
-            Work::Live => &mut self.live,
-            Work::Recording => &mut self.recordings,
-        }
-    }
-
-    fn pop(&mut self) -> Option<Decode> {
-        if !self.live.is_empty()
-            && (self.recordings.is_empty() || self.consecutive_live < MAX_LIVE_BURST)
-        {
-            self.consecutive_live = (self.consecutive_live + 1).min(MAX_LIVE_BURST);
-            self.live.pop_front()
-        } else {
-            self.consecutive_live = 0;
-            self.recordings.pop_front()
-        }
-    }
-
-    fn close(&mut self) {
-        self.closed = true;
-        self.live.clear();
-        self.recordings.clear();
-    }
-}
-
-struct Worker(Arc<Queue>);
-
-impl Drop for Worker {
-    fn drop(&mut self) {
-        self.0.state.lock().unwrap().decoding_samples = 0;
-        self.0.close();
-    }
-}
-
-fn run_worker(queue: Arc<Queue>, mut decode: impl FnMut(&[f32]) -> Result<Recognition>) {
-    let worker = Worker(queue);
-    while let Some(Decode { slot, audio, reply }) = worker.0.next() {
-        let result = (!reply.is_closed()).then(|| decode(&audio));
-        drop(audio);
-        drop(slot);
-        worker.0.state.lock().unwrap().decoding_samples = 0;
-        if let Some(result) = result {
-            let fatal = result.is_err();
-            let _ = reply.send(result);
-            if fatal {
-                worker.0.close();
-                break;
-            }
-        }
+        let units = audio.len();
+        let slot = Arc::clone(&self.slot);
+        let scheduler = Arc::downgrade(&self.scheduler);
+        self.scheduler
+            .gpu
+            .run_with_outcome(Engine::Recognition, self.work.class(), units, async move {
+                let _slot = slot;
+                let Some(scheduler) = scheduler.upgrade() else {
+                    return Outcome::success(Err(Error::Closed));
+                };
+                let decode = scheduler.decode.lock().unwrap().clone();
+                let Some(decode) = decode else {
+                    return Outcome::success(Err(Error::Closed));
+                };
+                let result = decode(audio).await;
+                if result.is_err() {
+                    Outcome::then(result, move || scheduler.close())
+                } else {
+                    Outcome::success(result)
+                }
+            })
+            .await?
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::{sync::mpsc, time::Duration};
-
-    use tokio::{sync::oneshot, task, time::timeout};
+    use tokio::{
+        sync::oneshot,
+        task,
+        time::{sleep, timeout},
+    };
 
     use super::*;
 
@@ -310,7 +177,7 @@ mod tests {
     async fn wait_until(mut predicate: impl FnMut() -> bool) {
         timeout(Duration::from_secs(3), async {
             while !predicate() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
+                sleep(Duration::from_millis(1)).await;
             }
         })
         .await
@@ -405,7 +272,6 @@ mod tests {
         let mut live = scheduler.admit(Work::Live).unwrap();
         let queued = task::spawn(async move { live.decode(vec![0.0; 3]).await });
         wait_until(|| scheduler.load().pending_samples == 3).await;
-
         queued.abort();
         active.abort();
         assert!(queued.await.unwrap_err().is_cancelled());

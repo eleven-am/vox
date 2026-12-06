@@ -1052,6 +1052,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "unicode-segmentation"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6ccf251212114b54433ec949fd6a7841275f9ada20dddd2f29e9ceea4501493"
+
+[[package]]
 name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1107,15 +1113,48 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "vox-stt"
+name = "vox"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "tokio",
+ "vox-runtime",
+ "vox-stt",
+ "vox-tts",
+]
+
+[[package]]
+name = "vox-runtime"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "vox-stt"
+version = "0.1.0"
+dependencies = [
+ "serde",
  "sherpa-onnx",
  "tempfile",
  "tokio",
+ "vox-runtime",
+]
+
+[[package]]
+name = "vox-tts"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sherpa-onnx",
+ "tokio",
+ "unicode-segmentation",
+ "vox-runtime",
 ]
 
 [[package]]
