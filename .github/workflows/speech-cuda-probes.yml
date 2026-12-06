@@ -99,7 +99,7 @@ jobs:
       - name: Prepare and check the exact 160 ms model
         working-directory: experiments/speech-cuda
         run: |
-          python -m pip install numpy==2.2.6 onnx==1.20.1 onnxconverter-common==1.16.0
+          python -m pip install numpy==2.2.6 onnx==1.20.1 onnxruntime==1.23.2
           bash fetch-model.sh nemotron-source "${RUNNER_TEMP}/source"
           python prepare-nemotron.py "${RUNNER_TEMP}/source" "${RUNNER_TEMP}/nemotron"
           cd "${RUNNER_TEMP}/nemotron"

@@ -3,15 +3,13 @@ import sys
 from pathlib import Path
 
 import onnx
-from onnxconverter_common.float16 import convert_float_to_float16
+import onnxruntime
+from onnxruntime.transformers.float16 import convert_float_to_float16
 
 
 def convert_stage(source, output, stage):
     original = source / f"{stage}.onnx"
-    shaped = source / f"{stage}.shaped.onnx"
-    onnx.shape_inference.infer_shapes_path(str(original), str(shaped))
-    model = onnx.load(shaped)
-    fp16 = convert_float_to_float16(model, keep_io_types=True, disable_shape_infer=True)
+    fp16 = convert_float_to_float16(str(original), keep_io_types=True)
     target = output / f"{stage}.onnx"
     onnx.save_model(
         fp16,
@@ -21,7 +19,7 @@ def convert_stage(source, output, stage):
         location=f"{stage}.weights",
         size_threshold=1024,
     )
-    onnx.checker.check_model(str(target))
+    onnx.checker.check_model(str(target), full_check=True)
     serialized = onnx.load(target, load_external_data=False)
     fp16_initializers = sum(
         tensor.data_type == onnx.TensorProto.FLOAT16 for tensor in serialized.graph.initializer
@@ -32,6 +30,8 @@ def convert_stage(source, output, stage):
         metadata = {entry.key: entry.value for entry in serialized.metadata_props}
         if metadata.get("chunk_size_ms") != "160" or metadata.get("chunk_shift") != "16":
             raise ValueError("the encoder metadata does not describe the 160 ms export")
+    if stage == "decoder":
+        onnxruntime.InferenceSession(str(target), providers=["CPUExecutionProvider"])
     print(f"{stage}: {fp16_initializers} FP16 initializers", flush=True)
 
 
