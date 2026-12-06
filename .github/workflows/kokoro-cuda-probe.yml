@@ -1,0 +1,35 @@
+name: Kokoro CUDA probe build
+
+on:
+  push:
+    branches:
+      - codex/kokoro-cuda-probe
+    paths:
+      - experiments/kokoro-cuda/**
+      - .github/workflows/kokoro-cuda-probe.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test and build the Linux probe
+        run: docker build --platform linux/amd64 --tag kokoro-cuda-probe:ci experiments/kokoro-cuda
+      - name: Verify the probe refuses to run without an NVIDIA GPU
+        run: |
+          output_file="${RUNNER_TEMP}/kokoro-no-gpu.log"
+          if docker run --rm --runtime=runc --env NVIDIA_VISIBLE_DEVICES=void kokoro-cuda-probe:ci >"$output_file" 2>&1; then
+            echo 'The CUDA probe unexpectedly succeeded without a GPU.' >&2
+            exit 1
+          fi
+          rg -F 'Kokoro CUDA probe failed: an NVIDIA GPU is required' "$output_file" || {
+            cat "$output_file" >&2
+            exit 1
+          }

@@ -1,0 +1,9 @@
+# Kokoro CUDA probe
+
+This disposable Linux x86-64 executable runs one fixed English sentence through Kokoro v1.0 FP32 with `af_heart`. It uses Sherpa-ONNX 2.0.3 and ONNX Runtime 1.28.2's CUDA provider. It does not import Vox, serve requests, or need Python or PyTorch.
+
+The probe loads Kokoro, runs one untimed synthesis for the WAV, then measures ten unprofiled runs. It prints model load time, median warm synthesis time, audio duration, and real-time factor (synthesis time divided by audio duration; less than one is faster than real time). A separate profiled run checks that executed matrix multiplication, convolution, and attention operations use CUDA. CPU shape and bookkeeping operations are allowed. A failed CUDA check leaves the trace available for inspection when ONNX Runtime produced one, but does not write a new WAV.
+
+The GitHub workflow builds the image, tests the trace check, and verifies that the executable fails without a GPU. It does not publish or have access to an NVIDIA GPU. Do not build on the Mac. Publishing a test image and running it on an isolated GPU allocation require separate approval.
+
+After those approvals, run the exact image digest on the RTX 5060 Ti with an NVIDIA GPU allocated and a writable `/output` volume. Record the reported timings and listen to `kokoro.wav`. Keep `kokoro-cuda-trace.json` as evidence of which provider executed each operation. There is no live-call or production performance claim from this standalone test.
