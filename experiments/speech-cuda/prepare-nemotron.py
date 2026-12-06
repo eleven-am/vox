@@ -5,11 +5,13 @@ from pathlib import Path
 import onnx
 import onnxruntime
 from onnxruntime.transformers.float16 import convert_float_to_float16
+from onnxruntime.transformers.onnx_model import OnnxModel
 
 
 def convert_stage(source, output, stage):
     original = source / f"{stage}.onnx"
     fp16 = convert_float_to_float16(str(original), keep_io_types=True)
+    OnnxModel(fp16).topological_sort(is_deterministic=True)
     target = output / f"{stage}.onnx"
     onnx.save_model(
         fp16,
