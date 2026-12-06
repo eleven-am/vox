@@ -1,0 +1,10 @@
+# Pocket and Parakeet CUDA probes
+
+The probe image runs either model alone in Rust with Sherpa-ONNX 2.0.3 and ONNX Runtime 1.28.2. It contains no model weights, Python, PyTorch, or Vox dependencies. GitHub CI builds it; only a `speech-cuda-probes-vX.Y.Z` tag publishes the standalone GHCR package.
+
+The job fetches the selected model into a temporary volume using `fetch-speech-model <model> /output/model` before running the probe with `<model> /output/model`. The downloads pin revisions and check SHA-256. Run the jobs sequentially on `talos-cluster-cp-0`, with the NVIDIA runtime, one GPU allocation, no retries, a deadline, and a writable `/output` volume. No production service is involved. The job checks free VRAM before launching and stops its own process if headroom falls below 768 MiB. The per-session CUDA memory arena limits are not whole-process VRAM limits.
+
+- Pocket uses the [community FP32 export](https://huggingface.co/csukuangfj2/sherpa-onnx-pocket-tts-2026-01-26) and the included public demo reference (`bria.wav`), capped at three seconds. It generates the same sentence as the Kokoro probe, with a fixed seed and two flow steps. Warm timings include reuse of one voice embedding; first inference includes encoding the reference.
+- Parakeet uses the [community FP16 export of NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/Yiivgeny/parakeet-tdt-0.6b-v3-sherpa-onnx-fp16) and Sherpa's [public example fixture](https://k2-fsa.github.io/sherpa/onnx/pretrained_models/offline-transducer/nemo-transducer-models.html), converted to 16 kHz. The probe checks the normalized transcript and the count, ordering, and bounds of token timestamps. This is offline transcription, not first-partial latency.
+
+The probe reports model load, first inference, and the median of ten warm runs before profiling a separate inference. Each ONNX session must produce its own trace in the pinned Sherpa session creation order. Checked compute includes convolutions, matrix multiplies, attention, and recurrent operations. Small shape and bookkeeping operations need not run on the GPU. Missing traces or checked compute outside CUDA fail verification.

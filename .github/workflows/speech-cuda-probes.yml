@@ -1,0 +1,53 @@
+name: Pocket and Parakeet CUDA probes
+
+on:
+  push:
+    branches:
+      - codex/speech-cuda-probes
+    tags:
+      - speech-cuda-probes-v*
+    paths:
+      - experiments/speech-cuda/**
+      - .github/workflows/speech-cuda-probes.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test and build the Linux probes
+        run: docker build --platform linux/amd64 --tag speech-cuda-probes:ci experiments/speech-cuda
+      - name: Verify that neither model silently runs on CPU
+        run: |
+          for model in pocket parakeet; do
+            probe_output="${RUNNER_TEMP}/${model}-no-gpu.log"
+            if docker run --rm --runtime=runc --env NVIDIA_VISIBLE_DEVICES=void \
+              --entrypoint /usr/local/bin/speech-cuda-probes speech-cuda-probes:ci "$model" /unused >"$probe_output" 2>&1; then
+              echo "$model unexpectedly succeeded without a GPU" >&2
+              exit 1
+            fi
+            grep -F 'Speech CUDA probe failed: an NVIDIA GPU is required' "$probe_output" || {
+              cat "$probe_output" >&2
+              exit 1
+            }
+          done
+      - name: Publish only the tagged probes
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/speech-cuda-probes-v')
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          probe_version="${GITHUB_REF_NAME#speech-cuda-probes-v}"
+          [[ "$probe_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          probe_image="ghcr.io/eleven-am/speech-cuda-probes:${probe_version}"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker tag speech-cuda-probes:ci "$probe_image"
+          docker push "$probe_image"
+          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$probe_image"
