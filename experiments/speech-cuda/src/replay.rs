@@ -10,7 +10,8 @@ use std::{
 pub const SAMPLE_RATE: i32 = 16000;
 const FRAME_SAMPLES: usize = 320;
 const CLIP_COUNT: usize = 24;
-const SPEECH_RMS: f32 = 0.01;
+const MAX_SPEECH_RMS_THRESHOLD: f32 = 0.01;
+const SPEECH_RMS_FRACTION_OF_PEAK: f32 = 0.25;
 
 pub struct Clip {
     id: String,
@@ -66,16 +67,28 @@ fn load_clip(directory: &Path, line: &str) -> Result<Clip, String> {
 }
 
 fn spoken_frames(samples: &[f32]) -> Option<&[f32]> {
-    let mut audible = samples
+    let frame_rms: Vec<_> = samples
         .chunks(FRAME_SAMPLES)
+        .map(root_mean_square)
+        .collect();
+    let peak_rms = frame_rms.iter().copied().fold(0.0, f32::max);
+    if peak_rms == 0.0 {
+        return None;
+    }
+
+    let threshold = MAX_SPEECH_RMS_THRESHOLD.min(peak_rms * SPEECH_RMS_FRACTION_OF_PEAK);
+    let mut audible = frame_rms
+        .into_iter()
         .enumerate()
-        .filter(|(_, frame)| {
-            frame.iter().map(|sample| sample * sample).sum::<f32>()
-                >= frame.len() as f32 * SPEECH_RMS * SPEECH_RMS
-        });
+        .filter(|&(_, rms)| rms >= threshold);
     let (first, _) = audible.next()?;
-    let (last, _) = audible.next_back().unwrap_or((first, &[]));
+    let (last, _) = audible.next_back().unwrap_or((first, peak_rms));
     Some(&samples[first * FRAME_SAMPLES..samples.len().min((last + 1) * FRAME_SAMPLES)])
+}
+
+fn root_mean_square(frame: &[f32]) -> f32 {
+    let energy = frame.iter().map(|sample| sample * sample).sum::<f32>();
+    (energy / frame.len() as f32).sqrt()
 }
 
 pub fn measure<Stream: ReplayStream>(
@@ -272,5 +285,15 @@ mod tests {
             Some(&clip[FRAME_SAMPLES..4 * FRAME_SAMPLES])
         );
         assert_eq!(spoken_frames(&[0.0; FRAME_SAMPLES]), None);
+    }
+
+    #[test]
+    fn keeps_quiet_speech_without_amplifying_the_input() {
+        let mut clip = vec![0.0; FRAME_SAMPLES * 3];
+        clip[FRAME_SAMPLES..2 * FRAME_SAMPLES].fill(0.003);
+        assert_eq!(
+            spoken_frames(&clip),
+            Some(&clip[FRAME_SAMPLES..2 * FRAME_SAMPLES])
+        );
     }
 }

@@ -51,13 +51,25 @@ jobs:
       - name: Verify reproducible replay fixtures on tagged builds
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/speech-cuda-probes-v')
         run: |
+          mkdir -p "${RUNNER_TEMP}/fixtures"
           docker run --rm --runtime=runc --env NVIDIA_VISIBLE_DEVICES=void \
+            --user "$(id -u):$(id -g)" \
+            --volume "${RUNNER_TEMP}/fixtures:/fixtures" \
             --entrypoint /bin/bash speech-cuda-probes:ci -euc '
-              first=$(fetch-speech-replay /tmp/fixtures-1)
+              first=$(fetch-speech-replay /fixtures)
               second=$(fetch-speech-replay /tmp/fixtures-2)
               [[ "$first" == "$second" && "$first" =~ ^[[:xdigit:]]{64}[[:space:]] ]]
               printf "fixture_digest=%s\n" "$first"
+              cd /fixtures
+              sha256sum clips.tsv ./*.wav > SHA256SUMS
             '
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/speech-cuda-probes-v')
+        with:
+          name: replay-fixtures
+          path: ${{ runner.temp }}/fixtures/
+          retention-days: 1
+          if-no-files-found: error
       - name: Publish only the tagged probes
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/speech-cuda-probes-v')
         env:
