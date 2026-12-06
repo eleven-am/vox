@@ -26,9 +26,15 @@ pub trait ReplayStream {
     fn set_preroll(&mut self, _: &[f32]) {}
     fn update(&mut self, audio: &[f32], frame: &[f32]) -> Result<Option<String>, String>;
     fn finish(&mut self, audio: &[f32]) -> Result<String, String>;
-    fn decoded_partial_audio_ms(&self) -> Option<usize> {
+    fn partial_work(&self) -> Option<PartialWork> {
         None
     }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct PartialWork {
+    pub decoded_audio_ms: usize,
+    pub retry_count: usize,
 }
 
 pub fn load_clips(directory: &Path) -> Result<Vec<Clip>, String> {
@@ -134,7 +140,8 @@ pub fn measure<Stream: ReplayStream>(
                 "final_compute_ms": result.final_compute_ms,
                 "audio_ms": millis(audio_duration(clip.samples.len())),
                 "asr_updates": result.updates,
-                "decoded_partial_audio_ms": result.decoded_partial_audio_ms,
+                "decoded_partial_audio_ms": result.partial_work.map(|work| work.decoded_audio_ms),
+                "retry_count": result.partial_work.map(|work| work.retry_count),
                 "peak_update_ms": result.peak_update_ms,
                 "update_compute_ms": result.update_compute_ms
             })
@@ -148,7 +155,7 @@ struct ClipResult {
     final_errors: usize,
     final_compute_ms: f64,
     updates: usize,
-    decoded_partial_audio_ms: Option<usize>,
+    partial_work: Option<PartialWork>,
     peak_update_ms: f64,
     update_compute_ms: f64,
 }
@@ -182,7 +189,7 @@ fn replay(clip: &Clip, mut recognizer: impl ReplayStream) -> Result<ClipResult, 
         final_errors: word_errors(&clip.reference, &final_words),
         final_compute_ms,
         updates,
-        decoded_partial_audio_ms: recognizer.decoded_partial_audio_ms(),
+        partial_work: recognizer.partial_work(),
         peak_update_ms,
         update_compute_ms,
     })

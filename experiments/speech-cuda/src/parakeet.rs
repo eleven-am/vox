@@ -1,5 +1,5 @@
 use crate::probe::{self, CudaRun};
-use crate::replay::{self, ReplayStream, SAMPLE_RATE};
+use crate::replay::{self, PartialWork, ReplayStream, SAMPLE_RATE};
 use sherpa_onnx::{
     OfflineRecognizer, OfflineRecognizerConfig, OfflineRecognizerResult,
     OfflineTransducerModelConfig, Wave,
@@ -133,6 +133,12 @@ struct PartialSchedule {
     peak_rms: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PartialScan {
+    Scheduled,
+    OpeningRetry,
+}
+
 impl PartialSchedule {
     fn new(cadence: PartialCadence) -> Self {
         Self {
@@ -143,17 +149,17 @@ impl PartialSchedule {
         }
     }
 
-    fn should_decode(&mut self, elapsed_ms: usize, audio: &[f32], frame: &[f32]) -> bool {
+    fn next_scan(&mut self, elapsed_ms: usize, audio: &[f32], frame: &[f32]) -> Option<PartialScan> {
         if self.cadence.opening_retry {
             self.peak_rms = self.peak_rms.max(replay::root_mean_square(frame));
             if self.retry_pending && elapsed_ms >= OPENING_RETRY_MS {
                 self.retry_pending = false;
                 if self.has_recent_speech(audio) {
-                    return true;
+                    return Some(PartialScan::OpeningRetry);
                 }
             }
         }
-        elapsed_ms >= self.next_scan_ms
+        (elapsed_ms >= self.next_scan_ms).then_some(PartialScan::Scheduled)
     }
 
     fn decoded(&mut self, elapsed_ms: usize, words: usize) {
@@ -164,9 +170,8 @@ impl PartialSchedule {
     }
 
     fn has_recent_speech(&self, audio: &[f32]) -> bool {
-        let tail = &audio[audio.len().saturating_sub(replay::samples_for_ms(
-            RETRY_SPEECH_WINDOW_MS,
-        ))..];
+        let tail_length = replay::samples_for_ms(RETRY_SPEECH_WINDOW_MS);
+        let tail = &audio[audio.len().saturating_sub(tail_length)..];
         let threshold = (self.peak_rms * 0.25).clamp(0.0001, 0.01);
         let active_samples: usize = tail
             .chunks(replay::FRAME_SAMPLES)
@@ -181,7 +186,7 @@ struct RollingWindow<'a> {
     engine: &'a OfflineRecognizer,
     schedule: PartialSchedule,
     leading_word: Option<String>,
-    decoded_audio_ms: usize,
+    work: PartialWork,
     preroll: Vec<f32>,
 }
 
@@ -191,7 +196,7 @@ impl<'a> RollingWindow<'a> {
             engine,
             schedule: PartialSchedule::new(cadence),
             leading_word: None,
-            decoded_audio_ms: 0,
+            work: PartialWork::default(),
             preroll: Vec::new(),
         }
     }
@@ -206,9 +211,9 @@ impl ReplayStream for RollingWindow<'_> {
 
     fn update(&mut self, audio: &[f32], frame: &[f32]) -> Result<Option<String>, String> {
         let elapsed_ms = audio.len() * 1000 / SAMPLE_RATE as usize;
-        if !self.schedule.should_decode(elapsed_ms, audio, frame) {
+        let Some(scan) = self.schedule.next_scan(elapsed_ms, audio, frame) else {
             return Ok(None);
-        }
+        };
         let start = replay::samples_for_ms(elapsed_ms.saturating_sub(1800));
         let context_samples = replay::samples_for_ms(1800).saturating_sub(audio.len());
         let preroll_start = self.preroll.len().saturating_sub(context_samples);
@@ -223,7 +228,8 @@ impl ReplayStream for RollingWindow<'_> {
             &window
         };
         let hypothesis = infer(self.engine, samples)?;
-        self.decoded_audio_ms += samples.len() * 1000 / SAMPLE_RATE as usize;
+        self.work.decoded_audio_ms += samples.len() * 1000 / SAMPLE_RATE as usize;
+        self.work.retry_count += usize::from(scan == PartialScan::OpeningRetry);
         let words = replay::words(&hypothesis.text);
         self.schedule.decoded(elapsed_ms, words.len());
         if start == 0 {
@@ -236,8 +242,8 @@ impl ReplayStream for RollingWindow<'_> {
         Ok(infer(self.engine, audio)?.text)
     }
 
-    fn decoded_partial_audio_ms(&self) -> Option<usize> {
-        Some(self.decoded_audio_ms)
+    fn partial_work(&self) -> Option<PartialWork> {
+        Some(self.work)
     }
 }
 
@@ -302,8 +308,11 @@ mod tests {
         let mut attempts = Vec::new();
         for (index, frame) in audio.chunks(FRAME_SAMPLES).enumerate() {
             let elapsed_ms = (index + 1) * 20;
-            if schedule.should_decode(elapsed_ms, &audio[..samples_for_ms(elapsed_ms)], frame) {
-                schedule.decoded(elapsed_ms, if attempts.is_empty() { first_words } else { 0 });
+            let available_audio = &audio[..samples_for_ms(elapsed_ms)];
+            let scan = schedule.next_scan(elapsed_ms, available_audio, frame);
+            if scan.is_some() {
+                let words = if attempts.is_empty() { first_words } else { 0 };
+                schedule.decoded(elapsed_ms, words);
                 attempts.push(elapsed_ms);
             }
         }
