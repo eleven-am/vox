@@ -187,8 +187,8 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) -> usize {
                 "kind": "turn", "id": trial.id, "cohort": trial.cohort, "pause_ms": trial.pause_ms,
                 "endpoint_reference": if trial.cohort == "original" { "rms_trimmed" } else { "annotated_eot" },
                 "expected": trial.expected, "outcome": outcome.name(), "endpoint_to_correct_final_ms": outcome.latency(),
-                "finals": finals.iter().map(|value| &value.text).collect::<Vec<_>>(),
-                "final_eou_scores": finals.iter().map(|value| value.eou_probability).collect::<Vec<_>>(),
+                "mid_turn_resume_ms": trial.resume_sample.map(|sample| ms(audio_time(sample))),
+                "finals": finals.iter().map(|value| value.replay_measurement(last_word)).collect::<Vec<_>>(),
             })
         );
         disconnect(commands, replies, vox).await;
@@ -258,6 +258,10 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) -> usize {
     assert!(
         spoken_stop.cleared_cleanly(),
         "short stop did not clear the old reply"
+    );
+    assert_eq!(
+        spoken_stop.resumes, 0,
+        "short stop resumed the old reply before clearing it"
     );
     assert!(
         matches!(spoken_stop.finals.as_slice(), [event] if words(&event.text).as_slice() == ["stop"])
@@ -538,6 +542,22 @@ fn received_final(event: wire::ConversationTranscriptDone) -> ReceivedFinal {
         end_sample: event.end_ms as usize * SAMPLE_RATE as usize / 1000,
         text: event.transcript,
         eou_probability: event.eou_probability,
+    }
+}
+
+impl ReceivedFinal {
+    fn replay_measurement(&self, fixture_end: Instant) -> serde_json::Value {
+        let received_from_fixture_end_ms = if self.at >= fixture_end {
+            ms(self.at.duration_since(fixture_end))
+        } else {
+            -ms(fixture_end.duration_since(self.at))
+        };
+        json!({
+            "text": self.text,
+            "speech_end_ms": ms(audio_time(self.end_sample)),
+            "received_from_fixture_end_ms": received_from_fixture_end_ms,
+            "eou_probability": self.eou_probability,
+        })
     }
 }
 
@@ -841,13 +861,25 @@ fn delayed_fragment_from_before_the_resumption_is_still_a_cutoff() {
     };
     assert_eq!(classify(&trial, last, &[correct]).latency(), Some(900.0));
     let fragment = ReceivedFinal {
-        at: last + Duration::from_millis(100),
+        at: last - Duration::from_millis(100),
         end_sample: 18000,
         text: "Keep".into(),
         eou_probability: None,
     };
     assert!(matches!(
-        classify(&trial, last, &[fragment]),
+        classify(&trial, last, std::slice::from_ref(&fragment)),
+        TurnResult::Cutoff
+    ));
+    assert_eq!(
+        fragment.replay_measurement(last)["received_from_fixture_end_ms"],
+        -100.0
+    );
+    let delayed_fragment = ReceivedFinal {
+        at: last + Duration::from_millis(100),
+        ..fragment
+    };
+    assert!(matches!(
+        classify(&trial, last, &[delayed_fragment]),
         TurnResult::Cutoff
     ));
 }

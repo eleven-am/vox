@@ -29,10 +29,12 @@ const TURN_SILENCE_SAMPLES: u64 = SAMPLE_RATE as u64 * crate::DEFAULT_LIVE_SILEN
 const MIN_SPEECH_SECONDS: f32 = 0.096;
 const EVIDENCE_SPEECH_SAMPLES: u64 = SAMPLE_RATE as u64 / 2;
 const ONSET_LOOKAHEAD_SAMPLES: u64 = 5 * VAD_FRAME as u64;
+const MAX_SMART_PAUSE_SPAN: u64 = MAX_SILENCE + ONSET_LOOKAHEAD_SAMPLES;
 const VAD_LOOKBACK: usize = 4 * VAD_FRAME + (SAMPLE_RATE as f32 * MIN_SPEECH_SECONDS) as usize;
 const MAX_ACTIVE_SAMPLES: usize = MAX_WINDOW_SAMPLES - VAD_LOOKBACK - OVERLAP_SAMPLES;
 const MAX_TURN_TAIL: u64 =
     (MAX_WINDOW_SAMPLES - VAD_LOOKBACK) as u64 - TURN_SILENCE_SAMPLES - ONSET_LOOKAHEAD_SAMPLES;
+const MAX_SMART_TURN_TAIL: u64 = (MAX_WINDOW_SAMPLES - VAD_LOOKBACK) as u64 - MAX_SMART_PAUSE_SPAN;
 const LIVE_AUDIO_CAPACITY: usize = MAX_WINDOW_SAMPLES + VAD_LOOKBACK;
 const SILERO_SHA256: &str = "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3";
 
@@ -292,15 +294,15 @@ async fn run_live(
         let frame = tokio::select! {
             biased;
             result = decoder.completed() => {
-                match result? {
-                    Some(Decoded::Evidence { request, text }) if *evidence.borrow() == Some(request) => {
-                        emit(&transcripts, LiveEvent::InterruptionEvidence { candidate_id: request.candidate_id, text }).await?;
+                if let Some(mut decoded) = result? {
+                    let active = *evidence.borrow();
+                    if let Some(event) = decoded.take_interruption_evidence(active) {
+                        emit(&transcripts, event).await?;
                     }
-                    Some(Decoded::Final(window)) => {
+                    if let Decoded::Final(window) = decoded {
                         processor.observe_recognition(&window);
                         turn.accept_decode(window);
                     }
-                    _ => (),
                 }
                 turn.start_candidate(&mut decoder);
                 continue;
@@ -397,6 +399,23 @@ enum Decoded {
         request: EvidenceRequest,
         text: String,
     },
+}
+
+impl Decoded {
+    fn take_interruption_evidence(&mut self, active: Option<EvidenceRequest>) -> Option<LiveEvent> {
+        let active = active?;
+        let text = match self {
+            Self::Evidence { request, text } if *request == active => std::mem::take(text),
+            Self::Final(window) if window.matches_interruption(active) => {
+                window.recognition.text.clone()
+            }
+            _ => return None,
+        };
+        Some(LiveEvent::InterruptionEvidence {
+            candidate_id: active.candidate_id,
+            text,
+        })
+    }
 }
 
 struct StitchedTurn {
@@ -550,13 +569,23 @@ struct DecodeSpan {
     start_sample: u64,
     end_sample: u64,
     pause: Option<PauseId>,
+    speech_onset: Option<u64>,
 }
 
 struct RecognizedWindow {
     start_sample: u64,
     end_sample: u64,
     pause: Option<PauseId>,
+    speech_onset: Option<u64>,
     recognition: Recognition,
+}
+
+impl RecognizedWindow {
+    fn matches_interruption(&self, request: EvidenceRequest) -> bool {
+        self.speech_onset == Some(request.speech_start)
+            && request.speech_start < self.end_sample
+            && !self.recognition.text.trim().is_empty()
+    }
 }
 
 impl LiveDecoder {
@@ -573,6 +602,7 @@ impl LiveDecoder {
             start_sample: window.start_sample,
             end_sample: window.end_sample(),
             pause: window.pause,
+            speech_onset: window.speech_onset,
         });
         self.dispatch(
             window.samples,
@@ -657,6 +687,7 @@ impl LiveDecoder {
                 start_sample: span.start_sample,
                 end_sample: span.end_sample,
                 pause: span.pause,
+                speech_onset: span.speech_onset,
                 recognition,
             }),
             DecodePurpose::Evidence(request) => Decoded::Evidence {
@@ -783,6 +814,7 @@ struct AudioWindow {
     start_sample: u64,
     samples: Vec<f32>,
     pause: Option<PauseId>,
+    speech_onset: Option<u64>,
     #[cfg(feature = "turn-replay")]
     trace: Option<PauseTrace>,
 }
@@ -876,7 +908,7 @@ impl Segmenter {
                 .tail_start
                 .is_some_and(|start| tail_needs_rollover_for(start, cursor, smart_endpoint));
             let active_limit = if smart_endpoint {
-                MAX_ACTIVE_SAMPLES - MAX_SILENCE as usize
+                MAX_ACTIVE_SAMPLES - MAX_SMART_PAUSE_SPAN as usize
             } else {
                 MAX_ACTIVE_SAMPLES
             };
@@ -900,13 +932,14 @@ impl Segmenter {
     }
 
     fn finish_silent_turn(&mut self, cursor: u64, events: &mut Vec<SegmenterEvent>) -> Result<()> {
-        let Some(end) = self.pause_from.filter(|end| can_finish_pause(*end, cursor)) else {
+        let Some(end) = self.pause_from else {
             return Ok(());
         };
-        if self.mode.endpoint.is_some()
-            && self.rollover_end == Some(end)
-            && cursor.saturating_sub(end) < MAX_SILENCE
-        {
+        let silence = confirmed_silence(end, cursor);
+        if silence < TURN_SILENCE_SAMPLES {
+            return Ok(());
+        }
+        if self.mode.endpoint.is_some() && self.rollover_end == Some(end) && silence < MAX_SILENCE {
             return Ok(());
         }
         if let Some(endpoint) = self
@@ -916,7 +949,7 @@ impl Segmenter {
             .filter(|_| self.rollover_end != Some(end))
         {
             let text = self.scored_pause.as_ref().and_then(|pause| pause.text);
-            let Some(probability) = endpoint.release(cursor.saturating_sub(end), text)? else {
+            let Some(probability) = endpoint.release(silence, text)? else {
                 return Ok(());
             };
             if self.mode.conversation_events {
@@ -962,12 +995,12 @@ impl Segmenter {
             }
             let start_sample = *self.tail_start.get_or_insert(start);
             let window = self.window(start_sample, end, cursor)?;
-            let window = match boundary {
-                Boundary::Silence => self.score_pause(window, eof, cursor),
-                Boundary::Window => window,
-            };
             match boundary {
                 Boundary::Silence => {
+                    let mut window = self.score_pause(window, eof, cursor);
+                    if !eof && start_sample == start && self.rollover_end.is_none() {
+                        window.speech_onset = self.speech_start;
+                    }
                     self.stop_speech(end, events);
                     self.rollover_end = None;
                     self.pause_from = Some(end);
@@ -1061,14 +1094,17 @@ impl Segmenter {
             start_sample,
             samples: self.audio.range(range).copied().collect(),
             pause: None,
+            speech_onset: None,
             #[cfg(feature = "turn-replay")]
             trace: None,
         })
     }
 }
 
-fn can_finish_pause(speech_end: u64, cursor: u64) -> bool {
-    cursor.saturating_sub(speech_end) >= TURN_SILENCE_SAMPLES + ONSET_LOOKAHEAD_SAMPLES
+fn confirmed_silence(speech_end: u64, cursor: u64) -> u64 {
+    cursor
+        .saturating_sub(speech_end)
+        .saturating_sub(ONSET_LOOKAHEAD_SAMPLES)
 }
 
 fn tail_needs_rollover(start: u64, cursor: u64) -> bool {
@@ -1077,8 +1113,7 @@ fn tail_needs_rollover(start: u64, cursor: u64) -> bool {
 
 fn tail_needs_rollover_for(start: u64, cursor: u64, smart: bool) -> bool {
     if smart {
-        return cursor.saturating_sub(start)
-            >= (MAX_WINDOW_SAMPLES - VAD_LOOKBACK) as u64 - MAX_SILENCE;
+        return cursor.saturating_sub(start) >= MAX_SMART_TURN_TAIL;
     }
     tail_needs_rollover(start, cursor)
 }
@@ -1142,14 +1177,56 @@ mod tests {
     }
 
     #[test]
-    fn pause_uses_audio_clock_and_leaves_room_to_detect_resumption() {
+    fn pause_uses_audio_clock_and_leaves_room_to_detect_resumption_at_each_boundary() {
         let end = SAMPLE_RATE as u64;
-        assert!(!can_finish_pause(end, end + TURN_SILENCE_SAMPLES - 1));
-        assert!(!can_finish_pause(end, end + TURN_SILENCE_SAMPLES));
-        assert!(can_finish_pause(
-            end,
-            end + TURN_SILENCE_SAMPLES + ONSET_LOOKAHEAD_SAMPLES
-        ));
+        for boundary in [TURN_SILENCE_SAMPLES, MAX_SILENCE] {
+            assert!(confirmed_silence(end, end + boundary) < boundary);
+            assert_eq!(
+                confirmed_silence(end, end + boundary + ONSET_LOOKAHEAD_SAMPLES),
+                boundary
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_matching_pause_decode_can_supply_interruption_evidence() {
+        let window = RecognizedWindow {
+            start_sample: 0,
+            end_sample: 8_000,
+            pause: Some(PauseId(4)),
+            speech_onset: Some(2_048),
+            recognition: Recognition {
+                text: "Stop.".into(),
+                tokens: Vec::new(),
+                offsets: Vec::new(),
+            },
+        };
+        let request = EvidenceRequest {
+            speech_start: 2_048,
+            candidate_id: 3,
+        };
+        let mut decode = Decoded::Final(window);
+        let evidence = Some(LiveEvent::InterruptionEvidence {
+            candidate_id: 3,
+            text: "Stop.".into(),
+        });
+        assert_eq!(decode.take_interruption_evidence(Some(request)), evidence);
+        assert_eq!(
+            decode.take_interruption_evidence(Some(EvidenceRequest {
+                speech_start: 4_096,
+                candidate_id: 4
+            })),
+            None
+        );
+        assert_eq!(decode.take_interruption_evidence(None), None);
+        let Decoded::Final(window) = decode else {
+            unreachable!()
+        };
+        let mut decode = Decoded::Final(RecognizedWindow {
+            speech_onset: None,
+            ..window
+        });
+        assert_eq!(decode.take_interruption_evidence(Some(request)), None);
     }
 
     #[test]
@@ -1160,6 +1237,13 @@ mod tests {
         assert!(tail_needs_rollover(start, cursor));
         assert!(
             cursor + TURN_SILENCE_SAMPLES + ONSET_LOOKAHEAD_SAMPLES + VAD_FRAME as u64
+                <= start + MAX_WINDOW_SAMPLES as u64
+        );
+        let smart_cursor = start + MAX_SMART_TURN_TAIL;
+        assert!(!tail_needs_rollover_for(start, smart_cursor - 1, true));
+        assert!(tail_needs_rollover_for(start, smart_cursor, true));
+        assert!(
+            smart_cursor + MAX_SILENCE + ONSET_LOOKAHEAD_SAMPLES + VAD_FRAME as u64
                 <= start + MAX_WINDOW_SAMPLES as u64
         );
     }
@@ -1365,6 +1449,7 @@ mod tests {
             start_sample: 200,
             samples: vec![0.1; samples],
             pause: None,
+            speech_onset: None,
             #[cfg(feature = "turn-replay")]
             trace: None,
         }
