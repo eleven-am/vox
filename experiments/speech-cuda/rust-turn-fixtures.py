@@ -11,6 +11,7 @@ import soundfile as sf
 from replay_fixtures import LEADING_SAMPLES, RATE, load_trials
 
 MAX_TRIAL_SAMPLES = RATE * 12
+MIN_SPEECH_PEAK_PCM = 32
 PAUSES_MS = (500, 700, 1000, 1500, 2000, 2500, 3000)
 FIXTURE_PLAN = Path(__file__).with_name("turn-replay") / "fixtures.json"
 
@@ -54,7 +55,11 @@ def natural_rows(paths):
 
 
 def natural_pcm(row):
-    pcm, rate = sf.read(io.BytesIO(row["audio"]["bytes"]), dtype="int16", always_2d=True)
+    audio, rate = sf.read(io.BytesIO(row["audio"]["bytes"]), dtype="float64", always_2d=True)
+    if not np.isfinite(audio).all():
+        raise ValueError(f"non-finite audio: {row['id']}")
+    bounded = np.clip(audio, -1.0, 32767 / 32768)
+    pcm = np.rint(bounded * 32768).astype("<i2")
     if rate == RATE and pcm.shape[1] == 1:
         return pcm[:, 0]
     source = pcm.astype("<i2", copy=False).tobytes()
@@ -92,7 +97,10 @@ def natural_pcm(row):
 def save(target, manifest, scenario_id, cohort, pcm, last_word, expected, hold=None):
     if not 0 < last_word <= min(len(pcm), MAX_TRIAL_SAMPLES) or not expected.strip():
         raise ValueError(f"invalid trial: {scenario_id}")
-    audio = np.concatenate((np.zeros(LEADING_SAMPLES, dtype="<i2"), pcm[:last_word]))
+    speech = pcm[:last_word]
+    if max(int(speech.max()), -int(speech.min())) < MIN_SPEECH_PEAK_PCM:
+        raise ValueError(f"missing speech: {scenario_id}")
+    audio = np.concatenate((np.zeros(LEADING_SAMPLES, dtype="<i2"), speech))
     with wave.open(str(target / f"{scenario_id}.wav"), "wb") as writer:
         writer.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
         writer.writeframes(audio.astype("<i2", copy=False).tobytes())
