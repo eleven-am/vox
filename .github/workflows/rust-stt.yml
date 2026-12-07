@@ -9,6 +9,7 @@ on:
     paths:
       - rust/**
       - proto/vox.proto
+      - experiments/speech-cuda/rust-turn-fixtures.py
       - .github/workflows/rust-stt.yml
   pull_request:
     paths:
