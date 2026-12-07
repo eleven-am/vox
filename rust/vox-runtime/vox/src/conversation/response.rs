@@ -8,7 +8,7 @@ use vox_tts::{Event, Kokoro, Pcm, Synthesis, TextInput, Tts};
 use super::settings::Settings;
 use crate::grpc::wire::{ConversationAudioDelta, ConversationResponseOutput};
 
-pub(super) const EVIDENCE_DEADLINE: Duration = Duration::from_millis(1000);
+const EVIDENCE_DEADLINE: Duration = Duration::from_millis(1000);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Identity {
@@ -17,10 +17,52 @@ pub(super) struct Identity {
 }
 
 pub(super) struct Candidate {
-    pub evidence: EvidenceRequest,
-    pub deadline: Instant,
-    pub held: bool,
-    pub end_sample: Option<u64>,
+    hold_started: Instant,
+    evidence: EvidenceRequest,
+    speech_started: Instant,
+    speech_end: Option<u64>,
+    held: bool,
+}
+
+impl Candidate {
+    fn new(evidence: EvidenceRequest, now: Instant) -> Self {
+        Self {
+            hold_started: now,
+            evidence,
+            speech_started: now,
+            speech_end: None,
+            held: true,
+        }
+    }
+
+    fn continue_speech(&mut self, sample: u64, now: Instant) -> Option<EvidenceRequest> {
+        if !self.held {
+            return None;
+        }
+        self.evidence.speech_start = sample;
+        self.speech_started = now;
+        self.speech_end = None;
+        Some(self.evidence)
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.held.then_some(self.hold_started + EVIDENCE_DEADLINE)
+    }
+
+    pub fn stop_speech(&mut self, sample: u64) {
+        self.speech_end = Some(sample);
+    }
+
+    pub fn speech_duration_ms(&self, now: Instant) -> u32 {
+        self.speech_end.map_or_else(
+            || {
+                now.saturating_duration_since(self.speech_started)
+                    .as_millis()
+                    .min(u32::MAX as u128) as u32
+            },
+            |end| super::milliseconds(end.saturating_sub(self.evidence.speech_start)),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -139,24 +181,28 @@ impl Response {
         if self.candidate.is_some() || !self.interruptible {
             return false;
         }
-        self.candidate = Some(Candidate {
-            evidence: request,
-            deadline: Instant::now() + EVIDENCE_DEADLINE,
-            held: true,
-            end_sample: None,
-        });
+        self.candidate = Some(Candidate::new(request, Instant::now()));
         true
+    }
+
+    pub fn continue_held_candidate(&mut self, sample: u64) -> Option<EvidenceRequest> {
+        if !self.interruptible {
+            return None;
+        }
+        self.candidate
+            .as_mut()?
+            .continue_speech(sample, Instant::now())
     }
 
     pub fn has_evidence(&self, text: &str) -> bool {
         strong_non_echo(text, self.echo_reference())
     }
 
-    pub fn evidence_for_candidate(&self, id: u64, text: &str) -> EarlyEvidence {
+    pub fn evidence_for_candidate(&self, request: EvidenceRequest, text: &str) -> EarlyEvidence {
         if self
             .candidate
             .as_ref()
-            .is_some_and(|candidate| candidate.evidence.candidate_id == id)
+            .is_some_and(|candidate| candidate.evidence == request)
         {
             classify_early_evidence(text, self.echo_reference())
         } else {
@@ -364,12 +410,13 @@ mod tests {
     #[tokio::test]
     async fn a_reply_with_no_emitted_audio_cannot_mask_an_interruption_as_echo() {
         let mut response = response_with_text("This is the next stop.");
-        assert!(response.begin_candidate(EvidenceRequest {
+        let request = EvidenceRequest {
             speech_start: 512,
-            candidate_id: 7
-        }));
+            candidate_id: 7,
+        };
+        assert!(response.begin_candidate(request));
         assert_eq!(
-            response.evidence_for_candidate(7, "Stop."),
+            response.evidence_for_candidate(request, "Stop."),
             EarlyEvidence::Confirm
         );
         assert!(response.has_evidence("Stop."));
@@ -381,7 +428,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            response.evidence_for_candidate(7, "Stop."),
+            response.evidence_for_candidate(request, "Stop."),
             EarlyEvidence::Pending
         );
         assert!(!response.has_evidence("Stop."));
@@ -403,17 +450,57 @@ mod tests {
         };
         assert!(response.begin_candidate(request));
         assert_eq!(
-            response.evidence_for_candidate(6, "Approaching the shore."),
+            response.evidence_for_candidate(
+                EvidenceRequest {
+                    candidate_id: 6,
+                    ..request
+                },
+                "Approaching the shore."
+            ),
             EarlyEvidence::Pending
         );
         assert_eq!(
-            response.evidence_for_candidate(7, "Approaching the shore."),
+            response.evidence_for_candidate(request, "Approaching the shore."),
             EarlyEvidence::Echo
         );
         assert_eq!(response.release_hold(), Some(7));
         assert_eq!(response.release_hold(), None);
         assert!(!response.begin_candidate(request));
         assert!(response.has_evidence("Approaching the shore, could you go back please?"));
+    }
+
+    #[tokio::test]
+    async fn a_continuing_speaker_keeps_the_same_hold_without_extending_it() {
+        let mut response = response_with_text("I am still speaking.");
+        let initial_request = EvidenceRequest {
+            speech_start: 512,
+            candidate_id: 7,
+        };
+        assert!(response.begin_candidate(initial_request));
+        let candidate = response.candidate.as_mut().unwrap();
+        let deadline = candidate.deadline();
+        candidate.stop_speech(2_112);
+        assert_eq!(candidate.speech_duration_ms(Instant::now()), 100);
+
+        let resumed = response.continue_held_candidate(8_192).unwrap();
+        assert_eq!(resumed.candidate_id, initial_request.candidate_id);
+        assert_eq!(resumed.speech_start, 8_192);
+        let candidate = response.candidate.as_mut().unwrap();
+        assert_eq!(candidate.deadline(), deadline);
+        candidate.stop_speech(9_792);
+        assert_eq!(candidate.speech_duration_ms(Instant::now()), 100);
+        assert_eq!(
+            response.evidence_for_candidate(initial_request, "Please change direction."),
+            EarlyEvidence::Pending
+        );
+        assert_eq!(
+            response.evidence_for_candidate(resumed, "Please change direction."),
+            EarlyEvidence::Confirm
+        );
+
+        assert_eq!(response.release_hold(), Some(initial_request.candidate_id));
+        assert_eq!(response.continue_held_candidate(16_384), None);
+        assert_eq!(response.release_hold(), None);
     }
 
     #[test]

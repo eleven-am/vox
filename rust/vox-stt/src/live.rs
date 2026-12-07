@@ -63,21 +63,31 @@ impl EvidenceControl {
         self.0.send_replace(request);
     }
 
-    pub fn accepts(&self, candidate_id: u64) -> bool {
-        self.0
-            .borrow()
-            .is_some_and(|request| request.candidate_id == candidate_id)
+    pub fn accepts(&self, request: EvidenceRequest) -> bool {
+        *self.0.borrow() == Some(request)
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum LiveEvent {
     Transcript(TranscriptSegment),
-    UtteranceCompleted { end_sample: u64 },
-    SpeechStarted { sample: u64 },
-    SpeechStopped { sample: u64 },
-    EndpointScored { probability: f32, end_sample: u64 },
-    InterruptionEvidence { candidate_id: u64, text: String },
+    UtteranceCompleted {
+        end_sample: u64,
+    },
+    SpeechStarted {
+        sample: u64,
+    },
+    SpeechStopped {
+        sample: u64,
+    },
+    EndpointScored {
+        probability: f32,
+        end_sample: u64,
+    },
+    InterruptionEvidence {
+        request: EvidenceRequest,
+        text: String,
+    },
 }
 
 #[derive(Default)]
@@ -425,7 +435,7 @@ impl Decoded {
             _ => return None,
         };
         Some(LiveEvent::InterruptionEvidence {
-            candidate_id: active.candidate_id,
+            request: active,
             text,
         })
     }
@@ -1265,7 +1275,7 @@ mod tests {
         };
         let mut decode = Decoded::Final(window);
         let evidence = Some(LiveEvent::InterruptionEvidence {
-            candidate_id: 3,
+            request,
             text: "Stop.".into(),
         });
         assert_eq!(decode.take_interruption_evidence(Some(request)), evidence);
@@ -1323,15 +1333,16 @@ mod tests {
             candidate_id: 3,
         };
         control.request(Some(request));
-        assert!(control.accepts(3));
+        assert!(control.accepts(request));
         control.request(None);
-        assert!(!control.accepts(3));
-        control.request(Some(EvidenceRequest {
-            candidate_id: 4,
+        assert!(!control.accepts(request));
+        let resumed = EvidenceRequest {
+            speech_start: 32_000,
             ..request
-        }));
-        assert!(!control.accepts(3));
-        assert!(control.accepts(4));
+        };
+        control.request(Some(resumed));
+        assert!(!control.accepts(request));
+        assert!(control.accepts(resumed));
     }
 
     #[test]

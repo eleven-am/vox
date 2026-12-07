@@ -130,7 +130,7 @@ impl Session {
                 .response
                 .as_ref()
                 .and_then(|response| response.candidate.as_ref())
-                .and_then(|candidate| candidate.held.then_some(candidate.deadline));
+                .and_then(response::Candidate::deadline);
             let next_audio = self.response.as_ref().map(|response| response.next_audio);
             let drain_done = self
                 .response
@@ -413,22 +413,22 @@ impl Session {
                     .as_mut()
                     .and_then(|response| response.candidate.as_mut())
                 {
-                    candidate.end_sample = Some(sample);
+                    candidate.stop_speech(sample);
                 }
                 self.emit(Event::SpeechStopped(wire::ConversationSpeechStopped {
                     timestamp_ms: milliseconds(sample),
                 }))
                 .await
             }
-            LiveEvent::InterruptionEvidence { candidate_id, text } => {
-                if !self.evidence.accepts(candidate_id) {
+            LiveEvent::InterruptionEvidence { request, text } => {
+                if !self.evidence.accepts(request) {
                     return Ok(());
                 }
                 let evidence = self
                     .response
                     .as_ref()
                     .map_or(EarlyEvidence::Pending, |response| {
-                        response.evidence_for_candidate(candidate_id, &text)
+                        response.evidence_for_candidate(request, &text)
                     });
                 match evidence {
                     EarlyEvidence::Confirm => self.confirm_interruption(&text).await,
@@ -475,9 +475,15 @@ impl Session {
             timestamp_ms: milliseconds(sample),
         }))
         .await?;
-        if self.response.is_some() {
-            self.reject_candidate("speech_resumed").await?;
+        if let Some(request) = self
+            .response
+            .as_mut()
+            .and_then(|response| response.continue_held_candidate(sample))
+        {
+            self.request_interruption_evidence(request);
+            return Ok(());
         }
+        self.reject_candidate("speech_resumed").await?;
         if let Some(response) = &mut self.response {
             self.next_candidate = self.next_candidate.checked_add(1).ok_or_else(|| {
                 Status::resource_exhausted("interruption candidate identity exhausted")
@@ -488,9 +494,7 @@ impl Session {
             };
             if response.begin_candidate(request) {
                 let id = response.id.clone();
-                if self.settings.partial_interrupts {
-                    self.evidence.request(Some(request));
-                }
+                self.request_interruption_evidence(request);
                 self.emit(Event::AudioSuspend(wire::ConversationAudioSuspend {
                     response_id: id.response,
                     generation_id: id.generation,
@@ -502,6 +506,12 @@ impl Session {
             self.transition(State::Listening).await?;
         }
         Ok(())
+    }
+
+    fn request_interruption_evidence(&self, request: EvidenceRequest) {
+        if self.settings.partial_interrupts {
+            self.evidence.request(Some(request));
+        }
     }
 
     async fn finish_turn(&mut self, end_sample: u64) -> Result<(), Status> {
@@ -563,18 +573,7 @@ impl Session {
         self.response
             .as_ref()
             .and_then(|response| response.candidate.as_ref())
-            .map_or(0, |candidate| {
-                if let Some(end_sample) = candidate.end_sample {
-                    return milliseconds(
-                        end_sample.saturating_sub(candidate.evidence.speech_start),
-                    );
-                }
-                let started = candidate.deadline - response::EVIDENCE_DEADLINE;
-                Instant::now()
-                    .saturating_duration_since(started)
-                    .as_millis()
-                    .min(u32::MAX as u128) as u32
-            })
+            .map_or(0, |candidate| candidate.speech_duration_ms(Instant::now()))
     }
 
     async fn resume_candidate_audio(&mut self) -> Result<(), Status> {

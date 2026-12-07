@@ -15,6 +15,7 @@ const TAIL: usize = SAMPLE_RATE as usize * 5;
 const ASSISTANT_TEXT: &str =
     "The assistant is preparing an unrelated report about railway timetables and coastal weather. ";
 const STREAMED_CLAUSE: &str = "Before I send the report to everyone who worked on the project, ";
+const CONTINUATION_TEST_PAUSE_MS: usize = 480;
 type Client = ConversationServiceClient<Channel>;
 type Commands = Sender<wire::ConverseClientMessage>;
 type Replies = Streaming<wire::ConverseServerMessage>;
@@ -276,6 +277,12 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) -> Acceptan
         matches!(spoken_stop.finals.as_slice(), [event] if words(&event.text).as_slice() == ["stop"])
     );
     check_overlap_before_first_audio(client, vox, &stop).await;
+    timeout(
+        Duration::from_secs(20),
+        check_hold_across_user_pause(client, vox),
+    )
+    .await
+    .expect("hold continuation control timed out");
     check_cancel_during_user_pause(client, vox, &stop).await;
     let noise = abrupt_noise();
     let noise = run_control(client, vox, "brief_noise", &noise, None).await;
@@ -445,6 +452,55 @@ async fn check_cancel_during_user_pause(client: &mut Client, vox: &Vox, speech: 
     disconnect(commands, replies, vox).await;
 }
 
+async fn check_hold_across_user_pause(client: &mut Client, vox: &Vox) {
+    let mut pcm = control_pcm("Take.").await;
+    pcm.resize(
+        pcm.len() + SAMPLE_RATE as usize * CONTINUATION_TEST_PAUSE_MS / 1000,
+        0,
+    );
+    pcm.extend(control_pcm("The first left.").await);
+    let (commands, mut replies) = open_with_policy(
+        client,
+        Some(wire::ConversationTurnPolicy {
+            partial_interrupts: Some(false),
+            ..Default::default()
+        }),
+    )
+    .await;
+    start_reply(&commands, "continued_hold", ASSISTANT_TEXT.repeat(16)).await;
+    let (response, _) = capture_audio(&mut replies, FRAME).await;
+    let observation = observe_overlap(&commands, &mut replies, &response, &pcm).await;
+    report_overlap(
+        "hold_across_user_pause",
+        "continued_hold",
+        &pcm,
+        Some("Take the first left."),
+        &observation,
+    );
+    assert_eq!(
+        observation.speech_starts, 2,
+        "fixture did not resume speech"
+    );
+    assert_eq!(
+        observation.suspends, 1,
+        "continuing speech opened another hold"
+    );
+    assert_eq!(observation.resumes_at_second_onset, Some(0));
+    assert_eq!(
+        observation.resumes, 1,
+        "the original hold must still time out"
+    );
+    assert!(
+        observation
+            .longest_resumed_hold
+            .is_some_and(|hold| { hold < Duration::from_millis(1500) }),
+        "continuing speech restarted the hold deadline"
+    );
+    assert!(observation.cleared_cleanly());
+    assert!(observation.has_correct_final("Take the first left.", pcm.len()));
+    disconnect(commands, replies, vox).await;
+}
+
 async fn run_control(
     client: &mut Client,
     vox: &Vox,
@@ -489,10 +545,20 @@ fn abrupt_noise() -> Vec<i16> {
 }
 
 async fn open(client: &mut Client) -> (Commands, Replies) {
+    open_with_policy(client, None).await
+}
+
+async fn open_with_policy(
+    client: &mut Client,
+    policy: Option<wire::ConversationTurnPolicy>,
+) -> (Commands, Replies) {
     let (commands, requests) = tokio::sync::mpsc::channel(2);
     send_command(
         &commands,
-        Command::SessionUpdate(wire::ConversationSessionUpdate::default()),
+        Command::SessionUpdate(wire::ConversationSessionUpdate {
+            policy,
+            ..Default::default()
+        }),
     )
     .await;
     let mut replies = client
@@ -660,9 +726,12 @@ async fn capture_audio(replies: &mut Replies, at_least: usize) -> (String, Vec<i
 #[derive(Default)]
 struct Overlap {
     suspend: Option<Instant>,
+    suspends: usize,
     clear: Option<Instant>,
     confirmation: Option<(Instant, String)>,
     resumes: usize,
+    speech_starts: usize,
+    resumes_at_second_onset: Option<usize>,
     longest_resumed_hold: Option<Duration>,
     stale_frames: usize,
     audio_during_hold: usize,
@@ -736,11 +805,18 @@ async fn observe_overlap(
         while let Ok(event) = tokio::time::timeout_at(end, next_reply(replies)).await {
             let now = Instant::now();
             match event {
+                Reply::SpeechStarted(_) => {
+                    result.speech_starts += 1;
+                    if result.speech_starts == 2 {
+                        result.resumes_at_second_onset = Some(result.resumes);
+                    }
+                }
                 Reply::InterruptionDetected(event) if event.response_id == response => {
                     result.confirmation = Some((now, event.partial_transcript));
                 }
                 Reply::AudioSuspend(event) if event.response_id == response => {
                     result.suspend.get_or_insert(now);
+                    result.suspends += 1;
                     held_by = Some((event.candidate_id, now));
                 }
                 Reply::AudioClear(event) if event.response_id == response => {
@@ -798,6 +874,8 @@ fn report_overlap(
         json!({
             "kind":"overlap", "case":kind, "id":id, "suspend_ms":observation.suspend.map(since_onset),
             "clear_ms":observation.clear.map(since_onset), "resumes":observation.resumes,
+            "speech_starts":observation.speech_starts, "suspends":observation.suspends,
+            "resumes_at_second_onset":observation.resumes_at_second_onset,
             "confirmation":confirmation,
             "audio_after_resume":observation.played_after_resume,
             "longest_resumed_hold_ms":observation.longest_resumed_hold.map(ms),
