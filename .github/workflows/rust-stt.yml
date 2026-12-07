@@ -18,6 +18,11 @@ on:
       - .github/workflows/rust-stt.yml
       - src/vox/streaming/assets/silero_vad.onnx
   workflow_dispatch:
+    inputs:
+      publish_live_grpc_v2:
+        description: Publish the isolated Rust Vox v2 live gRPC test image
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -48,7 +53,7 @@ jobs:
           check_worker /usr/local/bin/vox-kokoro-cuda-worker /unused 0 /unused
 
   live-grpc-test-image:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-turn-replay' && startsWith(github.event.head_commit.message, 'Publish isolated Rust Vox live gRPC test')
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/rust-turn-replay' && inputs.publish_live_grpc_v2
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -56,7 +61,7 @@ jobs:
       contents: read
       packages: write
     env:
-      IMAGE: ghcr.io/eleven-am/speech-cuda-probes:rust-vox-live-grpc-v1
+      IMAGE: ghcr.io/eleven-am/speech-cuda-probes:rust-vox-live-grpc-v2
     steps:
       - uses: actions/checkout@v4
         with:
