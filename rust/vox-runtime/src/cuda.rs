@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
-    sync::oneshot,
+    sync::{oneshot, watch},
     time::timeout,
 };
 
@@ -51,6 +51,7 @@ pub struct Worker {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     registration: Option<oneshot::Receiver<io::Result<()>>>,
+    last_stderr: watch::Receiver<Option<String>>,
     startup_files: tempfile::TempDir,
 }
 
@@ -65,10 +66,14 @@ impl Worker {
             }
             Ok(Err(error)) => {
                 worker.stop().await;
+                worker.drain_stderr().await;
+                worker.log_native_failure("startup failed");
                 Err(error)
             }
             Err(error) => {
                 worker.stop().await;
+                worker.drain_stderr().await;
+                worker.log_native_failure("startup timed out");
                 Err(io::Error::new(io::ErrorKind::TimedOut, error))
             }
         }
@@ -85,9 +90,11 @@ impl Worker {
             .kill_on_drop(true)
             .spawn()?;
         let (diagnostics, registration) = oneshot::channel();
+        let (stderr_tail, last_stderr) = watch::channel(None);
         tokio::spawn(check_registration(
             child.stderr.take().unwrap(),
             diagnostics,
+            stderr_tail,
         ));
         Ok(Self {
             input: child.stdin.take().unwrap(),
@@ -95,6 +102,7 @@ impl Worker {
             child,
             startup_files,
             registration: Some(registration),
+            last_stderr,
         })
     }
 
@@ -118,19 +126,21 @@ impl Worker {
             .take(MAX_REPLY_BYTES + 1)
             .read_until(b'\n', &mut line)
             .await?;
-        if line.len() as u64 > MAX_REPLY_BYTES || line.last() != Some(&b'\n') {
-            return Err(io::Error::other(
-                "CUDA worker sent an incomplete or oversized reply",
-            ));
-        }
-        match serde_json::from_slice(&line).map_err(io::Error::other)? {
+        let reply = match decode_reply(&line) {
+            Ok(reply) => reply,
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                return Err(self.interrupted_output(error).await);
+            }
+            Err(error) => return Err(error),
+        };
+        match reply {
             Reply::Failed { reason } => Err(io::Error::other(reason)),
             reply => Ok(reply),
         }
     }
 
     pub async fn request<T: DeserializeOwned>(&mut self, input: &[u8]) -> io::Result<T> {
-        self.input.write_all(input).await?;
+        self.send(input).await?;
         match self.receive().await? {
             Reply::Output { output } => Ok(output),
             _ => Err(io::Error::other(
@@ -144,23 +154,70 @@ impl Worker {
         input: &[u8],
         max_samples: usize,
     ) -> io::Result<Vec<f32>> {
-        self.input.write_all(input).await?;
+        self.send(input).await?;
         let samples = match self.receive::<usize>().await? {
             Reply::Output { output } if (1..=max_samples).contains(&output) => output,
             _ => return Err(io::Error::other("CUDA worker sent an invalid audio length")),
         };
         let mut bytes = vec![0; samples * 4];
-        self.output.read_exact(&mut bytes).await?;
+        if let Err(error) = self.output.read_exact(&mut bytes).await {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                return Err(self
+                    .interrupted_output(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "CUDA worker closed during PCM payload",
+                    ))
+                    .await);
+            }
+            return Err(error);
+        }
         Ok(bytes
             .chunks_exact(4)
             .map(|sample| f32::from_le_bytes(sample.try_into().unwrap()))
             .collect())
     }
 
+    async fn send(&mut self, input: &[u8]) -> io::Result<()> {
+        match self.input.write_all(input).await {
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                Err(self.interrupted_output(error).await)
+            }
+            result => result,
+        }
+    }
+
+    async fn interrupted_output(&mut self, error: io::Error) -> io::Error {
+        let Ok(Ok(status)) = timeout(Duration::from_millis(100), self.child.wait()).await else {
+            return error;
+        };
+        self.drain_stderr().await;
+        self.log_native_failure(&format!("exited ({status})"));
+        io::Error::new(error.kind(), format!("{error}; worker exited ({status})"))
+    }
+
+    async fn drain_stderr(&mut self) {
+        let _ = timeout(Duration::from_millis(50), async {
+            while self.last_stderr.changed().await.is_ok() {}
+        })
+        .await;
+    }
+
     pub async fn stop(&mut self) {
+        self.stop_and_reap().await;
+    }
+
+    pub async fn stop_and_reap(&mut self) -> bool {
         let _ = self.input.shutdown().await;
         let _ = self.child.start_kill();
-        let _ = timeout(STOP_DEADLINE, self.child.wait()).await;
+        matches!(timeout(STOP_DEADLINE, self.child.wait()).await, Ok(Ok(_)))
+    }
+
+    fn log_native_failure(&self, failure: &str) {
+        let last = self.last_stderr.borrow();
+        match last.as_deref() {
+            Some(line) => eprintln!("CUDA worker {failure}; last stderr: {line}"),
+            None => eprintln!("CUDA worker {failure}"),
+        }
     }
 
     fn clear_profiles(&self) {
@@ -174,7 +231,29 @@ impl Worker {
     }
 }
 
-async fn check_registration(stderr: ChildStderr, diagnostics: oneshot::Sender<io::Result<()>>) {
+fn decode_reply<T: DeserializeOwned>(line: &[u8]) -> io::Result<Reply<T>> {
+    if line.len() as u64 > MAX_REPLY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "CUDA worker reply header exceeded its byte limit",
+        ));
+    }
+    if line.last() != Some(&b'\n') {
+        let message = if line.is_empty() {
+            "CUDA worker closed before the reply header"
+        } else {
+            "CUDA worker sent a truncated reply header"
+        };
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, message));
+    }
+    serde_json::from_slice(line).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+async fn check_registration(
+    stderr: ChildStderr,
+    diagnostics: oneshot::Sender<io::Result<()>>,
+    stderr_tail: watch::Sender<Option<String>>,
+) {
     let mut stderr = BufReader::new(stderr);
     let mut diagnostics = Some(diagnostics);
     let mut rejected = false;
@@ -183,8 +262,18 @@ async fn check_registration(stderr: ChildStderr, diagnostics: oneshot::Sender<io
         if count == 0 {
             return;
         }
+        let message = String::from_utf8_lossy(&line);
+        if !message.trim().is_empty() && message.trim() != STARTUP_MARKER {
+            let bounded = message
+                .trim()
+                .chars()
+                .filter(|character| !character.is_control())
+                .take(512)
+                .collect();
+            stderr_tail.send_replace(Some(bounded));
+        }
         if let Some(report) = diagnostics.take() {
-            let message = String::from_utf8_lossy(&line).to_ascii_lowercase();
+            let message = message.to_ascii_lowercase();
             rejected |= count == 8192
                 || message.contains("fallback to cpu")
                 || message.contains("cuda provider is disabled")
@@ -201,6 +290,39 @@ async fn check_registration(stderr: ChildStderr, diagnostics: oneshot::Sender<io
             }
         }
         line.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reply_failures_distinguish_worker_exit_truncation_and_oversize() {
+        let closed = decode_reply::<usize>(b"").unwrap_err();
+        assert_eq!(closed.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(closed.to_string().contains("closed before"));
+        let incomplete = decode_reply::<usize>(b"{\"status\":\"output\"").unwrap_err();
+        assert_eq!(incomplete.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(incomplete.to_string().contains("truncated"));
+        let oversized = decode_reply::<usize>(&vec![0; MAX_REPLY_BYTES as usize + 1]).unwrap_err();
+        assert_eq!(oversized.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn request_reports_worker_status_after_abrupt_exit() {
+        let mut worker = Worker::start(
+            Path::new("/bin/sh"),
+            vec!["-c".into(), "printf 'vox: cuda startup complete\\n' >&2; printf '{\"status\":\"ready\"}\\n'; read request; printf 'native failure\\n' >&2; exit 23".into()],
+        ).await.unwrap();
+        let error = worker.request_audio(b"request\n", 12).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(error.to_string().contains("23"), "{error}");
+        assert_eq!(
+            worker.last_stderr.borrow().as_deref(),
+            Some("native failure")
+        );
     }
 }
 

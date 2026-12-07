@@ -134,6 +134,7 @@ const ENGLISH_VOICES: &[VoiceInfo] = &[
     },
 ];
 
+#[derive(Clone)]
 pub struct KokoroConfig {
     pub cuda_worker: PathBuf,
     pub model_directory: PathBuf,
@@ -141,7 +142,40 @@ pub struct KokoroConfig {
 }
 
 pub struct Kokoro {
-    worker: Mutex<Option<Worker>>,
+    worker: Mutex<KokoroWorker>,
+}
+
+struct KokoroWorker {
+    config: KokoroConfig,
+    process: Option<Worker>,
+    recovery: WorkerRecovery,
+    restart: Option<tokio::task::JoinHandle<Result<Worker>>>,
+}
+
+#[derive(Default)]
+enum WorkerRecovery {
+    #[default]
+    Available,
+    Spent,
+}
+
+impl WorkerRecovery {
+    fn allow_restart(&mut self, ended: bool) -> bool {
+        if ended && matches!(self, Self::Available) {
+            *self = Self::Spent;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for KokoroWorker {
+    fn drop(&mut self) {
+        if let Some(restart) = self.restart.take() {
+            restart.abort();
+        }
+    }
 }
 
 impl Tts<Kokoro> {
@@ -155,19 +189,28 @@ impl Tts<Kokoro> {
 impl Kokoro {
     async fn load(config: KokoroConfig) -> Result<Self> {
         validate_frontend().await?;
-        let worker = Worker::start(
-            &config.cuda_worker,
-            vec![
-                config.model_directory.into_os_string(),
-                config.cuda_device.to_string().into(),
-            ],
-        )
-        .await
-        .map_err(model_error)?;
+        let process = start_worker(&config).await?;
         Ok(Self {
-            worker: Mutex::new(Some(worker)),
+            worker: Mutex::new(KokoroWorker {
+                config,
+                process: Some(process),
+                recovery: WorkerRecovery::Available,
+                restart: None,
+            }),
         })
     }
+}
+
+async fn start_worker(config: &KokoroConfig) -> Result<Worker> {
+    Worker::start(
+        &config.cuda_worker,
+        vec![
+            config.model_directory.clone().into_os_string(),
+            config.cuda_device.to_string().into(),
+        ],
+    )
+    .await
+    .map_err(model_error)
 }
 
 async fn validate_frontend() -> Result<()> {
@@ -209,22 +252,51 @@ impl Synthesizer for Kokoro {
     }
 
     async fn prepare(&self, text: String, request: Arc<Request>) -> Result<Vec<Self::Prepared>> {
+        {
+            let mut state = self.worker.lock().await;
+            if let Some(restart) = state.restart.take_if(|restart| restart.is_finished()) {
+                let process = restart
+                    .await
+                    .map_err(|error| {
+                        Error::WorkerUnavailable(format!("Kokoro restart stopped: {error}"))
+                    })?
+                    .map_err(|error| {
+                        Error::WorkerUnavailable(format!("Kokoro could not restart: {error}"))
+                    })?;
+                state.process = Some(process);
+            }
+            if state.restart.is_some() {
+                return Err(Error::WorkerInterrupted(
+                    "Kokoro is restarting; retry after recovery".into(),
+                ));
+            }
+            if state.process.is_none() {
+                return Err(Error::Closed);
+            }
+        }
         let (speaker, language) = speaker(&request)?;
         pieces(&text, speaker, language, request.speed).await
     }
 
     async fn synthesize(&self, chunk: Self::Prepared) -> Result<Pcm> {
+        let piece = SynthesisPiece::from(&chunk);
         let mut payload =
             serde_json::to_vec(&chunk).map_err(|error| Error::Model(error.to_string()))?;
         payload.push(b'\n');
         let mut state = self.worker.lock().await;
-        let worker = state.as_mut().ok_or(Error::Closed)?;
+        let Some(worker) = state.process.as_mut() else {
+            return Err(if state.restart.is_some() {
+                Error::WorkerInterrupted("Kokoro recovery is pending".into())
+            } else {
+                Error::Closed
+            });
+        };
         let output = timeout(
             SYNTHESIS_DEADLINE,
             worker.request_audio(&payload, MAX_PCM_SAMPLES),
         )
         .await;
-        let error = match output {
+        let (error, transport_closed) = match output {
             Ok(Ok(samples)) if valid_pcm(&samples) => {
                 return Ok(Pcm {
                     samples: samples
@@ -234,14 +306,58 @@ impl Synthesizer for Kokoro {
                     sample_rate: SAMPLE_RATE,
                 })
             }
-            Ok(Ok(_)) => Error::Model("Kokoro returned invalid audio".into()),
-            Ok(Err(error)) => model_error(error),
-            Err(_) => Error::Model("Kokoro exceeded its synthesis deadline".into()),
+            Ok(Ok(_)) => ("returned invalid audio".into(), false),
+            Ok(Err(error)) => (
+                error.to_string(),
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+                ),
+            ),
+            Err(_) => ("exceeded the synthesis deadline".into(), false),
         };
-        if let Some(mut worker) = state.take() {
-            worker.stop().await;
+        let reaped = match state.process.take() {
+            Some(mut worker) => worker.stop_and_reap().await,
+            None => false,
+        };
+        let reason = format!("{piece}: {error}");
+        if state.recovery.allow_restart(transport_closed && reaped) {
+            let config = state.config.clone();
+            state.restart = Some(tokio::spawn(async move { start_worker(&config).await }));
+            Err(Error::WorkerInterrupted(reason))
+        } else if !reaped {
+            Err(Error::Model(format!(
+                "{reason}; worker termination was not confirmed"
+            )))
+        } else {
+            Err(Error::Model(reason))
         }
-        Err(error)
+    }
+}
+
+struct SynthesisPiece {
+    codepoints: usize,
+    speaker: i32,
+    speed: f32,
+}
+
+impl From<&KokoroPiece> for SynthesisPiece {
+    fn from(piece: &KokoroPiece) -> Self {
+        Self {
+            codepoints: piece.phonemes.chars().count(),
+            speaker: piece.speaker,
+            speed: piece.speed,
+        }
+    }
+}
+
+impl std::fmt::Display for SynthesisPiece {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            "Kokoro piece ({} codepoints, speaker {}, speed {})",
+            self.codepoints, self.speaker, self.speed
+        )
     }
 }
 
@@ -380,6 +496,14 @@ mod tests {
             .await
             .unwrap();
         assert!(question.last().unwrap().phonemes.ends_with('?'));
+    }
+
+    #[test]
+    fn recovery_is_reserved_for_one_transport_failure() {
+        let mut recovery = WorkerRecovery::default();
+        assert!(!recovery.allow_restart(false));
+        assert!(recovery.allow_restart(true));
+        assert!(!recovery.allow_restart(true));
     }
 
     #[test]

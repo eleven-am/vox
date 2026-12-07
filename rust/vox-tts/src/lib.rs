@@ -16,6 +16,8 @@ pub enum Error {
     Cancelled,
     Invalid(&'static str),
     Unsupported(&'static str),
+    WorkerInterrupted(String),
+    WorkerUnavailable(String),
     Model(String),
 }
 
@@ -28,6 +30,12 @@ impl fmt::Display for Error {
             Self::Invalid(reason) => write!(formatter, "Invalid synthesis request: {reason}"),
             Self::Unsupported(reason) => {
                 write!(formatter, "Unsupported synthesis request: {reason}")
+            }
+            Self::WorkerInterrupted(reason) => {
+                write!(formatter, "TTS worker interrupted: {reason}")
+            }
+            Self::WorkerUnavailable(reason) => {
+                write!(formatter, "TTS worker unavailable: {reason}")
             }
             Self::Model(reason) => write!(formatter, "TTS model error: {reason}"),
         }

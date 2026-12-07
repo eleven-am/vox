@@ -268,6 +268,8 @@ impl Session {
                     vox_tts::Error::Busy => "response_busy",
                     vox_tts::Error::Closed
                     | vox_tts::Error::Cancelled
+                    | vox_tts::Error::WorkerInterrupted(_)
+                    | vox_tts::Error::WorkerUnavailable(_)
                     | vox_tts::Error::Model(_) => "response_failed",
                     _ => "command_invalid",
                 };
@@ -428,7 +430,7 @@ impl Session {
                     && self
                         .response
                         .as_ref()
-                        .is_some_and(|response| response.has_evidence(&text))
+                        .is_some_and(|response| response.has_early_evidence(&text))
                 {
                     self.confirm_interruption(&text).await?;
                 }

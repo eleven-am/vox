@@ -338,12 +338,16 @@ async fn prepare_chunk<A: Synthesizer>(
     let adapter = state.adapter.lock().unwrap().clone().ok_or(Error::Closed)?;
     let request = Arc::clone(request);
     let slot = Arc::clone(slot);
-    tokio::spawn(async move {
+    let result = tokio::spawn(async move {
         let _slot = slot;
         adapter.prepare(text, request).await
     })
     .await
-    .map_err(|error| Error::Model(format!("text preparation failed: {error}")))?
+    .map_err(|error| Error::Model(format!("text preparation failed: {error}")))?;
+    if matches!(&result, Err(Error::WorkerUnavailable(_))) {
+        state.close();
+    }
+    result
 }
 
 async fn synthesize_chunk<A: Synthesizer>(

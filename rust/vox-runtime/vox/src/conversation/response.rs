@@ -145,6 +145,10 @@ impl Response {
         strong_non_echo(text, &self.generated)
     }
 
+    pub fn has_early_evidence(&self, text: &str) -> bool {
+        early_non_echo(text, &self.generated)
+    }
+
     pub fn take_generated_text(&mut self) -> String {
         std::mem::take(&mut self.generated)
     }
@@ -215,6 +219,12 @@ impl Drop for Response {
 
 pub(super) fn strong_non_echo(text: &str, generated: &str) -> bool {
     let words = words(text);
+    if matches!(words.as_slice(), [first, second] if matches!(
+        (first.as_str(), second.as_str()),
+        ("uh", "huh") | ("mm", "hmm") | ("uh", "uh") | ("oh", "okay") | ("okay", "okay")
+    )) {
+        return false;
+    }
     if words.len() == 1 {
         return matches!(
             words[0].as_str(),
@@ -227,6 +237,11 @@ pub(super) fn strong_non_echo(text: &str, generated: &str) -> bool {
     let assistant = generated_words(generated).collect::<Vec<_>>();
     !assistant.windows(words.len()).any(|part| part == words)
         && words.iter().filter(|word| assistant.contains(word)).count() * 4 < words.len() * 3
+}
+
+fn early_non_echo(text: &str, generated: &str) -> bool {
+    let count = generated_words(text).take(3).count();
+    count != 2 && strong_non_echo(text, generated)
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -289,7 +304,7 @@ async fn pump_response(
 
 #[cfg(test)]
 mod tests {
-    use super::strong_non_echo;
+    use super::{early_non_echo, strong_non_echo};
 
     #[test]
     fn cancellation_evidence_rejects_echo_and_backchannels() {
@@ -300,5 +315,16 @@ mod tests {
         assert!(!strong_non_echo("stop", "next stop is Paris"));
         assert!(strong_non_echo("stop", "I am speaking"));
         assert!(strong_non_echo("something different", "I am speaking"));
+    }
+
+    #[test]
+    fn short_interruptions_clear_only_with_enough_evidence() {
+        let reply = "The ferry is approaching the shore";
+        assert!(early_non_echo("Stop.", reply));
+        assert!(!early_non_echo("uh huh", reply));
+        assert!(!early_non_echo("getting there", reply));
+        assert!(strong_non_echo("getting there", reply));
+        assert!(!strong_non_echo("mm-hmm", reply));
+        assert!(!early_non_echo("stop", "This is the next stop"));
     }
 }

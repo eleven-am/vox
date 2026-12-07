@@ -40,6 +40,7 @@ async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
             .await
             .unwrap();
         if let Some(fixtures) = env::var_os("VOX_LIVE_GRPC_FIXTURES") {
+            grpc_metrics::check_synthesis(&mut client, &vox).await;
             grpc_metrics::run(&mut client, &PathBuf::from(fixtures), &vox).await;
         }
         let (commands, requests) = mpsc::channel(2);

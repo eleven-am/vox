@@ -18,6 +18,31 @@ type Client = ConversationServiceClient<Channel>;
 type Commands = Sender<wire::ConverseClientMessage>;
 type Replies = Streaming<wire::ConverseServerMessage>;
 
+pub(super) async fn check_synthesis(client: &mut Client, vox: &Vox) {
+    for (name, text) in [
+        ("short", "Hello. Can you hear me?".to_owned()),
+        ("previously_failed", ASSISTANT_TEXT.repeat(16)),
+    ] {
+        timeout(Duration::from_secs(30), async {
+            let (commands, mut replies) = open(client).await;
+            let start = Instant::now();
+            start_reply(&commands, name, text).await;
+            let (response, pcm) = capture_audio(&mut replies, FRAME).await;
+            assert!(!pcm.is_empty());
+            println!(
+                "VOX_LIVE_GRPC {}",
+                json!({
+                    "kind": "synthesis_smoke", "case": name, "first_pcm_ms": ms(start.elapsed()),
+                    "response_id": response,
+                })
+            );
+            disconnect(commands, replies, vox).await;
+        })
+        .await
+        .unwrap_or_else(|_| panic!("synthesis smoke {name} did not emit PCM"));
+    }
+}
+
 #[derive(Deserialize)]
 struct Trial {
     id: String,
@@ -33,6 +58,7 @@ struct ReceivedFinal {
     at: Instant,
     end_sample: usize,
     text: String,
+    eou_probability: Option<f32>,
 }
 
 #[derive(Default)]
@@ -85,6 +111,7 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) {
                 "kind": "turn", "id": trial.id, "cohort": trial.cohort, "pause_ms": trial.pause_ms,
                 "expected": trial.expected, "outcome": outcome.name(), "correct_final_ms": outcome.latency(),
                 "finals": finals.iter().map(|value| &value.text).collect::<Vec<_>>(),
+                "final_eou_scores": finals.iter().map(|value| value.eou_probability).collect::<Vec<_>>(),
             })
         );
         disconnect(commands, replies, vox).await;
@@ -116,14 +143,7 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) {
         start_reply(&commands, "overlap", ASSISTANT_TEXT.repeat(16)).await;
         let (response, _) = capture_audio(&mut replies, FRAME).await;
         let observation = observe_overlap(&commands, &mut replies, &response, &pcm).await;
-        real_stops += usize::from(
-            observation
-                .clear
-                .zip(observation.suspend)
-                .is_some_and(|(clear, suspend)| suspend <= clear)
-                && observation.stale_frames == 0
-                && !observation.wrong_clear_reason,
-        );
+        real_stops += usize::from(observation.cleared_cleanly());
         report_overlap("real", &trial.id, &pcm, Some(&trial.expected), &observation);
         disconnect(commands, replies, vox).await;
     }
@@ -148,11 +168,31 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) {
         );
         disconnect(commands, replies, vox).await;
     }
+    let stop = control_pcm("Stop.").await;
+    let stop = run_control(client, vox, "stop", &stop, Some("Stop.")).await;
+    assert!(
+        stop.cleared_cleanly(),
+        "short stop did not clear the old reply"
+    );
+    assert!(matches!(stop.finals.as_slice(), [event] if words(&event.text).as_slice() == ["stop"]));
+    let noise = abrupt_noise();
+    let noise = run_control(client, vox, "brief_noise", &noise, None).await;
+    assert!(
+        noise.clear.is_none() && noise.finals.is_empty(),
+        "brief noise cancelled or reached the agent"
+    );
+    if noise.suspend.is_some() {
+        assert!(
+            noise.resumes > 0 && noise.played_after_resume,
+            "false hold did not resume"
+        );
+    }
     println!(
         "VOX_LIVE_GRPC {}",
         json!({
             "kind":"interruption_summary", "real_trials":true_trials.len(), "real_cleared_without_stale_audio":real_stops,
             "echo_trials":3, "echo_hard_cancels":echo_cuts, "echo_with_transcript":echo_finals, "echo_with_resume":echo_resumes,
+            "short_stop_cleared":stop.cleared_cleanly(), "brief_noise_suspended":noise.suspend.is_some(),
         })
     );
     assert_eq!(
@@ -169,6 +209,46 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) {
         echo_resumes, 3,
         "echo control did not exercise a real hold followed by resumed audio"
     );
+}
+
+async fn run_control(
+    client: &mut Client,
+    vox: &Vox,
+    name: &str,
+    pcm: &[i16],
+    expected: Option<&str>,
+) -> Overlap {
+    let (commands, mut replies) = open(client).await;
+    start_reply(&commands, name, ASSISTANT_TEXT.repeat(16)).await;
+    let (response, _) = capture_audio(&mut replies, FRAME).await;
+    let outcome = observe_overlap(&commands, &mut replies, &response, pcm).await;
+    report_overlap(name, name, pcm, expected, &outcome);
+    disconnect(commands, replies, vox).await;
+    outcome
+}
+
+async fn control_pcm(text: &str) -> Vec<i16> {
+    let directory = tempfile::tempdir().unwrap();
+    let wave = directory.path().join("control.wav");
+    let status = tokio::process::Command::new("espeak-ng")
+        .args(["-v", "en-us", "-w"])
+        .arg(&wave)
+        .arg(text)
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
+    to_pcm(&wave)
+}
+
+fn abrupt_noise() -> Vec<i16> {
+    let mut random = 17_u32;
+    (0..SAMPLE_RATE / 20)
+        .map(|_| {
+            random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+            (random >> 16) as i16 / 3
+        })
+        .collect()
 }
 
 async fn open(client: &mut Client) -> (Commands, Replies) {
@@ -237,6 +317,7 @@ fn received_final(event: wire::ConversationTranscriptDone) -> ReceivedFinal {
         at: Instant::now(),
         end_sample: event.end_ms as usize * SAMPLE_RATE as usize / 1000,
         text: event.transcript,
+        eou_probability: event.eou_probability,
     }
 }
 
@@ -316,7 +397,7 @@ async fn capture_audio(replies: &mut Replies, at_least: usize) -> (String, Vec<i
                     .chunks_exact(2)
                     .map(|p| i16::from_le_bytes([p[0], p[1]])),
             );
-            if pcm.len() >= at_least {
+            if pcm.len() >= at_least && pcm.iter().any(|sample| sample.unsigned_abs() >= 32) {
                 return (response.unwrap(), pcm);
             }
         }
@@ -333,6 +414,16 @@ struct Overlap {
     played_after_resume: bool,
     finals: Vec<ReceivedFinal>,
     start: Option<Instant>,
+}
+
+impl Overlap {
+    fn cleared_cleanly(&self) -> bool {
+        self.clear
+            .zip(self.suspend)
+            .is_some_and(|(clear, suspend)| suspend <= clear)
+            && self.stale_frames == 0
+            && !self.wrong_clear_reason
+    }
 }
 
 async fn observe_overlap(
@@ -455,12 +546,14 @@ fn delayed_fragment_from_before_the_resumption_is_still_a_cutoff() {
         at: last + Duration::from_millis(900),
         end_sample: 48000,
         text: "Keep going.".into(),
+        eou_probability: None,
     };
     assert_eq!(classify(&trial, last, &[correct]).latency(), Some(900.0));
     let fragment = ReceivedFinal {
         at: last + Duration::from_millis(100),
         end_sample: 18000,
         text: "Keep".into(),
+        eou_probability: None,
     };
     assert!(matches!(
         classify(&trial, last, &[fragment]),

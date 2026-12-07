@@ -11,7 +11,7 @@ use crate::stitch::{Stitcher, Window, OVERLAP_SAMPLES};
 use crate::{parakeet::Recognition, scheduler::Admission, Error, Result, TranscriptSegment};
 use crate::{
     smart_turn::AUDIO_LIMIT,
-    turn_endpoint::{TurnEndpoint, MAX_SILENCE},
+    turn_endpoint::{TextEvidence, TurnEndpoint, MAX_SILENCE},
     SmartTurn, MAX_WINDOW_SAMPLES, SAMPLE_RATE,
 };
 use vox_runtime::cuda::checked_asset;
@@ -296,7 +296,10 @@ async fn run_live(
                     Some(Decoded::Evidence { request, text }) if *evidence.borrow() == Some(request) => {
                         emit(&transcripts, LiveEvent::InterruptionEvidence { candidate_id: request.candidate_id, text }).await?;
                     }
-                    Some(Decoded::Final(window)) => turn.accept_decode(Some(window)),
+                    Some(Decoded::Final(window)) => {
+                        processor.observe_recognition(&window);
+                        turn.accept_decode(Some(window));
+                    }
                     _ => (),
                 }
                 turn.start_candidate(&mut decoder);
@@ -358,6 +361,10 @@ struct ProcessedInput {
 }
 
 impl LiveProcessor {
+    fn observe_recognition(&mut self, window: &RecognizedWindow) {
+        self.segmenter.observe_recognition(window);
+    }
+
     fn accept(mut self, packet: Input, request: Option<EvidenceRequest>) -> Result<ProcessedInput> {
         let (samples, end) = match packet {
             Input::Pcm(pcm) => (self.audio.normalize(&pcm, false), false),
@@ -471,6 +478,7 @@ impl LiveTurn {
                     recognition,
                     start_sample,
                     end_sample,
+                    ..
                 } = window;
                 if !recognition.text.is_empty() {
                     emit(
@@ -544,11 +552,13 @@ enum DecodePurpose {
 struct DecodeSpan {
     start_sample: u64,
     end_sample: u64,
+    pause: Option<PauseId>,
 }
 
 struct RecognizedWindow {
     start_sample: u64,
     end_sample: u64,
+    pause: Option<PauseId>,
     recognition: Recognition,
 }
 
@@ -565,6 +575,7 @@ impl LiveDecoder {
         let purpose = DecodePurpose::Final(DecodeSpan {
             start_sample: window.start_sample,
             end_sample: window.end_sample(),
+            pause: window.pause,
         });
         self.dispatch(
             window.samples,
@@ -651,6 +662,7 @@ impl LiveDecoder {
             DecodePurpose::Final(span) => Decoded::Final(RecognizedWindow {
                 start_sample: span.start_sample,
                 end_sample: span.end_sample,
+                pause: span.pause,
                 recognition,
             }),
             DecodePurpose::Evidence(request) => Decoded::Evidence {
@@ -743,6 +755,8 @@ impl Silero {
             pause_from: None,
             rollover_end: None,
             speech_start: None,
+            scored_pause: None,
+            last_pause: 0,
             evidence_sent: None,
             mode: LiveMode::default(),
         })
@@ -759,6 +773,8 @@ struct Segmenter {
     pause_from: Option<u64>,
     rollover_end: Option<u64>,
     speech_start: Option<u64>,
+    scored_pause: Option<ScoredPause>,
+    last_pause: u64,
     evidence_sent: Option<u64>,
     mode: LiveMode,
 }
@@ -772,8 +788,25 @@ enum Boundary {
 struct AudioWindow {
     start_sample: u64,
     samples: Vec<f32>,
+    pause: Option<PauseId>,
     #[cfg(feature = "turn-replay")]
     trace: Option<PauseTrace>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PauseId(u64);
+
+struct ScoredPause {
+    id: PauseId,
+    text: Option<TextEvidence>,
+}
+
+impl ScoredPause {
+    fn observe(&mut self, id: Option<PauseId>, text: &str) {
+        if id == Some(self.id) {
+            self.text = Some(TextEvidence::from_transcript(text));
+        }
+    }
 }
 
 impl AudioWindow {
@@ -837,16 +870,23 @@ impl Segmenter {
                 }));
             }
             if self.pause_from.take().is_some() {
+                self.scored_pause = None;
                 if let Some(endpoint) = &mut self.mode.endpoint {
                     endpoint.resume();
                 }
                 events.push(SegmenterEvent::Resumed);
             }
             self.active_samples += VAD_FRAME;
-            let tail_full = self.tail_start.is_some_and(|start| {
-                tail_needs_rollover_for(start, cursor, self.mode.endpoint.is_some())
-            });
-            if tail_full || self.active_samples >= MAX_ACTIVE_SAMPLES {
+            let smart_endpoint = self.mode.endpoint.is_some();
+            let tail_full = self
+                .tail_start
+                .is_some_and(|start| tail_needs_rollover_for(start, cursor, smart_endpoint));
+            let active_limit = if smart_endpoint {
+                MAX_ACTIVE_SAMPLES - MAX_SILENCE as usize
+            } else {
+                MAX_ACTIVE_SAMPLES
+            };
+            if tail_full || self.active_samples >= active_limit {
                 self.detector.flush();
                 self.active_samples = 0;
                 Boundary::Window
@@ -881,7 +921,8 @@ impl Segmenter {
             .as_mut()
             .filter(|_| self.rollover_end != Some(end))
         {
-            let Some(probability) = endpoint.release(cursor.saturating_sub(end))? else {
+            let text = self.scored_pause.as_ref().and_then(|pause| pause.text);
+            let Some(probability) = endpoint.release(cursor.saturating_sub(end), text)? else {
                 return Ok(());
             };
             if self.mode.conversation_events {
@@ -893,6 +934,7 @@ impl Segmenter {
         }
         self.tail_start = None;
         self.pause_from = None;
+        self.scored_pause = None;
         self.rollover_end = None;
         self.stop_speech(end, events);
         events.push(SegmenterEvent::Ended);
@@ -948,13 +990,22 @@ impl Segmenter {
         Ok(())
     }
 
+    fn observe_recognition(&mut self, window: &RecognizedWindow) {
+        if let Some(pause) = &mut self.scored_pause {
+            pause.observe(window.pause, &window.recognition.text);
+        }
+    }
+
     fn score_pause(&mut self, window: AudioWindow, eof: bool, cursor: u64) -> AudioWindow {
-        #[cfg(feature = "turn-replay")]
         let mut window = window;
         let Some(endpoint) = &mut self.mode.endpoint else {
             return window;
         };
         if !eof {
+            self.last_pause += 1;
+            let id = PauseId(self.last_pause);
+            self.scored_pause = Some(ScoredPause { id, text: None });
+            window.pause = Some(id);
             let samples = ((cursor - window.start_sample) as usize).min(AUDIO_LIMIT);
             let start = self.audio.len() - samples;
             let snapshot: Vec<_> = self.audio.range(start..).copied().collect();
@@ -1015,6 +1066,7 @@ impl Segmenter {
         Ok(AudioWindow {
             start_sample,
             samples: self.audio.range(range).copied().collect(),
+            pause: None,
             #[cfg(feature = "turn-replay")]
             trace: None,
         })
@@ -1081,6 +1133,18 @@ mod tests {
             events.recv().await,
             Some(LiveEvent::UtteranceCompleted { end_sample: 16_200 })
         );
+    }
+
+    #[test]
+    fn a_late_result_cannot_release_the_next_pause() {
+        let mut pause = ScoredPause {
+            id: PauseId(2),
+            text: None,
+        };
+        pause.observe(Some(PauseId(1)), "Yes.");
+        assert!(pause.text.is_none());
+        pause.observe(Some(PauseId(2)), "Send it to.");
+        assert!(pause.text == Some(TextEvidence::Open));
     }
 
     #[test]
@@ -1241,6 +1305,7 @@ mod tests {
         AudioWindow {
             start_sample: 200,
             samples: vec![0.1; samples],
+            pause: None,
             #[cfg(feature = "turn-replay")]
             trace: None,
         }
