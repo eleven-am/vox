@@ -1241,7 +1241,7 @@ mod tests {
         pause.observe(Some(PauseId(1)), "Yes.");
         assert!(pause.text.is_none());
         pause.observe(Some(PauseId(2)), "Send it to.");
-        assert!(pause.text == Some(TextEvidence::Open));
+        assert!(pause.text == Some(TextEvidence::MayContinue));
     }
 
     #[test]

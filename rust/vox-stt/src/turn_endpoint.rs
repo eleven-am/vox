@@ -10,7 +10,7 @@ use crate::turn_replay::PauseTrace;
 pub(crate) const MAX_SILENCE: u64 = SAMPLE_RATE as u64 * 35 / 10;
 const MAX_SCORE_TAIL: u64 = SAMPLE_RATE as u64 / 5;
 const CONFIDENT_END: f32 = 0.85;
-const CONFIRM_DECLARATION: u64 = SAMPLE_RATE as u64 * 21 / 10;
+const CONFIRM_STATEMENT: u64 = SAMPLE_RATE as u64 * 21 / 10;
 const CONFIRM_UNCERTAIN: u64 = SAMPLE_RATE as u64 * 30 / 10;
 const SCORE_DEADLINE: Duration = Duration::from_secs(3);
 
@@ -27,8 +27,8 @@ pub(crate) fn score_audio_span(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TextEvidence {
     Direct,
-    Declaration,
-    Open,
+    Statement,
+    MayContinue,
     Empty,
 }
 
@@ -69,20 +69,30 @@ impl TextEvidence {
                 | "should"
         ) || text.trim_end().ends_with([',', ':', ';', '…'])
         {
-            return Self::Open;
+            return Self::MayContinue;
         }
-        let direct_reply = matches!(words.as_slice(), [word] if matches!(word.as_str(),
-            "yes" | "no" | "okay" | "ok" | "sure" | "correct" | "right" | "stop" | "wait" | "cancel"))
-            || matches!(words.as_slice(), [first, second] if matches!(
-                (first.as_str(), second.as_str()), ("thank", "you") | ("go", "ahead") | ("no", "thanks")));
-        if direct_reply
-            || text
-                .trim_end_matches(['"', '”', '’', ')', ']', ' '])
-                .ends_with('?')
+        if text
+            .trim_end_matches(['"', '”', '’', ')', ']', ' '])
+            .ends_with('?')
         {
-            Self::Direct
-        } else {
-            Self::Declaration
+            return Self::Direct;
+        }
+        match words.as_slice() {
+            [word] => match word.as_str() {
+                "stop" | "wait" | "cancel" => Self::Direct,
+                "yes" | "no" | "okay" | "ok" | "sure" | "correct" | "right" => Self::Statement,
+                _ => Self::MayContinue,
+            },
+            [first, second]
+                if matches!(
+                    (first.as_str(), second.as_str()),
+                    ("thank", "you") | ("go", "ahead") | ("no", "thanks")
+                ) =>
+            {
+                Self::Direct
+            }
+            [_, _] | [_, _, _] => Self::MayContinue,
+            _ => Self::Statement,
         }
     }
 }
@@ -198,8 +208,8 @@ fn release(
     let required = match text {
         TextEvidence::Empty => 0,
         TextEvidence::Direct if probability >= CONFIDENT_END => 0,
-        TextEvidence::Declaration if probability >= CONFIDENT_END => CONFIRM_DECLARATION,
-        TextEvidence::Direct | TextEvidence::Declaration if probability > COMPLETE_THRESHOLD => {
+        TextEvidence::Statement if probability >= CONFIDENT_END => CONFIRM_STATEMENT,
+        TextEvidence::Direct | TextEvidence::Statement if probability > COMPLETE_THRESHOLD => {
             CONFIRM_UNCERTAIN
         }
         _ => MAX_SILENCE,
@@ -270,15 +280,54 @@ mod tests {
     }
 
     #[test]
-    fn a_clear_short_reply_keeps_the_fast_path_and_a_declaration_does_not() {
-        let direct = Some(TextEvidence::from_transcript("Yes."));
-        let declaration = Some(TextEvidence::from_transcript("Saturday, August fifteenth."));
-        assert_eq!(release(Some(0.9), 16000, direct).unwrap(), Some(0.9));
-        assert_eq!(release(Some(0.9), 16000, declaration).unwrap(), None);
-        assert_eq!(
-            release(Some(0.9), CONFIRM_DECLARATION, declaration).unwrap(),
-            Some(0.9)
-        );
+    fn a_confident_short_fragment_cannot_commit_before_the_continuation_window() {
+        for (text, score, resumed_after_ms) in [
+            ("Saturday, August fifteenth.", 0.98846483, 3450),
+            ("Tomorrow morning.", 0.95, 2500),
+        ] {
+            let evidence = Some(TextEvidence::from_transcript(text));
+            let resumed_after = u64::from(SAMPLE_RATE) * resumed_after_ms / 1000;
+            assert_eq!(
+                release(Some(score), resumed_after, evidence).unwrap(),
+                None,
+                "{text}"
+            );
+            assert_eq!(
+                release(Some(score), MAX_SILENCE, evidence).unwrap(),
+                Some(score),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bare_acknowledgment_waits_for_the_statement_boundary() {
+        for (text, score) in [("Yes.", 0.9759293), ("Okay.", 0.95), ("No.", 0.95)] {
+            let evidence = Some(TextEvidence::from_transcript(text));
+            assert_eq!(
+                release(Some(score), CONFIRM_STATEMENT - 1, evidence).unwrap(),
+                None,
+                "{text}"
+            );
+            assert_eq!(
+                release(Some(score), CONFIRM_STATEMENT, evidence).unwrap(),
+                Some(score),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_clear_question_or_command_does_not_wait_for_the_continuation_window() {
+        for text in ["Are you ready?", "Stop.", "Go ahead."] {
+            let evidence = Some(TextEvidence::from_transcript(text));
+            assert_eq!(
+                release(Some(0.9), u64::from(SAMPLE_RATE), evidence).unwrap(),
+                Some(0.9),
+                "{text}"
+            );
+        }
+        let direct = Some(TextEvidence::from_transcript("Are you ready?"));
         assert_eq!(
             release(Some(0.7), CONFIRM_UNCERTAIN - 1, direct).unwrap(),
             None
@@ -290,8 +339,23 @@ mod tests {
     }
 
     #[test]
+    fn a_longer_declaration_keeps_its_existing_confirmation_window() {
+        let declaration = Some(TextEvidence::from_transcript(
+            "I will be here tomorrow morning.",
+        ));
+        assert_eq!(
+            release(Some(0.9), CONFIRM_STATEMENT - 1, declaration).unwrap(),
+            None
+        );
+        assert_eq!(
+            release(Some(0.9), CONFIRM_STATEMENT, declaration).unwrap(),
+            Some(0.9)
+        );
+    }
+
+    #[test]
     fn numbers_are_not_discarded_when_classifying_the_end_of_an_utterance() {
-        assert!(TextEvidence::from_transcript("Set it to 42.") == TextEvidence::Declaration);
-        assert!(TextEvidence::from_transcript("No. 5") == TextEvidence::Declaration);
+        assert!(TextEvidence::from_transcript("Set it to 42.") == TextEvidence::Statement);
+        assert!(TextEvidence::from_transcript("No. 5") == TextEvidence::MayContinue);
     }
 }

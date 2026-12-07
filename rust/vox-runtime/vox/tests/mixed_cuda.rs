@@ -21,6 +21,8 @@ mod grpc_metrics;
 
 const EXPECTED: &str =
     "ask not what your country can do for you ask what you can do for your country";
+const LIVE_ACCEPTANCE_TIMEOUT: Duration = Duration::from_secs(780);
+const LIFECYCLE_SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires isolated NVIDIA CUDA and pinned public model/fixture files"]
@@ -35,173 +37,22 @@ async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(serve_listener(vox.clone(), model, listener, None));
-    timeout(Duration::from_secs(750), async {
+    timeout(LIVE_ACCEPTANCE_TIMEOUT, async {
         let mut client = ConversationServiceClient::connect(format!("http://{address}"))
             .await
             .unwrap();
-        let failures = if let Some(fixtures) = env::var_os("VOX_LIVE_GRPC_FIXTURES") {
+        let fixtures = env::var_os("VOX_LIVE_GRPC_FIXTURES").map(PathBuf::from);
+        if fixtures.is_some() {
             grpc_metrics::check_synthesis(&mut client, &vox).await;
-            Some(grpc_metrics::run(&mut client, &PathBuf::from(fixtures), &vox).await)
-        } else {
-            None
-        };
-        let (commands, requests) = mpsc::channel(2);
-        send_command(
-            &commands,
-            Command::SessionUpdate(wire::ConversationSessionUpdate::default()),
-        )
-        .await;
-        let mut replies = client
-            .converse(ReceiverStream::new(requests))
-            .await
-            .unwrap()
-            .into_inner();
-        let Reply::SessionCreated(_) = next_reply(&mut replies).await else {
-            panic!("missing session creation");
-        };
-
-        let ((), initial) = tokio::join!(send_live_clip(&commands, &pcm), final_text(&mut replies));
-        assert_eq!(normalize(&initial), EXPECTED);
-
-        start_reply(
-            &commands,
-            "g1",
-            "This is the original assistant response. ".repeat(20),
-        )
-        .await;
-        let old_response = loop {
-            if let Reply::AudioDelta(audio) = next_reply(&mut replies).await {
-                assert_eq!(audio.sample_rate, SAMPLE_RATE);
-                break audio.response_id;
-            }
-        };
-        let response = old_response.as_str();
-        let read = async {
-            let mut suspended = false;
-            let mut cleared = false;
-            loop {
-                match next_reply(&mut replies).await {
-                    Reply::AudioSuspend(event) if event.response_id == response => suspended = true,
-                    Reply::AudioClear(event) if event.response_id == response => {
-                        assert!(suspended, "hard cancel without speculative hold");
-                        assert_eq!(event.reason, "interrupted");
-                        cleared = true;
-                    }
-                    Reply::AudioDelta(event) if event.response_id == response => {
-                        assert!(!cleared, "audio from cleared response");
-                    }
-                    Reply::TranscriptDone(event) => {
-                        assert!(
-                            cleared,
-                            "agent received the turn before the old response was cleared"
-                        );
-                        return event.transcript;
-                    }
-                    _ => (),
-                }
-            }
-        };
-        let ((), interrupted) = tokio::join!(send_live_clip(&commands, &pcm), read);
-        assert_eq!(normalize(&interrupted), EXPECTED);
-
-        start_reply(&commands, "g2", "This is the replacement.".into()).await;
-        let mut heard_new_response = false;
-        loop {
-            match next_reply(&mut replies).await {
-                Reply::AudioDelta(event) => {
-                    assert_ne!(event.response_id, response);
-                    heard_new_response = true;
-                }
-                Reply::ResponseDone(event) if event.generation_id == "g2" => break,
-                _ => (),
-            }
         }
-        assert!(heard_new_response);
-
-        start_reply(&commands, "echo", format!("{EXPECTED}. ").repeat(12)).await;
-        let echo_response = first_audio(&mut replies).await;
-        let read = async {
-            let mut candidate = None;
-            let mut resumed = false;
-            loop {
-                match next_reply(&mut replies).await {
-                    Reply::AudioSuspend(event) if event.response_id == echo_response => {
-                        assert!(candidate.replace(event.candidate_id).is_none());
-                    }
-                    Reply::AudioResume(event) if event.response_id == echo_response => {
-                        assert_eq!(candidate, Some(event.candidate_id));
-                        resumed = true;
-                    }
-                    Reply::AudioDelta(event) if event.response_id == echo_response => {
-                        assert!(candidate.is_none() || resumed, "PCM crossed the hold");
-                    }
-                    Reply::AudioClear(event) if event.response_id == echo_response => {
-                        panic!("assistant echo cleared its own reply");
-                    }
-                    Reply::TranscriptDone(_) => panic!("assistant echo reached the agent"),
-                    Reply::InterruptionFalsePositive(event)
-                        if event.response_id == echo_response =>
-                    {
-                        assert!(resumed, "false positive did not release its hold");
-                        break;
-                    }
-                    _ => (),
-                }
-            }
-        };
-        tokio::join!(send_live_clip(&commands, &pcm), read);
-
-        send_command(
-            &commands,
-            Command::ResponseStart(wire::ConversationResponseStart {
-                generation_id: "superseding".into(),
-                supersedes_generation_id: "echo".into(),
-                ..Default::default()
-            }),
+        timeout(
+            LIFECYCLE_SMOKE_TIMEOUT,
+            check_conversation_lifecycle(&mut client, &vox, &pcm),
         )
-        .await;
-        let mut cleared = false;
-        let replacement = loop {
-            match next_reply(&mut replies).await {
-                Reply::AudioClear(event) if event.response_id == echo_response => {
-                    assert_eq!(event.superseded_by_generation_id, "superseding");
-                    cleared = true;
-                }
-                Reply::AudioDelta(event) if event.response_id == echo_response => {
-                    assert!(!cleared, "audio from superseded response");
-                }
-                Reply::ResponseCreated(event) if event.generation_id == "superseding" => {
-                    assert!(cleared);
-                    break event.response_id;
-                }
-                _ => (),
-            }
-        };
-        let wait_for_hold = async {
-            loop {
-                match next_reply(&mut replies).await {
-                    Reply::AudioSuspend(event) if event.response_id == replacement => break,
-                    Reply::AudioDelta(event) if event.response_id == echo_response => {
-                        panic!("audio from superseded response");
-                    }
-                    _ => (),
-                }
-            }
-        };
-        tokio::select! {
-            _ = wait_for_hold => (),
-            _ = send_live_clip(&commands, &pcm) => panic!("missing candidate before disconnect"),
-        }
-        drop(replies);
-        drop(commands);
-        timeout(Duration::from_secs(3), async {
-            while vox.stt.load().live_sessions != 0 || vox.tts.load().replies != 0 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
         .await
-        .expect("disconnect retained admission");
-        if let Some(failures) = failures {
+        .expect("gRPC interruption, replacement, or disconnect did not finish");
+        if let Some(fixtures) = fixtures {
+            let failures = grpc_metrics::run(&mut client, &fixtures, &vox).await;
             assert!(
                 failures.cutoffs == 0 && failures.resumed_replies.is_empty(),
                 "{} final transcript cutoffs; replies resumed during real interruptions: {:?}",
@@ -211,9 +62,172 @@ async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
         }
     })
     .await
-    .expect("gRPC call did not complete");
+    .expect("gRPC live acceptance exceeded its replay deadline");
     server.abort();
     vox.shutdown();
+}
+
+async fn check_conversation_lifecycle(
+    client: &mut ConversationServiceClient<tonic::transport::Channel>,
+    vox: &Vox,
+    pcm: &[i16],
+) {
+    let (commands, requests) = mpsc::channel(2);
+    send_command(
+        &commands,
+        Command::SessionUpdate(wire::ConversationSessionUpdate::default()),
+    )
+    .await;
+    let mut replies = client
+        .converse(ReceiverStream::new(requests))
+        .await
+        .unwrap()
+        .into_inner();
+    let Reply::SessionCreated(_) = next_reply(&mut replies).await else {
+        panic!("missing session creation");
+    };
+
+    let ((), initial) = tokio::join!(send_live_clip(&commands, pcm), final_text(&mut replies));
+    assert_eq!(normalize(&initial), EXPECTED);
+
+    start_reply(
+        &commands,
+        "g1",
+        "This is the original assistant response. ".repeat(20),
+    )
+    .await;
+    let old_response = loop {
+        if let Reply::AudioDelta(audio) = next_reply(&mut replies).await {
+            assert_eq!(audio.sample_rate, SAMPLE_RATE);
+            break audio.response_id;
+        }
+    };
+    let response = old_response.as_str();
+    let read = async {
+        let mut suspended = false;
+        let mut cleared = false;
+        loop {
+            match next_reply(&mut replies).await {
+                Reply::AudioSuspend(event) if event.response_id == response => suspended = true,
+                Reply::AudioClear(event) if event.response_id == response => {
+                    assert!(suspended, "hard cancel without speculative hold");
+                    assert_eq!(event.reason, "interrupted");
+                    cleared = true;
+                }
+                Reply::AudioDelta(event) if event.response_id == response => {
+                    assert!(!cleared, "audio from cleared response");
+                }
+                Reply::TranscriptDone(event) => {
+                    assert!(
+                        cleared,
+                        "agent received the turn before the old response was cleared"
+                    );
+                    return event.transcript;
+                }
+                _ => (),
+            }
+        }
+    };
+    let ((), interrupted) = tokio::join!(send_live_clip(&commands, pcm), read);
+    assert_eq!(normalize(&interrupted), EXPECTED);
+
+    start_reply(&commands, "g2", "This is the replacement.".into()).await;
+    let mut heard_new_response = false;
+    loop {
+        match next_reply(&mut replies).await {
+            Reply::AudioDelta(event) => {
+                assert_ne!(event.response_id, response);
+                heard_new_response = true;
+            }
+            Reply::ResponseDone(event) if event.generation_id == "g2" => break,
+            _ => (),
+        }
+    }
+    assert!(heard_new_response);
+    println!("VOX_LIVE_GRPC {{\"kind\":\"same_call_replacement_passed\"}}");
+
+    start_reply(&commands, "echo", format!("{EXPECTED}. ").repeat(12)).await;
+    let echo_response = first_audio(&mut replies).await;
+    let read = async {
+        let mut candidate = None;
+        let mut resumed = false;
+        loop {
+            match next_reply(&mut replies).await {
+                Reply::AudioSuspend(event) if event.response_id == echo_response => {
+                    assert!(candidate.replace(event.candidate_id).is_none());
+                }
+                Reply::AudioResume(event) if event.response_id == echo_response => {
+                    assert_eq!(candidate, Some(event.candidate_id));
+                    resumed = true;
+                }
+                Reply::AudioDelta(event) if event.response_id == echo_response => {
+                    assert!(candidate.is_none() || resumed, "PCM crossed the hold");
+                }
+                Reply::AudioClear(event) if event.response_id == echo_response => {
+                    panic!("assistant echo cleared its own reply");
+                }
+                Reply::TranscriptDone(_) => panic!("assistant echo reached the agent"),
+                Reply::InterruptionFalsePositive(event) if event.response_id == echo_response => {
+                    assert!(resumed, "false positive did not release its hold");
+                    break;
+                }
+                _ => (),
+            }
+        }
+    };
+    tokio::join!(send_live_clip(&commands, pcm), read);
+
+    send_command(
+        &commands,
+        Command::ResponseStart(wire::ConversationResponseStart {
+            generation_id: "superseding".into(),
+            supersedes_generation_id: "echo".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let mut cleared = false;
+    let replacement = loop {
+        match next_reply(&mut replies).await {
+            Reply::AudioClear(event) if event.response_id == echo_response => {
+                assert_eq!(event.superseded_by_generation_id, "superseding");
+                cleared = true;
+            }
+            Reply::AudioDelta(event) if event.response_id == echo_response => {
+                assert!(!cleared, "audio from superseded response");
+            }
+            Reply::ResponseCreated(event) if event.generation_id == "superseding" => {
+                assert!(cleared);
+                break event.response_id;
+            }
+            _ => (),
+        }
+    };
+    let wait_for_hold = async {
+        loop {
+            match next_reply(&mut replies).await {
+                Reply::AudioSuspend(event) if event.response_id == replacement => break,
+                Reply::AudioDelta(event) if event.response_id == echo_response => {
+                    panic!("audio from superseded response");
+                }
+                _ => (),
+            }
+        }
+    };
+    tokio::select! {
+        _ = wait_for_hold => (),
+        _ = send_live_clip(&commands, pcm) => panic!("missing candidate before disconnect"),
+    }
+    drop(replies);
+    drop(commands);
+    timeout(Duration::from_secs(3), async {
+        while vox.stt.load().live_sessions != 0 || vox.tts.load().replies != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("disconnect retained admission");
+    println!("VOX_LIVE_GRPC {{\"kind\":\"disconnect_while_held_passed\"}}");
 }
 
 async fn send_command(commands: &mpsc::Sender<wire::ConverseClientMessage>, command: Command) {

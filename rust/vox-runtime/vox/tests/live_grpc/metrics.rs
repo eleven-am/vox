@@ -733,6 +733,8 @@ struct Overlap {
     speech_starts: usize,
     resumes_at_second_onset: Option<usize>,
     longest_resumed_hold: Option<Duration>,
+    speech_boundaries: Vec<SpeechBoundary>,
+    resume_times: Vec<Instant>,
     stale_frames: usize,
     audio_during_hold: usize,
     reply_frames: usize,
@@ -740,6 +742,12 @@ struct Overlap {
     played_after_resume: bool,
     finals: Vec<ReceivedFinal>,
     start: Option<Instant>,
+}
+
+struct SpeechBoundary {
+    kind: &'static str,
+    timestamp_ms: u32,
+    received_at: Instant,
 }
 
 impl Overlap {
@@ -805,12 +813,22 @@ async fn observe_overlap(
         while let Ok(event) = tokio::time::timeout_at(end, next_reply(replies)).await {
             let now = Instant::now();
             match event {
-                Reply::SpeechStarted(_) => {
+                Reply::SpeechStarted(event) => {
                     result.speech_starts += 1;
                     if result.speech_starts == 2 {
                         result.resumes_at_second_onset = Some(result.resumes);
                     }
+                    result.speech_boundaries.push(SpeechBoundary {
+                        kind: "started",
+                        timestamp_ms: event.timestamp_ms,
+                        received_at: now,
+                    });
                 }
+                Reply::SpeechStopped(event) => result.speech_boundaries.push(SpeechBoundary {
+                    kind: "stopped",
+                    timestamp_ms: event.timestamp_ms,
+                    received_at: now,
+                }),
                 Reply::InterruptionDetected(event) if event.response_id == response => {
                     result.confirmation = Some((now, event.partial_transcript));
                 }
@@ -830,6 +848,7 @@ async fn observe_overlap(
                         result.longest_resumed_hold =
                             result.longest_resumed_hold.max(Some(elapsed));
                         result.resumes += 1;
+                        result.resume_times.push(now);
                     }
                 }
                 Reply::AudioDelta(event) if event.response_id == response => {
@@ -869,6 +888,19 @@ fn report_overlap(
     let confirmation = observation.confirmation.as_ref().map(
         |(at, text)| json!({"onset_to_confirmation_ms": since_onset(*at), "transcript": text}),
     );
+    let speech_boundaries: Vec<_> = observation
+        .speech_boundaries
+        .iter()
+        .map(|boundary| {
+            json!({"kind": boundary.kind, "stream_ms": boundary.timestamp_ms,
+                "received_ms": ms(boundary.received_at.duration_since(start))})
+        })
+        .collect();
+    let resume_times: Vec<_> = observation
+        .resume_times
+        .iter()
+        .map(|at| ms(at.duration_since(start)))
+        .collect();
     println!(
         "VOX_LIVE_GRPC {}",
         json!({
@@ -876,6 +908,7 @@ fn report_overlap(
             "clear_ms":observation.clear.map(since_onset), "resumes":observation.resumes,
             "speech_starts":observation.speech_starts, "suspends":observation.suspends,
             "resumes_at_second_onset":observation.resumes_at_second_onset,
+            "speech_boundaries":speech_boundaries, "resume_received_ms":resume_times,
             "confirmation":confirmation,
             "audio_after_resume":observation.played_after_resume,
             "longest_resumed_hold_ms":observation.longest_resumed_hold.map(ms),
