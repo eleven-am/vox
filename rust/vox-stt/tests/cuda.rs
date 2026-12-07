@@ -97,6 +97,7 @@ async fn speak(session: LiveSession, samples: &[i16]) -> (String, u64) {
             match event {
                 LiveEvent::Transcript(segment) => words.push(segment.text),
                 LiveEvent::UtteranceCompleted { end_sample } => completed = Some(end_sample),
+                _ => (),
             }
         }
         (
@@ -179,14 +180,17 @@ async fn resumed_speech_keeps_one_final_without_finishing_input() {
                         .send(())
                         .unwrap();
                 }
+                _ => (),
             }
         }
         assert!(completion.is_none());
         normalized_words(&words.join(" "))
     };
-    let (_, transcript) = timeout(Duration::from_secs(30), async { tokio::join!(send, receive) })
-        .await
-        .unwrap();
+    let (_, transcript) = timeout(Duration::from_secs(30), async {
+        tokio::join!(send, receive)
+    })
+    .await
+    .unwrap();
     assert_eq!(
         transcript,
         "ask not what your country can do for you ask what you can do for your country"

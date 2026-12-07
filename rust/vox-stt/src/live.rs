@@ -3,17 +3,21 @@ use std::{collections::VecDeque, future::Future, path::Path, pin::Pin};
 use sherpa_onnx::{LinearResampler, SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
 use tokio::{
     runtime::Handle,
-    sync::mpsc,
+    sync::{mpsc, watch},
     task::{AbortHandle, JoinHandle},
 };
 
-use crate::{parakeet::Recognition, scheduler::Admission, Error, Result, TranscriptSegment};
 use crate::stitch::{Stitcher, Window, OVERLAP_SAMPLES};
-use crate::{MAX_WINDOW_SAMPLES, SAMPLE_RATE};
+use crate::{parakeet::Recognition, scheduler::Admission, Error, Result, TranscriptSegment};
+use crate::{
+    smart_turn::AUDIO_LIMIT,
+    turn_endpoint::{TurnEndpoint, MAX_SILENCE},
+    SmartTurn, MAX_WINDOW_SAMPLES, SAMPLE_RATE,
+};
 use vox_runtime::cuda::checked_asset;
 
 #[cfg(feature = "turn-replay")]
-use crate::turn_replay::{PauseTrace, ReplayTurn, AUDIO_LIMIT};
+use crate::turn_replay::{PauseTrace, Trace};
 
 const VAD_FRAME: usize = 512;
 const VAD_CONTEXT_SAMPLES: usize = 64;
@@ -21,8 +25,9 @@ const INPUT_FRAMES: usize = 4;
 const OUTPUT_SEGMENTS: usize = 4;
 const MAX_PACKET_MS: usize = 200;
 const DECODE_SILENCE_SECONDS: f32 = 0.4;
-const TURN_SILENCE_SAMPLES: u64 = SAMPLE_RATE as u64 * 8 / 10;
+const TURN_SILENCE_SAMPLES: u64 = SAMPLE_RATE as u64 * crate::DEFAULT_LIVE_SILENCE_MS as u64 / 1000;
 const MIN_SPEECH_SECONDS: f32 = 0.096;
+const EVIDENCE_SPEECH_SAMPLES: u64 = SAMPLE_RATE as u64 / 2;
 const ONSET_LOOKAHEAD_SAMPLES: u64 = 5 * VAD_FRAME as u64;
 const VAD_LOOKBACK: usize = 4 * VAD_FRAME + (SAMPLE_RATE as f32 * MIN_SPEECH_SECONDS) as usize;
 const MAX_ACTIVE_SAMPLES: usize = MAX_WINDOW_SAMPLES - VAD_LOOKBACK - OVERLAP_SAMPLES;
@@ -42,20 +47,59 @@ pub struct LiveSession {
     pub output: LiveOutput,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EvidenceRequest {
+    pub speech_start: u64,
+    pub candidate_id: u64,
+}
+
+#[derive(Clone)]
+pub struct EvidenceControl(watch::Sender<Option<EvidenceRequest>>);
+
+impl EvidenceControl {
+    pub fn request(&self, request: Option<EvidenceRequest>) {
+        self.0.send_replace(request);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum LiveEvent {
     Transcript(TranscriptSegment),
     UtteranceCompleted { end_sample: u64 },
+    SpeechStarted { sample: u64 },
+    SpeechStopped { sample: u64 },
+    EndpointScored { probability: f32, end_sample: u64 },
+    InterruptionEvidence { candidate_id: u64, text: String },
+}
+
+#[derive(Default)]
+struct LiveMode {
+    endpoint: Option<TurnEndpoint>,
+    conversation_events: bool,
+    #[cfg(feature = "turn-replay")]
+    trace: Option<Trace>,
 }
 
 impl LiveSession {
     pub(crate) fn new(admission: Admission, silero: &Silero, format: LiveFormat) -> Result<Self> {
+        Self::start(admission, silero, format, LiveMode::default())
+    }
+
+    pub(crate) fn conversation(
+        admission: Admission,
+        silero: &Silero,
+        format: LiveFormat,
+        model: SmartTurn,
+    ) -> Result<Self> {
         Self::start(
             admission,
             silero,
             format,
-            #[cfg(feature = "turn-replay")]
-            None,
+            LiveMode {
+                endpoint: Some(TurnEndpoint::new(model)),
+                conversation_events: true,
+                ..LiveMode::default()
+            },
         )
     }
 
@@ -64,22 +108,33 @@ impl LiveSession {
         admission: Admission,
         silero: &Silero,
         format: LiveFormat,
-        replay: ReplayTurn,
+        model: SmartTurn,
+        trace: Trace,
     ) -> Result<Self> {
-        Self::start(admission, silero, format, Some(replay))
+        Self::start(
+            admission,
+            silero,
+            format,
+            LiveMode {
+                endpoint: Some(TurnEndpoint::new(model)),
+                trace: Some(trace),
+                ..LiveMode::default()
+            },
+        )
     }
 
     fn start(
         admission: Admission,
         silero: &Silero,
         format: LiveFormat,
-        #[cfg(feature = "turn-replay")] replay: Option<ReplayTurn>,
+        mode: LiveMode,
     ) -> Result<Self> {
         let runtime = Handle::try_current()
             .map_err(|_| Error::Configuration("live STT needs a Tokio runtime"))?;
         let audio = LiveAudio::new(format)?;
         let (samples, frames) = mpsc::channel(INPUT_FRAMES);
         let (transcripts, segments) = mpsc::channel(OUTPUT_SEGMENTS);
+        let (evidence, evidence_requests) = watch::channel(None);
         let silero = silero.clone();
         let worker = runtime.spawn(run(
             admission,
@@ -87,14 +142,15 @@ impl LiveSession {
             silero,
             frames,
             transcripts,
-            #[cfg(feature = "turn-replay")]
-            replay,
+            mode,
+            evidence_requests,
         ));
         Ok(Self {
             input: LiveInput {
                 samples,
                 abort: Some(worker.abort_handle()),
                 format,
+                evidence,
             },
             output: LiveOutput {
                 segments,
@@ -113,9 +169,14 @@ pub struct LiveInput {
     samples: mpsc::Sender<Input>,
     abort: Option<AbortHandle>,
     format: LiveFormat,
+    evidence: watch::Sender<Option<EvidenceRequest>>,
 }
 
 impl LiveInput {
+    pub fn evidence_control(&self) -> EvidenceControl {
+        EvidenceControl(self.evidence.clone())
+    }
+
     pub async fn send_pcm16(&mut self, interleaved: &[i16]) -> Result<()> {
         let channels = self.format.channels as usize;
         if interleaved.is_empty()
@@ -187,7 +248,8 @@ async fn run(
     silero: Silero,
     frames: mpsc::Receiver<Input>,
     transcripts: mpsc::Sender<LiveEvent>,
-    #[cfg(feature = "turn-replay")] replay: Option<ReplayTurn>,
+    mode: LiveMode,
+    evidence: watch::Receiver<Option<EvidenceRequest>>,
 ) -> Result<()> {
     let mut closed = admission.closed();
     tokio::select! {
@@ -198,8 +260,8 @@ async fn run(
             silero,
             frames,
             transcripts,
-            #[cfg(feature = "turn-replay")]
-            replay,
+            mode,
+            evidence,
         ) => result,
         _ = closed.wait_for(|closed| *closed) => Err(Error::Closed),
     }
@@ -211,17 +273,14 @@ async fn run_live(
     silero: Silero,
     mut frames: mpsc::Receiver<Input>,
     transcripts: mpsc::Sender<LiveEvent>,
-    #[cfg(feature = "turn-replay")] replay: Option<ReplayTurn>,
+    mode: LiveMode,
+    evidence: watch::Receiver<Option<EvidenceRequest>>,
 ) -> Result<()> {
     let slot = admission.hold_slot();
     let mut processor = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let segmenter = silero.segmenter()?;
-        #[cfg(feature = "turn-replay")]
-        let segmenter = Segmenter {
-            replay,
-            ..segmenter
-        };
+        let segmenter = Segmenter { mode, ..segmenter };
         Ok::<_, Error>(LiveProcessor { audio, segmenter })
     })
     .await
@@ -233,17 +292,28 @@ async fn run_live(
         let frame = tokio::select! {
             biased;
             result = decoder.completed() => {
-                turn.accept_decode(result?);
+                match result? {
+                    Some(Decoded::Evidence { request, text }) if *evidence.borrow() == Some(request) => {
+                        emit(&transcripts, LiveEvent::InterruptionEvidence { candidate_id: request.candidate_id, text }).await?;
+                    }
+                    Some(Decoded::Final(window)) => turn.accept_decode(Some(window)),
+                    _ => (),
+                }
                 turn.start_candidate(&mut decoder);
                 continue;
             }
             frame = frames.recv() => frame.ok_or(Error::Cancelled)?,
         };
         let end = matches!(frame, Input::End);
+        let request = if decoder.is_running() {
+            None
+        } else {
+            *evidence.borrow()
+        };
         let slot = cpu_slot.clone();
         let processed = tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            processor.accept(frame)
+            processor.accept(frame, request)
         })
         .await
         .map_err(live_cpu_error)??;
@@ -256,12 +326,19 @@ async fn run_live(
                     turn.rollover(window, &mut decoder, &transcripts).await?;
                 }
                 SegmenterEvent::Ended => turn.finish(&mut decoder, &transcripts).await?,
+                SegmenterEvent::Notify(event) => emit(&transcripts, event).await?,
             }
         }
         if end {
             return Ok(());
         }
         turn.start_candidate(&mut decoder);
+        if !decoder.is_running() {
+            if let Some((request, samples)) = processed.evidence {
+                processor.segmenter.evidence_sent = Some(request.candidate_id);
+                decoder.start_evidence(request, samples);
+            }
+        }
     }
 }
 
@@ -277,18 +354,21 @@ struct LiveProcessor {
 struct ProcessedInput {
     processor: LiveProcessor,
     events: Vec<SegmenterEvent>,
+    evidence: Option<(EvidenceRequest, Vec<f32>)>,
 }
 
 impl LiveProcessor {
-    fn accept(mut self, packet: Input) -> Result<ProcessedInput> {
+    fn accept(mut self, packet: Input, request: Option<EvidenceRequest>) -> Result<ProcessedInput> {
         let (samples, end) = match packet {
             Input::Pcm(pcm) => (self.audio.normalize(&pcm, false), false),
             Input::End => (self.audio.normalize(&[], true), true),
         };
         let events = self.segmenter.accept(samples, end)?;
+        let evidence = request.and_then(|request| self.segmenter.evidence_audio(request));
         Ok(ProcessedInput {
             processor: self,
             events,
+            evidence,
         })
     }
 }
@@ -304,6 +384,14 @@ enum Candidate {
     Recognized(RecognizedWindow),
 }
 
+enum Decoded {
+    Final(RecognizedWindow),
+    Evidence {
+        request: EvidenceRequest,
+        text: String,
+    },
+}
+
 struct StitchedTurn {
     stitcher: Stitcher,
     end_sample: u64,
@@ -311,6 +399,7 @@ struct StitchedTurn {
 
 impl LiveTurn {
     fn set_candidate(&mut self, window: AudioWindow, decoder: &mut LiveDecoder) {
+        decoder.drop_evidence();
         decoder.discard_result();
         self.candidate = Some(Candidate::Pending(window));
     }
@@ -418,7 +507,9 @@ impl LiveTurn {
     ) -> Result<Option<RecognizedWindow>> {
         self.start_candidate(decoder);
         while decoder.is_running() {
-            self.accept_decode(decoder.completed().await?);
+            if let Some(Decoded::Final(window)) = decoder.completed().await? {
+                self.accept_decode(Some(window));
+            }
             self.start_candidate(decoder);
         }
         match self.candidate.take() {
@@ -429,7 +520,7 @@ impl LiveTurn {
     }
 }
 
-type DecodeFuture = Pin<Box<dyn Future<Output = (Admission, Result<Recognition>)> + Send>>;
+type DecodeFuture = Pin<Box<dyn Future<Output = Result<Recognition>> + Send>>;
 
 enum LiveDecoder {
     Idle(Admission),
@@ -438,8 +529,15 @@ enum LiveDecoder {
 }
 
 struct InFlightDecode {
-    span: Option<DecodeSpan>,
+    admission: Admission,
+    purpose: Option<DecodePurpose>,
     work: DecodeFuture,
+}
+
+#[derive(Clone, Copy)]
+enum DecodePurpose {
+    Final(DecodeSpan),
+    Evidence(EvidenceRequest),
 }
 
 #[derive(Clone, Copy)]
@@ -464,49 +562,101 @@ impl LiveDecoder {
     }
 
     fn start(&mut self, window: AudioWindow) {
-        let Self::Idle(mut admission) = std::mem::replace(self, Self::Failed) else {
-            unreachable!("a new decode requires an idle admission");
-        };
-        let span = Some(DecodeSpan {
+        let purpose = DecodePurpose::Final(DecodeSpan {
             start_sample: window.start_sample,
             end_sample: window.end_sample(),
         });
+        self.dispatch(
+            window.samples,
+            purpose,
+            #[cfg(feature = "turn-replay")]
+            window.trace,
+        );
+    }
+
+    fn start_evidence(&mut self, request: EvidenceRequest, audio: Vec<f32>) {
+        self.dispatch(
+            audio,
+            DecodePurpose::Evidence(request),
+            #[cfg(feature = "turn-replay")]
+            None,
+        );
+    }
+
+    fn dispatch(
+        &mut self,
+        audio: Vec<f32>,
+        purpose: DecodePurpose,
+        #[cfg(feature = "turn-replay")] trace: Option<PauseTrace>,
+    ) {
+        let Self::Idle(admission) = std::mem::replace(self, Self::Failed) else {
+            unreachable!("a new decode requires an idle admission");
+        };
+        let mut job_admission = admission.clone();
         *self = Self::Running(InFlightDecode {
-            span,
+            admission,
+            purpose: Some(purpose),
             work: Box::pin(async move {
-                #[cfg(not(feature = "turn-replay"))]
-                let result = admission.decode(window.samples).await;
-                #[cfg(feature = "turn-replay")]
-                let result = admission.decode_replay(window.samples, window.trace).await;
-                (admission, result)
+                match purpose {
+                    DecodePurpose::Evidence(_) => job_admission.decode_evidence(audio).await,
+                    DecodePurpose::Final(_) => {
+                        #[cfg(not(feature = "turn-replay"))]
+                        let result = job_admission.decode(audio).await;
+                        #[cfg(feature = "turn-replay")]
+                        let result = job_admission.decode_replay(audio, trace).await;
+                        result
+                    }
+                }
             }),
         });
     }
 
     fn discard_result(&mut self) {
         if let Self::Running(running) = self {
-            running.span = None;
+            if matches!(running.purpose, Some(DecodePurpose::Final(_))) {
+                running.purpose = None;
+            }
         }
     }
 
-    async fn completed(&mut self) -> Result<Option<RecognizedWindow>> {
+    fn drop_evidence(&mut self) {
+        if let Self::Running(running) = self {
+            if matches!(running.purpose, Some(DecodePurpose::Evidence(_))) {
+                *self = Self::Idle(running.admission.clone());
+            }
+        }
+    }
+
+    async fn completed(&mut self) -> Result<Option<Decoded>> {
         let running = match self {
             Self::Idle(_) => return std::future::pending().await,
             Self::Running(running) => running,
             Self::Failed => return Err(Error::Closed),
         };
-        let (admission, result) = running.work.as_mut().await;
-        let span = running.span;
-        *self = if result.is_ok() {
+        let result = running.work.as_mut().await;
+        let admission = running.admission.clone();
+        let purpose = running.purpose;
+        let evidence_busy = matches!(purpose, Some(DecodePurpose::Evidence(_)))
+            && matches!(&result, Err(Error::Busy));
+        *self = if result.is_ok() || evidence_busy {
             Self::Idle(admission)
         } else {
             Self::Failed
         };
+        if evidence_busy {
+            return Ok(None);
+        }
         let recognition = result?;
-        Ok(span.map(|span| RecognizedWindow {
-            start_sample: span.start_sample,
-            end_sample: span.end_sample,
-            recognition,
+        Ok(purpose.map(|purpose| match purpose {
+            DecodePurpose::Final(span) => Decoded::Final(RecognizedWindow {
+                start_sample: span.start_sample,
+                end_sample: span.end_sample,
+                recognition,
+            }),
+            DecodePurpose::Evidence(request) => Decoded::Evidence {
+                request,
+                text: recognition.text,
+            },
         }))
     }
 }
@@ -592,8 +742,9 @@ impl Silero {
             tail_start: None,
             pause_from: None,
             rollover_end: None,
-            #[cfg(feature = "turn-replay")]
-            replay: None,
+            speech_start: None,
+            evidence_sent: None,
+            mode: LiveMode::default(),
         })
     }
 }
@@ -607,8 +758,9 @@ struct Segmenter {
     tail_start: Option<u64>,
     pause_from: Option<u64>,
     rollover_end: Option<u64>,
-    #[cfg(feature = "turn-replay")]
-    replay: Option<ReplayTurn>,
+    speech_start: Option<u64>,
+    evidence_sent: Option<u64>,
+    mode: LiveMode,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -635,6 +787,7 @@ enum SegmenterEvent {
     Resumed,
     Rollover(AudioWindow),
     Ended,
+    Notify(LiveEvent),
 }
 
 impl Segmenter {
@@ -651,9 +804,8 @@ impl Segmenter {
         }
         pending.drain(..processed);
         if end {
-            #[cfg(feature = "turn-replay")]
-            if let Some(replay) = &mut self.replay {
-                replay.check_end_of_input()?;
+            if let Some(endpoint) = &mut self.mode.endpoint {
+                endpoint.resume();
             }
             self.retain_audio(&pending);
             pending.resize(VAD_FRAME, 0.0);
@@ -661,6 +813,7 @@ impl Segmenter {
             self.detector.accept_waveform(&[0.0; VAD_CONTEXT_SAMPLES]);
             self.detector.flush();
             self.drain(&mut events, Boundary::Silence, self.real_samples, true)?;
+            self.stop_speech(self.real_samples, &mut events);
             pending.clear();
             events.push(SegmenterEvent::Ended);
         }
@@ -677,17 +830,22 @@ impl Segmenter {
         self.retain_audio(frame);
         self.detector.accept_waveform(frame);
         let boundary = if self.detector.detected() {
+            if self.mode.conversation_events && self.speech_start.is_none() {
+                self.speech_start = Some(cursor);
+                events.push(SegmenterEvent::Notify(LiveEvent::SpeechStarted {
+                    sample: cursor,
+                }));
+            }
             if self.pause_from.take().is_some() {
-                #[cfg(feature = "turn-replay")]
-                if let Some(replay) = &mut self.replay {
-                    replay.resume();
+                if let Some(endpoint) = &mut self.mode.endpoint {
+                    endpoint.resume();
                 }
                 events.push(SegmenterEvent::Resumed);
             }
             self.active_samples += VAD_FRAME;
-            let tail_full = self
-                .tail_start
-                .is_some_and(|start| tail_needs_rollover(start, cursor));
+            let tail_full = self.tail_start.is_some_and(|start| {
+                tail_needs_rollover_for(start, cursor, self.mode.endpoint.is_some())
+            });
             if tail_full || self.active_samples >= MAX_ACTIVE_SAMPLES {
                 self.detector.flush();
                 self.active_samples = 0;
@@ -711,17 +869,32 @@ impl Segmenter {
         let Some(end) = self.pause_from.filter(|end| can_finish_pause(*end, cursor)) else {
             return Ok(());
         };
-        #[cfg(feature = "turn-replay")]
-        if let Some(replay) = &mut self.replay {
-            if !replay.allows_finish(cursor.saturating_sub(end))? {
-                return Ok(());
-            }
-            replay.resume();
+        if self.mode.endpoint.is_some()
+            && self.rollover_end == Some(end)
+            && cursor.saturating_sub(end) < MAX_SILENCE
+        {
+            return Ok(());
         }
-        let _ = end;
+        if let Some(endpoint) = self
+            .mode
+            .endpoint
+            .as_mut()
+            .filter(|_| self.rollover_end != Some(end))
+        {
+            let Some(probability) = endpoint.release(cursor.saturating_sub(end))? else {
+                return Ok(());
+            };
+            if self.mode.conversation_events {
+                events.push(SegmenterEvent::Notify(LiveEvent::EndpointScored {
+                    probability,
+                    end_sample: end,
+                }));
+            }
+        }
         self.tail_start = None;
         self.pause_from = None;
         self.rollover_end = None;
+        self.stop_speech(end, events);
         events.push(SegmenterEvent::Ended);
         Ok(())
     }
@@ -753,11 +926,13 @@ impl Segmenter {
             }
             let start_sample = *self.tail_start.get_or_insert(start);
             let window = self.window(start_sample, end, cursor)?;
-            #[cfg(feature = "turn-replay")]
-            let window = self.score_replay(window, boundary, eof, cursor)?;
-            let _ = eof;
+            let window = match boundary {
+                Boundary::Silence => self.score_pause(window, eof, cursor),
+                Boundary::Window => window,
+            };
             match boundary {
                 Boundary::Silence => {
+                    self.stop_speech(end, events);
                     self.rollover_end = None;
                     self.pause_from = Some(end);
                     events.push(SegmenterEvent::Candidate(window));
@@ -773,27 +948,56 @@ impl Segmenter {
         Ok(())
     }
 
-    #[cfg(feature = "turn-replay")]
-    fn score_replay(
-        &mut self,
-        mut window: AudioWindow,
-        boundary: Boundary,
-        eof: bool,
-        cursor: u64,
-    ) -> Result<AudioWindow> {
-        let Some(replay) = &mut self.replay else {
-            return Ok(window);
+    fn score_pause(&mut self, mut window: AudioWindow, eof: bool, cursor: u64) -> AudioWindow {
+        let Some(endpoint) = &mut self.mode.endpoint else {
+            return window;
         };
-        if boundary == Boundary::Window {
-            return Err(Error::InvalidAudio("turn replay exceeded the single decode window"));
-        }
         if !eof {
-            let samples = (cursor - window.start_sample).min(AUDIO_LIMIT);
-            let start = self.audio.len() - samples as usize;
+            let samples = ((cursor - window.start_sample) as usize).min(AUDIO_LIMIT);
+            let start = self.audio.len() - samples;
             let snapshot: Vec<_> = self.audio.range(start..).copied().collect();
-            window.trace = Some(replay.score(snapshot)?);
+            #[cfg(feature = "turn-replay")]
+            {
+                window.trace = self.mode.trace.as_ref().map(Trace::begin_pause);
+            }
+            endpoint.start(
+                snapshot,
+                #[cfg(feature = "turn-replay")]
+                window.trace.clone(),
+            );
         }
-        Ok(window)
+        window
+    }
+
+    fn evidence_audio(&self, request: EvidenceRequest) -> Option<(EvidenceRequest, Vec<f32>)> {
+        let start = self
+            .speech_start
+            .filter(|sample| *sample == request.speech_start)?;
+        let cursor = self.real_samples - self.pending.len() as u64;
+        if self.evidence_sent == Some(request.candidate_id)
+            || cursor.saturating_sub(start) < EVIDENCE_SPEECH_SAMPLES
+        {
+            return None;
+        }
+        let head = cursor - self.audio.len() as u64;
+        let lower = start.saturating_sub(VAD_LOOKBACK as u64).max(head);
+        let upper = start + EVIDENCE_SPEECH_SAMPLES;
+        if lower >= upper {
+            return None;
+        }
+        Some((
+            request,
+            self.audio
+                .range((lower - head) as usize..(upper - head) as usize)
+                .copied()
+                .collect(),
+        ))
+    }
+
+    fn stop_speech(&mut self, sample: u64, events: &mut Vec<SegmenterEvent>) {
+        if self.speech_start.take().is_some() {
+            events.push(SegmenterEvent::Notify(LiveEvent::SpeechStopped { sample }));
+        }
     }
 
     fn window(&self, start_sample: u64, end_sample: u64, cursor: u64) -> Result<AudioWindow> {
@@ -821,6 +1025,14 @@ fn can_finish_pause(speech_end: u64, cursor: u64) -> bool {
 
 fn tail_needs_rollover(start: u64, cursor: u64) -> bool {
     cursor.saturating_sub(start) >= MAX_TURN_TAIL
+}
+
+fn tail_needs_rollover_for(start: u64, cursor: u64, smart: bool) -> bool {
+    if smart {
+        return cursor.saturating_sub(start)
+            >= (MAX_WINDOW_SAMPLES - VAD_LOOKBACK) as u64 - MAX_SILENCE;
+    }
+    tail_needs_rollover(start, cursor)
 }
 
 #[cfg(test)]
@@ -917,11 +1129,44 @@ mod tests {
 
         turn.set_candidate(audio_window(8_000), &mut decoder);
         turn.start_candidate(&mut decoder);
-        turn.accept_decode(decoder.completed().await.unwrap());
+        let Some(Decoded::Final(window)) = decoder.completed().await.unwrap() else {
+            panic!("expected final decode");
+        };
+        turn.accept_decode(Some(window));
         assert!(events.try_recv().is_err());
 
         turn.finish(&mut decoder, &output).await.unwrap();
         assert_final(&mut events, 8_000);
+    }
+
+    #[tokio::test]
+    async fn pause_final_replaces_in_flight_interruption_evidence() {
+        let (scheduler, gate, mut windows) = gated_recording_of_decodes();
+        let mut decoder = LiveDecoder::new(scheduler.admit(Work::Live).unwrap());
+        let mut turn = LiveTurn::default();
+        let (output, mut events) = mpsc::channel(4);
+        decoder.start_evidence(
+            EvidenceRequest {
+                speech_start: 200,
+                candidate_id: 1,
+            },
+            vec![0.1; 8_000],
+        );
+        tokio::select! {
+            window = windows.recv() => assert_eq!(window, Some(8_000)),
+            _ = decoder.completed() => panic!("evidence finished before release"),
+        }
+        turn.set_candidate(audio_window(20_000), &mut decoder);
+        gate.add_permits(2);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            turn.finish(&mut decoder, &output),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(windows.try_recv().unwrap(), 20_000);
+        assert_final(&mut events, 20_000);
     }
 
     #[tokio::test]
@@ -935,22 +1180,7 @@ mod tests {
     }
 
     async fn assert_replaced_decode(with_resume: bool) {
-        let gate = Arc::new(Semaphore::new(0));
-        let (entered, mut windows) = mpsc::unbounded_channel();
-        let decoder_gate = gate.clone();
-        let scheduler = Scheduler::start_on(
-            vox_runtime::Gpu::start().unwrap(),
-            Limits::default(),
-            move |audio| {
-                let decoder_gate = decoder_gate.clone();
-                let entered = entered.clone();
-                async move {
-                    entered.send(audio.len()).unwrap();
-                    decoder_gate.acquire().await.unwrap().forget();
-                    recognized_length(&audio)
-                }
-            },
-        );
+        let (scheduler, gate, mut windows) = gated_recording_of_decodes();
         let mut decoder = LiveDecoder::new(scheduler.admit(Work::Live).unwrap());
         let mut turn = LiveTurn::default();
         let (output, mut events) = mpsc::channel(4);
@@ -969,13 +1199,40 @@ mod tests {
         assert!(matches!(turn.candidate, Some(Candidate::Pending(_))));
         gate.add_permits(2);
 
-        tokio::time::timeout(std::time::Duration::from_secs(2), turn.finish(&mut decoder, &output))
-            .await
-            .unwrap()
-            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            turn.finish(&mut decoder, &output),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(windows.try_recv().unwrap(), 20_000);
         assert!(windows.try_recv().is_err());
         assert_final(&mut events, 20_000);
+    }
+
+    fn gated_recording_of_decodes() -> (
+        Arc<Scheduler>,
+        Arc<Semaphore>,
+        mpsc::UnboundedReceiver<usize>,
+    ) {
+        let gate = Arc::new(Semaphore::new(0));
+        let (entered, windows) = mpsc::unbounded_channel();
+        let decoder_gate = gate.clone();
+        let scheduler = Scheduler::start_on(
+            vox_runtime::Gpu::start().unwrap(),
+            Limits::default(),
+            move |audio| {
+                let decoder_gate = decoder_gate.clone();
+                let entered = entered.clone();
+                async move {
+                    entered.send(audio.len()).unwrap();
+                    decoder_gate.acquire().await.unwrap().forget();
+                    recognized_length(&audio)
+                }
+            },
+        );
+        (scheduler, gate, windows)
     }
 
     fn audio_window(samples: usize) -> AudioWindow {

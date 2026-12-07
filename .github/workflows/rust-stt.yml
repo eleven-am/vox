@@ -5,12 +5,15 @@ on:
     branches:
       - codex/rust-stt
       - codex/rust-tts
+      - codex/rust-turn-replay
     paths:
       - rust/**
+      - proto/vox.proto
       - .github/workflows/rust-stt.yml
   pull_request:
     paths:
       - rust/**
+      - proto/vox.proto
       - .github/workflows/rust-stt.yml
       - src/vox/streaming/assets/silero_vad.onnx
   workflow_dispatch:

@@ -11,11 +11,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::time::{sleep_until, timeout, Instant};
 use vox_stt::{
-    turn_replay::{self, Detector, Observation},
-    Config, Limits, LiveEvent, LiveFormat, LiveSession, Stt, SAMPLE_RATE,
+    turn_replay::{self, Observation},
+    Config, Limits, LiveEvent, LiveFormat, LiveSession, SmartTurn, Stt, SAMPLE_RATE,
 };
-
-mod smart_turn;
 
 const FRAME: usize = 320;
 const TAIL: usize = SAMPLE_RATE as usize * 5;
@@ -68,8 +66,14 @@ struct CaseResult<'a> {
 }
 
 fn valid_case_set(trials: &[Trial]) -> bool {
-    let original = trials.iter().filter(|trial| trial.cohort == "original").count();
-    let short = trials.iter().filter(|trial| trial.cohort == "short_reply").count();
+    let original = trials
+        .iter()
+        .filter(|trial| trial.cohort == "original")
+        .count();
+    let short = trials
+        .iter()
+        .filter(|trial| trial.cohort == "short_reply")
+        .count();
     let mut holds = BTreeMap::new();
     for trial in trials.iter().filter(|trial| trial.cohort == "natural_hold") {
         if !(1000..=3000).contains(&trial.pause_ms) || trial.resume_sample.is_none() {
@@ -85,7 +89,9 @@ fn valid_case_set(trials: &[Trial]) -> bool {
         .into_iter()
         .map(|bucket| (bucket.min_pause_ms, bucket.count))
         .collect();
-    original == 34 && short == 12 && trials.len() == original + short + holds.values().sum::<usize>()
+    original == 34
+        && short == 12
+        && trials.len() == original + short + holds.values().sum::<usize>()
         && holds == targets
 }
 
@@ -110,14 +116,14 @@ fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).map(PathBuf::from).collect();
     match args.as_slice() {
         [command, model, input] if command == Path::new("score") => {
-            let detector = smart_turn::detector(model)?;
+            let detector = SmartTurn::load(model)?;
             let audio = read_pcm(input)?;
             let audio: Vec<_> = audio.into_iter().map(|sample| f32::from(sample) / 32768.0).collect();
-            println!("{}", detector(&audio)?);
+            println!("{}", detector.score(&audio)?);
             Ok(())
         }
         [command, model, input] if command == Path::new("score-features") => {
-            println!("{}", smart_turn::score_reference_features(model, input)?);
+            println!("{}", score_reference_features(model, input)?);
             Ok(())
         }
         [command, baseline, smart] if command == Path::new("compare") => compare(baseline, smart),
@@ -130,7 +136,7 @@ fn main() -> Result<()> {
             let cases = load_cases(fixtures)?;
             let detector = match arm {
                 Arm::Baseline => None,
-                Arm::SmartTurn => Some(smart_turn::detector(model)?),
+                Arm::SmartTurn => Some(SmartTurn::load(model)?),
             };
             let stt = Stt::start(Config {
                 cuda_worker: worker.to_path_buf(),
@@ -161,6 +167,20 @@ fn main() -> Result<()> {
     }
 }
 
+fn score_reference_features(model: &Path, path: &Path) -> Result<f32> {
+    let bytes = fs::read(path)?;
+    if bytes.len() != SmartTurn::feature_count() * size_of::<f32>() {
+        return Err("Smart Turn feature tensor has the wrong length".into());
+    }
+    let values: Vec<_> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| f32::from_le_bytes(*bytes))
+        .collect();
+    Ok(SmartTurn::load(model)?.score_reference_features(&values)?)
+}
+
 fn load_cases(root: &Path) -> Result<Cases> {
     let manifest = fs::read_to_string(root.join("manifest.jsonl"))?;
     let trials: Vec<Trial> = manifest
@@ -173,7 +193,10 @@ fn load_cases(root: &Path) -> Result<Cases> {
     for trial in &trials {
         if !ids.insert(&trial.id)
             || trial.id.is_empty()
-            || !trial.id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+            || !trial
+                .id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
         {
             return Err("invalid or duplicate trial id".into());
         }
@@ -198,7 +221,9 @@ fn read_pcm(path: &Path) -> Result<Vec<i16>> {
     {
         return Err(format!("invalid 16 kHz replay WAV: {}", path.display()).into());
     }
-    Ok(wav.samples::<i16>().collect::<std::result::Result<_, _>>()?)
+    Ok(wav
+        .samples::<i16>()
+        .collect::<std::result::Result<_, _>>()?)
 }
 
 async fn run(
@@ -206,7 +231,7 @@ async fn run(
     root: &Path,
     cases: Cases,
     stt: &Stt,
-    detector: Option<Detector>,
+    detector: Option<SmartTurn>,
 ) -> Result<()> {
     let warmup = replay(root, stt, detector.clone(), &cases.trials[0]).await?;
     if warmup.final_ms.is_none() || (detector.is_some() && warmup.predictions == 0) {
@@ -226,26 +251,31 @@ async fn run(
     if detector.is_some() && observation.overlaps == 0 {
         return Err("Smart Turn and Parakeet did not overlap".into());
     }
-    println!("summary={}", serde_json::json!({
-        "arm": arm.name(), "fingerprint": cases.digest, "count": cases.trials.len(),
-        "cpu_seconds": (cpu_usec()? - cpu_start) as f64 / 1e6,
-        "wall_seconds": started.elapsed().as_secs_f64(),
-        "peak_ram_bytes": cgroup_value("memory.peak")?, "predictions": observation.predictions,
-        "paired_requests": observation.paired_requests, "overlaps": observation.overlaps,
-        "overlap_ms": observation.overlap_ms,
-    }));
+    println!(
+        "summary={}",
+        serde_json::json!({
+            "arm": arm.name(), "fingerprint": cases.digest, "count": cases.trials.len(),
+            "cpu_seconds": (cpu_usec()? - cpu_start) as f64 / 1e6,
+            "wall_seconds": started.elapsed().as_secs_f64(),
+            "peak_ram_bytes": cgroup_value("memory.peak")?, "predictions": observation.predictions,
+            "paired_requests": observation.paired_requests, "overlaps": observation.overlaps,
+            "overlap_ms": observation.overlap_ms,
+        })
+    );
     Ok(())
 }
 
 async fn replay<'a>(
     root: &Path,
     stt: &Stt,
-    detector: Option<Detector>,
+    detector: Option<SmartTurn>,
     trial: &'a Trial,
 ) -> Result<CaseResult<'a>> {
     let mut pcm = read_pcm(&root.join(format!("{}.wav", trial.id)))?;
     if pcm.len() != trial.last_word
-        || trial.resume_sample.is_some_and(|sample| sample >= pcm.len() as u64)
+        || trial
+            .resume_sample
+            .is_some_and(|sample| sample >= pcm.len() as u64)
     {
         return Err("fixture timestamps did not match audio".into());
     }
@@ -308,8 +338,10 @@ async fn replay<'a>(
         }
         Ok::<_, Box<dyn Error>>(finals)
     };
-    let (_, finals) = timeout(Duration::from_secs(30), async { tokio::try_join!(send, receive) })
-        .await??;
+    let (_, finals) = timeout(Duration::from_secs(30), async {
+        tokio::try_join!(send, receive)
+    })
+    .await??;
     let observation = trace
         .map(turn_replay::Trace::finish)
         .transpose()?
@@ -321,20 +353,38 @@ fn samples_duration(samples: usize) -> Duration {
     Duration::from_secs_f64(samples as f64 / f64::from(SAMPLE_RATE))
 }
 
-fn score(trial: &Trial, last_word: Instant, finals: Vec<Final>, observation: Observation) -> CaseResult<'_> {
-    let cutoff = finals.iter().any(|item| item.delivered_at < last_word || trial.resume_sample.is_some_and(|resume| item.end_sample <= resume));
+fn score(
+    trial: &Trial,
+    last_word: Instant,
+    finals: Vec<Final>,
+    observation: Observation,
+) -> CaseResult<'_> {
+    let cutoff = finals.iter().any(|item| {
+        item.delivered_at < last_word
+            || trial
+                .resume_sample
+                .is_some_and(|resume| item.end_sample <= resume)
+    });
     let first = finals.iter().find(|item| item.delivered_at >= last_word);
     let exact = !cutoff && first.is_some_and(|item| words(&item.text) == words(&trial.expected));
     CaseResult {
-        id: &trial.id, cohort: &trial.cohort, pause_ms: trial.pause_ms, cutoff, exact,
-        final_ms: first.map(|item| item.delivered_at.duration_since(last_word).as_secs_f64() * 1000.0),
-        predictions: observation.predictions, paired_requests: observation.paired_requests,
-        overlaps: observation.overlaps, overlap_ms: observation.overlap_ms,
+        id: &trial.id,
+        cohort: &trial.cohort,
+        pause_ms: trial.pause_ms,
+        cutoff,
+        exact,
+        final_ms: first
+            .map(|item| item.delivered_at.duration_since(last_word).as_secs_f64() * 1000.0),
+        predictions: observation.predictions,
+        paired_requests: observation.paired_requests,
+        overlaps: observation.overlaps,
+        overlap_ms: observation.overlap_ms,
     }
 }
 
 fn words(text: &str) -> Vec<String> {
-    text.to_ascii_lowercase().replace('’', "'")
+    text.to_ascii_lowercase()
+        .replace('’', "'")
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
         .map(|word| word.trim_matches('\''))
         .filter(|word| !word.is_empty())
@@ -343,13 +393,18 @@ fn words(text: &str) -> Vec<String> {
 }
 
 fn cpu_usec() -> Result<u64> {
-    fs::read_to_string("/sys/fs/cgroup/cpu.stat")?.lines()
+    fs::read_to_string("/sys/fs/cgroup/cpu.stat")?
+        .lines()
         .find_map(|line| line.strip_prefix("usage_usec "))
-        .ok_or("cgroup v2 CPU usage unavailable")?.parse().map_err(Into::into)
+        .ok_or("cgroup v2 CPU usage unavailable")?
+        .parse()
+        .map_err(Into::into)
 }
 
 fn cgroup_value(name: &str) -> Result<u64> {
-    Ok(fs::read_to_string(format!("/sys/fs/cgroup/{name}"))?.trim().parse()?)
+    Ok(fs::read_to_string(format!("/sys/fs/cgroup/{name}"))?
+        .trim()
+        .parse()?)
 }
 
 #[derive(Deserialize)]
@@ -433,8 +488,12 @@ impl Comparison {
         self.baseline.add(baseline);
         self.smart_turn.add(smart);
         if baseline.exact && smart.exact {
-            let base = baseline.final_ms.ok_or("correct baseline result is missing latency")?;
-            let smart = smart.final_ms.ok_or("correct Smart Turn result is missing latency")?;
+            let base = baseline
+                .final_ms
+                .ok_or("correct baseline result is missing latency")?;
+            let smart = smart
+                .final_ms
+                .ok_or("correct Smart Turn result is missing latency")?;
             self.baseline_ms.push(base);
             self.smart_turn_ms.push(smart);
             self.delta_ms.push(smart - base);
@@ -458,9 +517,12 @@ impl Comparison {
 fn compare(baseline: &Path, smart: &Path) -> Result<()> {
     let (baseline_summary, baseline) = read_report(baseline)?;
     let (smart_summary, smart) = read_report(smart)?;
-    if baseline_summary.arm != "baseline" || smart_summary.arm != "smart-turn"
-        || baseline_summary.fingerprint != smart_summary.fingerprint || baseline.len() != smart.len()
-        || baseline_summary.overlaps != 0 || smart_summary.overlaps == 0
+    if baseline_summary.arm != "baseline"
+        || smart_summary.arm != "smart-turn"
+        || baseline_summary.fingerprint != smart_summary.fingerprint
+        || baseline.len() != smart.len()
+        || baseline_summary.overlaps != 0
+        || smart_summary.overlaps == 0
     {
         return Err("reports are not a matched baseline and Smart Turn comparison".into());
     }
@@ -468,15 +530,32 @@ fn compare(baseline: &Path, smart: &Path) -> Result<()> {
     let mut groups = BTreeMap::<String, Comparison>::new();
     for (id, baseline) in &baseline {
         let smart = smart.get(id).ok_or("case missing from Smart Turn report")?;
-        let bucket = if baseline.pause_ms == 0 { "clean".into() } else { format!("{}-{}ms", baseline.pause_ms / 500 * 500, baseline.pause_ms / 500 * 500 + 499) };
+        let bucket = if baseline.pause_ms == 0 {
+            "clean".into()
+        } else {
+            format!(
+                "{}-{}ms",
+                baseline.pause_ms / 500 * 500,
+                baseline.pause_ms / 500 * 500 + 499
+            )
+        };
         overall.add(baseline, smart)?;
-        groups.entry(format!("{}:{bucket}", baseline.cohort)).or_default().add(baseline, smart)?;
+        groups
+            .entry(format!("{}:{bucket}", baseline.cohort))
+            .or_default()
+            .add(baseline, smart)?;
     }
-    let groups: BTreeMap<_, _> = groups.into_iter().map(|(key, group)| (key, group.report())).collect();
-    println!("{}", serde_json::to_string_pretty(&serde_json::json!({
-        "baseline_resources": baseline_summary, "smart_turn_resources": smart_summary,
-        "all": overall.report(), "groups": groups,
-    }))?);
+    let groups: BTreeMap<_, _> = groups
+        .into_iter()
+        .map(|(key, group)| (key, group.report()))
+        .collect();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "baseline_resources": baseline_summary, "smart_turn_resources": smart_summary,
+            "all": overall.report(), "groups": groups,
+        }))?
+    );
     Ok(())
 }
 
@@ -518,9 +597,20 @@ mod tests {
 
     #[test]
     fn delayed_prefix_still_counts_as_a_cutoff() {
-        let trial = Trial { id: "test".into(), cohort: "natural_hold".into(), last_word: 10, expected: "Call Alex".into(), pause_ms: 2_000, resume_sample: Some(5) };
+        let trial = Trial {
+            id: "test".into(),
+            cohort: "natural_hold".into(),
+            last_word: 10,
+            expected: "Call Alex".into(),
+            pause_ms: 2_000,
+            resume_sample: Some(5),
+        };
         let now = Instant::now();
-        let finals = vec![Final { delivered_at: now, end_sample: 4, text: "Call".into() }];
+        let finals = vec![Final {
+            delivered_at: now,
+            end_sample: 4,
+            text: "Call".into(),
+        }];
         let result = score(&trial, now, finals, Observation::default());
         assert!(result.cutoff);
         assert!(!result.exact);

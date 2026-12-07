@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod conversation;
+pub mod grpc;
+
 use std::fmt;
 
 use vox_runtime::Gpu;

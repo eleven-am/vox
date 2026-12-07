@@ -4,22 +4,29 @@ mod live;
 mod parakeet;
 mod recording;
 mod scheduler;
+mod smart_turn;
 mod stitch;
+mod turn_endpoint;
 #[cfg(feature = "turn-replay")]
 pub mod turn_replay;
 
 use std::{fmt, fs::File, io, path::PathBuf, sync::Arc};
 
-pub use live::{LiveEvent, LiveFormat, LiveInput, LiveOutput, LiveSession};
+pub use live::{
+    EvidenceControl, EvidenceRequest, LiveEvent, LiveFormat, LiveInput, LiveOutput, LiveSession,
+};
 pub use parakeet::run_cuda_worker;
 pub use recording::RecordingSummary;
 pub use scheduler::Load;
+pub use smart_turn::SmartTurn;
+pub use smart_turn::COMPLETE_THRESHOLD as SMART_TURN_THRESHOLD;
 
 use parakeet::CudaWorker;
 use scheduler::Scheduler;
 use vox_runtime::{Gpu, GpuError};
 
 pub const SAMPLE_RATE: u32 = 16_000;
+pub const DEFAULT_LIVE_SILENCE_MS: u32 = 800;
 const MAX_WINDOW_SAMPLES: usize = SAMPLE_RATE as usize * 15;
 
 #[derive(Debug)]
@@ -148,6 +155,11 @@ impl Stt {
     pub fn open_live(&self, format: LiveFormat) -> Result<LiveSession> {
         let admission = self.scheduler.admit(scheduler::Work::Live)?;
         LiveSession::new(admission, &self.live, format)
+    }
+
+    pub fn open_conversation(&self, format: LiveFormat, model: SmartTurn) -> Result<LiveSession> {
+        let admission = self.scheduler.admit(scheduler::Work::Live)?;
+        LiveSession::conversation(admission, &self.live, format, model)
     }
 
     pub async fn transcribe_recording(

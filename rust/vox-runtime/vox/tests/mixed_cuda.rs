@@ -1,18 +1,294 @@
-use std::{
-    env,
-    fs::File,
-    io::Write,
-    path::PathBuf,
-    time::Duration,
-};
+use std::{env, fs::File, io::Write, path::PathBuf, sync::Arc, time::Duration};
 
-use tokio::time::{sleep_until, Instant};
+use tokio::{
+    sync::mpsc,
+    time::{sleep_until, timeout, Instant},
+};
+use tokio_stream::wrappers::ReceiverStream;
+use vox::grpc::{
+    serve_listener,
+    wire::{
+        self, conversation_service_client::ConversationServiceClient,
+        converse_client_message::Msg as Command, converse_server_message::Msg as Reply,
+    },
+};
 use vox::Vox;
 use vox_stt::{LiveEvent, LiveFormat, LiveSession, SAMPLE_RATE};
 use vox_tts::{Event, Request, Usage, Voice};
 
 const EXPECTED: &str =
     "ask not what your country can do for you ask what you can do for your country";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated NVIDIA CUDA and pinned public model/fixture files"]
+async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
+    let (stt, tts, speech) = settings();
+    let pcm = to_pcm(&speech);
+    let model =
+        PathBuf::from(env::var_os("VOX_SMART_TURN_TEST_ONNX").expect("missing Smart Turn ONNX"));
+    let model = vox_stt::SmartTurn::load(&model).unwrap();
+    model.warm().await.unwrap();
+    let vox = Arc::new(Vox::start(stt, tts).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve_listener(vox.clone(), model, listener, None));
+    timeout(Duration::from_secs(60), async {
+        let mut client = ConversationServiceClient::connect(format!("http://{address}"))
+            .await
+            .unwrap();
+        let (commands, requests) = mpsc::channel(2);
+        send_command(
+            &commands,
+            Command::SessionUpdate(wire::ConversationSessionUpdate::default()),
+        )
+        .await;
+        let mut replies = client
+            .converse(ReceiverStream::new(requests))
+            .await
+            .unwrap()
+            .into_inner();
+        let Reply::SessionCreated(_) = next_reply(&mut replies).await else {
+            panic!("missing session creation");
+        };
+
+        let ((), initial) = tokio::join!(send_live_clip(&commands, &pcm), final_text(&mut replies));
+        assert_eq!(normalize(&initial), EXPECTED);
+
+        start_reply(
+            &commands,
+            "g1",
+            "This is the original assistant response. ".repeat(20),
+        )
+        .await;
+        let old_response = loop {
+            if let Reply::AudioDelta(audio) = next_reply(&mut replies).await {
+                assert_eq!(audio.sample_rate, SAMPLE_RATE);
+                break audio.response_id;
+            }
+        };
+        let response = old_response.as_str();
+        let read = async {
+            let mut suspended = false;
+            let mut cleared = false;
+            loop {
+                match next_reply(&mut replies).await {
+                    Reply::AudioSuspend(event) if event.response_id == response => suspended = true,
+                    Reply::AudioClear(event) if event.response_id == response => {
+                        assert!(suspended, "hard cancel without speculative hold");
+                        assert_eq!(event.reason, "interrupted");
+                        cleared = true;
+                    }
+                    Reply::AudioDelta(event) if event.response_id == response => {
+                        assert!(!cleared, "audio from cleared response");
+                    }
+                    Reply::TranscriptDone(event) => {
+                        assert!(
+                            cleared,
+                            "agent received the turn before the old response was cleared"
+                        );
+                        return event.transcript;
+                    }
+                    _ => (),
+                }
+            }
+        };
+        let ((), interrupted) = tokio::join!(send_live_clip(&commands, &pcm), read);
+        assert_eq!(normalize(&interrupted), EXPECTED);
+
+        start_reply(&commands, "g2", "This is the replacement.".into()).await;
+        let mut heard_new_response = false;
+        loop {
+            match next_reply(&mut replies).await {
+                Reply::AudioDelta(event) => {
+                    assert_ne!(event.response_id, response);
+                    heard_new_response = true;
+                }
+                Reply::ResponseDone(event) if event.generation_id == "g2" => break,
+                _ => (),
+            }
+        }
+        assert!(heard_new_response);
+
+        start_reply(&commands, "echo", format!("{EXPECTED}. ").repeat(12)).await;
+        let echo_response = first_audio(&mut replies).await;
+        let read = async {
+            let mut candidate = None;
+            let mut resumed = false;
+            loop {
+                match next_reply(&mut replies).await {
+                    Reply::AudioSuspend(event) if event.response_id == echo_response => {
+                        assert!(candidate.replace(event.candidate_id).is_none());
+                    }
+                    Reply::AudioResume(event) if event.response_id == echo_response => {
+                        assert_eq!(candidate, Some(event.candidate_id));
+                        resumed = true;
+                    }
+                    Reply::AudioDelta(event) if event.response_id == echo_response => {
+                        assert!(candidate.is_none() || resumed, "PCM crossed the hold");
+                    }
+                    Reply::AudioClear(event) if event.response_id == echo_response => {
+                        panic!("assistant echo cleared its own reply");
+                    }
+                    Reply::TranscriptDone(_) => panic!("assistant echo reached the agent"),
+                    Reply::InterruptionFalsePositive(event)
+                        if event.response_id == echo_response =>
+                    {
+                        assert!(resumed, "false positive did not release its hold");
+                        break;
+                    }
+                    _ => (),
+                }
+            }
+        };
+        tokio::join!(send_live_clip(&commands, &pcm), read);
+
+        send_command(
+            &commands,
+            Command::ResponseStart(wire::ConversationResponseStart {
+                generation_id: "superseding".into(),
+                supersedes_generation_id: "echo".into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+        let mut cleared = false;
+        let replacement = loop {
+            match next_reply(&mut replies).await {
+                Reply::AudioClear(event) if event.response_id == echo_response => {
+                    assert_eq!(event.superseded_by_generation_id, "superseding");
+                    cleared = true;
+                }
+                Reply::AudioDelta(event) if event.response_id == echo_response => {
+                    assert!(!cleared, "audio from superseded response");
+                }
+                Reply::ResponseCreated(event) if event.generation_id == "superseding" => {
+                    assert!(cleared);
+                    break event.response_id;
+                }
+                _ => (),
+            }
+        };
+        let wait_for_hold = async {
+            loop {
+                match next_reply(&mut replies).await {
+                    Reply::AudioSuspend(event) if event.response_id == replacement => break,
+                    Reply::AudioDelta(event) if event.response_id == echo_response => {
+                        panic!("audio from superseded response");
+                    }
+                    _ => (),
+                }
+            }
+        };
+        tokio::select! {
+            _ = wait_for_hold => (),
+            _ = send_live_clip(&commands, &pcm) => panic!("missing candidate before disconnect"),
+        }
+        drop(replies);
+        drop(commands);
+        timeout(Duration::from_secs(3), async {
+            while vox.stt.load().live_sessions != 0 || vox.tts.load().replies != 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("disconnect retained admission");
+    })
+    .await
+    .expect("gRPC call did not complete");
+    server.abort();
+    vox.shutdown();
+}
+
+async fn send_command(commands: &mpsc::Sender<wire::ConverseClientMessage>, command: Command) {
+    commands
+        .send(wire::ConverseClientMessage { msg: Some(command) })
+        .await
+        .unwrap();
+}
+
+async fn next_reply(stream: &mut tonic::Streaming<wire::ConverseServerMessage>) -> Reply {
+    let reply = stream.message().await.unwrap().unwrap().msg.unwrap();
+    if let Reply::Error(error) = &reply {
+        panic!("{}: {}", error.code, error.message);
+    }
+    reply
+}
+
+async fn final_text(stream: &mut tonic::Streaming<wire::ConverseServerMessage>) -> String {
+    loop {
+        if let Reply::TranscriptDone(event) = next_reply(stream).await {
+            return event.transcript;
+        }
+    }
+}
+
+async fn first_audio(stream: &mut tonic::Streaming<wire::ConverseServerMessage>) -> String {
+    loop {
+        if let Reply::AudioDelta(event) = next_reply(stream).await {
+            assert_eq!(event.sample_rate, SAMPLE_RATE);
+            return event.response_id;
+        }
+    }
+}
+
+async fn send_live_clip(commands: &mpsc::Sender<wire::ConverseClientMessage>, pcm: &[i16]) {
+    let origin = Instant::now();
+    let trailing = vec![0; SAMPLE_RATE as usize * 4];
+    for (index, packet) in pcm.chunks(320).chain(trailing.chunks(320)).enumerate() {
+        sleep_until(origin + Duration::from_millis((index as u64 + 1) * 20)).await;
+        send_command(
+            commands,
+            Command::AudioAppend(wire::ConversationAudioAppend {
+                pcm16: packet
+                    .iter()
+                    .flat_map(|sample| sample.to_le_bytes())
+                    .collect(),
+                sample_rate: SAMPLE_RATE,
+            }),
+        )
+        .await;
+    }
+}
+
+async fn start_reply(
+    commands: &mpsc::Sender<wire::ConverseClientMessage>,
+    generation: &str,
+    text: String,
+) {
+    let generation_id = generation.to_owned();
+    send_command(
+        commands,
+        Command::ResponseStart(wire::ConversationResponseStart {
+            generation_id: generation_id.clone(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    send_command(
+        commands,
+        Command::ResponseDelta(wire::ConversationResponseDelta {
+            generation_id: generation_id.clone(),
+            delta: text,
+            ..Default::default()
+        }),
+    )
+    .await;
+    send_command(
+        commands,
+        Command::ResponseCommit(wire::ConversationResponseCommit { generation_id }),
+    )
+    .await;
+}
+
+fn normalize(text: &str) -> String {
+    text.split_whitespace()
+        .map(|word| {
+            word.trim_matches(|symbol: char| symbol.is_ascii_punctuation())
+                .to_ascii_lowercase()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 fn settings() -> (vox_stt::Config, vox_tts::KokoroConfig, PathBuf) {
     let path = |name| PathBuf::from(env::var_os(name).unwrap_or_else(|| panic!("missing {name}")));
@@ -84,8 +360,10 @@ async fn speak(live: LiveSession, pcm: &[i16]) -> (String, Duration) {
         let trailing = vec![0; SAMPLE_RATE as usize * 2];
         for packet in pcm.chunks(320).chain(trailing.chunks(320)) {
             delivered += packet.len();
-            sleep_until(origin + Duration::from_secs_f64(delivered as f64 / f64::from(SAMPLE_RATE)))
-                .await;
+            sleep_until(
+                origin + Duration::from_secs_f64(delivered as f64 / f64::from(SAMPLE_RATE)),
+            )
+            .await;
             input.send_pcm16(packet).await.unwrap();
         }
         last_frame
@@ -111,17 +389,10 @@ async fn speak(live: LiveSession, pcm: &[i16]) -> (String, Duration) {
                     assert!(completed.replace(Instant::now()).is_none());
                     release_input.take().unwrap().send(()).unwrap();
                 }
+                _ => (),
             }
         }
-        let transcript = words
-            .join(" ")
-            .split_whitespace()
-            .map(|word| {
-                word.trim_matches(|symbol: char| symbol.is_ascii_punctuation())
-                    .to_ascii_lowercase()
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
+        let transcript = normalize(&words.join(" "));
         (
             transcript,
             completed

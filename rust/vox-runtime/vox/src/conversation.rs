@@ -1,0 +1,946 @@
+mod response;
+mod settings;
+
+use std::{collections::HashSet, future::pending, sync::Arc, time::Duration};
+
+use tokio::{
+    sync::mpsc,
+    task::JoinHandle,
+    time::{sleep_until, timeout, Instant},
+};
+use tonic::Status;
+use vox_stt::{
+    EvidenceControl, EvidenceRequest, LiveEvent, LiveFormat, LiveInput, LiveOutput, LiveSession,
+    SmartTurn, TranscriptSegment, SAMPLE_RATE,
+};
+
+use crate::Vox;
+
+use self::{
+    response::{Identity, Output, Response, ResponseEvent},
+    settings::Settings,
+};
+use crate::grpc::wire::{
+    self, converse_client_message::Msg as Command, converse_server_message::Msg as Event,
+};
+
+type Sink = mpsc::Sender<Event>;
+const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;
+const MAX_GENERATIONS: usize = 4096;
+const OUTPUT_DEADLINE: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Idle,
+    Listening,
+    Thinking,
+    Speaking,
+    Interrupted,
+}
+
+impl State {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Listening => "listening",
+            Self::Thinking => "thinking",
+            Self::Speaking => "speaking",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
+pub(crate) async fn run(
+    vox: Arc<Vox>,
+    model: SmartTurn,
+    update: wire::ConversationSessionUpdate,
+    commands: mpsc::Receiver<Option<Command>>,
+    output: Sink,
+) -> Result<(), Status> {
+    let settings =
+        Settings::from_update(update, vox.tts.capabilities()).map_err(Status::invalid_argument)?;
+    let LiveSession { input, output: stt } = vox
+        .stt
+        .open_conversation(
+            LiveFormat {
+                sample_rate: settings.sample_rate,
+                channels: 1,
+            },
+            model,
+        )
+        .map_err(|error| match error {
+            vox_stt::Error::Busy => Status::resource_exhausted(error.to_string()),
+            _ => Status::unavailable(error.to_string()),
+        })?;
+    let evidence = input.evidence_control();
+    let mut audio = AudioFeed::new(input);
+    let (tts_events, tts) = mpsc::channel(1);
+    publish(
+        &output,
+        Event::SessionCreated(wire::ConversationSessionCreated {
+            turn_profile: settings.turn_profile.clone(),
+            policy: Some(settings.policy()),
+        }),
+    )
+    .await?;
+    let mut session = Session {
+        vox,
+        settings,
+        output,
+        evidence,
+        tts_events,
+        state: State::Idle,
+        response: None,
+        generations: HashSet::new(),
+        speech_active: false,
+        next_candidate: 0,
+        turn: TurnText::default(),
+    };
+    session.drive(commands, &mut audio, stt, tts).await
+}
+
+struct Session {
+    vox: Arc<Vox>,
+    settings: Settings,
+    output: Sink,
+    evidence: EvidenceControl,
+    tts_events: mpsc::Sender<ResponseEvent>,
+    state: State,
+    response: Option<Response>,
+    generations: HashSet<String>,
+    speech_active: bool,
+    next_candidate: u64,
+    turn: TurnText,
+}
+
+impl Session {
+    async fn drive(
+        &mut self,
+        mut commands: mpsc::Receiver<Option<Command>>,
+        audio: &mut AudioFeed,
+        mut stt: LiveOutput,
+        mut tts: mpsc::Receiver<ResponseEvent>,
+    ) -> Result<(), Status> {
+        let mut eof = false;
+        let mut stt_done = false;
+        let mut pending_pcm = None;
+        loop {
+            if eof && stt_done && self.response.is_none() {
+                return Ok(());
+            }
+            let deadline = self
+                .response
+                .as_ref()
+                .and_then(|response| response.candidate.as_ref())
+                .and_then(|candidate| candidate.held.then_some(candidate.deadline));
+            let next_audio = self.response.as_ref().map(|response| response.next_audio);
+            let drain_done = self
+                .response
+                .as_ref()
+                .is_some_and(|response| response.synthesis_done);
+            let has_pcm = pending_pcm.is_some();
+            tokio::select! {
+                biased;
+                speech = stt.next_event(), if !stt_done => match speech {
+                    Ok(Some(event)) => self.speech(event).await?,
+                    Ok(None) => stt_done = true,
+                    Err(error) => {
+                        self.terminate("session_failed", "").await?;
+                        self.emit(command_error("session_failed", &error.to_string(), "")).await?;
+                        return Ok(());
+                    }
+                },
+                _ = wait_deadline(deadline) => self.reject_candidate("evidence_deadline", false).await?,
+                _ = wait_deadline(next_audio), if deadline.is_none() && drain_done => self.finish_response().await?,
+                event = receive_audio(next_audio, &mut tts), if deadline.is_none() && !drain_done => if let Some(event) = event { self.audio(event).await?; },
+                result = audio.flush_pending(&mut pending_pcm), if has_pcm => result?,
+                command = commands.recv(), if !eof && !has_pcm => match command {
+                    Some(Some(Command::AudioAppend(packet))) => {
+                        match AudioFeed::decode_packet(packet, self.settings.sample_rate) {
+                            Ok(pcm) => pending_pcm = Some(pcm),
+                            Err(error) => self.error("command_invalid", error, "").await?,
+                        }
+                    }
+                    Some(command) => self.command(command).await?,
+                    None => { eof = true; audio.finish(); self.commit_active().await?; }
+                },
+            }
+        }
+    }
+
+    async fn command(&mut self, command: Option<Command>) -> Result<(), Status> {
+        match command {
+            Some(Command::AudioAppend(_)) => Err(Status::internal("PCM input was not routed")),
+            Some(Command::ResponseStart(command)) => self.start(command).await,
+            Some(Command::ResponseDelta(command)) => self.delta(command).await,
+            Some(Command::ResponseCommit(command)) => self.commit(&command.generation_id).await,
+            Some(Command::ResponseCancel(command)) => self.cancel(&command.generation_id).await,
+            Some(Command::ResponseReplaceText(command)) => self.replace(command).await,
+            Some(Command::SessionUpdate(_)) => {
+                self.error("command_invalid", "session already configured", "")
+                    .await
+            }
+            None => {
+                self.error("command_invalid", "unknown message kind", "")
+                    .await
+            }
+        }
+    }
+
+    async fn start(&mut self, command: wire::ConversationResponseStart) -> Result<(), Status> {
+        let generation = &command.generation_id;
+        if generation.len() > 128
+            || (!generation.is_empty() && self.generations.len() >= MAX_GENERATIONS)
+        {
+            return self
+                .error(
+                    "command_invalid",
+                    "generation identity limit exceeded",
+                    generation,
+                )
+                .await;
+        }
+        if self.speech_active || matches!(self.state, State::Listening | State::Interrupted) {
+            return self
+                .error(
+                    "response_rejected_user_speech",
+                    "user speech is active",
+                    generation,
+                )
+                .await;
+        }
+        let supersedes = &command.supersedes_generation_id;
+        if !supersedes.is_empty() {
+            if generation.is_empty() || generation == supersedes {
+                return self
+                    .error(
+                        "command_invalid",
+                        "replacement requires distinct generation IDs",
+                        generation,
+                    )
+                    .await;
+            }
+            if !self
+                .response
+                .as_ref()
+                .is_some_and(|active| active.id.generation == *supersedes)
+            {
+                return self
+                    .error(
+                        "response_stale_generation",
+                        "stale response generation",
+                        generation,
+                    )
+                    .await;
+            }
+        } else if let Some(active) = &self.response {
+            if !active.is_committed() && active.id.generation == *generation {
+                return Ok(());
+            }
+            return self
+                .error(
+                    "response_already_active",
+                    "response already active",
+                    generation,
+                )
+                .await;
+        }
+        if !generation.is_empty() && self.generations.contains(generation) {
+            return self
+                .error(
+                    "response_stale_generation",
+                    "response generation has already been used",
+                    generation,
+                )
+                .await;
+        }
+        let response = match Response::start(
+            &self.vox.tts,
+            &self.settings,
+            generation.clone(),
+            command.output,
+            self.settings.allow_interruptions && command.allow_interruptions.unwrap_or(true),
+            self.tts_events.clone(),
+        ) {
+            Ok(response) => response,
+            Err(error) => {
+                let code = match &error {
+                    vox_tts::Error::Busy => "response_busy",
+                    vox_tts::Error::Closed
+                    | vox_tts::Error::Cancelled
+                    | vox_tts::Error::Model(_) => "response_failed",
+                    _ => "command_invalid",
+                };
+                return self.error(code, &error.to_string(), generation).await;
+            }
+        };
+        if !supersedes.is_empty() {
+            self.terminate("superseded", generation).await?;
+        }
+        self.emit(Event::ResponseCreated(wire::ConversationResponseCreated {
+            response_id: response.id.response.clone(),
+            generation_id: response.id.generation.clone(),
+            output: Some(response.output.clone()),
+            supersedes_generation_id: command.supersedes_generation_id,
+        }))
+        .await?;
+        self.response = Some(response);
+        if !generation.is_empty() {
+            self.generations.insert(generation.clone());
+        }
+        self.transition(State::Thinking).await
+    }
+
+    async fn delta(&mut self, command: wire::ConversationResponseDelta) -> Result<(), Status> {
+        if !self.matches_generation(&command.generation_id) {
+            return self.no_match(&command.generation_id).await;
+        }
+        let Some(response) = self.response.as_mut() else {
+            return Ok(());
+        };
+        if let Err(error) = response.delta(command.delta) {
+            return self
+                .error("command_invalid", error, &command.generation_id)
+                .await;
+        }
+        if let Some(allowed) = command.allow_interruptions {
+            response.interruptible = self.settings.allow_interruptions && allowed;
+            if !response.interruptible {
+                self.reject_candidate("response_uninterruptible", true)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn commit(&mut self, generation: &str) -> Result<(), Status> {
+        if self.response.is_none() && generation.is_empty() {
+            return Ok(());
+        }
+        if !self.matches_generation(generation) {
+            return self.no_match(generation).await;
+        }
+        self.commit_active().await
+    }
+
+    async fn commit_active(&mut self) -> Result<(), Status> {
+        let Some(response) = self.response.as_mut() else {
+            return Ok(());
+        };
+        let id = response.id.clone();
+        if response.commit() {
+            self.emit(Event::ResponseCommitted(
+                wire::ConversationResponseCommitted {
+                    response_id: id.response,
+                    generation_id: id.generation,
+                },
+            ))
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn cancel(&mut self, generation: &str) -> Result<(), Status> {
+        if self.response.is_none() && generation.is_empty() {
+            return Ok(());
+        }
+        if !self.matches_generation(generation) {
+            return self.no_match(generation).await;
+        }
+        self.terminate("client_cancelled", "").await?;
+        self.transition(if self.speech_active {
+            State::Listening
+        } else {
+            State::Idle
+        })
+        .await
+    }
+
+    async fn replace(
+        &mut self,
+        command: wire::ConversationResponseReplaceText,
+    ) -> Result<(), Status> {
+        if command.text.trim().is_empty() || command.text.len() > 4096 {
+            return self
+                .error(
+                    "command_invalid",
+                    "expected replacement text of at most 4 KiB",
+                    "",
+                )
+                .await;
+        }
+        if self.speech_active || matches!(self.state, State::Listening | State::Interrupted) {
+            return self
+                .error("response_rejected_user_speech", "user speech is active", "")
+                .await;
+        }
+        let supersedes_generation_id = self
+            .response
+            .as_ref()
+            .map(|response| response.id.generation.clone())
+            .unwrap_or_default();
+        let generation_id = if supersedes_generation_id.is_empty() {
+            if self.response.is_some() {
+                self.terminate("client_cancelled", "").await?;
+            }
+            String::new()
+        } else {
+            format!("replace_{}", uuid::Uuid::new_v4())
+        };
+        self.start(wire::ConversationResponseStart {
+            allow_interruptions: command.allow_interruptions,
+            generation_id: generation_id.clone(),
+            supersedes_generation_id,
+            ..Default::default()
+        })
+        .await?;
+        if !self.matches_generation(&generation_id) {
+            return Ok(());
+        }
+        self.delta(wire::ConversationResponseDelta {
+            delta: command.text,
+            generation_id: generation_id.clone(),
+            ..Default::default()
+        })
+        .await?;
+        self.commit(&generation_id).await
+    }
+
+    async fn speech(&mut self, event: LiveEvent) -> Result<(), Status> {
+        match event {
+            LiveEvent::SpeechStarted { sample } => self.speech_started(sample).await,
+            LiveEvent::SpeechStopped { sample } => {
+                self.speech_active = false;
+                if let Some(candidate) = self
+                    .response
+                    .as_mut()
+                    .and_then(|response| response.candidate.as_mut())
+                {
+                    candidate.end_sample = Some(sample);
+                }
+                self.emit(Event::SpeechStopped(wire::ConversationSpeechStopped {
+                    timestamp_ms: milliseconds(sample),
+                }))
+                .await
+            }
+            LiveEvent::InterruptionEvidence { candidate_id, text } => {
+                if self.has_candidate(candidate_id)
+                    && self
+                        .response
+                        .as_ref()
+                        .is_some_and(|response| response.has_evidence(&text))
+                {
+                    self.confirm_interruption(&text).await?;
+                }
+                Ok(())
+            }
+            LiveEvent::EndpointScored {
+                probability,
+                end_sample,
+            } => {
+                self.turn.probability = Some(probability);
+                let threshold = vox_stt::SMART_TURN_THRESHOLD;
+                self.emit(Event::TurnEouPredicted(
+                    wire::ConversationTurnEouPredicted {
+                        probability,
+                        threshold,
+                        decision: if probability > threshold {
+                            "complete"
+                        } else {
+                            "incomplete"
+                        }
+                        .into(),
+                        action: "commit".into(),
+                        delay_ms: 0,
+                        turn_detector: "smart-turn".into(),
+                        start_ms: milliseconds(self.turn.speech_start.unwrap_or(end_sample)),
+                        end_ms: milliseconds(end_sample),
+                    },
+                ))
+                .await
+            }
+            LiveEvent::Transcript(segment) => self.turn.append(segment),
+            LiveEvent::UtteranceCompleted { end_sample } => self.finish_turn(end_sample).await,
+        }
+    }
+
+    async fn speech_started(&mut self, sample: u64) -> Result<(), Status> {
+        self.speech_active = true;
+        self.turn.speech_start.get_or_insert(sample);
+        self.emit(Event::SpeechStarted(wire::ConversationSpeechStarted {
+            timestamp_ms: milliseconds(sample),
+        }))
+        .await?;
+        if self.response.is_some() {
+            self.reject_candidate("speech_resumed", true).await?;
+        }
+        if let Some(response) = &mut self.response {
+            self.next_candidate = self.next_candidate.checked_add(1).ok_or_else(|| {
+                Status::resource_exhausted("interruption candidate identity exhausted")
+            })?;
+            let request = EvidenceRequest {
+                speech_start: sample,
+                candidate_id: self.next_candidate,
+            };
+            if response.begin_candidate(request) {
+                let id = response.id.clone();
+                if self.settings.partial_interrupts {
+                    self.evidence.request(Some(request));
+                }
+                self.emit(Event::AudioSuspend(wire::ConversationAudioSuspend {
+                    response_id: id.response,
+                    generation_id: id.generation,
+                    candidate_id: request.candidate_id,
+                }))
+                .await?;
+            }
+        } else {
+            self.transition(State::Listening).await?;
+        }
+        Ok(())
+    }
+
+    async fn finish_turn(&mut self, end_sample: u64) -> Result<(), Status> {
+        self.speech_active = false;
+        let turn = std::mem::take(&mut self.turn);
+        if let Some(response) = &self.response {
+            if response.candidate.is_some() && response.has_evidence(&turn.text) {
+                self.confirm_interruption(&turn.text).await?;
+            } else {
+                self.reject_candidate(
+                    if turn.text.is_empty() {
+                        "empty_transcript"
+                    } else {
+                        "insufficient_transcript_evidence"
+                    },
+                    true,
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+        if turn
+            .retired_reply
+            .as_ref()
+            .is_some_and(|reply| !response::strong_non_echo(&turn.text, reply))
+        {
+            return self.transition(State::Idle).await;
+        }
+        if turn.text.is_empty() {
+            return self.transition(State::Idle).await;
+        }
+        self.emit(Event::TranscriptDone(wire::ConversationTranscriptDone {
+            transcript: turn.text,
+            language: "en".into(),
+            start_ms: milliseconds(turn.first_sample.unwrap_or(end_sample)),
+            end_ms: milliseconds(end_sample),
+            eou_probability: turn.probability,
+            ..Default::default()
+        }))
+        .await?;
+        self.transition(State::Thinking).await
+    }
+
+    fn has_candidate(&self, id: u64) -> bool {
+        self.response
+            .as_ref()
+            .and_then(|response| response.candidate.as_ref())
+            .is_some_and(|candidate| candidate.evidence.candidate_id == id)
+    }
+
+    async fn confirm_interruption(&mut self, transcript: &str) -> Result<(), Status> {
+        let Some(response) = &self.response else {
+            return Ok(());
+        };
+        let id = response.id.clone();
+        self.emit(Event::InterruptionDetected(
+            wire::ConversationInterruptionDetected {
+                response_id: id.response,
+                generation_id: id.generation,
+                partial_transcript: transcript.into(),
+                vad_active_ms: self.vad_active_ms(),
+            },
+        ))
+        .await?;
+        self.terminate("interrupted", "").await?;
+        self.transition(State::Interrupted).await
+    }
+
+    fn vad_active_ms(&self) -> u32 {
+        self.response
+            .as_ref()
+            .and_then(|response| response.candidate.as_ref())
+            .map_or(0, |candidate| {
+                if let Some(end_sample) = candidate.end_sample {
+                    return milliseconds(
+                        end_sample.saturating_sub(candidate.evidence.speech_start),
+                    );
+                }
+                let started = candidate.deadline - response::EVIDENCE_DEADLINE;
+                Instant::now()
+                    .saturating_duration_since(started)
+                    .as_millis()
+                    .min(u32::MAX as u128) as u32
+            })
+    }
+
+    async fn reject_candidate(&mut self, reason: &str, terminal: bool) -> Result<(), Status> {
+        let elapsed = self.vad_active_ms();
+        let Some(response) = &mut self.response else {
+            return Ok(());
+        };
+        let Some(candidate) = &response.candidate else {
+            return Ok(());
+        };
+        let id = response.id.clone();
+        let candidate_id = candidate.evidence.candidate_id;
+        let held = candidate.held;
+        response.release();
+        if terminal {
+            response.candidate = None;
+            self.evidence.request(None);
+        }
+        if held {
+            self.emit(Event::AudioResume(wire::ConversationAudioResume {
+                response_id: id.response.clone(),
+                generation_id: id.generation.clone(),
+                candidate_id,
+            }))
+            .await?;
+        }
+        if terminal {
+            self.emit(Event::InterruptionFalsePositive(
+                wire::ConversationInterruptionFalsePositive {
+                    response_id: id.response,
+                    generation_id: id.generation,
+                    vad_active_ms: elapsed,
+                    reason: reason.into(),
+                    partial_transcript: String::new(),
+                },
+            ))
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn audio(&mut self, event: ResponseEvent) -> Result<(), Status> {
+        let Some(response) = self
+            .response
+            .as_mut()
+            .filter(|response| response.id == event.id)
+        else {
+            return Ok(());
+        };
+        match event.output {
+            Output::Audio(pcm) => match response.encode_audio(pcm) {
+                Ok(Some(audio)) => self.emit_audio(audio).await,
+                Ok(None) => Ok(()),
+                Err(error) => self.fail_response(error).await,
+            },
+            Output::Done => match response.flush_audio() {
+                Ok(Some(audio)) => {
+                    self.emit_audio(audio).await?;
+                    if let Some(response) = &mut self.response {
+                        response.synthesis_done = true;
+                    }
+                    Ok(())
+                }
+                Ok(None) => self.finish_response().await,
+                Err(error) => self.fail_response(error).await,
+            },
+            Output::Failed(error) => self.fail_response(&error).await,
+        }
+    }
+
+    async fn emit_audio(&mut self, audio: wire::ConversationAudioDelta) -> Result<(), Status> {
+        self.transition(State::Speaking).await?;
+        self.emit(Event::AudioDelta(audio)).await
+    }
+
+    async fn finish_response(&mut self) -> Result<(), Status> {
+        let Some(mut response) = self.response.take() else {
+            return Ok(());
+        };
+        self.evidence.request(None);
+        if response.candidate.is_some() {
+            self.turn.retired_reply = Some(response.take_generated_text());
+        }
+        let id = response.id.clone();
+        self.transition(if self.speech_active {
+            State::Listening
+        } else {
+            State::Idle
+        })
+        .await?;
+        self.emit(Event::ResponseDone(wire::ConversationResponseDone {
+            response_id: id.response,
+            generation_id: id.generation,
+        }))
+        .await
+    }
+
+    async fn fail_response(&mut self, message: &str) -> Result<(), Status> {
+        let generation = self
+            .response
+            .as_ref()
+            .map(|response| response.id.generation.clone())
+            .unwrap_or_default();
+        self.terminate("response_failed", "").await?;
+        self.transition(if self.speech_active {
+            State::Listening
+        } else {
+            State::Idle
+        })
+        .await?;
+        self.error("response_failed", message, &generation).await
+    }
+
+    async fn terminate(&mut self, reason: &str, replacement: &str) -> Result<(), Status> {
+        let Some(response) = self.response.take() else {
+            return Ok(());
+        };
+        let id = response.id.clone();
+        drop(response);
+        self.evidence.request(None);
+        for event in cancellation_events(id, reason, replacement) {
+            self.emit(event).await?;
+        }
+        Ok(())
+    }
+
+    fn matches_generation(&self, generation: &str) -> bool {
+        self.response.as_ref().is_some_and(|response| {
+            generation.is_empty()
+                || response.id.generation == generation
+                || (response.id.generation.is_empty() && response.id.response == generation)
+        })
+    }
+
+    async fn no_match(&self, generation: &str) -> Result<(), Status> {
+        if generation.is_empty() {
+            self.error("command_invalid", "no active response", generation)
+                .await
+        } else {
+            self.error(
+                "response_stale_generation",
+                "stale response generation",
+                generation,
+            )
+            .await
+        }
+    }
+
+    async fn transition(&mut self, next: State) -> Result<(), Status> {
+        if self.state == next {
+            return Ok(());
+        }
+        let previous = std::mem::replace(&mut self.state, next);
+        self.emit(Event::StateChanged(wire::ConversationStateChanged {
+            state: next.name().into(),
+            previous_state: previous.name().into(),
+        }))
+        .await
+    }
+
+    async fn error(&self, code: &str, message: &str, generation: &str) -> Result<(), Status> {
+        self.emit(command_error(code, message, generation)).await
+    }
+
+    async fn emit(&self, event: Event) -> Result<(), Status> {
+        publish(&self.output, event).await
+    }
+}
+
+struct AudioFeed {
+    input: Option<mpsc::Sender<Vec<i16>>>,
+    worker: JoinHandle<()>,
+}
+
+impl AudioFeed {
+    fn new(mut input: LiveInput) -> Self {
+        let (sender, mut receiver) = mpsc::channel::<Vec<i16>>(8);
+        let worker = tokio::spawn(async move {
+            while let Some(pcm) = receiver.recv().await {
+                if input.send_pcm16(&pcm).await.is_err() {
+                    return;
+                }
+            }
+            let _ = input.finish().await;
+        });
+        Self {
+            input: Some(sender),
+            worker,
+        }
+    }
+
+    fn decode_packet(
+        packet: wire::ConversationAudioAppend,
+        sample_rate: u32,
+    ) -> Result<Vec<i16>, &'static str> {
+        if packet.sample_rate != 0 && packet.sample_rate != sample_rate {
+            return Err("PCM sample rate must match session_update");
+        }
+        if packet.pcm16.is_empty()
+            || packet.pcm16.len() % 2 != 0
+            || packet.pcm16.len() > sample_rate as usize * 2 / 5
+        {
+            return Err("expected a complete PCM16 packet of at most 200 ms");
+        }
+        Ok(packet
+            .pcm16
+            .chunks_exact(2)
+            .map(|p| i16::from_le_bytes([p[0], p[1]]))
+            .collect())
+    }
+
+    async fn flush_pending(&self, pending: &mut Option<Vec<i16>>) -> Result<(), Status> {
+        let sender = self
+            .input
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("conversation PCM input is closed"))?;
+        let slot = sender
+            .reserve()
+            .await
+            .map_err(|_| Status::unavailable("conversation PCM input is closed"))?;
+        if let Some(pcm) = pending.take() {
+            slot.send(pcm);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) {
+        self.input.take();
+    }
+}
+
+impl Drop for AudioFeed {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
+#[derive(Default)]
+struct TurnText {
+    text: String,
+    speech_start: Option<u64>,
+    first_sample: Option<u64>,
+    probability: Option<f32>,
+    retired_reply: Option<String>,
+}
+
+impl TurnText {
+    fn append(&mut self, segment: TranscriptSegment) -> Result<(), Status> {
+        let text = segment.text.trim();
+        if text.is_empty() {
+            return Ok(());
+        }
+        if self.text.len() + text.len() + 1 > MAX_TRANSCRIPT_BYTES {
+            return Err(Status::resource_exhausted("turn transcript limit exceeded"));
+        }
+        if !self.text.is_empty() {
+            self.text.push(' ');
+        }
+        self.first_sample.get_or_insert(segment.start_sample);
+        self.text.push_str(text);
+        Ok(())
+    }
+}
+
+fn cancellation_events(id: Identity, reason: &str, replacement: &str) -> [Event; 3] {
+    [
+        Event::AudioClear(wire::ConversationAudioClear {
+            response_id: id.response.clone(),
+            generation_id: id.generation.clone(),
+            reason: reason.into(),
+            superseded_by_generation_id: replacement.into(),
+        }),
+        Event::ResponseCancelled(wire::ConversationResponseCancelled {
+            response_id: id.response.clone(),
+            generation_id: id.generation.clone(),
+            reason: reason.into(),
+            superseded_by_generation_id: replacement.into(),
+        }),
+        Event::ResponseSpokenText(wire::ConversationResponseSpokenText {
+            response_id: id.response,
+            generation_id: id.generation,
+            partial_status: "playout_unavailable".into(),
+            ..Default::default()
+        }),
+    ]
+}
+
+fn command_error(code: &str, message: &str, generation: &str) -> Event {
+    Event::Error(wire::ConversationError {
+        code: code.into(),
+        message: message.into(),
+        recoverable: code != "session_failed",
+        generation_id: generation.into(),
+    })
+}
+
+async fn publish(output: &Sink, event: Event) -> Result<(), Status> {
+    timeout(OUTPUT_DEADLINE, output.send(event))
+        .await
+        .map_err(|_| Status::resource_exhausted("conversation output stalled"))?
+        .map_err(|_| Status::cancelled("conversation client disconnected"))
+}
+
+async fn wait_deadline(deadline: Option<Instant>) {
+    if let Some(deadline) = deadline {
+        sleep_until(deadline).await;
+    } else {
+        pending::<()>().await;
+    }
+}
+
+async fn receive_audio(
+    deadline: Option<Instant>,
+    audio: &mut mpsc::Receiver<ResponseEvent>,
+) -> Option<ResponseEvent> {
+    wait_deadline(deadline).await;
+    audio.recv().await
+}
+
+fn milliseconds(sample: u64) -> u32 {
+    (sample.saturating_mul(1000) / u64::from(SAMPLE_RATE)).min(u64::from(u32::MAX)) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supersede_clears_old_generation_before_cancellation_and_does_not_invent_playout() {
+        let old = Identity {
+            response: "r1".into(),
+            generation: "g1".into(),
+        };
+        let [Event::AudioClear(clear), Event::ResponseCancelled(cancelled), Event::ResponseSpokenText(spoken)] =
+            cancellation_events(old, "superseded", "g2")
+        else {
+            panic!("wrong cancellation sequence");
+        };
+        assert_eq!(clear.generation_id, "g1");
+        assert_eq!(clear.superseded_by_generation_id, "g2");
+        assert_eq!(cancelled.response_id, clear.response_id);
+        assert_eq!(cancelled.reason, "superseded");
+        assert_eq!(spoken.response_id, clear.response_id);
+        assert_eq!(spoken.partial_status, "playout_unavailable");
+        assert!(spoken.spoken_text.is_empty());
+    }
+
+    #[test]
+    fn committed_segments_join_without_promoting_evidence_to_the_final() {
+        let mut turn = TurnText::default();
+        for (text, start, end) in [("", 60, 120), (" first ", 120, 200), ("second", 210, 230)] {
+            turn.append(TranscriptSegment {
+                text: text.into(),
+                start_sample: start,
+                end_sample: end,
+            })
+            .unwrap();
+        }
+        assert_eq!(turn.text, "first second");
+        assert_eq!(turn.first_sample, Some(120));
+    }
+}

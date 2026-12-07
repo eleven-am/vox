@@ -9,6 +9,8 @@ rust/**/target/
 !src/vox/streaming/
 !src/vox/streaming/assets/
 !src/vox/streaming/assets/silero_vad.onnx
+!proto/
+!proto/vox.proto
 !experiments/
 !experiments/speech-cuda/
 !experiments/speech-cuda/replay-clips.tsv

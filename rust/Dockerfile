@@ -1,10 +1,11 @@
-FROM rust:1.93-bookworm AS build
+FROM rust:1.99-bookworm AS build
 ARG SHERPA_ARCHIVE=sherpa-onnx-v2.0.3-cuda-12.x-cudnn-9.x-onnxruntime1.28.2-linux-x64-gpu.tar.bz2
 ARG SHERPA_SHA256=240afaa2788151d03be43da257c90c95400f298b8bc81e6934534cb97a25b483
 ENV SHERPA_ONNX_LIB_DIR=/opt/sherpa/lib
 ENV LD_LIBRARY_PATH=/opt/sherpa/lib
+ENV ORT_LIB_PATH=/opt/sherpa/lib ORT_PREFER_DYNAMIC_LINK=1 ORT_SKIP_DOWNLOAD=1
 
-RUN apt-get update && apt-get install -y --no-install-recommends bzip2 curl ca-certificates
+RUN apt-get update && apt-get install -y --no-install-recommends bzip2 curl ca-certificates libssl-dev pkg-config protobuf-compiler
 RUN mkdir -p /opt/sherpa && \
     curl --fail --silent --show-error --location --retry 3 \
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/${SHERPA_ARCHIVE}" \
@@ -15,6 +16,7 @@ RUN mkdir -p /opt/sherpa && \
 
 WORKDIR /work/rust
 COPY rust/ ./
+COPY proto/vox.proto /work/proto/vox.proto
 COPY src/vox/streaming/assets/silero_vad.onnx /work/src/vox/streaming/assets/silero_vad.onnx
 RUN rustup component add rustfmt && cargo fmt --all --check && \
     cargo build --workspace --release --locked && cargo test --workspace --release --no-run --locked
@@ -22,7 +24,8 @@ RUN rustup component add rustfmt && cargo fmt --all --check && \
 FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04 AS test
 ENV SHERPA_ONNX_LIB_DIR=/opt/sherpa/lib
 ENV LD_LIBRARY_PATH=/opt/sherpa/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential ffmpeg ca-certificates util-linux espeak-ng
+ENV ORT_LIB_PATH=/opt/sherpa/lib ORT_PREFER_DYNAMIC_LINK=1 ORT_SKIP_DOWNLOAD=1
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential ffmpeg ca-certificates util-linux espeak-ng libssl-dev pkg-config protobuf-compiler
 COPY --from=build /opt/sherpa/lib/ /opt/sherpa/lib/
 COPY --from=build /work/rust/target/release/vox-stt-cuda-worker /usr/local/bin/vox-stt-cuda-worker
 COPY --from=build /work/rust/target/release/vox-kokoro-cuda-worker /usr/local/bin/vox-kokoro-cuda-worker

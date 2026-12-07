@@ -1,6 +1,14 @@
 # Rust Vox synthesis
 
-`vox::Vox` starts Parakeet and Kokoro on one CUDA device with one shared inference queue. Both model workers, the typed Rust service, and the `vox check-models` diagnostic are packaged by `rust/Dockerfile` into one image. The diagnostic requires both models and exits after startup validation; there is no network server in this phase. During use, failure or shutdown of one engine does not close the other's scheduler or worker.
+`vox::Vox` starts Parakeet and Kokoro on one CUDA device with one shared inference queue. Both model workers, the typed Rust service, the `vox check-models` diagnostic, and the gRPC conversation server are packaged by `rust/Dockerfile` into one image. The diagnostic requires both models and exits after startup validation. During use, failure or shutdown of one engine does not close the other's scheduler or worker.
+
+## Live gRPC
+
+Run `vox serve <parakeet-dir> <warmup-wav> <silero-onnx> <kokoro-dir> <smart-turn-onnx> <listen-address>` with pinned assets. Mount the Smart Turn v3.2 int8 model used by the [turn replay](../../experiments/speech-cuda/turn-replay/README.md). Startup verifies its hash and warms all three models. Start on loopback or configure `VOX_API_KEY`; use trusted TLS termination for traffic outside the host. There is no model download, WebRTC, WebSocket, HTTP transcription endpoint, or application migration in this slice.
+
+The existing `vox.ConversationService/Converse` RPC accepts `session_update` first and then mono little-endian PCM16 packets up to 200 ms, including silence. Feed and read concurrently. The default profile supports English Parakeet, Silero, Smart Turn and Kokoro preset voices, with 8–48 kHz input and output at the negotiated rate. Custom numerical turn policy, other profiles, speech context, and word timestamps are unsupported. Stable partial transcripts are not published; the optional early decode supplies interruption evidence only.
+
+Silero onset during an interruptible reply sends `audio_suspend` for that response. Matching evidence sends `audio_clear` and cancels that generation; weak or absent evidence releases the hold without losing queued frames. The client must implement suspend, resume and clear using the supplied IDs. The server paces emitted audio, but it does not observe client playout. A cancellation therefore returns `playout_unavailable`, not guessed spoken text. A stale generation cannot alter its replacement. A supersede that cannot reserve synthesis capacity returns `response_busy` and does not clear the active generation.
 
 ## Synthesize
 
@@ -19,3 +27,5 @@ The shared queue alternates live STT finals and the first Kokoro audio of a repl
 ## Verification
 
 The combined Linux workflow builds and runs the workspace tests and checks that both model workers refuse to start without NVIDIA CUDA. On an isolated GPU, set `VOX_STT_CUDA_TEST_ASSETS` and `VOX_KOKORO_CUDA_TEST_ASSETS` to the verified asset directories, and `VOX_CUDA_TEST_BIN_DIR` to the directory containing both worker executables. From `rust/`, run `cargo test -p vox --release --test mixed_cuda -- --ignored --nocapture`. This exercises warm mixed load and reports the time from the fixture's input end to the live final and first audio for replies and articles. The fixture explicitly ends the input; last spoken word to final during a real call is a separate endpointing measurement. Sample process RSS, cgroup memory, and VRAM across repeated runs. Compare with current Vox on names, numbers, initials, abbreviations, and questions before judging voice parity.
+
+For the gRPC integration test in the same suite, also set `VOX_SMART_TURN_TEST_ONNX` to the pinned model. It exercises a silence-delimited final, interruption of a real Kokoro reply, stale audio rejection, replacement, and admission cleanup. This does not measure when a browser's speakers went quiet.

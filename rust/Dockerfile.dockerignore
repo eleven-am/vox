@@ -8,6 +8,7 @@
 !rust/vox-runtime/src/**
 !rust/vox-runtime/vox/
 !rust/vox-runtime/vox/Cargo.toml
+!rust/vox-runtime/vox/build.rs
 !rust/vox-runtime/vox/src/
 !rust/vox-runtime/vox/src/**
 !rust/vox-runtime/vox/tests/
@@ -29,3 +30,5 @@
 !src/vox/streaming/
 !src/vox/streaming/assets/
 !src/vox/streaming/assets/silero_vad.onnx
+!proto/
+!proto/vox.proto
