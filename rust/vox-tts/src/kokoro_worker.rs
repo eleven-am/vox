@@ -16,7 +16,7 @@ use crate::{Error, Result};
 
 use super::{model_error, split_ipa, valid_pcm, KokoroPiece, ENGLISH_VOICES, MAX_IPA, SAMPLE_RATE};
 
-const CUDA_ARENA_BYTES: u64 = 512 * 1024 * 1024;
+const CUDA_ARENA_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_COMMAND_BYTES: u64 = 8192;
 const WARMUP_IPA: &str = "həlˈoʊ wˈɜːld";
 

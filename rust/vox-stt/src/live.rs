@@ -298,7 +298,7 @@ async fn run_live(
                     }
                     Some(Decoded::Final(window)) => {
                         processor.observe_recognition(&window);
-                        turn.accept_decode(Some(window));
+                        turn.accept_decode(window);
                     }
                     _ => (),
                 }
@@ -406,8 +406,7 @@ struct StitchedTurn {
 
 impl LiveTurn {
     fn set_candidate(&mut self, window: AudioWindow, decoder: &mut LiveDecoder) {
-        decoder.drop_evidence();
-        decoder.discard_result();
+        decoder.cancel_request();
         self.candidate = Some(Candidate::Pending(window));
     }
 
@@ -423,15 +422,13 @@ impl LiveTurn {
         }
     }
 
-    fn accept_decode(&mut self, window: Option<RecognizedWindow>) {
-        if let Some(window) = window {
-            self.candidate = Some(Candidate::Recognized(window));
-        }
+    fn accept_decode(&mut self, window: RecognizedWindow) {
+        self.candidate = Some(Candidate::Recognized(window));
     }
 
     fn resume(&mut self, decoder: &mut LiveDecoder) {
         self.candidate = None;
-        decoder.discard_result();
+        decoder.cancel_final_request();
     }
 
     async fn rollover(
@@ -516,7 +513,7 @@ impl LiveTurn {
         self.start_candidate(decoder);
         while decoder.is_running() {
             if let Some(Decoded::Final(window)) = decoder.completed().await? {
-                self.accept_decode(Some(window));
+                self.accept_decode(window);
             }
             self.start_candidate(decoder);
         }
@@ -538,7 +535,7 @@ enum LiveDecoder {
 
 struct InFlightDecode {
     admission: Admission,
-    purpose: Option<DecodePurpose>,
+    purpose: DecodePurpose,
     work: DecodeFuture,
 }
 
@@ -606,7 +603,7 @@ impl LiveDecoder {
         let mut job_admission = admission.clone();
         *self = Self::Running(InFlightDecode {
             admission,
-            purpose: Some(purpose),
+            purpose,
             work: Box::pin(async move {
                 match purpose {
                     DecodePurpose::Evidence(_) => job_admission.decode_evidence(audio).await,
@@ -622,19 +619,16 @@ impl LiveDecoder {
         });
     }
 
-    fn discard_result(&mut self) {
-        if let Self::Running(running) = self {
-            if matches!(running.purpose, Some(DecodePurpose::Final(_))) {
-                running.purpose = None;
-            }
+    fn cancel_final_request(&mut self) {
+        if matches!(self, Self::Running(running) if matches!(running.purpose, DecodePurpose::Final(_)))
+        {
+            self.cancel_request();
         }
     }
 
-    fn drop_evidence(&mut self) {
+    fn cancel_request(&mut self) {
         if let Self::Running(running) = self {
-            if matches!(running.purpose, Some(DecodePurpose::Evidence(_))) {
-                *self = Self::Idle(running.admission.clone());
-            }
+            *self = Self::Idle(running.admission.clone());
         }
     }
 
@@ -647,8 +641,8 @@ impl LiveDecoder {
         let result = running.work.as_mut().await;
         let admission = running.admission.clone();
         let purpose = running.purpose;
-        let evidence_busy = matches!(purpose, Some(DecodePurpose::Evidence(_)))
-            && matches!(&result, Err(Error::Busy));
+        let evidence_busy =
+            matches!(purpose, DecodePurpose::Evidence(_)) && matches!(&result, Err(Error::Busy));
         *self = if result.is_ok() || evidence_busy {
             Self::Idle(admission)
         } else {
@@ -658,7 +652,7 @@ impl LiveDecoder {
             return Ok(None);
         }
         let recognition = result?;
-        Ok(purpose.map(|purpose| match purpose {
+        Ok(Some(match purpose {
             DecodePurpose::Final(span) => Decoded::Final(RecognizedWindow {
                 start_sample: span.start_sample,
                 end_sample: span.end_sample,
@@ -1091,8 +1085,8 @@ fn tail_needs_rollover_for(start: u64, cursor: u64, smart: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use tokio::sync::Semaphore;
+    use std::{sync::Arc, time::Duration};
+    use tokio::{sync::Semaphore, time::timeout};
 
     use crate::{
         scheduler::{Scheduler, Work},
@@ -1198,7 +1192,7 @@ mod tests {
         let Some(Decoded::Final(window)) = decoder.completed().await.unwrap() else {
             panic!("expected final decode");
         };
-        turn.accept_decode(Some(window));
+        turn.accept_decode(window);
         assert!(events.try_recv().is_err());
 
         turn.finish(&mut decoder, &output).await.unwrap();
@@ -1236,6 +1230,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn speech_resumption_removes_a_superseded_decode_from_the_gpu_queue() {
+        let gpu = vox_runtime::Gpu::start().unwrap();
+        let (entered, running) = tokio::sync::oneshot::channel();
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        let blocker = tokio::spawn({
+            let gpu = gpu.clone();
+            async move {
+                gpu.run(
+                    vox_runtime::Engine::Synthesis,
+                    vox_runtime::Class::ReplyOpening,
+                    1,
+                    async {
+                        entered.send(()).unwrap();
+                        blocked.await.unwrap();
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        });
+        timeout(Duration::from_secs(2), running)
+            .await
+            .unwrap()
+            .unwrap();
+        let (entered, mut decoded) = mpsc::unbounded_channel();
+        let scheduler = Scheduler::start_on(gpu, Limits::default(), move |audio| {
+            let entered = entered.clone();
+            async move {
+                entered.send(audio.len()).unwrap();
+                recognized_length(&audio)
+            }
+        });
+        let mut decoder = LiveDecoder::new(scheduler.admit(Work::Live).unwrap());
+        let mut turn = LiveTurn::default();
+        let (output, mut events) = mpsc::channel(4);
+        turn.set_candidate(audio_window(8_000), &mut decoder);
+        turn.start_candidate(&mut decoder);
+        {
+            let mut first_decode = std::pin::pin!(decoder.completed());
+            assert!(
+                std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(first_decode.as_mut().poll(cx).is_pending())
+                })
+                .await
+            );
+        }
+        assert_eq!(scheduler.load().pending_windows, 1);
+
+        turn.resume(&mut decoder);
+        assert_eq!(scheduler.load().pending_windows, 0);
+        turn.set_candidate(audio_window(20_000), &mut decoder);
+        release.send(()).unwrap();
+        timeout(Duration::from_secs(2), turn.finish(&mut decoder, &output))
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(2), blocker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded.try_recv().unwrap(), 20_000);
+        assert!(decoded.try_recv().is_err());
+        assert_final(&mut events, 20_000);
+    }
+
+    #[tokio::test]
     async fn spoken_continuation_during_inference_discards_the_earlier_result() {
         assert_replaced_decode(true).await;
     }
@@ -1262,7 +1322,6 @@ mod tests {
         }
         turn.set_candidate(audio_window(20_000), &mut decoder);
         turn.start_candidate(&mut decoder);
-        assert!(matches!(turn.candidate, Some(Candidate::Pending(_))));
         gate.add_permits(2);
 
         tokio::time::timeout(

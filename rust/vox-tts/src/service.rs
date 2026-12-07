@@ -295,6 +295,7 @@ async fn synthesize<A: Synthesizer>(
     output: mpsc::Sender<Event>,
 ) -> Result<()> {
     let mut buffer = TextBuffer::default();
+    let reply = request.usage == Usage::Reply;
     let mut produced = 0;
     while let Some(packet) = packets.recv().await {
         let (boundary, end) = match packet {
@@ -303,11 +304,11 @@ async fn synthesize<A: Synthesizer>(
             Packet::Boundary => (true, false),
             Packet::End => (true, true),
         };
-        while let Some(text) = buffer.next(boundary) {
+        while let Some(text) = buffer.next(boundary, reply && produced == 0) {
             let units = text.len();
             let pieces = prepare_chunk(&state, &slot, &request, text).await?;
             for piece in pieces {
-                let class = if produced == 0 && request.usage == Usage::Reply {
+                let class = if reply && produced == 0 {
                     Class::ReplyOpening
                 } else {
                     Class::Background

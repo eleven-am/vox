@@ -95,6 +95,41 @@ async fn opening_audio_arrives_before_finish_then_all_blocks_are_ordered() {
 }
 
 #[tokio::test]
+async fn opening_clause_starts_audio_before_the_reply_is_committed() {
+    let tts = Tts::new(
+        Gpu::start().unwrap(),
+        TestVoice {
+            calls: Arc::default(),
+            fail: false,
+        },
+    )
+    .unwrap();
+    let (mut text, mut output) = tts.open(request()).unwrap();
+    text.send("Before I send the report to everyone who worked on the project, ")
+        .await
+        .unwrap();
+    let first = timeout(Duration::from_secs(3), output.next_event())
+        .await
+        .expect("a complete opening clause did not start audio before commit")
+        .unwrap();
+    assert!(matches!(first, Some(Event::Audio(audio)) if !audio.samples.is_empty()));
+    text.send("I will check the numbers once more.")
+        .await
+        .unwrap();
+    text.finish().await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while let Some(event) = output.next_event().await.unwrap() {
+            if matches!(event, Event::Completed { samples: 24_576 }) {
+                return;
+            }
+        }
+        panic!("the reply did not complete with both clauses");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn an_explicit_sentence_boundary_starts_audio_without_another_text_packet() {
     let tts = Tts::new(
         Gpu::start().unwrap(),

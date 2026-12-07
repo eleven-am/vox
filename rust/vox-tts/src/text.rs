@@ -2,6 +2,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 pub(crate) const MAX_CHUNK_CHARS: usize = 180;
 pub(crate) const MAX_INPUT_BYTES: usize = 4096;
+const MIN_OPENING_CLAUSE_CHARS: usize = 60;
 const MAX_GRAPHEME_BYTES: usize = 64;
 
 #[derive(Default)]
@@ -13,9 +14,9 @@ impl TextBuffer {
         self.0.len() <= MAX_INPUT_BYTES * 4
     }
 
-    pub fn next(&mut self, end: bool) -> Option<String> {
+    pub fn next(&mut self, end: bool, opening_reply: bool) -> Option<String> {
         loop {
-            let cut = split_at(&self.0, end)?;
+            let cut = split_at(&self.0, end, opening_reply)?;
             let chunk: String = self.0.drain(..cut).collect();
             if !chunk.trim().is_empty() {
                 return Some(chunk);
@@ -32,26 +33,51 @@ pub(crate) fn valid_input(text: &str) -> bool {
             .all(|symbol| symbol.len() <= MAX_GRAPHEME_BYTES)
 }
 
-fn split_at(text: &str, end: bool) -> Option<usize> {
-    if text.is_empty() {
-        return None;
-    }
-    if let Some((index, _)) = text.grapheme_indices(true).nth(MAX_CHUNK_CHARS) {
-        let word_break = text[..index]
-            .char_indices()
-            .rfind(|(position, symbol)| *position >= index / 2 && symbol.is_whitespace())
-            .map(|(position, symbol)| position + symbol.len_utf8());
-        let sentence = text.split_sentence_bounds().next()?;
-        if sentence.len() <= index {
-            return Some(sentence.len());
-        }
-        return Some(word_break.unwrap_or(index));
-    }
+fn split_at(text: &str, end: bool, opening_reply: bool) -> Option<usize> {
     let first = text.split_sentence_bounds().next()?;
-    if first.len() < text.len() || end || ends_sentence(first) {
+    let limit = text.grapheme_indices(true).nth(MAX_CHUNK_CHARS);
+    let within_limit = limit.is_none_or(|(index, _)| first.len() <= index);
+    if within_limit && (first.len() < text.len() || end || ends_sentence(first)) {
         return Some(first.len());
     }
-    None
+    if let Some((index, _)) = limit {
+        let window = &text[..index];
+        let midpoint = window.grapheme_indices(true).nth(MAX_CHUNK_CHARS / 2)?.0;
+        return Some(
+            clause_boundaries(window)
+                .filter(|cut| *cut >= midpoint)
+                .last()
+                .or_else(|| word_boundary(window, midpoint))
+                .unwrap_or(index),
+        );
+    }
+    if !opening_reply {
+        return None;
+    }
+    let (minimum, grapheme) = text
+        .grapheme_indices(true)
+        .nth(MIN_OPENING_CLAUSE_CHARS - 1)?;
+    clause_boundaries(text).find(|cut| *cut >= minimum + grapheme.len())
+}
+
+fn clause_boundaries(text: &str) -> impl Iterator<Item = usize> + '_ {
+    text.char_indices().filter_map(|(position, symbol)| {
+        let end = position + symbol.len_utf8();
+        (matches!(symbol, ',' | ';' | ':' | '—') && text[end..].starts_with(char::is_whitespace))
+            .then_some(end)
+    })
+}
+
+fn word_boundary(text: &str, minimum: usize) -> Option<usize> {
+    text.grapheme_indices(true)
+        .filter_map(|(position, symbol)| {
+            let end = position + symbol.len();
+            (position >= minimum
+                && symbol.chars().all(char::is_whitespace)
+                && !symbol.contains(['\u{a0}', '\u{202f}']))
+            .then_some(end)
+        })
+        .last()
 }
 
 fn ends_sentence(text: &str) -> bool {
@@ -66,10 +92,10 @@ mod tests {
     fn opening_does_not_wait_for_end_of_the_request() {
         let mut text = TextBuffer::default();
         text.push("First sentence. Second");
-        assert_eq!(text.next(false).as_deref(), Some("First sentence. "));
-        assert_eq!(text.next(false), None);
+        assert_eq!(text.next(false, true).as_deref(), Some("First sentence. "));
+        assert_eq!(text.next(false, false), None);
         text.push(" sentence.");
-        assert_eq!(text.next(true).as_deref(), Some("Second sentence."));
+        assert_eq!(text.next(true, false).as_deref(), Some("Second sentence."));
     }
 
     #[test]
@@ -78,10 +104,56 @@ mod tests {
         let mut text = TextBuffer::default();
         text.push(&input);
         let mut output = String::new();
-        while let Some(chunk) = text.next(true) {
+        while let Some(chunk) = text.next(true, false) {
             assert!(chunk.graphemes(true).count() <= MAX_CHUNK_CHARS);
             output.push_str(&chunk);
         }
         assert_eq!(output, input);
+    }
+
+    #[test]
+    fn long_synthesis_chunks_prefer_clause_boundaries_without_dropping_text() {
+        let clause = format!("{};", "carefully ".repeat(12).trim_end());
+        let tail = "review the latest draft ".repeat(8);
+        let mut text = TextBuffer::default();
+        text.push(&format!("{clause} {tail}"));
+        assert_eq!(text.next(false, false).as_deref(), Some(clause.as_str()));
+        let mut remainder = String::new();
+        while let Some(chunk) = text.next(true, false) {
+            remainder.push_str(&chunk);
+        }
+        assert_eq!(remainder, format!(" {tail}"));
+    }
+
+    #[test]
+    fn short_clause_is_released_only_for_the_reply_opening() {
+        let clause = "Before I send the report to everyone who worked on the project,";
+        let mut text = TextBuffer::default();
+        text.push(clause);
+        assert_eq!(text.next(false, true), None);
+        text.push(" ");
+        assert_eq!(text.next(false, false), None);
+        assert_eq!(text.next(false, true).as_deref(), Some(clause));
+    }
+
+    #[test]
+    fn an_opening_does_not_split_a_number_or_a_clause_without_a_boundary() {
+        let mut text = TextBuffer::default();
+        text.push("The exact total for the shipment after all the changes was 1,250.75 at 13:");
+        assert_eq!(text.next(false, true), None);
+        text.push("15 that afternoon");
+        assert_eq!(text.next(false, true), None);
+        assert!(text
+            .next(true, true)
+            .unwrap()
+            .ends_with("13:15 that afternoon"));
+    }
+
+    #[test]
+    fn a_group_separator_is_not_a_word_boundary() {
+        assert_eq!(
+            word_boundary("note the number 1\u{202f}234", 0),
+            Some("note the number ".len())
+        );
     }
 }

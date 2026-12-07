@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     ffi::OsString,
     fs::{self, File},
     io::{self, Write},
@@ -21,6 +22,9 @@ pub const STARTUP_MARKER: &str = "vox: cuda startup complete";
 const STARTUP_DEADLINE: Duration = Duration::from_secs(180);
 const STOP_DEADLINE: Duration = Duration::from_secs(2);
 const MAX_REPLY_BYTES: u64 = 512 * 1024;
+const MAX_STDERR_READ_BYTES: u64 = 8192;
+const STDERR_TAIL_LINES: usize = 8;
+const STDERR_LINE_CHARS: usize = 512;
 const COMPUTE_FAMILIES: &[&str] = &[
     "MatMul",
     "Conv",
@@ -51,7 +55,7 @@ pub struct Worker {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     registration: Option<oneshot::Receiver<io::Result<()>>>,
-    last_stderr: watch::Receiver<Option<String>>,
+    stderr_tail: watch::Receiver<VecDeque<String>>,
     startup_files: tempfile::TempDir,
 }
 
@@ -90,11 +94,11 @@ impl Worker {
             .kill_on_drop(true)
             .spawn()?;
         let (diagnostics, registration) = oneshot::channel();
-        let (stderr_tail, last_stderr) = watch::channel(None);
-        tokio::spawn(check_registration(
+        let (stderr_writer, stderr_tail) = watch::channel(VecDeque::new());
+        tokio::spawn(monitor_stderr(
             child.stderr.take().unwrap(),
             diagnostics,
-            stderr_tail,
+            stderr_writer,
         ));
         Ok(Self {
             input: child.stdin.take().unwrap(),
@@ -102,7 +106,7 @@ impl Worker {
             child,
             startup_files,
             registration: Some(registration),
-            last_stderr,
+            stderr_tail,
         })
     }
 
@@ -197,7 +201,7 @@ impl Worker {
 
     async fn drain_stderr(&mut self) {
         let _ = timeout(Duration::from_millis(50), async {
-            while self.last_stderr.changed().await.is_ok() {}
+            while self.stderr_tail.changed().await.is_ok() {}
         })
         .await;
     }
@@ -213,10 +217,17 @@ impl Worker {
     }
 
     fn log_native_failure(&self, failure: &str) {
-        let last = self.last_stderr.borrow();
-        match last.as_deref() {
-            Some(line) => eprintln!("CUDA worker {failure}; last stderr: {line}"),
-            None => eprintln!("CUDA worker {failure}"),
+        let tail = self
+            .stderr_tail
+            .borrow()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        if tail.is_empty() {
+            eprintln!("CUDA worker {failure}");
+        } else {
+            eprintln!("CUDA worker {failure}; recent stderr: {tail}");
         }
     }
 
@@ -249,36 +260,57 @@ fn decode_reply<T: DeserializeOwned>(line: &[u8]) -> io::Result<Reply<T>> {
     serde_json::from_slice(line).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-async fn check_registration(
+async fn monitor_stderr(
     stderr: ChildStderr,
     diagnostics: oneshot::Sender<io::Result<()>>,
-    stderr_tail: watch::Sender<Option<String>>,
+    stderr_tail: watch::Sender<VecDeque<String>>,
 ) {
     let mut stderr = BufReader::new(stderr);
     let mut diagnostics = Some(diagnostics);
     let mut rejected = false;
+    let mut discarding_stderr_line = false;
     let mut line = Vec::new();
-    while let Ok(count) = (&mut stderr).take(8192).read_until(b'\n', &mut line).await {
+    loop {
+        line.clear();
+        let Ok(count) = (&mut stderr)
+            .take(MAX_STDERR_READ_BYTES)
+            .read_until(b'\n', &mut line)
+            .await
+        else {
+            return;
+        };
         if count == 0 {
             return;
         }
+        let oversized = count as u64 == MAX_STDERR_READ_BYTES && line.last() != Some(&b'\n');
+        if std::mem::replace(&mut discarding_stderr_line, oversized) {
+            continue;
+        }
         let message = String::from_utf8_lossy(&line);
-        if !message.trim().is_empty() && message.trim() != STARTUP_MARKER {
-            let bounded = message
+        let startup_complete = !oversized && message.trim() == STARTUP_MARKER;
+        if !startup_complete {
+            let bounded: String = message
                 .trim()
                 .chars()
                 .filter(|character| !character.is_control())
-                .take(512)
+                .take(STDERR_LINE_CHARS)
                 .collect();
-            stderr_tail.send_replace(Some(bounded));
+            if !bounded.is_empty() {
+                stderr_tail.send_modify(|tail| {
+                    if tail.len() == STDERR_TAIL_LINES {
+                        tail.pop_front();
+                    }
+                    tail.push_back(bounded);
+                });
+            }
         }
         if let Some(report) = diagnostics.take() {
             let message = message.to_ascii_lowercase();
-            rejected |= count == 8192
+            rejected |= oversized
                 || message.contains("fallback to cpu")
                 || message.contains("cuda provider is disabled")
                 || message.contains("failed to enable cuda");
-            if message.trim() == STARTUP_MARKER {
+            if startup_complete {
                 let result = if rejected {
                     Err(io::Error::other("CUDA provider registration failed"))
                 } else {
@@ -289,7 +321,6 @@ async fn check_registration(
                 diagnostics = Some(report);
             }
         }
-        line.clear();
     }
 }
 
@@ -311,17 +342,45 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn request_reports_worker_status_after_abrupt_exit() {
+    async fn request_preserves_native_diagnostics_after_abrupt_exit() {
         let mut worker = Worker::start(
             Path::new("/bin/sh"),
-            vec!["-c".into(), "printf 'vox: cuda startup complete\\n' >&2; printf '{\"status\":\"ready\"}\\n'; read request; printf 'native failure\\n' >&2; exit 23".into()],
-        ).await.unwrap();
+            vec![
+                "-c".into(),
+                r#"
+                printf 'vox: cuda startup complete\n' >&2
+                printf '{"status":"ready"}\n'
+                read request
+                i=0
+                while [ "$i" -lt 7 ]; do
+                    printf 'setup %s\n' "$i" >&2
+                    i=$((i + 1))
+                done
+                printf 'native allocation failed\n' >&2
+                printf 'native context%016000d continuation\n' 0 >&2
+                printf 'fatal runtime error: foreign exception\n' >&2
+                exit 23
+            "#
+                .into(),
+            ],
+        )
+        .await
+        .unwrap();
         let error = worker.request_audio(b"request\n", 12).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         assert!(error.to_string().contains("23"), "{error}");
+        assert!(!error.to_string().contains("native allocation failed"));
+        let tail = worker.stderr_tail.borrow();
+        assert_eq!(tail.len(), STDERR_TAIL_LINES);
+        assert_eq!(tail.front().unwrap(), "setup 2");
+        assert_eq!(tail[STDERR_TAIL_LINES - 3], "native allocation failed");
+        let context = &tail[STDERR_TAIL_LINES - 2];
+        assert!(context.starts_with("native context"));
+        assert!(!context.contains("continuation"));
+        assert_eq!(context.len(), STDERR_LINE_CHARS);
         assert_eq!(
-            worker.last_stderr.borrow().as_deref(),
-            Some("native failure")
+            tail.back().unwrap(),
+            "fatal runtime error: foreign exception"
         );
     }
 }

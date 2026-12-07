@@ -23,6 +23,13 @@ pub(super) struct Candidate {
     pub end_sample: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum EarlyEvidence {
+    Confirm,
+    Echo,
+    Pending,
+}
+
 pub(super) struct Response {
     pub id: Identity,
     pub output: ConversationResponseOutput,
@@ -142,21 +149,36 @@ impl Response {
     }
 
     pub fn has_evidence(&self, text: &str) -> bool {
-        strong_non_echo(text, &self.generated)
+        strong_non_echo(text, self.echo_reference())
     }
 
-    pub fn has_early_evidence(&self, text: &str) -> bool {
-        early_non_echo(text, &self.generated)
-    }
-
-    pub fn take_generated_text(&mut self) -> String {
-        std::mem::take(&mut self.generated)
-    }
-
-    pub fn release(&mut self) {
-        if let Some(candidate) = &mut self.candidate {
-            candidate.held = false;
+    pub fn evidence_for_candidate(&self, id: u64, text: &str) -> EarlyEvidence {
+        if self
+            .candidate
+            .as_ref()
+            .is_some_and(|candidate| candidate.evidence.candidate_id == id)
+        {
+            classify_early_evidence(text, self.echo_reference())
+        } else {
+            EarlyEvidence::Pending
         }
+    }
+
+    fn echo_reference(&self) -> &str {
+        if self.sequence == 0 {
+            ""
+        } else {
+            &self.generated
+        }
+    }
+
+    pub fn take_echo_reference(&mut self) -> Option<String> {
+        (!self.echo_reference().is_empty()).then(|| std::mem::take(&mut self.generated))
+    }
+
+    pub fn release_hold(&mut self) -> Option<u64> {
+        let candidate = self.candidate.as_mut()?;
+        std::mem::replace(&mut candidate.held, false).then_some(candidate.evidence.candidate_id)
     }
 
     pub fn encode_audio(
@@ -218,8 +240,13 @@ impl Drop for Response {
 }
 
 pub(super) fn strong_non_echo(text: &str, generated: &str) -> bool {
-    let words = words(text);
-    if matches!(words.as_slice(), [first, second] if matches!(
+    let heard = words(text);
+    let reference = words(generated);
+    is_strong_non_echo(&heard, &reference)
+}
+
+fn is_strong_non_echo(words: &[String], assistant: &[String]) -> bool {
+    if matches!(words, [first, second] if matches!(
         (first.as_str(), second.as_str()),
         ("uh", "huh") | ("mm", "hmm") | ("uh", "uh") | ("oh", "okay") | ("okay", "okay")
     )) {
@@ -229,29 +256,36 @@ pub(super) fn strong_non_echo(text: &str, generated: &str) -> bool {
         return matches!(
             words[0].as_str(),
             "stop" | "wait" | "no" | "cancel" | "hold"
-        ) && !generated_words(generated).any(|word| word == words[0]);
+        ) && !assistant.contains(&words[0]);
     }
     if words.len() < 2 {
         return false;
     }
-    let assistant = generated_words(generated).collect::<Vec<_>>();
-    !assistant.windows(words.len()).any(|part| part == words)
+    !is_verbatim_echo(words, assistant)
         && words.iter().filter(|word| assistant.contains(word)).count() * 4 < words.len() * 3
 }
 
-fn early_non_echo(text: &str, generated: &str) -> bool {
-    let count = generated_words(text).take(3).count();
-    count != 2 && strong_non_echo(text, generated)
+fn classify_early_evidence(text: &str, generated: &str) -> EarlyEvidence {
+    let heard = words(text);
+    let reference = words(generated);
+    if heard.len() >= 3 && is_verbatim_echo(&heard, &reference) {
+        EarlyEvidence::Echo
+    } else if heard.len() != 2 && is_strong_non_echo(&heard, &reference) {
+        EarlyEvidence::Confirm
+    } else {
+        EarlyEvidence::Pending
+    }
+}
+
+fn is_verbatim_echo(words: &[String], reference: &[String]) -> bool {
+    reference.windows(words.len()).any(|part| part == words)
 }
 
 fn words(text: &str) -> Vec<String> {
-    generated_words(text).collect()
-}
-
-fn generated_words(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|word| !word.is_empty())
         .map(str::to_ascii_lowercase)
+        .collect()
 }
 
 async fn pump_response(
@@ -304,7 +338,83 @@ async fn pump_response(
 
 #[cfg(test)]
 mod tests {
-    use super::{early_non_echo, strong_non_echo};
+    use super::*;
+
+    fn response_with_text(text: &str) -> Response {
+        Response {
+            id: Identity {
+                response: "r1".into(),
+                generation: "g1".into(),
+            },
+            output: ConversationResponseOutput::default(),
+            interruptible: true,
+            candidate: None,
+            text: None,
+            worker: tokio::spawn(async {}),
+            generated: text.into(),
+            sequence: 0,
+            audio_rate: 24_000,
+            synthesis_rate: 24_000,
+            resampler: None,
+            next_audio: Instant::now(),
+            synthesis_done: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_with_no_emitted_audio_cannot_mask_an_interruption_as_echo() {
+        let mut response = response_with_text("This is the next stop.");
+        assert!(response.begin_candidate(EvidenceRequest {
+            speech_start: 512,
+            candidate_id: 7
+        }));
+        assert_eq!(
+            response.evidence_for_candidate(7, "Stop."),
+            EarlyEvidence::Confirm
+        );
+        assert!(response.has_evidence("Stop."));
+        response
+            .encode_audio(Pcm {
+                samples: vec![0.1; 480],
+                sample_rate: 24_000,
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            response.evidence_for_candidate(7, "Stop."),
+            EarlyEvidence::Pending
+        );
+        assert!(!response.has_evidence("Stop."));
+    }
+
+    #[tokio::test]
+    async fn an_early_echo_resume_preserves_the_candidate_for_later_user_speech() {
+        let mut response = response_with_text("The ferry is approaching the shore");
+        response
+            .encode_audio(Pcm {
+                samples: vec![0.1; 480],
+                sample_rate: 24_000,
+            })
+            .unwrap()
+            .unwrap();
+        let request = EvidenceRequest {
+            speech_start: 512,
+            candidate_id: 7,
+        };
+        assert!(response.begin_candidate(request));
+        assert_eq!(
+            response.evidence_for_candidate(6, "Approaching the shore."),
+            EarlyEvidence::Pending
+        );
+        assert_eq!(
+            response.evidence_for_candidate(7, "Approaching the shore."),
+            EarlyEvidence::Echo
+        );
+        assert_eq!(response.release_hold(), Some(7));
+        assert_eq!(response.release_hold(), None);
+        assert!(!response.begin_candidate(request));
+        assert!(response.has_evidence("Approaching the shore, could you go back please?"));
+    }
 
     #[test]
     fn cancellation_evidence_rejects_echo_and_backchannels() {
@@ -320,11 +430,41 @@ mod tests {
     #[test]
     fn short_interruptions_clear_only_with_enough_evidence() {
         let reply = "The ferry is approaching the shore";
-        assert!(early_non_echo("Stop.", reply));
-        assert!(!early_non_echo("uh huh", reply));
-        assert!(!early_non_echo("getting there", reply));
+        assert_eq!(
+            classify_early_evidence("Stop.", reply),
+            EarlyEvidence::Confirm
+        );
+        assert_eq!(
+            classify_early_evidence("uh huh", reply),
+            EarlyEvidence::Pending
+        );
+        assert_eq!(
+            classify_early_evidence("getting there", reply),
+            EarlyEvidence::Pending
+        );
         assert!(strong_non_echo("getting there", reply));
         assert!(!strong_non_echo("mm-hmm", reply));
-        assert!(!early_non_echo("stop", "This is the next stop"));
+        assert_eq!(
+            classify_early_evidence("stop", "This is the next stop"),
+            EarlyEvidence::Pending
+        );
+    }
+
+    #[test]
+    fn only_a_verbatim_phrase_is_enough_to_release_an_early_hold_as_echo() {
+        let reply = "The ferry is approaching the shore";
+        assert_eq!(
+            classify_early_evidence("Approaching the shore.", reply),
+            EarlyEvidence::Echo
+        );
+        assert_eq!(
+            classify_early_evidence("The shore.", reply),
+            EarlyEvidence::Pending
+        );
+        assert_eq!(
+            classify_early_evidence("The shore ferry.", reply),
+            EarlyEvidence::Pending
+        );
+        assert!(strong_non_echo("Can you go back?", reply));
     }
 }

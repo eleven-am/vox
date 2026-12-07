@@ -1,4 +1,4 @@
-use std::{collections::HashSet, fs, path::Path};
+use std::{fs, path::Path};
 
 use serde::Deserialize;
 use serde_json::json;
@@ -14,6 +14,7 @@ const FRAME: usize = 320;
 const TAIL: usize = SAMPLE_RATE as usize * 5;
 const ASSISTANT_TEXT: &str =
     "The assistant is preparing an unrelated report about railway timetables and coastal weather. ";
+const STREAMED_CLAUSE: &str = "Before I send the report to everyone who worked on the project, ";
 type Client = ConversationServiceClient<Channel>;
 type Commands = Sender<wire::ConverseClientMessage>;
 type Replies = Streaming<wire::ConverseServerMessage>;
@@ -21,25 +22,100 @@ type Replies = Streaming<wire::ConverseServerMessage>;
 pub(super) async fn check_synthesis(client: &mut Client, vox: &Vox) {
     for (name, text) in [
         ("short", "Hello. Can you hear me?".to_owned()),
-        ("previously_failed", ASSISTANT_TEXT.repeat(16)),
+        (
+            "previously_failed_sentence",
+            ASSISTANT_TEXT.trim().to_owned(),
+        ),
+        ("sustained_reply", ASSISTANT_TEXT.repeat(3)),
     ] {
+        println!(
+            "VOX_LIVE_GRPC {}",
+            json!({"kind": "synthesis_smoke_started", "case": name})
+        );
         timeout(Duration::from_secs(30), async {
             let (commands, mut replies) = open(client).await;
             let start = Instant::now();
             start_reply(&commands, name, text).await;
             let (response, pcm) = capture_audio(&mut replies, FRAME).await;
             assert!(!pcm.is_empty());
+            let first_pcm_ms = ms(start.elapsed());
+            wait_for_synthesis_done(&mut replies, name, &response).await;
             println!(
                 "VOX_LIVE_GRPC {}",
                 json!({
-                    "kind": "synthesis_smoke", "case": name, "first_pcm_ms": ms(start.elapsed()),
+                    "kind": "synthesis_smoke", "case": name, "first_pcm_ms": first_pcm_ms,
                     "response_id": response,
                 })
             );
             disconnect(commands, replies, vox).await;
         })
         .await
-        .unwrap_or_else(|_| panic!("synthesis smoke {name} did not emit PCM"));
+        .unwrap_or_else(|_| panic!("synthesis smoke {name} timed out"));
+    }
+    timeout(Duration::from_secs(30), check_streamed_clause(client, vox))
+        .await
+        .expect("streamed clause did not synthesize and complete");
+}
+
+async fn check_streamed_clause(client: &mut Client, vox: &Vox) {
+    let (commands, mut replies) = open(client).await;
+    let generation = "streamed_clause";
+    send_command(
+        &commands,
+        Command::ResponseStart(wire::ConversationResponseStart {
+            generation_id: generation.into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let start = Instant::now();
+    send_command(
+        &commands,
+        Command::ResponseDelta(wire::ConversationResponseDelta {
+            generation_id: generation.into(),
+            delta: STREAMED_CLAUSE.into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let (response, _) = capture_audio(&mut replies, FRAME).await;
+    let first_pcm_ms = ms(start.elapsed());
+    send_command(
+        &commands,
+        Command::ResponseDelta(wire::ConversationResponseDelta {
+            generation_id: generation.into(),
+            delta: "I will check the numbers once more.".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    send_command(
+        &commands,
+        Command::ResponseCommit(wire::ConversationResponseCommit {
+            generation_id: generation.into(),
+        }),
+    )
+    .await;
+    wait_for_synthesis_done(&mut replies, generation, &response).await;
+    println!(
+        "VOX_LIVE_GRPC {}",
+        json!({"kind": "synthesis_smoke", "case": generation, "first_pcm_ms": first_pcm_ms,
+            "first_pcm_before_commit": true, "response_id": response})
+    );
+    disconnect(commands, replies, vox).await;
+}
+
+async fn wait_for_synthesis_done(replies: &mut Replies, generation: &str, response: &str) {
+    loop {
+        match next_reply(replies).await {
+            Reply::ResponseDone(event) => {
+                assert_eq!(event.generation_id, generation);
+                assert_eq!(event.response_id, response);
+                return;
+            }
+            Reply::ResponseCancelled(event) => panic!("synthesis cancelled: {}", event.reason),
+            _ => (),
+        }
     }
 }
 
@@ -69,7 +145,7 @@ struct Turns {
     cutoff: usize,
 }
 
-pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) {
+pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) -> usize {
     let manifest =
         fs::read_to_string(root.join("manifest.jsonl")).expect("read pinned live fixtures");
     let trials: Vec<Trial> = manifest
@@ -109,7 +185,8 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) {
             "VOX_LIVE_GRPC {}",
             json!({
                 "kind": "turn", "id": trial.id, "cohort": trial.cohort, "pause_ms": trial.pause_ms,
-                "expected": trial.expected, "outcome": outcome.name(), "correct_final_ms": outcome.latency(),
+                "endpoint_reference": if trial.cohort == "original" { "rms_trimmed" } else { "annotated_eot" },
+                "expected": trial.expected, "outcome": outcome.name(), "endpoint_to_correct_final_ms": outcome.latency(),
                 "finals": finals.iter().map(|value| &value.text).collect::<Vec<_>>(),
                 "final_eou_scores": finals.iter().map(|value| value.eou_probability).collect::<Vec<_>>(),
             })
@@ -118,8 +195,10 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) {
     }
 
     let mut exact = Vec::new();
+    let mut cutoffs = 0;
     for (cohort, group) in groups {
         exact.extend_from_slice(&group.exact_ms);
+        cutoffs += group.cutoff;
         print_turns(cohort, group);
     }
     let count = exact.len();
@@ -127,6 +206,8 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) {
         "VOX_LIVE_GRPC {}",
         json!({
             "kind": "final_summary", "trials": trials.len(), "exact_uncut": count,
+            "cutoffs": cutoffs,
+            "endpoint_reference": "mixed_rms_trimmed_and_annotated_eot",
             "p50_ms": percentile(&mut exact, 0.50), "p90_ms": percentile(&mut exact, 0.90),
         })
     );
@@ -137,6 +218,7 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) {
         .take(3)
         .collect();
     let mut real_stops = 0;
+    let mut real_finals = 0;
     for trial in &true_trials {
         let pcm = to_pcm(&root.join(format!("{}.wav", trial.id)));
         let (commands, mut replies) = open(client).await;
@@ -144,6 +226,7 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) {
         let (response, _) = capture_audio(&mut replies, FRAME).await;
         let observation = observe_overlap(&commands, &mut replies, &response, &pcm).await;
         real_stops += usize::from(observation.cleared_cleanly());
+        real_finals += usize::from(observation.has_correct_final(&trial.expected, pcm.len()));
         report_overlap("real", &trial.id, &pcm, Some(&trial.expected), &observation);
         disconnect(commands, replies, vox).await;
     }
@@ -151,6 +234,7 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) {
     let mut echo_cuts = 0;
     let mut echo_finals = 0;
     let mut echo_resumes = 0;
+    let mut echo_audio_during_hold = 0;
     for case in 1..=3 {
         let (commands, mut replies) = open(client).await;
         start_reply(&commands, "echo", ASSISTANT_TEXT.repeat(16)).await;
@@ -159,6 +243,7 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) {
         echo_cuts += usize::from(observation.clear.is_some());
         echo_finals += usize::from(!observation.finals.is_empty());
         echo_resumes += usize::from(observation.resumes > 0 && observation.played_after_resume);
+        echo_audio_during_hold += observation.audio_during_hold;
         report_overlap(
             "kokoro_pcm_loopback",
             &case.to_string(),
@@ -169,16 +254,20 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) {
         disconnect(commands, replies, vox).await;
     }
     let stop = control_pcm("Stop.").await;
-    let stop = run_control(client, vox, "stop", &stop, Some("Stop.")).await;
+    let spoken_stop = run_control(client, vox, "stop", &stop, Some("Stop.")).await;
     assert!(
-        stop.cleared_cleanly(),
+        spoken_stop.cleared_cleanly(),
         "short stop did not clear the old reply"
     );
-    assert!(matches!(stop.finals.as_slice(), [event] if words(&event.text).as_slice() == ["stop"]));
+    assert!(
+        matches!(spoken_stop.finals.as_slice(), [event] if words(&event.text).as_slice() == ["stop"])
+    );
+    check_overlap_before_first_audio(client, vox, &stop).await;
+    check_cancel_during_user_pause(client, vox, &stop).await;
     let noise = abrupt_noise();
     let noise = run_control(client, vox, "brief_noise", &noise, None).await;
     assert!(
-        noise.clear.is_none() && noise.finals.is_empty(),
+        noise.clear.is_none() && noise.finals.is_empty() && noise.audio_during_hold == 0,
         "brief noise cancelled or reached the agent"
     );
     if noise.suspend.is_some() {
@@ -191,14 +280,21 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) {
         "VOX_LIVE_GRPC {}",
         json!({
             "kind":"interruption_summary", "real_trials":true_trials.len(), "real_cleared_without_stale_audio":real_stops,
+            "real_correct_finals":real_finals,
             "echo_trials":3, "echo_hard_cancels":echo_cuts, "echo_with_transcript":echo_finals, "echo_with_resume":echo_resumes,
-            "short_stop_cleared":stop.cleared_cleanly(), "brief_noise_suspended":noise.suspend.is_some(),
+            "echo_audio_during_hold":echo_audio_during_hold,
+            "short_stop_cleared":spoken_stop.cleared_cleanly(), "brief_noise_suspended":noise.suspend.is_some(),
         })
     );
     assert_eq!(
         real_stops,
         true_trials.len(),
         "real interruptions that did not stop the old reply"
+    );
+    assert_eq!(
+        real_finals,
+        true_trials.len(),
+        "incorrect or missing barge-in finals"
     );
     assert_eq!(
         (echo_cuts, echo_finals),
@@ -209,6 +305,127 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) {
         echo_resumes, 3,
         "echo control did not exercise a real hold followed by resumed audio"
     );
+    assert_eq!(echo_audio_during_hold, 0, "echo hold leaked audio");
+    cutoffs
+}
+
+async fn check_overlap_before_first_audio(client: &mut Client, vox: &Vox, stop: &[i16]) {
+    let (commands, mut replies) = open(client).await;
+    let generation = "unspoken_reply";
+    send_command(
+        &commands,
+        Command::ResponseStart(wire::ConversationResponseStart {
+            generation_id: generation.into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let response = loop {
+        if let Reply::ResponseCreated(event) = next_reply(&mut replies).await {
+            assert_eq!(event.generation_id, generation);
+            break event.response_id;
+        }
+    };
+    send_command(
+        &commands,
+        Command::ResponseDelta(wire::ConversationResponseDelta {
+            generation_id: generation.into(),
+            delta: "This is the next stop".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let outcome = observe_overlap(&commands, &mut replies, &response, stop).await;
+    report_overlap("before_first_audio", "stop", stop, Some("Stop."), &outcome);
+    assert!(outcome.cleared_cleanly(), "unspoken reply was not cleared");
+    assert!(outcome.has_correct_final("Stop.", stop.len()));
+    assert_eq!(outcome.reply_frames, 0, "unspoken reply emitted audio");
+    disconnect(commands, replies, vox).await;
+}
+
+async fn check_cancel_during_user_pause(client: &mut Client, vox: &Vox, speech: &[i16]) {
+    let (commands, mut replies) = open(client).await;
+    send_command(
+        &commands,
+        Command::ResponseStart(wire::ConversationResponseStart {
+            generation_id: "old_reply".into(),
+            allow_interruptions: Some(false),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert!(
+        matches!(next_reply(&mut replies).await, Reply::ResponseCreated(event) if event.generation_id == "old_reply")
+    );
+    let wait_for_pause = async {
+        loop {
+            match next_reply(&mut replies).await {
+                Reply::SpeechStopped(_) => return,
+                Reply::TranscriptDone(_) => panic!("the user turn already committed"),
+                _ => (),
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = wait_for_pause => (),
+        _ = play(&commands, Instant::now(), speech, TAIL) => panic!("no user speech pause"),
+    }
+    send_command(
+        &commands,
+        Command::ResponseCancel(wire::ConversationResponseCancel {
+            generation_id: "old_reply".into(),
+        }),
+    )
+    .await;
+    send_command(
+        &commands,
+        Command::ResponseStart(wire::ConversationResponseStart {
+            generation_id: "too_soon".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let rejection = timeout(Duration::from_secs(3), async {
+        let mut old_cancelled = false;
+        loop {
+            match replies.message().await.unwrap().unwrap().msg.unwrap() {
+                Reply::ResponseCancelled(event) => {
+                    assert_eq!(event.generation_id, "old_reply");
+                    assert_eq!(event.reason, "client_cancelled");
+                    old_cancelled = true;
+                }
+                Reply::Error(error) => {
+                    assert!(old_cancelled, "old reply was not canceled");
+                    return error;
+                }
+                Reply::ResponseCreated(_) => {
+                    panic!("cancel reopened reply admission before the user's final")
+                }
+                Reply::TranscriptDone(_) => panic!("pause committed without enough silence"),
+                _ => (),
+            }
+        }
+    })
+    .await
+    .expect("premature reply did not resolve");
+    assert_eq!(rejection.generation_id, "too_soon");
+    assert_eq!(rejection.code, "response_rejected_user_speech");
+    assert!(rejection.recoverable);
+    let start = Instant::now();
+    let ((), finals) = tokio::join!(
+        play(&commands, start, &[], TAIL),
+        read_finals(&mut replies, start + audio_time(TAIL)),
+    );
+    assert!(matches!(finals.as_slice(), [event] if words(&event.text).as_slice() == ["stop"]));
+    start_reply(&commands, "after_final", "I heard you.".into()).await;
+    timeout(Duration::from_secs(5), async {
+        let (response, _) = capture_audio(&mut replies, FRAME).await;
+        wait_for_synthesis_done(&mut replies, "after_final", &response).await;
+    })
+    .await
+    .expect("reply after final did not finish");
+    disconnect(commands, replies, vox).await;
 }
 
 async fn run_control(
@@ -238,7 +455,10 @@ async fn control_pcm(text: &str) -> Vec<i16> {
         .await
         .unwrap();
     assert!(status.success());
-    to_pcm(&wave)
+    let mut pcm = to_pcm(&wave);
+    let end = last_audible_frame_end(&pcm).expect("control phrase contained no audible speech");
+    pcm.truncate(end);
+    pcm
 }
 
 fn abrupt_noise() -> Vec<i16> {
@@ -409,7 +629,10 @@ struct Overlap {
     suspend: Option<Instant>,
     clear: Option<Instant>,
     resumes: usize,
+    longest_resumed_hold: Option<Duration>,
     stale_frames: usize,
+    audio_during_hold: usize,
+    reply_frames: usize,
     wrong_clear_reason: bool,
     played_after_resume: bool,
     finals: Vec<ReceivedFinal>,
@@ -422,8 +645,44 @@ impl Overlap {
             .zip(self.suspend)
             .is_some_and(|(clear, suspend)| suspend <= clear)
             && self.stale_frames == 0
+            && self.audio_during_hold == 0
             && !self.wrong_clear_reason
     }
+
+    fn has_correct_final(&self, expected: &str, input_samples: usize) -> bool {
+        let Some((start, clear)) = self.start.zip(self.clear) else {
+            return false;
+        };
+        matches!(self.finals.as_slice(), [event]
+            if event.at >= clear
+                && event.at >= start + audio_time(input_samples)
+                && words(&event.text) == words(expected))
+    }
+}
+
+#[test]
+fn barge_in_requires_the_only_correct_final_after_input_and_clear() {
+    let start = Instant::now();
+    let input_samples = SAMPLE_RATE as usize;
+    let input_end = start + audio_time(input_samples);
+    let clear = input_end + Duration::from_millis(100);
+    let mut observation = Overlap {
+        start: Some(start),
+        clear: Some(start),
+        finals: vec![ReceivedFinal {
+            at: input_end - Duration::from_millis(1),
+            end_sample: input_samples,
+            text: "Wait, please.".into(),
+            eou_probability: None,
+        }],
+        ..Default::default()
+    };
+    assert!(!observation.has_correct_final("Wait, please.", input_samples));
+    observation.clear = Some(clear);
+    observation.finals[0].at = input_end;
+    assert!(!observation.has_correct_final("Wait, please.", input_samples));
+    observation.finals[0].at = clear;
+    assert!(observation.has_correct_final("Wait, please.", input_samples));
 }
 
 async fn observe_overlap(
@@ -439,31 +698,36 @@ async fn observe_overlap(
             start: Some(start),
             ..Default::default()
         };
-        let mut candidate_ids = HashSet::new();
+        let mut held_by = None;
         while let Ok(event) = tokio::time::timeout_at(end, next_reply(replies)).await {
             let now = Instant::now();
             match event {
                 Reply::AudioSuspend(event) if event.response_id == response => {
                     result.suspend.get_or_insert(now);
-                    candidate_ids.insert(event.candidate_id);
+                    held_by = Some((event.candidate_id, now));
                 }
                 Reply::AudioClear(event) if event.response_id == response => {
                     result.clear.get_or_insert(now);
                     result.wrong_clear_reason |= event.reason != "interrupted";
+                    held_by = None;
                 }
-                Reply::AudioResume(event)
-                    if event.response_id == response
-                        && candidate_ids.remove(&event.candidate_id) =>
-                {
-                    result.resumes += 1
+                Reply::AudioResume(event) if event.response_id == response => {
+                    if let Some((_, since)) = held_by.take_if(|(id, _)| *id == event.candidate_id) {
+                        let elapsed = now.duration_since(since);
+                        result.longest_resumed_hold =
+                            result.longest_resumed_hold.max(Some(elapsed));
+                        result.resumes += 1;
+                    }
                 }
-                Reply::AudioDelta(event)
-                    if event.response_id == response && result.clear.is_some() =>
-                {
-                    result.stale_frames += 1
-                }
-                Reply::AudioDelta(event) if event.response_id == response && result.resumes > 0 => {
-                    result.played_after_resume = true
+                Reply::AudioDelta(event) if event.response_id == response => {
+                    result.reply_frames += 1;
+                    if result.clear.is_some() {
+                        result.stale_frames += 1;
+                    } else if held_by.is_some() {
+                        result.audio_during_hold += 1;
+                    } else if result.resumes > 0 {
+                        result.played_after_resume = true;
+                    }
                 }
                 Reply::TranscriptDone(event) => result.finals.push(received_final(event)),
                 _ => (),
@@ -495,8 +759,11 @@ fn report_overlap(
             "kind":"overlap", "case":kind, "id":id, "suspend_ms":observation.suspend.map(since_onset),
             "clear_ms":observation.clear.map(since_onset), "resumes":observation.resumes,
             "audio_after_resume":observation.played_after_resume,
+            "longest_resumed_hold_ms":observation.longest_resumed_hold.map(ms),
+            "audio_during_hold":observation.audio_during_hold,
+            "reply_frames":observation.reply_frames,
             "stale_audio_frames":observation.stale_frames, "wrong_clear_reason":observation.wrong_clear_reason,
-            "correct_final_ms":correct.map(|event| ms(event.at.duration_since(last))),
+                "input_end_to_first_exact_event_ms":correct.map(|event| ms(event.at.duration_since(last))),
             "finals":observation.finals.iter().map(|event| &event.text).collect::<Vec<_>>(),
         })
     );
@@ -506,11 +773,35 @@ fn first_audible_frame(pcm: &[i16]) -> usize {
     FRAME
         * pcm
             .chunks(FRAME)
-            .position(|frame| {
-                let energy: f64 = frame.iter().map(|sample| f64::from(*sample).powi(2)).sum();
-                energy / frame.len() as f64 >= 120.0_f64.powi(2)
-            })
+            .position(|frame| frame_rms(frame) >= 120.0)
             .expect("overlap fixture contains no audible frame")
+}
+
+fn last_audible_frame_end(pcm: &[i16]) -> Option<usize> {
+    let frames = pcm.chunks(FRAME);
+    let peak = frames.clone().map(frame_rms).fold(0.0_f64, f64::max);
+    if peak == 0.0 {
+        return None;
+    }
+    let threshold = (f64::from(i16::MAX) * 0.01).min(peak * 0.25);
+    let last = frames.map(frame_rms).rposition(|rms| rms >= threshold)?;
+    Some(((last + 1) * FRAME).min(pcm.len()))
+}
+
+fn frame_rms(frame: &[i16]) -> f64 {
+    let energy: f64 = frame.iter().map(|sample| f64::from(*sample).powi(2)).sum();
+    (energy / frame.len() as f64).sqrt()
+}
+
+#[test]
+fn control_endpoint_excludes_trailing_silence_and_keeps_a_partial_speech_frame() {
+    let mut pcm = vec![0; FRAME];
+    pcm.extend([2000; FRAME]);
+    pcm.extend([0; FRAME * 2]);
+    assert_eq!(last_audible_frame_end(&pcm), Some(FRAME * 2));
+    pcm.truncate(FRAME + 10);
+    assert_eq!(last_audible_frame_end(&pcm), Some(FRAME + 10));
+    assert_eq!(last_audible_frame_end(&[0; FRAME]), None);
 }
 
 fn audio_time(samples: usize) -> Duration {

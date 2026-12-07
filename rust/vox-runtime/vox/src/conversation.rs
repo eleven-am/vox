@@ -17,7 +17,7 @@ use vox_stt::{
 use crate::Vox;
 
 use self::{
-    response::{Identity, Output, Response, ResponseEvent},
+    response::{EarlyEvidence, Identity, Output, Response, ResponseEvent},
     settings::Settings,
 };
 use crate::grpc::wire::{
@@ -92,7 +92,6 @@ pub(crate) async fn run(
         state: State::Idle,
         response: None,
         generations: HashSet::new(),
-        speech_active: false,
         next_candidate: 0,
         turn: TurnText::default(),
     };
@@ -108,7 +107,6 @@ struct Session {
     state: State,
     response: Option<Response>,
     generations: HashSet<String>,
-    speech_active: bool,
     next_candidate: u64,
     turn: TurnText,
 }
@@ -150,7 +148,7 @@ impl Session {
                         return Ok(());
                     }
                 },
-                _ = wait_deadline(deadline) => self.reject_candidate("evidence_deadline", false).await?,
+                _ = wait_deadline(deadline) => self.resume_candidate_audio().await?,
                 _ = wait_deadline(next_audio), if deadline.is_none() && drain_done => self.finish_response().await?,
                 event = receive_audio(next_audio, &mut tts), if deadline.is_none() && !drain_done => if let Some(event) = event { self.audio(event).await?; },
                 result = audio.flush_pending(&mut pending_pcm), if has_pcm => result?,
@@ -200,11 +198,11 @@ impl Session {
                 )
                 .await;
         }
-        if self.speech_active || matches!(self.state, State::Listening | State::Interrupted) {
+        if self.turn.is_in_progress() {
             return self
                 .error(
                     "response_rejected_user_speech",
-                    "user speech is active",
+                    "user turn is still open",
                     generation,
                 )
                 .await;
@@ -308,8 +306,7 @@ impl Session {
         if let Some(allowed) = command.allow_interruptions {
             response.interruptible = self.settings.allow_interruptions && allowed;
             if !response.interruptible {
-                self.reject_candidate("response_uninterruptible", true)
-                    .await?;
+                self.reject_candidate("response_uninterruptible").await?;
             }
         }
         Ok(())
@@ -350,12 +347,7 @@ impl Session {
             return self.no_match(generation).await;
         }
         self.terminate("client_cancelled", "").await?;
-        self.transition(if self.speech_active {
-            State::Listening
-        } else {
-            State::Idle
-        })
-        .await
+        self.transition(self.turn.idle_state()).await
     }
 
     async fn replace(
@@ -371,9 +363,13 @@ impl Session {
                 )
                 .await;
         }
-        if self.speech_active || matches!(self.state, State::Listening | State::Interrupted) {
+        if self.turn.is_in_progress() {
             return self
-                .error("response_rejected_user_speech", "user speech is active", "")
+                .error(
+                    "response_rejected_user_speech",
+                    "user turn is still open",
+                    "",
+                )
                 .await;
         }
         let supersedes_generation_id = self
@@ -412,7 +408,6 @@ impl Session {
         match event {
             LiveEvent::SpeechStarted { sample } => self.speech_started(sample).await,
             LiveEvent::SpeechStopped { sample } => {
-                self.speech_active = false;
                 if let Some(candidate) = self
                     .response
                     .as_mut()
@@ -426,15 +421,17 @@ impl Session {
                 .await
             }
             LiveEvent::InterruptionEvidence { candidate_id, text } => {
-                if self.has_candidate(candidate_id)
-                    && self
-                        .response
-                        .as_ref()
-                        .is_some_and(|response| response.has_early_evidence(&text))
-                {
-                    self.confirm_interruption(&text).await?;
+                let evidence = self
+                    .response
+                    .as_ref()
+                    .map_or(EarlyEvidence::Pending, |response| {
+                        response.evidence_for_candidate(candidate_id, &text)
+                    });
+                match evidence {
+                    EarlyEvidence::Confirm => self.confirm_interruption(&text).await,
+                    EarlyEvidence::Echo => self.resume_candidate_audio().await,
+                    EarlyEvidence::Pending => Ok(()),
                 }
-                Ok(())
             }
             LiveEvent::EndpointScored {
                 probability,
@@ -467,14 +464,13 @@ impl Session {
     }
 
     async fn speech_started(&mut self, sample: u64) -> Result<(), Status> {
-        self.speech_active = true;
         self.turn.speech_start.get_or_insert(sample);
         self.emit(Event::SpeechStarted(wire::ConversationSpeechStarted {
             timestamp_ms: milliseconds(sample),
         }))
         .await?;
         if self.response.is_some() {
-            self.reject_candidate("speech_resumed", true).await?;
+            self.reject_candidate("speech_resumed").await?;
         }
         if let Some(response) = &mut self.response {
             self.next_candidate = self.next_candidate.checked_add(1).ok_or_else(|| {
@@ -503,20 +499,16 @@ impl Session {
     }
 
     async fn finish_turn(&mut self, end_sample: u64) -> Result<(), Status> {
-        self.speech_active = false;
         let turn = std::mem::take(&mut self.turn);
         if let Some(response) = &self.response {
             if response.candidate.is_some() && response.has_evidence(&turn.text) {
                 self.confirm_interruption(&turn.text).await?;
             } else {
-                self.reject_candidate(
-                    if turn.text.is_empty() {
-                        "empty_transcript"
-                    } else {
-                        "insufficient_transcript_evidence"
-                    },
-                    true,
-                )
+                self.reject_candidate(if turn.text.is_empty() {
+                    "empty_transcript"
+                } else {
+                    "insufficient_transcript_evidence"
+                })
                 .await?;
                 return Ok(());
             }
@@ -541,13 +533,6 @@ impl Session {
         }))
         .await?;
         self.transition(State::Thinking).await
-    }
-
-    fn has_candidate(&self, id: u64) -> bool {
-        self.response
-            .as_ref()
-            .and_then(|response| response.candidate.as_ref())
-            .is_some_and(|candidate| candidate.evidence.candidate_id == id)
     }
 
     async fn confirm_interruption(&mut self, transcript: &str) -> Result<(), Status> {
@@ -586,43 +571,45 @@ impl Session {
             })
     }
 
-    async fn reject_candidate(&mut self, reason: &str, terminal: bool) -> Result<(), Status> {
-        let elapsed = self.vad_active_ms();
+    async fn resume_candidate_audio(&mut self) -> Result<(), Status> {
         let Some(response) = &mut self.response else {
             return Ok(());
         };
-        let Some(candidate) = &response.candidate else {
+        let Some(candidate_id) = response.release_hold() else {
             return Ok(());
         };
         let id = response.id.clone();
-        let candidate_id = candidate.evidence.candidate_id;
-        let held = candidate.held;
-        response.release();
-        if terminal {
-            response.candidate = None;
-            self.evidence.request(None);
-        }
-        if held {
-            self.emit(Event::AudioResume(wire::ConversationAudioResume {
-                response_id: id.response.clone(),
-                generation_id: id.generation.clone(),
-                candidate_id,
-            }))
-            .await?;
-        }
-        if terminal {
-            self.emit(Event::InterruptionFalsePositive(
-                wire::ConversationInterruptionFalsePositive {
-                    response_id: id.response,
-                    generation_id: id.generation,
-                    vad_active_ms: elapsed,
-                    reason: reason.into(),
-                    partial_transcript: String::new(),
-                },
-            ))
-            .await?;
-        }
-        Ok(())
+        self.emit(Event::AudioResume(wire::ConversationAudioResume {
+            response_id: id.response,
+            generation_id: id.generation,
+            candidate_id,
+        }))
+        .await
+    }
+
+    async fn reject_candidate(&mut self, reason: &str) -> Result<(), Status> {
+        let elapsed = self.vad_active_ms();
+        self.resume_candidate_audio().await?;
+        let Some(response) = self
+            .response
+            .as_mut()
+            .filter(|response| response.candidate.is_some())
+        else {
+            return Ok(());
+        };
+        response.candidate = None;
+        self.evidence.request(None);
+        let id = response.id.clone();
+        self.emit(Event::InterruptionFalsePositive(
+            wire::ConversationInterruptionFalsePositive {
+                response_id: id.response,
+                generation_id: id.generation,
+                vad_active_ms: elapsed,
+                reason: reason.into(),
+                partial_transcript: String::new(),
+            },
+        ))
+        .await
     }
 
     async fn audio(&mut self, event: ResponseEvent) -> Result<(), Status> {
@@ -665,15 +652,12 @@ impl Session {
         };
         self.evidence.request(None);
         if response.candidate.is_some() {
-            self.turn.retired_reply = Some(response.take_generated_text());
+            if let Some(reference) = response.take_echo_reference() {
+                self.turn.retired_reply = Some(reference);
+            }
         }
         let id = response.id.clone();
-        self.transition(if self.speech_active {
-            State::Listening
-        } else {
-            State::Idle
-        })
-        .await?;
+        self.transition(self.turn.idle_state()).await?;
         self.emit(Event::ResponseDone(wire::ConversationResponseDone {
             response_id: id.response,
             generation_id: id.generation,
@@ -688,12 +672,7 @@ impl Session {
             .map(|response| response.id.generation.clone())
             .unwrap_or_default();
         self.terminate("response_failed", "").await?;
-        self.transition(if self.speech_active {
-            State::Listening
-        } else {
-            State::Idle
-        })
-        .await?;
+        self.transition(self.turn.idle_state()).await?;
         self.error("response_failed", message, &generation).await
     }
 
@@ -831,6 +810,18 @@ struct TurnText {
 }
 
 impl TurnText {
+    fn is_in_progress(&self) -> bool {
+        self.speech_start.is_some()
+    }
+
+    fn idle_state(&self) -> State {
+        if self.is_in_progress() {
+            State::Listening
+        } else {
+            State::Idle
+        }
+    }
+
     fn append(&mut self, segment: TranscriptSegment) -> Result<(), Status> {
         let text = segment.text.trim();
         if text.is_empty() {
@@ -944,5 +935,18 @@ mod tests {
         }
         assert_eq!(turn.text, "first second");
         assert_eq!(turn.first_sample, Some(120));
+    }
+
+    #[test]
+    fn stopping_assistant_audio_does_not_close_the_users_uncommitted_turn() {
+        let mut turn = TurnText {
+            speech_start: Some(512),
+            ..Default::default()
+        };
+        assert!(turn.is_in_progress());
+        assert!(matches!(turn.idle_state(), State::Listening));
+        let _completed = std::mem::take(&mut turn);
+        assert!(!turn.is_in_progress());
+        assert!(matches!(turn.idle_state(), State::Idle));
     }
 }
