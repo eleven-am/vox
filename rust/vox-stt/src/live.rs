@@ -948,7 +948,9 @@ impl Segmenter {
         Ok(())
     }
 
-    fn score_pause(&mut self, mut window: AudioWindow, eof: bool, cursor: u64) -> AudioWindow {
+    fn score_pause(&mut self, window: AudioWindow, eof: bool, cursor: u64) -> AudioWindow {
+        #[cfg(feature = "turn-replay")]
+        let mut window = window;
         let Some(endpoint) = &mut self.mode.endpoint else {
             return window;
         };
