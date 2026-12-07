@@ -45,14 +45,30 @@ gpu_free() {
         awk 'NR == 1 && $1 ~ /^[0-9]+$/ { free=$1 } END { if (NR != 1 || free == "") exit 1; print free }'
 }
 
-run() {
+require_gpu_headroom() {
+    local phase=$1 minimum=$2
     local free
-    free=$(gpu_free)
-    if (( free < 6144 )); then
-        printf 'Not starting Vox benchmark: %s MiB free, 6144 MiB required\n' "$free" >&2
+    if ! free=$(gpu_free); then
+        printf 'GPU memory telemetry unavailable %s\n' "$phase" >&2
         return 75
     fi
-    nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv,noheader
+    if (( free < minimum )); then
+        printf 'GPU memory %s: %s MiB free, %s MiB required\n' "$phase" "$free" "$minimum" >&2
+        return 75
+    fi
+}
+
+terminate_replay() {
+    local pid=$1
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM -- "$pid" 2>/dev/null || true
+}
+
+run() {
+    require_gpu_headroom 'at startup' 6144 || return $?
+    if ! nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv,noheader; then
+        printf 'GPU device details unavailable after the startup memory check\n' >&2
+        return 75
+    fi
     export VOX_STT_CUDA_TEST_ASSETS="$assets/parakeet"
     export VOX_KOKORO_CUDA_TEST_ASSETS="$assets/kokoro"
     export VOX_CUDA_TEST_BIN_DIR=/usr/local/bin
@@ -62,11 +78,11 @@ run() {
 
     setsid vox-live-grpc-test --ignored --exact grpc_final_then_interruption_clears_reply_and_accepts_replacement --nocapture &
     local test_pid=$!
-    trap 'kill -TERM -- "-$test_pid" 2>/dev/null || true' TERM INT
+    trap 'terminate_replay "$test_pid"' TERM INT
     while kill -0 "$test_pid" 2>/dev/null; do
-        if ! free=$(gpu_free) || (( free < 2048 )); then
-            echo 'Stopping only the test: less than 2 GiB free GPU memory or telemetry unavailable' >&2
-            kill -TERM -- "-$test_pid" 2>/dev/null || true
+        if ! require_gpu_headroom 'during replay' 2048; then
+            echo 'Stopping only the Vox replay' >&2
+            terminate_replay "$test_pid"
             wait "$test_pid" || true
             return 75
         fi
