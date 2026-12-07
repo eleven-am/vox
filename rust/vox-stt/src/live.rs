@@ -10,7 +10,7 @@ use tokio::{
 use crate::stitch::{Stitcher, Window, OVERLAP_SAMPLES};
 use crate::{parakeet::Recognition, scheduler::Admission, Error, Result, TranscriptSegment};
 use crate::{
-    turn_endpoint::{score_audio_span, TextEvidence, TurnEndpoint, MAX_SILENCE},
+    turn_endpoint::{score_audio_span, TextEvidence, TurnEndpoint, FALLBACK_SILENCE, MAX_SILENCE},
     SmartTurn, MAX_WINDOW_SAMPLES, SAMPLE_RATE,
 };
 use vox_runtime::cuda::checked_asset;
@@ -1010,7 +1010,10 @@ impl Segmenter {
         if silence < TURN_SILENCE_SAMPLES {
             return Ok(());
         }
-        if self.mode.endpoint.is_some() && self.rollover_end == Some(end) && silence < MAX_SILENCE {
+        if self.mode.endpoint.is_some()
+            && self.rollover_end == Some(end)
+            && silence < FALLBACK_SILENCE
+        {
             return Ok(());
         }
         if let Some(endpoint) = self
@@ -1247,7 +1250,7 @@ mod tests {
     #[test]
     fn pause_uses_audio_clock_and_leaves_room_to_detect_resumption_at_each_boundary() {
         let end = SAMPLE_RATE as u64;
-        for boundary in [TURN_SILENCE_SAMPLES, MAX_SILENCE] {
+        for boundary in [TURN_SILENCE_SAMPLES, FALLBACK_SILENCE, MAX_SILENCE] {
             assert!(confirmed_silence(end, end + boundary) < boundary);
             assert_eq!(
                 confirmed_silence(end, end + boundary + ONSET_LOOKAHEAD_SAMPLES),

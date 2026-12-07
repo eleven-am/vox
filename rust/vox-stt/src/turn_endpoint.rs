@@ -7,7 +7,8 @@ use crate::{smart_turn::COMPLETE_THRESHOLD, Error, Result, SmartTurn, SAMPLE_RAT
 #[cfg(feature = "turn-replay")]
 use crate::turn_replay::PauseTrace;
 
-pub(crate) const MAX_SILENCE: u64 = SAMPLE_RATE as u64 * 35 / 10;
+pub(crate) const MAX_SILENCE: u64 = SAMPLE_RATE as u64 * 42 / 10;
+pub(crate) const FALLBACK_SILENCE: u64 = SAMPLE_RATE as u64 * 35 / 10;
 const MAX_SCORE_TAIL: u64 = SAMPLE_RATE as u64 / 5;
 const CONFIDENT_END: f32 = 0.85;
 const CONFIRM_STATEMENT: u64 = SAMPLE_RATE as u64 * 21 / 10;
@@ -77,10 +78,12 @@ impl TextEvidence {
         {
             return Self::Direct;
         }
+        if is_acknowledgment(&words) {
+            return Self::Statement;
+        }
         match words.as_slice() {
             [word] => match word.as_str() {
                 "stop" | "wait" | "cancel" => Self::Direct,
-                "yes" | "no" | "okay" | "ok" | "sure" | "correct" | "right" => Self::Statement,
                 _ => Self::MayContinue,
             },
             [first, second]
@@ -94,6 +97,23 @@ impl TextEvidence {
             [_, _] | [_, _, _] => Self::MayContinue,
             _ => Self::Statement,
         }
+    }
+}
+
+fn is_acknowledgment(words: &[String]) -> bool {
+    let Some((first, rest)) = words.split_first() else {
+        return false;
+    };
+    if !matches!(
+        first.as_str(),
+        "yes" | "no" | "okay" | "ok" | "sure" | "correct" | "right"
+    ) {
+        return false;
+    }
+    match rest {
+        [] => true,
+        [second] => matches!(second.as_str(), "correct" | "sir" | "ma'am" | "ma’am"),
+        _ => false,
     }
 }
 
@@ -199,20 +219,17 @@ fn release(
     let Some(probability) = probability else {
         return Ok(None);
     };
-    if silence >= MAX_SILENCE {
-        return Ok(Some(probability));
-    }
-    let Some(text) = text else {
-        return Ok(None);
-    };
     let required = match text {
-        TextEvidence::Empty => 0,
-        TextEvidence::Direct if probability >= CONFIDENT_END => 0,
-        TextEvidence::Statement if probability >= CONFIDENT_END => CONFIRM_STATEMENT,
-        TextEvidence::Direct | TextEvidence::Statement if probability > COMPLETE_THRESHOLD => {
+        Some(TextEvidence::Empty) => 0,
+        Some(TextEvidence::Direct) if probability >= CONFIDENT_END => 0,
+        Some(TextEvidence::Statement) if probability >= CONFIDENT_END => CONFIRM_STATEMENT,
+        Some(TextEvidence::Direct | TextEvidence::Statement)
+            if probability > COMPLETE_THRESHOLD =>
+        {
             CONFIRM_UNCERTAIN
         }
-        _ => MAX_SILENCE,
+        Some(TextEvidence::MayContinue) | None => MAX_SILENCE,
+        _ => FALLBACK_SILENCE,
     };
     Ok((silence >= required).then_some(probability))
 }
@@ -252,7 +269,10 @@ mod tests {
             release(Some(0.4), SAMPLE_RATE as u64 * 3, text).unwrap(),
             None
         );
-        assert_eq!(release(Some(0.4), MAX_SILENCE, text).unwrap(), Some(0.4));
+        assert_eq!(
+            release(Some(0.4), FALLBACK_SILENCE, text).unwrap(),
+            Some(0.4)
+        );
         assert_eq!(release(None, MAX_SILENCE, text).unwrap(), None);
         assert_eq!(release(Some(0.99), MAX_SILENCE - 1, None).unwrap(), None);
         assert_eq!(release(Some(0.99), MAX_SILENCE, None).unwrap(), Some(0.99));
@@ -282,7 +302,7 @@ mod tests {
     #[test]
     fn a_confident_short_fragment_cannot_commit_before_the_continuation_window() {
         for (text, score, resumed_after_ms) in [
-            ("Saturday, August fifteenth.", 0.98846483, 3450),
+            ("Saturday, August fifteenth.", 0.98846483, 4_136),
             ("Tomorrow morning.", 0.95, 2500),
         ] {
             let evidence = Some(TextEvidence::from_transcript(text));
@@ -301,8 +321,15 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_acknowledgment_waits_for_the_statement_boundary() {
-        for (text, score) in [("Yes.", 0.9759293), ("Okay.", 0.95), ("No.", 0.95)] {
+    fn an_acknowledgment_waits_for_the_statement_boundary() {
+        for (text, score) in [
+            ("Yes.", 0.9759293),
+            ("Okay.", 0.95),
+            ("No.", 0.95),
+            ("Yes, correct.", 0.9875312),
+            ("Yes, sir.", 0.9719372),
+            ("No, ma’am.", 0.95),
+        ] {
             let evidence = Some(TextEvidence::from_transcript(text));
             assert_eq!(
                 release(Some(score), CONFIRM_STATEMENT - 1, evidence).unwrap(),
@@ -319,7 +346,7 @@ mod tests {
 
     #[test]
     fn a_clear_question_or_command_does_not_wait_for_the_continuation_window() {
-        for text in ["Are you ready?", "Stop.", "Go ahead."] {
+        for text in ["Are you ready?", "Stop.", "Go ahead.", "No, thanks."] {
             let evidence = Some(TextEvidence::from_transcript(text));
             assert_eq!(
                 release(Some(0.9), u64::from(SAMPLE_RATE), evidence).unwrap(),

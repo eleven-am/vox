@@ -54,9 +54,10 @@ async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
         if let Some(fixtures) = fixtures {
             let failures = grpc_metrics::run(&mut client, &fixtures, &vox).await;
             assert!(
-                failures.cutoffs == 0 && failures.resumed_replies.is_empty(),
-                "{} final transcript cutoffs; replies resumed during real interruptions: {:?}",
+                failures.cutoffs == 0 && failures.missing_finals == 0 && failures.resumed_replies.is_empty(),
+                "{} final transcript cutoffs; {} missing finals; replies resumed during real interruptions: {:?}",
                 failures.cutoffs,
+                failures.missing_finals,
                 failures.resumed_replies
             );
         }

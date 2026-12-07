@@ -148,6 +148,7 @@ struct Turns {
 
 pub(super) struct AcceptanceFailures {
     pub cutoffs: usize,
+    pub missing_finals: usize,
     pub resumed_replies: Vec<String>,
 }
 
@@ -202,9 +203,13 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) -> Acceptan
 
     let mut exact = Vec::new();
     let mut cutoffs = 0;
+    let mut missing_finals = 0;
+    let mut wrong_finals = 0;
     for (cohort, group) in groups {
         exact.extend_from_slice(&group.exact_ms);
         cutoffs += group.cutoff;
+        missing_finals += group.missing;
+        wrong_finals += group.wrong;
         print_turns(cohort, group);
     }
     let count = exact.len();
@@ -212,7 +217,7 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) -> Acceptan
         "VOX_LIVE_GRPC {}",
         json!({
             "kind": "final_summary", "trials": trials.len(), "exact_uncut": count,
-            "cutoffs": cutoffs,
+            "cutoffs": cutoffs, "missing_finals": missing_finals, "wrong_finals": wrong_finals,
             "endpoint_reference": "mixed_rms_trimmed_and_annotated_eot",
             "p50_ms": percentile(&mut exact, 0.50), "p90_ms": percentile(&mut exact, 0.90),
         })
@@ -329,6 +334,7 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) -> Acceptan
     assert_eq!(echo_audio_during_hold, 0, "echo hold leaked audio");
     AcceptanceFailures {
         cutoffs,
+        missing_finals,
         resumed_replies: real_resumed,
     }
 }

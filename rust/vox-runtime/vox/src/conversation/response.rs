@@ -9,6 +9,7 @@ use super::settings::Settings;
 use crate::grpc::wire::{ConversationAudioDelta, ConversationResponseOutput};
 
 const EVIDENCE_DEADLINE: Duration = Duration::from_millis(1000);
+const SPEECH_EVIDENCE_DEADLINE: Duration = Duration::from_millis(2400);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Identity {
@@ -18,6 +19,7 @@ pub(super) struct Identity {
 
 pub(super) struct Candidate {
     hold_started: Instant,
+    has_tentative_speech: bool,
     evidence: EvidenceRequest,
     speech_started: Instant,
     speech_end: Option<u64>,
@@ -28,6 +30,7 @@ impl Candidate {
     fn new(evidence: EvidenceRequest, now: Instant) -> Self {
         Self {
             hold_started: now,
+            has_tentative_speech: false,
             evidence,
             speech_started: now,
             speech_end: None,
@@ -46,7 +49,18 @@ impl Candidate {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        self.held.then_some(self.hold_started + EVIDENCE_DEADLINE)
+        let duration = if self.has_tentative_speech {
+            SPEECH_EVIDENCE_DEADLINE
+        } else {
+            EVIDENCE_DEADLINE
+        };
+        self.held.then_some(self.hold_started + duration)
+    }
+
+    fn observe_tentative_speech(&mut self, now: Instant) {
+        if self.speech_end.is_none() && self.deadline().is_some_and(|deadline| now < deadline) {
+            self.has_tentative_speech = true;
+        }
     }
 
     pub fn stop_speech(&mut self, sample: u64) {
@@ -69,6 +83,7 @@ impl Candidate {
 pub(super) enum EarlyEvidence {
     Confirm,
     Echo,
+    TentativeSpeech,
     Pending,
 }
 
@@ -195,31 +210,32 @@ impl Response {
     }
 
     pub fn has_evidence(&self, text: &str) -> bool {
-        strong_non_echo(text, self.echo_reference())
+        strong_non_echo(text, echo_reference(self.sequence, &self.generated))
     }
 
-    pub fn evidence_for_candidate(&self, request: EvidenceRequest, text: &str) -> EarlyEvidence {
-        if self
+    pub fn observe_interruption_evidence(
+        &mut self,
+        request: EvidenceRequest,
+        text: &str,
+    ) -> EarlyEvidence {
+        let echo_reference = echo_reference(self.sequence, &self.generated);
+        let Some(candidate) = self
             .candidate
-            .as_ref()
-            .is_some_and(|candidate| candidate.evidence == request)
-        {
-            classify_early_evidence(text, self.echo_reference())
-        } else {
-            EarlyEvidence::Pending
+            .as_mut()
+            .filter(|candidate| candidate.evidence == request)
+        else {
+            return EarlyEvidence::Pending;
+        };
+        let classification = classify_early_evidence(text, echo_reference);
+        if classification == EarlyEvidence::TentativeSpeech {
+            candidate.observe_tentative_speech(Instant::now());
         }
-    }
-
-    fn echo_reference(&self) -> &str {
-        if self.sequence == 0 {
-            ""
-        } else {
-            &self.generated
-        }
+        classification
     }
 
     pub fn take_echo_reference(&mut self) -> Option<String> {
-        (!self.echo_reference().is_empty()).then(|| std::mem::take(&mut self.generated))
+        (!echo_reference(self.sequence, &self.generated).is_empty())
+            .then(|| std::mem::take(&mut self.generated))
     }
 
     pub fn release_hold(&mut self) -> Option<u64> {
@@ -285,6 +301,14 @@ impl Drop for Response {
     }
 }
 
+fn echo_reference(sequence: u32, generated: &str) -> &str {
+    if sequence == 0 {
+        ""
+    } else {
+        generated
+    }
+}
+
 pub(super) fn strong_non_echo(text: &str, generated: &str) -> bool {
     let heard = words(text);
     let reference = words(generated);
@@ -316,7 +340,21 @@ fn classify_early_evidence(text: &str, generated: &str) -> EarlyEvidence {
     let reference = words(generated);
     if heard.len() >= 3 && is_verbatim_echo(&heard, &reference) {
         EarlyEvidence::Echo
-    } else if heard.len() != 2 && is_strong_non_echo(&heard, &reference) {
+    } else if let [first, second] = heard.as_slice() {
+        if first != second
+            && !reference.contains(first)
+            && !reference.contains(second)
+            && is_strong_non_echo(&heard, &reference)
+            && !matches!(
+                (first.as_str(), second.as_str()),
+                ("all", "right") | ("yeah", "sure") | ("yes", "sure") | ("oh", "right")
+            )
+        {
+            EarlyEvidence::TentativeSpeech
+        } else {
+            EarlyEvidence::Pending
+        }
+    } else if is_strong_non_echo(&heard, &reference) {
         EarlyEvidence::Confirm
     } else {
         EarlyEvidence::Pending
@@ -416,7 +454,7 @@ mod tests {
         };
         assert!(response.begin_candidate(request));
         assert_eq!(
-            response.evidence_for_candidate(request, "Stop."),
+            response.observe_interruption_evidence(request, "Stop."),
             EarlyEvidence::Confirm
         );
         assert!(response.has_evidence("Stop."));
@@ -428,7 +466,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            response.evidence_for_candidate(request, "Stop."),
+            response.observe_interruption_evidence(request, "Stop."),
             EarlyEvidence::Pending
         );
         assert!(!response.has_evidence("Stop."));
@@ -450,7 +488,7 @@ mod tests {
         };
         assert!(response.begin_candidate(request));
         assert_eq!(
-            response.evidence_for_candidate(
+            response.observe_interruption_evidence(
                 EvidenceRequest {
                     candidate_id: 6,
                     ..request
@@ -460,7 +498,7 @@ mod tests {
             EarlyEvidence::Pending
         );
         assert_eq!(
-            response.evidence_for_candidate(request, "Approaching the shore."),
+            response.observe_interruption_evidence(request, "Approaching the shore."),
             EarlyEvidence::Echo
         );
         assert_eq!(response.release_hold(), Some(7));
@@ -490,11 +528,11 @@ mod tests {
         candidate.stop_speech(9_792);
         assert_eq!(candidate.speech_duration_ms(Instant::now()), 100);
         assert_eq!(
-            response.evidence_for_candidate(initial_request, "Please change direction."),
+            response.observe_interruption_evidence(initial_request, "Please change direction."),
             EarlyEvidence::Pending
         );
         assert_eq!(
-            response.evidence_for_candidate(resumed, "Please change direction."),
+            response.observe_interruption_evidence(resumed, "Please change direction."),
             EarlyEvidence::Confirm
         );
 
@@ -527,7 +565,7 @@ mod tests {
         );
         assert_eq!(
             classify_early_evidence("getting there", reply),
-            EarlyEvidence::Pending
+            EarlyEvidence::TentativeSpeech
         );
         assert!(strong_non_echo("getting there", reply));
         assert!(!strong_non_echo("mm-hmm", reply));
@@ -535,6 +573,90 @@ mod tests {
             classify_early_evidence("stop", "This is the next stop"),
             EarlyEvidence::Pending
         );
+    }
+
+    #[test]
+    fn tentative_speech_extends_only_a_live_hold_and_never_renews_its_cap() {
+        let start = Instant::now();
+        let request = EvidenceRequest {
+            speech_start: 512,
+            candidate_id: 7,
+        };
+        let mut candidate = Candidate::new(request, start);
+        assert_eq!(candidate.deadline(), Some(start + EVIDENCE_DEADLINE));
+        candidate.observe_tentative_speech(start + Duration::from_millis(800));
+        assert_eq!(candidate.deadline(), Some(start + SPEECH_EVIDENCE_DEADLINE));
+        candidate.continue_speech(8_192, start + Duration::from_millis(1100));
+        candidate.observe_tentative_speech(start + Duration::from_millis(1200));
+        assert_eq!(candidate.deadline(), Some(start + SPEECH_EVIDENCE_DEADLINE));
+
+        let mut stopped = Candidate::new(request, start);
+        stopped.stop_speech(1024);
+        stopped.observe_tentative_speech(start + Duration::from_millis(800));
+        assert_eq!(stopped.deadline(), Some(start + EVIDENCE_DEADLINE));
+
+        let mut expired = Candidate::new(request, start);
+        expired.observe_tentative_speech(start + EVIDENCE_DEADLINE);
+        assert_eq!(expired.deadline(), Some(start + EVIDENCE_DEADLINE));
+    }
+
+    #[tokio::test]
+    async fn only_current_non_echo_words_can_keep_a_reply_held() {
+        let mut response = response_with_text("The ferry is approaching the shore");
+        response
+            .encode_audio(Pcm {
+                samples: vec![0.1; 480],
+                sample_rate: 24_000,
+            })
+            .unwrap()
+            .unwrap();
+        let request = EvidenceRequest {
+            speech_start: 512,
+            candidate_id: 7,
+        };
+        assert!(response.begin_candidate(request));
+        let deadline = response.candidate.as_ref().unwrap().deadline().unwrap();
+
+        for text in [
+            "The shore.",
+            "Uh huh.",
+            "Ferry ferry.",
+            "Stop ferry.",
+            "All right.",
+            "Yeah sure.",
+        ] {
+            assert_eq!(
+                response.observe_interruption_evidence(request, text),
+                EarlyEvidence::Pending
+            );
+        }
+        let stale_request = EvidenceRequest {
+            speech_start: 0,
+            ..request
+        };
+        assert_eq!(
+            response.observe_interruption_evidence(stale_request, "Wait please."),
+            EarlyEvidence::Pending
+        );
+        assert_eq!(
+            response.candidate.as_ref().unwrap().deadline(),
+            Some(deadline)
+        );
+
+        assert_eq!(
+            response.observe_interruption_evidence(request, "Wait please."),
+            EarlyEvidence::TentativeSpeech
+        );
+        assert_eq!(
+            response.candidate.as_ref().unwrap().deadline(),
+            Some(deadline - EVIDENCE_DEADLINE + SPEECH_EVIDENCE_DEADLINE)
+        );
+        assert_eq!(
+            response.observe_interruption_evidence(request, "Approaching the shore."),
+            EarlyEvidence::Echo
+        );
+        assert_eq!(response.release_hold(), Some(request.candidate_id));
+        assert_eq!(response.candidate.as_ref().unwrap().deadline(), None);
     }
 
     #[test]

@@ -426,9 +426,9 @@ impl Session {
                 }
                 let evidence = self
                     .response
-                    .as_ref()
+                    .as_mut()
                     .map_or(EarlyEvidence::Pending, |response| {
-                        response.evidence_for_candidate(request, &text)
+                        response.observe_interruption_evidence(request, &text)
                     });
                 match evidence {
                     EarlyEvidence::Confirm => self.confirm_interruption(&text).await,
@@ -436,7 +436,7 @@ impl Session {
                         self.evidence.request(None);
                         self.resume_candidate_audio().await
                     }
-                    EarlyEvidence::Pending => Ok(()),
+                    EarlyEvidence::Pending | EarlyEvidence::TentativeSpeech => Ok(()),
                 }
             }
             LiveEvent::EndpointScored {
