@@ -16,6 +16,9 @@ use vox::Vox;
 use vox_stt::{LiveEvent, LiveFormat, LiveSession, SAMPLE_RATE};
 use vox_tts::{Event, Request, Usage, Voice};
 
+#[path = "live_grpc/metrics.rs"]
+mod grpc_metrics;
+
 const EXPECTED: &str =
     "ask not what your country can do for you ask what you can do for your country";
 
@@ -32,10 +35,13 @@ async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(serve_listener(vox.clone(), model, listener, None));
-    timeout(Duration::from_secs(60), async {
+    timeout(Duration::from_secs(750), async {
         let mut client = ConversationServiceClient::connect(format!("http://{address}"))
             .await
             .unwrap();
+        if let Some(fixtures) = env::var_os("VOX_LIVE_GRPC_FIXTURES") {
+            grpc_metrics::run(&mut client, &PathBuf::from(fixtures), &vox).await;
+        }
         let (commands, requests) = mpsc::channel(2);
         send_command(
             &commands,
@@ -295,8 +301,12 @@ fn settings() -> (vox_stt::Config, vox_tts::KokoroConfig, PathBuf) {
     let assets = path("VOX_STT_CUDA_TEST_ASSETS");
     let warmup = assets.join("source.wav");
     let workers = path("VOX_CUDA_TEST_BIN_DIR");
-    let silero = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../src/vox/streaming/assets/silero_vad.onnx");
+    let silero = env::var_os("VOX_LIVE_GRPC_SILERO")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../src/vox/streaming/assets/silero_vad.onnx")
+        });
     (
         vox_stt::Config {
             cuda_worker: workers.join("vox-stt-cuda-worker"),

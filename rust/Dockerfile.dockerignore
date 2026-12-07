@@ -32,3 +32,14 @@
 !src/vox/streaming/assets/silero_vad.onnx
 !proto/
 !proto/vox.proto
+!experiments/
+!experiments/speech-cuda/
+!experiments/speech-cuda/live-grpc.sh
+!experiments/speech-cuda/fetch-model.sh
+!experiments/speech-cuda/fetch-replay.sh
+!experiments/speech-cuda/replay-clips.tsv
+!experiments/speech-cuda/replay_fixtures.py
+!experiments/speech-cuda/rust-turn-fixtures.py
+!experiments/speech-cuda/turn-replay/
+!experiments/speech-cuda/turn-replay/fixtures.json
+!experiments/speech-cuda/turn-replay/stage.sh

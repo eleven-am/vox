@@ -45,3 +45,33 @@ jobs:
           }
           check_worker /usr/local/bin/vox-stt-cuda-worker /unused /unused 0 /unused
           check_worker /usr/local/bin/vox-kokoro-cuda-worker /unused 0 /unused
+
+  live-grpc-test-image:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-turn-replay' && startsWith(github.event.head_commit.message, 'Publish isolated Rust Vox live gRPC test')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/eleven-am/speech-cuda-probes:rust-vox-live-grpc-v1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and verify the live gRPC test runner on Linux
+        run: |
+          docker build --platform linux/amd64 --target live-grpc-test --tag "$IMAGE" --file rust/Dockerfile .
+          docker run --rm --entrypoint vox-live-grpc-test "$IMAGE" --exact grpc_metrics::delayed_fragment_from_before_the_resumption_is_still_a_cutoff
+          docker run --rm --entrypoint vox-live-grpc-test "$IMAGE" --ignored --list |
+            grep -Fx 'grpc_final_then_interruption_clears_reply_and_accepts_replacement: test'
+      - name: Verify the replay inputs are usable speech
+        run: docker run --rm "$IMAGE" check-fixtures
+      - name: Push only the live gRPC test tag
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE"

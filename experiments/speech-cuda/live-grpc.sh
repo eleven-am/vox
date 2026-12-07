@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=/opt/vox-gpu-fixtures
+assets=/assets
+
+stage() {
+    check_fixtures
+    bash "$root/fetch-model.sh" parakeet "$assets/parakeet"
+    local kokoro=https://huggingface.co/csukuangfj/kokoro-multi-lang-v1_0/resolve/f7b96bb6bef5c5da4d3aa4f4e0498fbbf62dc78b
+    mkdir -p "$assets/kokoro"
+    for file in model.onnx voices.bin tokens.txt; do
+        curl -fsSL --retry 2 --max-time 300 "$kokoro/$file" -o "$assets/kokoro/$file"
+    done
+    sha256sum --check --strict --status <<SUMS
+b40f62b166ac8164b0627ef48a0b358eda0985e272fb03ef5252e7206305da11  $assets/kokoro/model.onnx
+1c5a5b983d3d50d8586d437a51f3faa2da7919ce76a013c081e65671a3447c29  $assets/kokoro/voices.bin
+6ebb6bb288f20f3ae8d004d3c2ca27697da27c037d75e81a60e2a6a663f95425  $assets/kokoro/tokens.txt
+SUMS
+}
+
+check_fixtures() {
+    bash "$root/turn-replay/stage.sh" "$assets"
+    python3 -B - "$assets/replay" <<'PYTHON'
+import json
+import sys
+import wave
+from pathlib import Path
+
+import numpy
+
+root = Path(sys.argv[1])
+trials = [json.loads(line) for line in (root / "manifest.jsonl").read_text().splitlines()]
+assert len(trials) == 58, len(trials)
+for trial in trials:
+    with wave.open(str(root / (trial["id"] + ".wav")), "rb") as wav:
+        assert wav.getnframes() == trial["last_word"], trial["id"]
+        samples = numpy.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2").astype("int32")
+        assert numpy.max(numpy.abs(samples)) >= 32, f"audio has no usable speech: {trial['id']}"
+PYTHON
+}
+
+gpu_free() {
+    nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits |
+        awk 'NR == 1 && $1 ~ /^[0-9]+$/ { free=$1 } END { if (NR != 1 || free == "") exit 1; print free }'
+}
+
+run() {
+    local free
+    free=$(gpu_free)
+    if (( free < 6144 )); then
+        printf 'Not starting Vox benchmark: %s MiB free, 6144 MiB required\n' "$free" >&2
+        return 75
+    fi
+    nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv,noheader
+    export VOX_STT_CUDA_TEST_ASSETS="$assets/parakeet"
+    export VOX_KOKORO_CUDA_TEST_ASSETS="$assets/kokoro"
+    export VOX_CUDA_TEST_BIN_DIR=/usr/local/bin
+    export VOX_SMART_TURN_TEST_ONNX="$assets/smart-turn.onnx"
+    export VOX_LIVE_GRPC_FIXTURES="$assets/replay"
+    export VOX_LIVE_GRPC_SILERO=/usr/local/share/vox-stt/silero_vad.onnx
+
+    setsid vox-live-grpc-test --ignored --exact grpc_final_then_interruption_clears_reply_and_accepts_replacement --nocapture &
+    local test_pid=$!
+    trap 'kill -TERM -- "-$test_pid" 2>/dev/null || true' TERM INT
+    while kill -0 "$test_pid" 2>/dev/null; do
+        if ! free=$(gpu_free) || (( free < 2048 )); then
+            echo 'Stopping only the test: less than 2 GiB free GPU memory or telemetry unavailable' >&2
+            kill -TERM -- "-$test_pid" 2>/dev/null || true
+            wait "$test_pid" || true
+            return 75
+        fi
+        sleep 1
+    done
+    wait "$test_pid"
+}
+
+case "${1:-}" in
+    check-fixtures) check_fixtures ;;
+    stage) stage ;;
+    run) run ;;
+    *) echo 'Usage: live-grpc.sh check-fixtures|stage|run' >&2; exit 2 ;;
+esac

@@ -48,3 +48,22 @@ COPY --from=test /opt/sherpa/lib/ /opt/sherpa/lib/
 COPY --from=test /usr/local/bin/vox /usr/local/bin/vox-stt-cuda-worker /usr/local/bin/vox-kokoro-cuda-worker /usr/local/bin/
 COPY --from=test /usr/local/share/vox-stt/ /usr/local/share/vox-stt/
 ENTRYPOINT ["/usr/local/bin/vox"]
+
+FROM test AS live-grpc-binary
+RUN apt-get update && apt-get install -y --no-install-recommends jq && \
+    cargo test -p vox --test mixed_cuda --release --no-run --locked --message-format=json > /tmp/vox-test-build.json && \
+    install -m 755 "$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "mixed_cuda" and .executable != null) | .executable' /tmp/vox-test-build.json)" /usr/local/bin/vox-live-grpc-test
+
+FROM vox AS live-grpc-test
+ENV PATH=/opt/vox-fixture-python/bin:$PATH
+ENV PYTHONDONTWRITEBYTECODE=1
+RUN apt-get update && apt-get install -y --no-install-recommends curl jq sox python3 python3-venv libsndfile1 && \
+    python3 -m venv /opt/vox-fixture-python && \
+    /opt/vox-fixture-python/bin/pip install --no-cache-dir 'numpy==2.3.5' 'pyarrow==22.0.0' 'soundfile==0.13.1' && \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=live-grpc-binary /usr/local/bin/vox-live-grpc-test /usr/local/bin/
+COPY experiments/speech-cuda/live-grpc.sh experiments/speech-cuda/fetch-model.sh experiments/speech-cuda/fetch-replay.sh experiments/speech-cuda/replay-clips.tsv experiments/speech-cuda/replay_fixtures.py experiments/speech-cuda/rust-turn-fixtures.py /opt/vox-gpu-fixtures/
+COPY experiments/speech-cuda/turn-replay/fixtures.json experiments/speech-cuda/turn-replay/stage.sh /opt/vox-gpu-fixtures/turn-replay/
+ENTRYPOINT ["/bin/bash", "/opt/vox-gpu-fixtures/live-grpc.sh"]
+
+FROM vox AS release
