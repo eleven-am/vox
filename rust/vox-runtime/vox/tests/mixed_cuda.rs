@@ -39,11 +39,11 @@ async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
         let mut client = ConversationServiceClient::connect(format!("http://{address}"))
             .await
             .unwrap();
-        let cutoffs = if let Some(fixtures) = env::var_os("VOX_LIVE_GRPC_FIXTURES") {
+        let failures = if let Some(fixtures) = env::var_os("VOX_LIVE_GRPC_FIXTURES") {
             grpc_metrics::check_synthesis(&mut client, &vox).await;
-            grpc_metrics::run(&mut client, &PathBuf::from(fixtures), &vox).await
+            Some(grpc_metrics::run(&mut client, &PathBuf::from(fixtures), &vox).await)
         } else {
-            0
+            None
         };
         let (commands, requests) = mpsc::channel(2);
         send_command(
@@ -201,7 +201,14 @@ async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
         })
         .await
         .expect("disconnect retained admission");
-        assert_eq!(cutoffs, 0, "a final transcript cut off resumed speech");
+        if let Some(failures) = failures {
+            assert!(
+                failures.cutoffs == 0 && failures.resumed_replies.is_empty(),
+                "{} final transcript cutoffs; replies resumed during real interruptions: {:?}",
+                failures.cutoffs,
+                failures.resumed_replies
+            );
+        }
     })
     .await
     .expect("gRPC call did not complete");

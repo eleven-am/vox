@@ -63,7 +63,7 @@ def main():
             for kind, boundary in boundaries:
                 if boundary <= 0:
                     raise ValueError(f"missing speech at cut point: {trial['id']}")
-                for tail_ms in (400, 432):
+                for tail_ms in (200, 432):
                     snapshot = np.pad(audio[:boundary], (0, tail_ms * RATE // 1000))
                     label = f"fixture={trial['id']} boundary={kind} sample={boundary} tail_ms={tail_ms}"
                     differences.append(check_snapshot(session, args.binary, args.model, path, snapshot, label))

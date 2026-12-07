@@ -8,10 +8,21 @@ use crate::{smart_turn::COMPLETE_THRESHOLD, Error, Result, SmartTurn, SAMPLE_RAT
 use crate::turn_replay::PauseTrace;
 
 pub(crate) const MAX_SILENCE: u64 = SAMPLE_RATE as u64 * 35 / 10;
+const MAX_SCORE_TAIL: u64 = SAMPLE_RATE as u64 / 5;
 const CONFIDENT_END: f32 = 0.85;
 const CONFIRM_DECLARATION: u64 = SAMPLE_RATE as u64 * 21 / 10;
 const CONFIRM_UNCERTAIN: u64 = SAMPLE_RATE as u64 * 30 / 10;
 const SCORE_DEADLINE: Duration = Duration::from_secs(3);
+
+pub(crate) fn score_audio_span(
+    speech_start: u64,
+    speech_end: u64,
+    cursor: u64,
+) -> std::ops::Range<u64> {
+    let end = cursor.min(speech_end.saturating_add(MAX_SCORE_TAIL));
+    let start = speech_start.max(end.saturating_sub(crate::smart_turn::AUDIO_LIMIT as u64));
+    start..end
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TextEvidence {
@@ -199,6 +210,26 @@ fn release(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn score_keeps_observed_turn_context_without_counting_a_long_pause_as_an_acoustic_cue() {
+        let start = 2_000;
+        let end = 34_000;
+        assert_eq!(
+            score_audio_span(start, end, end + 1_600),
+            start..end + 1_600
+        );
+        assert_eq!(
+            score_audio_span(start, end, end + 6_400),
+            start..end + 3_200
+        );
+        let long_end = 12 * u64::from(SAMPLE_RATE);
+        let score_end = long_end + 3_200;
+        assert_eq!(
+            score_audio_span(start, long_end, long_end + 8_000),
+            score_end - crate::smart_turn::AUDIO_LIMIT as u64..score_end,
+        );
+    }
 
     #[test]
     fn ambiguous_scores_hold_but_unavailable_scores_do_not_silently_complete() {

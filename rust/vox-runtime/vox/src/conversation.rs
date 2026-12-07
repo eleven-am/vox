@@ -421,6 +421,9 @@ impl Session {
                 .await
             }
             LiveEvent::InterruptionEvidence { candidate_id, text } => {
+                if !self.evidence.accepts(candidate_id) {
+                    return Ok(());
+                }
                 let evidence = self
                     .response
                     .as_ref()
@@ -429,7 +432,10 @@ impl Session {
                     });
                 match evidence {
                     EarlyEvidence::Confirm => self.confirm_interruption(&text).await,
-                    EarlyEvidence::Echo => self.resume_candidate_audio().await,
+                    EarlyEvidence::Echo => {
+                        self.evidence.request(None);
+                        self.resume_candidate_audio().await
+                    }
                     EarlyEvidence::Pending => Ok(()),
                 }
             }

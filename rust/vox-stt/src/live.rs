@@ -10,8 +10,7 @@ use tokio::{
 use crate::stitch::{Stitcher, Window, OVERLAP_SAMPLES};
 use crate::{parakeet::Recognition, scheduler::Admission, Error, Result, TranscriptSegment};
 use crate::{
-    smart_turn::AUDIO_LIMIT,
-    turn_endpoint::{TextEvidence, TurnEndpoint, MAX_SILENCE},
+    turn_endpoint::{score_audio_span, TextEvidence, TurnEndpoint, MAX_SILENCE},
     SmartTurn, MAX_WINDOW_SAMPLES, SAMPLE_RATE,
 };
 use vox_runtime::cuda::checked_asset;
@@ -28,6 +27,7 @@ const DECODE_SILENCE_SECONDS: f32 = 0.4;
 const TURN_SILENCE_SAMPLES: u64 = SAMPLE_RATE as u64 * crate::DEFAULT_LIVE_SILENCE_MS as u64 / 1000;
 const MIN_SPEECH_SECONDS: f32 = 0.096;
 const EVIDENCE_SPEECH_SAMPLES: u64 = SAMPLE_RATE as u64 / 2;
+const EVIDENCE_RETRY_SAMPLES: u64 = SAMPLE_RATE as u64 * 85 / 100;
 const ONSET_LOOKAHEAD_SAMPLES: u64 = 5 * VAD_FRAME as u64;
 const MAX_SMART_PAUSE_SPAN: u64 = MAX_SILENCE + ONSET_LOOKAHEAD_SAMPLES;
 const VAD_LOOKBACK: usize = 4 * VAD_FRAME + (SAMPLE_RATE as f32 * MIN_SPEECH_SECONDS) as usize;
@@ -61,6 +61,12 @@ pub struct EvidenceControl(watch::Sender<Option<EvidenceRequest>>);
 impl EvidenceControl {
     pub fn request(&self, request: Option<EvidenceRequest>) {
         self.0.send_replace(request);
+    }
+
+    pub fn accepts(&self, candidate_id: u64) -> bool {
+        self.0
+            .borrow()
+            .is_some_and(|request| request.candidate_id == candidate_id)
     }
 }
 
@@ -276,7 +282,7 @@ async fn run_live(
     mut frames: mpsc::Receiver<Input>,
     transcripts: mpsc::Sender<LiveEvent>,
     mode: LiveMode,
-    evidence: watch::Receiver<Option<EvidenceRequest>>,
+    mut evidence: watch::Receiver<Option<EvidenceRequest>>,
 ) -> Result<()> {
     let slot = admission.hold_slot();
     let mut processor = tokio::task::spawn_blocking(move || {
@@ -293,6 +299,12 @@ async fn run_live(
     loop {
         let frame = tokio::select! {
             biased;
+            Ok(()) = evidence.changed() => {
+                let active = *evidence.borrow();
+                decoder.discard_revoked_evidence(active);
+                turn.start_candidate(&mut decoder);
+                continue;
+            }
             result = decoder.completed() => {
                 if let Some(mut decoded) = result? {
                     let active = *evidence.borrow();
@@ -338,11 +350,12 @@ async fn run_live(
             return Ok(());
         }
         turn.start_candidate(&mut decoder);
-        if !decoder.is_running() {
-            if let Some((request, samples)) = processed.evidence {
-                processor.segmenter.evidence_sent = Some(request.candidate_id);
-                decoder.start_evidence(request, samples);
-            }
+        if let Some((scan, samples)) = processed
+            .evidence
+            .filter(|(scan, _)| !decoder.is_running() && *evidence.borrow() == Some(scan.request))
+        {
+            processor.segmenter.evidence.record(scan);
+            decoder.start_evidence(scan.request, samples);
         }
     }
 }
@@ -359,7 +372,7 @@ struct LiveProcessor {
 struct ProcessedInput {
     processor: LiveProcessor,
     events: Vec<SegmenterEvent>,
-    evidence: Option<(EvidenceRequest, Vec<f32>)>,
+    evidence: Option<(EvidenceScan, Vec<f32>)>,
 }
 
 impl LiveProcessor {
@@ -656,6 +669,14 @@ impl LiveDecoder {
         }
     }
 
+    fn discard_revoked_evidence(&mut self, active: Option<EvidenceRequest>) {
+        if matches!(self, Self::Running(running) if matches!(running.purpose,
+            DecodePurpose::Evidence(request) if active != Some(request)))
+        {
+            self.cancel_request();
+        }
+    }
+
     fn cancel_request(&mut self) {
         if let Self::Running(running) = self {
             *self = Self::Idle(running.admission.clone());
@@ -782,7 +803,7 @@ impl Silero {
             speech_start: None,
             scored_pause: None,
             last_pause: 0,
-            evidence_sent: None,
+            evidence: EvidenceCadence::default(),
             mode: LiveMode::default(),
         })
     }
@@ -800,8 +821,48 @@ struct Segmenter {
     speech_start: Option<u64>,
     scored_pause: Option<ScoredPause>,
     last_pause: u64,
-    evidence_sent: Option<u64>,
+    evidence: EvidenceCadence,
     mode: LiveMode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EvidenceAttempt {
+    Opening,
+    Retry,
+}
+
+impl EvidenceAttempt {
+    fn required_samples(self) -> u64 {
+        match self {
+            Self::Opening => EVIDENCE_SPEECH_SAMPLES,
+            Self::Retry => EVIDENCE_RETRY_SAMPLES,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EvidenceScan {
+    request: EvidenceRequest,
+    attempt: EvidenceAttempt,
+}
+
+#[derive(Default)]
+struct EvidenceCadence(Option<EvidenceScan>);
+
+impl EvidenceCadence {
+    fn ready(&self, request: EvidenceRequest, cursor: u64) -> Option<EvidenceScan> {
+        let attempt = match self.0.filter(|scan| scan.request == request) {
+            None => EvidenceAttempt::Opening,
+            Some(scan) if scan.attempt == EvidenceAttempt::Opening => EvidenceAttempt::Retry,
+            Some(_) => return None,
+        };
+        let available = cursor.saturating_sub(request.speech_start);
+        (available >= attempt.required_samples()).then_some(EvidenceScan { request, attempt })
+    }
+
+    fn record(&mut self, scan: EvidenceScan) {
+        self.0 = Some(scan);
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1033,9 +1094,10 @@ impl Segmenter {
             let id = PauseId(self.last_pause);
             self.scored_pause = Some(ScoredPause { id, text: None });
             window.pause = Some(id);
-            let samples = ((cursor - window.start_sample) as usize).min(AUDIO_LIMIT);
-            let start = self.audio.len() - samples;
-            let snapshot: Vec<_> = self.audio.range(start..).copied().collect();
+            let span = score_audio_span(window.start_sample, window.end_sample(), cursor);
+            let head = cursor - self.audio.len() as u64;
+            let indices = (span.start - head) as usize..(span.end - head) as usize;
+            let snapshot = self.audio.range(indices).copied().collect();
             #[cfg(feature = "turn-replay")]
             {
                 window.trace = self.mode.trace.as_ref().map(Trace::begin_pause);
@@ -1049,24 +1111,20 @@ impl Segmenter {
         window
     }
 
-    fn evidence_audio(&self, request: EvidenceRequest) -> Option<(EvidenceRequest, Vec<f32>)> {
+    fn evidence_audio(&self, request: EvidenceRequest) -> Option<(EvidenceScan, Vec<f32>)> {
         let start = self
             .speech_start
             .filter(|sample| *sample == request.speech_start)?;
         let cursor = self.real_samples - self.pending.len() as u64;
-        if self.evidence_sent == Some(request.candidate_id)
-            || cursor.saturating_sub(start) < EVIDENCE_SPEECH_SAMPLES
-        {
-            return None;
-        }
+        let scan = self.evidence.ready(request, cursor)?;
         let head = cursor - self.audio.len() as u64;
         let lower = start.saturating_sub(VAD_LOOKBACK as u64).max(head);
-        let upper = start + EVIDENCE_SPEECH_SAMPLES;
+        let upper = start + scan.attempt.required_samples();
         if lower >= upper {
             return None;
         }
         Some((
-            request,
+            scan,
             self.audio
                 .range((lower - head) as usize..(upper - head) as usize)
                 .copied()
@@ -1230,6 +1288,53 @@ mod tests {
     }
 
     #[test]
+    fn an_unresolved_interruption_gets_one_longer_scan_and_no_more() {
+        let mut cadence = EvidenceCadence::default();
+        let request = EvidenceRequest {
+            speech_start: 2_048,
+            candidate_id: 3,
+        };
+        let opening = request.speech_start + EVIDENCE_SPEECH_SAMPLES;
+        let retry = request.speech_start + EVIDENCE_RETRY_SAMPLES;
+        assert!(cadence.ready(request, opening - 1).is_none());
+        let scan = cadence.ready(request, opening).unwrap();
+        assert_eq!(scan.attempt, EvidenceAttempt::Opening);
+        cadence.record(scan);
+        assert!(cadence.ready(request, retry - 1).is_none());
+        let scan = cadence.ready(request, retry).unwrap();
+        assert_eq!(scan.attempt, EvidenceAttempt::Retry);
+        cadence.record(scan);
+        assert!(cadence.ready(request, retry + 16_000).is_none());
+        let next = EvidenceRequest {
+            candidate_id: 4,
+            ..request
+        };
+        assert_eq!(
+            cadence.ready(next, opening).unwrap().attempt,
+            EvidenceAttempt::Opening
+        );
+    }
+
+    #[test]
+    fn resetting_the_evidence_request_rejects_a_queued_result() {
+        let control = EvidenceControl(watch::channel(None).0);
+        let request = EvidenceRequest {
+            speech_start: 16_000,
+            candidate_id: 3,
+        };
+        control.request(Some(request));
+        assert!(control.accepts(3));
+        control.request(None);
+        assert!(!control.accepts(3));
+        control.request(Some(EvidenceRequest {
+            candidate_id: 4,
+            ..request
+        }));
+        assert!(!control.accepts(3));
+        assert!(control.accepts(4));
+    }
+
+    #[test]
     fn rolling_window_keeps_space_for_a_late_pause_and_its_resumption() {
         let start = 1_000;
         let cursor = start + MAX_TURN_TAIL;
@@ -1315,6 +1420,20 @@ mod tests {
 
     #[tokio::test]
     async fn speech_resumption_removes_a_superseded_decode_from_the_gpu_queue() {
+        assert_queued_decode_is_removed(QueuedDecode::PauseTranscript).await;
+    }
+
+    #[tokio::test]
+    async fn revoked_interruption_evidence_is_removed_from_the_gpu_queue() {
+        assert_queued_decode_is_removed(QueuedDecode::InterruptionEvidence).await;
+    }
+
+    enum QueuedDecode {
+        PauseTranscript,
+        InterruptionEvidence,
+    }
+
+    async fn assert_queued_decode_is_removed(queued: QueuedDecode) {
         let gpu = vox_runtime::Gpu::start().unwrap();
         let (entered, running) = tokio::sync::oneshot::channel();
         let (release, blocked) = tokio::sync::oneshot::channel();
@@ -1349,8 +1468,17 @@ mod tests {
         let mut decoder = LiveDecoder::new(scheduler.admit(Work::Live).unwrap());
         let mut turn = LiveTurn::default();
         let (output, mut events) = mpsc::channel(4);
-        turn.set_candidate(audio_window(8_000), &mut decoder);
-        turn.start_candidate(&mut decoder);
+        let request = EvidenceRequest {
+            speech_start: 200,
+            candidate_id: 1,
+        };
+        match queued {
+            QueuedDecode::InterruptionEvidence => decoder.start_evidence(request, vec![0.1; 8_000]),
+            QueuedDecode::PauseTranscript => {
+                turn.set_candidate(audio_window(8_000), &mut decoder);
+                turn.start_candidate(&mut decoder);
+            }
+        }
         {
             let mut first_decode = std::pin::pin!(decoder.completed());
             assert!(
@@ -1362,7 +1490,13 @@ mod tests {
         }
         assert_eq!(scheduler.load().pending_windows, 1);
 
-        turn.resume(&mut decoder);
+        decoder.discard_revoked_evidence(Some(request));
+        assert_eq!(scheduler.load().pending_windows, 1);
+        decoder.discard_revoked_evidence(None);
+        if matches!(queued, QueuedDecode::PauseTranscript) {
+            assert_eq!(scheduler.load().pending_windows, 1);
+            turn.resume(&mut decoder);
+        }
         assert_eq!(scheduler.load().pending_windows, 0);
         turn.set_candidate(audio_window(20_000), &mut decoder);
         release.send(()).unwrap();

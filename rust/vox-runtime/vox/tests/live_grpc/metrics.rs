@@ -145,7 +145,12 @@ struct Turns {
     cutoff: usize,
 }
 
-pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) -> usize {
+pub(super) struct AcceptanceFailures {
+    pub cutoffs: usize,
+    pub resumed_replies: Vec<String>,
+}
+
+pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) -> AcceptanceFailures {
     let manifest =
         fs::read_to_string(root.join("manifest.jsonl")).expect("read pinned live fixtures");
     let trials: Vec<Trial> = manifest
@@ -219,6 +224,7 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) -> usize {
         .collect();
     let mut real_stops = 0;
     let mut real_finals = 0;
+    let mut real_resumed = Vec::new();
     for trial in &true_trials {
         let pcm = to_pcm(&root.join(format!("{}.wav", trial.id)));
         let (commands, mut replies) = open(client).await;
@@ -227,6 +233,9 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) -> usize {
         let observation = observe_overlap(&commands, &mut replies, &response, &pcm).await;
         real_stops += usize::from(observation.cleared_cleanly());
         real_finals += usize::from(observation.has_correct_final(&trial.expected, pcm.len()));
+        if observation.resumes != 0 {
+            real_resumed.push(trial.id.clone());
+        }
         report_overlap("real", &trial.id, &pcm, Some(&trial.expected), &observation);
         disconnect(commands, replies, vox).await;
     }
@@ -285,6 +294,7 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) -> usize {
         json!({
             "kind":"interruption_summary", "real_trials":true_trials.len(), "real_cleared_without_stale_audio":real_stops,
             "real_correct_finals":real_finals,
+            "real_replies_that_resumed":real_resumed,
             "echo_trials":3, "echo_hard_cancels":echo_cuts, "echo_with_transcript":echo_finals, "echo_with_resume":echo_resumes,
             "echo_audio_during_hold":echo_audio_during_hold,
             "short_stop_cleared":spoken_stop.cleared_cleanly(), "brief_noise_suspended":noise.suspend.is_some(),
@@ -310,7 +320,10 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) -> usize {
         "echo control did not exercise a real hold followed by resumed audio"
     );
     assert_eq!(echo_audio_during_hold, 0, "echo hold leaked audio");
-    cutoffs
+    AcceptanceFailures {
+        cutoffs,
+        resumed_replies: real_resumed,
+    }
 }
 
 async fn check_overlap_before_first_audio(client: &mut Client, vox: &Vox, stop: &[i16]) {
@@ -648,6 +661,7 @@ async fn capture_audio(replies: &mut Replies, at_least: usize) -> (String, Vec<i
 struct Overlap {
     suspend: Option<Instant>,
     clear: Option<Instant>,
+    confirmation: Option<(Instant, String)>,
     resumes: usize,
     longest_resumed_hold: Option<Duration>,
     stale_frames: usize,
@@ -722,6 +736,9 @@ async fn observe_overlap(
         while let Ok(event) = tokio::time::timeout_at(end, next_reply(replies)).await {
             let now = Instant::now();
             match event {
+                Reply::InterruptionDetected(event) if event.response_id == response => {
+                    result.confirmation = Some((now, event.partial_transcript));
+                }
                 Reply::AudioSuspend(event) if event.response_id == response => {
                     result.suspend.get_or_insert(now);
                     held_by = Some((event.candidate_id, now));
@@ -773,11 +790,15 @@ fn report_overlap(
     });
     let since_onset =
         |instant: Instant| ms(instant.saturating_duration_since(start + audio_time(first)));
+    let confirmation = observation.confirmation.as_ref().map(
+        |(at, text)| json!({"onset_to_confirmation_ms": since_onset(*at), "transcript": text}),
+    );
     println!(
         "VOX_LIVE_GRPC {}",
         json!({
             "kind":"overlap", "case":kind, "id":id, "suspend_ms":observation.suspend.map(since_onset),
             "clear_ms":observation.clear.map(since_onset), "resumes":observation.resumes,
+            "confirmation":confirmation,
             "audio_after_resume":observation.played_after_resume,
             "longest_resumed_hold_ms":observation.longest_resumed_hold.map(ms),
             "audio_during_hold":observation.audio_during_hold,
