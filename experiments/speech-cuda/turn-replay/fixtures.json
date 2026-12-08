@@ -8,6 +8,32 @@
     { "min_pause_ms": 2000, "count": 3 },
     { "min_pause_ms": 2500, "count": 1 }
   ],
+  "live_grpc_baseline": {
+    "commit": "c0e3d8d27dcb4c29264e54f7f0c501d3b31523df",
+    "reference_sha256": "a227563873c0386968a2c6bb675c9122b950e2b754e3c63ad1b45e7b46414456",
+    "exact": 39,
+    "mismatches": [
+      "original-3080-5032-0020-0",
+      "original-AMI_EN2002a_H02_FEO072_0082025_0082238-0",
+      "original-1320-122617-0014-2000",
+      "original-1320-122617-0014-2500",
+      "original-1320-122617-0014-3000",
+      "original-3080-5032-0020-500",
+      "original-3080-5032-0020-700",
+      "original-3080-5032-0020-1000",
+      "original-3080-5032-0020-1500",
+      "original-3080-5032-0020-2000",
+      "original-3080-5032-0020-2500",
+      "original-3080-5032-0020-3000",
+      "eot-en__376_36__user_turn_005",
+      "eot-en__558_23__user_turn_005",
+      "eot-en__983_24__user_turn_013",
+      "eot-en__1011_87__user_turn_001",
+      "eot-short-v4-validation-95-p164",
+      "eot-accented-v4-validation-1774",
+      "eot-accented-v4-validation-2306"
+    ]
+  },
   "parquet": {
     "validation-00000-of-00002.parquet": "52bf7ff71e83d0214d744693839f8a6b14e78e0f26db20dfdb7f589453a50103",
     "validation-00001-of-00002.parquet": "9737b395ee1ee3479cbbc9ee58490e9526b82412d8e1827b5084c4d876f04a8b"

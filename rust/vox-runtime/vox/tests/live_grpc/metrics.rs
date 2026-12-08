@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::{collections::BTreeSet, fs, path::Path};
 
 use serde::Deserialize;
 use serde_json::json;
@@ -139,6 +139,32 @@ struct ReceivedFinal {
     eou_probability: Option<f32>,
 }
 
+#[derive(Deserialize)]
+struct ReplayBaseline {
+    commit: String,
+    exact: usize,
+    mismatches: Vec<String>,
+}
+
+impl ReplayBaseline {
+    fn load(root: &Path, trials: &[Trial]) -> Self {
+        let contents = fs::read_to_string(root.join("live-grpc-baseline.json"))
+            .expect("read verified live gRPC baseline");
+        let baseline: Self = serde_json::from_str(&contents).expect("parse live gRPC baseline");
+        let ids: BTreeSet<_> = trials.iter().map(|trial| trial.id.as_str()).collect();
+        let mismatches: BTreeSet<_> = baseline.mismatches.iter().map(String::as_str).collect();
+        assert_eq!(ids.len(), trials.len(), "duplicate fixture ID");
+        assert_eq!(mismatches.len(), baseline.mismatches.len());
+        assert!(mismatches.is_subset(&ids), "baseline fixture set changed");
+        assert_eq!(ids.len() - mismatches.len(), baseline.exact);
+        baseline
+    }
+
+    fn regressed(&self, id: &str, outcome: &TurnResult) -> bool {
+        !matches!(outcome, TurnResult::Exact(_)) && !self.mismatches.iter().any(|known| known == id)
+    }
+}
+
 #[derive(Default)]
 struct Turns {
     exact_ms: Vec<f64>,
@@ -150,6 +176,7 @@ struct Turns {
 pub(super) struct AcceptanceFailures {
     pub cutoffs: usize,
     pub missing_finals: usize,
+    pub transcript_regressions: Vec<String>,
     pub resumed_replies: Vec<String>,
 }
 
@@ -166,6 +193,8 @@ pub(super) async fn run(
         .map(|line| serde_json::from_str(line).expect("parse fixture"))
         .collect();
     assert!(!trials.is_empty());
+    let baseline = ReplayBaseline::load(root, &trials);
+    let mut transcript_regressions = Vec::new();
     let mut groups = std::collections::BTreeMap::<&str, Turns>::new();
     let mut explicit_confirmations = Vec::new();
     for trial in &trials {
@@ -188,6 +217,9 @@ pub(super) async fn run(
         let listen = read_finals(&mut replies, start + audio_time(pcm.len() + TAIL));
         let ((), finals) = tokio::join!(send, listen);
         let outcome = classify(trial, last_word, &finals);
+        if baseline.regressed(&trial.id, &outcome) {
+            transcript_regressions.push(trial.id.clone());
+        }
         let group = groups.entry(&trial.cohort).or_default();
         match outcome {
             TurnResult::Exact(ms) => {
@@ -230,6 +262,7 @@ pub(super) async fn run(
         json!({
             "kind": "final_summary", "trials": trials.len(), "exact_uncut": count,
             "cutoffs": cutoffs, "missing_finals": missing_finals, "wrong_finals": wrong_finals,
+            "baseline_commit": baseline.commit, "transcript_regressions": transcript_regressions,
             "endpoint_reference": "mixed_rms_trimmed_and_annotated_eot",
             "p50_ms": percentile(&mut exact, 0.50), "p90_ms": percentile(&mut exact, 0.90),
         })
@@ -370,6 +403,7 @@ pub(super) async fn run(
     AcceptanceFailures {
         cutoffs,
         missing_finals,
+        transcript_regressions,
         resumed_replies: real_resumed,
     }
 }
@@ -869,6 +903,18 @@ fn percentile(values: &mut [f64], fraction: f64) -> Option<f64> {
     values.sort_by(f64::total_cmp);
     let rank = ((values.len() as f64 * fraction).ceil() as usize).saturating_sub(1);
     values.get(rank).copied()
+}
+
+#[test]
+fn an_improved_fixture_cannot_hide_a_new_transcript_regression() {
+    let baseline = ReplayBaseline {
+        commit: String::new(),
+        exact: 1,
+        mismatches: vec!["known_mismatch".into()],
+    };
+    assert!(!baseline.regressed("known_mismatch", &TurnResult::Exact(700.0)));
+    assert!(baseline.regressed("previously_exact", &TurnResult::Wrong));
+    assert!(!baseline.regressed("known_mismatch", &TurnResult::Wrong));
 }
 
 async fn capture_audio(replies: &mut Replies, at_least: usize) -> (String, Vec<i16>) {
