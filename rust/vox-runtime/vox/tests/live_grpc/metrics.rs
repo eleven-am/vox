@@ -899,7 +899,9 @@ async fn check_cancel_during_user_pause(client: &mut Client, vox: &Vox, speech: 
         play(&commands, start, &[], TAIL),
         read_turn_events(&mut replies, start + audio_time(TAIL)),
     );
-    assert!(matches!(events.finals.as_slice(), [event] if words(&event.text).as_slice() == ["stop"]));
+    assert!(
+        matches!(events.finals.as_slice(), [event] if words(&event.text).as_slice() == ["stop"])
+    );
     start_reply(&commands, "after_final", "I heard you.".into()).await;
     timeout(Duration::from_secs(5), async {
         let (response, _) = capture_audio(&mut replies, FRAME).await;
@@ -1087,12 +1089,14 @@ async fn read_turn_events(replies: &mut Replies, deadline: Instant) -> TurnEvent
     while let Ok(event) = tokio::time::timeout_at(deadline, next_reply(replies)).await {
         match event {
             Reply::TranscriptDone(event) => events.finals.push(received_final(event)),
-            Reply::TurnPreview(event) => {
+            Reply::TurnPreview(event) if events.finals.is_empty() => {
                 events.previews.insert(event.preview_id, event.transcript);
             }
             Reply::TurnPreviewRevoked(event) if events.finals.is_empty() => {
                 if events.previews.contains_key(&event.preview_id) {
-                    events.previews_revoked_before_final.insert(event.preview_id);
+                    events
+                        .previews_revoked_before_final
+                        .insert(event.preview_id);
                 }
             }
             _ => (),

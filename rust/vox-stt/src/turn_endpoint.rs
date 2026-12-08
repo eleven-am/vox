@@ -379,8 +379,14 @@ mod tests {
     fn a_short_reaction_with_open_punctuation_keeps_the_full_continuation_window() {
         for text in ["Oh jeez,", "Oh geez...", "Oh jeez…", "Oh jeez—"] {
             let evidence = Some(TextEvidence::from_transcript(text));
-            assert_eq!(release(Some(0.99), MAX_SILENCE - 1, evidence).unwrap(), None);
-            assert_eq!(release(Some(0.99), MAX_SILENCE, evidence).unwrap(), Some(0.99));
+            assert_eq!(
+                release(Some(0.99), MAX_SILENCE - 1, evidence).unwrap(),
+                None
+            );
+            assert_eq!(
+                release(Some(0.99), MAX_SILENCE, evidence).unwrap(),
+                Some(0.99)
+            );
         }
     }
 
