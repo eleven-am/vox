@@ -13,7 +13,7 @@ use vox::grpc::{
     },
 };
 use vox::Vox;
-use vox_stt::{EndpointModels, LiveEvent, LiveFormat, LiveSession, SAMPLE_RATE};
+use vox_stt::{LiveEvent, LiveFormat, LiveSession, SAMPLE_RATE};
 use vox_tts::{Event, Request, Usage, Voice};
 
 #[path = "live_grpc/metrics.rs"]
@@ -26,33 +26,6 @@ const EXPECTED: &str =
 const LIVE_ACCEPTANCE_TIMEOUT: Duration = Duration::from_secs(1_650);
 const LIFECYCLE_SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[cfg(feature = "multilingual-endpoint")]
-fn transcript_completion_model() -> vox_stt::TranscriptCompletion {
-    let path = env::var_os("VOX_TRANSCRIPT_COMPLETION_MODEL")
-        .map(PathBuf::from)
-        .expect("missing multilingual endpoint model");
-    vox_stt::TranscriptCompletion::load(&path).unwrap()
-}
-
-#[tokio::test]
-#[ignore = "requires the pinned public Namo ONNX model and tokenizer"]
-#[cfg(feature = "multilingual-endpoint")]
-async fn multilingual_model_scores_transcripts() {
-    let model = transcript_completion_model();
-    for (complete, incomplete) in [
-        ("That works for me.", "The important thing is that"),
-        ("Oui, je peux venir demain.", "Je voulais savoir si tu"),
-        ("Por favor, envíame un mensaje.", "Me gustaría saber si la"),
-    ] {
-        let complete_score = model.score(complete.to_owned()).await.unwrap();
-        let incomplete_score = model.score(incomplete.to_owned()).await.unwrap();
-        assert!(
-            complete_score > incomplete_score,
-            "{complete:?}={complete_score} {incomplete:?}={incomplete_score}"
-        );
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires isolated NVIDIA CUDA and pinned public model/fixture files"]
 async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
@@ -62,24 +35,10 @@ async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
         PathBuf::from(env::var_os("VOX_SMART_TURN_TEST_ONNX").expect("missing Smart Turn ONNX"));
     let model = vox_stt::SmartTurn::load(&model).unwrap();
     model.warm().await.unwrap();
-    let mode = env::var("VOX_ENDPOINT_REPLAY_ARM").unwrap_or_else(|_| "guard".into());
-    let models = match mode.as_str() {
-        "guard" => EndpointModels::Acoustic(model.clone()),
-        #[cfg(feature = "multilingual-endpoint")]
-        "multilingual" => {
-            let transcript = transcript_completion_model();
-            transcript.score("Warm up.".into()).await.unwrap();
-            EndpointModels::Multilingual {
-                acoustic: model.clone(),
-                transcript,
-            }
-        }
-        _ => panic!("unknown endpoint replay arm: {mode}"),
-    };
     let vox = Arc::new(Vox::start(stt, tts).unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(serve_listener(vox.clone(), models, listener, None));
+    let server = tokio::spawn(serve_listener(vox.clone(), model.clone(), listener, None));
     timeout(LIVE_ACCEPTANCE_TIMEOUT, async {
         let mut client = ConversationServiceClient::connect(format!("http://{address}"))
             .await
@@ -96,13 +55,7 @@ async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
         .expect("gRPC interruption, replacement, or disconnect did not finish");
         if let Some(fixtures) = fixtures {
             let failures = grpc_metrics::run(&mut client, &fixtures, &vox, &model).await;
-            let holdout = grpc_metrics::endpoint_holdout(
-                &mut client,
-                &fixtures,
-                &vox,
-                mode == "multilingual",
-            )
-            .await;
+            grpc_metrics::report_endpoint_holdout(&mut client, &fixtures, &vox).await;
             let preview = preview_agent::check(&mut client, &fixtures).await;
             assert!(
                 failures.cutoffs == 0
@@ -128,9 +81,6 @@ async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
                 failures.multilingual_failures,
                 failures.resumed_replies
             );
-            if mode == "multilingual" {
-                assert!(holdout, "multilingual endpoint did not meet its held-out latency and cutoff gates");
-            }
         }
     })
     .await

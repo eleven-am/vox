@@ -6,7 +6,6 @@ assets=/assets
 
 stage() {
     check_fixtures
-    stage_endpoint_model
     bash "$root/fetch-model.sh" parakeet "$assets/parakeet"
     local kokoro=https://huggingface.co/csukuangfj/kokoro-multi-lang-v1_0/resolve/f7b96bb6bef5c5da4d3aa4f4e0498fbbf62dc78b
     mkdir -p "$assets/kokoro"
@@ -18,14 +17,6 @@ b40f62b166ac8164b0627ef48a0b358eda0985e272fb03ef5252e7206305da11  $assets/kokoro
 1c5a5b983d3d50d8586d437a51f3faa2da7919ce76a013c081e65671a3447c29  $assets/kokoro/voices.bin
 6ebb6bb288f20f3ae8d004d3c2ca27697da27c037d75e81a60e2a6a663f95425  $assets/kokoro/tokens.txt
 SUMS
-}
-
-stage_endpoint_model() {
-    local model=https://huggingface.co/videosdk-live/Namo-Turn-Detector-v1-Multilingual/resolve/59245aac1f0a0f170277ebecc32ddaea418083b4
-    mkdir -p "$assets/namo"
-    for file in model_quant.onnx tokenizer.json; do
-        curl -fsSL --retry 2 --max-time 300 "$model/$file" -o "$assets/namo/$file"
-    done
 }
 
 check_fixtures() {
@@ -98,16 +89,7 @@ run() {
     export VOX_LIVE_GRPC_SILERO=/usr/local/share/vox-stt/silero_vad.onnx
     export VOX_LIVE_GRPC_TRACE_EVIDENCE=1
 
-    run_arm guard || return $?
-    require_gpu_headroom 'before candidate arm' 6144 || return $?
-    run_arm multilingual
-}
-
-run_arm() {
-    local arm=$1
-    printf 'VOX_ENDPOINT_ARM %s\n' "$arm"
-    VOX_ENDPOINT_REPLAY_ARM="$arm" VOX_TRANSCRIPT_COMPLETION_MODEL="$assets/namo" \
-        setsid vox-live-grpc-test --ignored --exact grpc_final_then_interruption_clears_reply_and_accepts_replacement --nocapture &
+    setsid vox-live-grpc-test --ignored --exact grpc_final_then_interruption_clears_reply_and_accepts_replacement --nocapture &
     local test_pid=$!
     trap 'terminate_replay "$test_pid"' TERM INT
     while kill -0 "$test_pid" 2>/dev/null; do
@@ -124,11 +106,7 @@ run_arm() {
 
 case "${1:-}" in
     check-fixtures) check_fixtures ;;
-    check-endpoint-model)
-        stage_endpoint_model
-        VOX_TRANSCRIPT_COMPLETION_MODEL="$assets/namo" exec vox-live-grpc-test --ignored --exact multilingual_model_scores_transcripts --nocapture
-        ;;
     stage) stage ;;
     run) run ;;
-    *) echo 'Usage: live-grpc.sh check-fixtures|check-endpoint-model|stage|run' >&2; exit 2 ;;
+    *) echo 'Usage: live-grpc.sh check-fixtures|stage|run' >&2; exit 2 ;;
 esac

@@ -13,7 +13,7 @@ use crate::stitch::{Stitcher, Window, OVERLAP_SAMPLES};
 use crate::{parakeet::Recognition, scheduler::Admission, Error, Result, TranscriptSegment};
 use crate::{
     turn_endpoint::{score_audio_span, TurnEndpoint, CONTINUATION_GUARD},
-    EndpointModels, MAX_WINDOW_SAMPLES, SAMPLE_RATE,
+    SmartTurn, MAX_WINDOW_SAMPLES, SAMPLE_RATE,
 };
 use vox_runtime::cuda::checked_asset;
 
@@ -124,7 +124,7 @@ impl LiveSession {
         admission: Admission,
         silero: &Silero,
         format: LiveFormat,
-        models: EndpointModels,
+        model: SmartTurn,
         turn_previews: bool,
     ) -> Result<Self> {
         Self::start(
@@ -132,7 +132,7 @@ impl LiveSession {
             silero,
             format,
             LiveMode {
-                endpoint: Some(TurnEndpoint::new(models)),
+                endpoint: Some(TurnEndpoint::new(model)),
                 conversation_events: true,
                 turn_previews,
                 ..LiveMode::default()
@@ -145,7 +145,7 @@ impl LiveSession {
         admission: Admission,
         silero: &Silero,
         format: LiveFormat,
-        model: crate::SmartTurn,
+        model: SmartTurn,
         trace: Trace,
     ) -> Result<Self> {
         Self::start(
@@ -153,7 +153,7 @@ impl LiveSession {
             silero,
             format,
             LiveMode {
-                endpoint: Some(TurnEndpoint::new(EndpointModels::Acoustic(model))),
+                endpoint: Some(TurnEndpoint::new(model)),
                 trace: Some(trace),
                 ..LiveMode::default()
             },
@@ -341,10 +341,6 @@ async fn run_live(
                         emit(&transcripts, event).await?;
                     }
                     if let Decoded::Final(window) = decoded {
-                        #[cfg(feature = "multilingual-endpoint")]
-                        if turn.stitched.is_none() {
-                            processor.segmenter.accept_pause_transcript(&window);
-                        }
                         let preview = processor.segmenter.preview(&window);
                         turn.accept_decode(window);
                         if let Some(preview) = preview.filter(|_| turn.stitched.is_none()) {
@@ -1110,23 +1106,12 @@ impl Segmenter {
         Ok(())
     }
 
-    fn current_pause(&self, window: &RecognizedWindow) -> Option<PauseId> {
-        self.active_pause
-            .filter(|pause| window.pause == Some(*pause))
-    }
-
-    #[cfg(feature = "multilingual-endpoint")]
-    fn accept_pause_transcript(&mut self, window: &RecognizedWindow) {
-        if self.current_pause(window).is_some() {
-            if let Some(endpoint) = &mut self.mode.endpoint {
-                endpoint.accept_transcript(&window.recognition.text);
-            }
-        }
-    }
-
     fn preview(&self, window: &RecognizedWindow) -> Option<LiveEvent> {
-        let pause = self.current_pause(window)?;
-        if !self.mode.turn_previews || window.recognition.text.trim().is_empty() {
+        let pause = self.active_pause?;
+        if !self.mode.turn_previews
+            || window.pause != Some(pause)
+            || window.recognition.text.trim().is_empty()
+        {
             return None;
         }
         Some(LiveEvent::TurnPreview {

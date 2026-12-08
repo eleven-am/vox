@@ -21,8 +21,8 @@ on:
       - src/vox/streaming/assets/silero_vad.onnx
   workflow_dispatch:
     inputs:
-      publish_multilingual_endpoint:
-        description: Publish only the isolated multilingual endpoint replay image
+      publish_live_grpc_v2:
+        description: Publish the isolated Rust Vox v2 live gRPC test image
         type: boolean
         default: false
 
@@ -80,7 +80,7 @@ jobs:
       contents: read
       packages: write
     env:
-      IMAGE: ghcr.io/eleven-am/speech-cuda-probes:rust-vox-multilingual-endpoint-${{ github.sha }}
+      IMAGE: ghcr.io/eleven-am/speech-cuda-probes:rust-vox-live-grpc-v2
     steps:
       - uses: actions/checkout@v4
         with:
@@ -91,12 +91,10 @@ jobs:
           docker run --rm --entrypoint vox-live-grpc-test "$IMAGE" --exact grpc_metrics::delayed_fragment_from_before_the_resumption_is_still_a_cutoff
           docker run --rm --entrypoint vox-live-grpc-test "$IMAGE" --ignored --list |
             grep -Fx 'grpc_final_then_interruption_clears_reply_and_accepts_replacement: test'
-      - name: Verify the pinned multilingual endpoint model on Linux CPU
-        run: docker run --rm "$IMAGE" check-endpoint-model
       - name: Verify the replay inputs are usable speech
         run: docker run --rm "$IMAGE" check-fixtures
       - name: Push only the live gRPC test tag
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_multilingual_endpoint
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_live_grpc_v2
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

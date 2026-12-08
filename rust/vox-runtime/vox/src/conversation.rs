@@ -10,8 +10,8 @@ use tokio::{
 };
 use tonic::Status;
 use vox_stt::{
-    EndpointModels, EvidenceControl, EvidenceRequest, LiveEvent, LiveFormat, LiveInput, LiveOutput,
-    LiveSession, TranscriptSegment, SAMPLE_RATE,
+    EvidenceControl, EvidenceRequest, LiveEvent, LiveFormat, LiveInput, LiveOutput, LiveSession,
+    SmartTurn, TranscriptSegment, SAMPLE_RATE,
 };
 
 use crate::Vox;
@@ -52,7 +52,7 @@ impl State {
 
 pub(crate) async fn run(
     vox: Arc<Vox>,
-    models: EndpointModels,
+    model: SmartTurn,
     update: wire::ConversationSessionUpdate,
     commands: mpsc::Receiver<Option<Command>>,
     output: Sink,
@@ -66,7 +66,7 @@ pub(crate) async fn run(
                 sample_rate: settings.sample_rate,
                 channels: 1,
             },
-            models,
+            model,
             settings.turn_previews,
         )
         .map_err(|error| match error {

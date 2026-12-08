@@ -51,8 +51,7 @@ ENTRYPOINT ["/usr/local/bin/vox"]
 
 FROM test AS live-grpc-binary
 RUN apt-get update && apt-get install -y --no-install-recommends jq && \
-    cargo test -p vox-stt --features multilingual-endpoint --release --locked && \
-    cargo test -p vox --features multilingual-endpoint --test mixed_cuda --release --no-run --locked --message-format=json > /tmp/vox-test-build.json && \
+    cargo test -p vox --test mixed_cuda --release --no-run --locked --message-format=json > /tmp/vox-test-build.json && \
     install -m 755 "$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "mixed_cuda" and .executable != null) | .executable' /tmp/vox-test-build.json)" /usr/local/bin/vox-live-grpc-test
 
 FROM vox AS live-grpc-test

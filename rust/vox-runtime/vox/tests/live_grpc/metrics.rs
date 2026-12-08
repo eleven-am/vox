@@ -8,9 +8,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc::Sender;
 use tonic::{transport::Channel, Streaming};
-use vox_stt::{
-    EndpointModels, EvidenceRequest, EvidenceSource, LiveEvent, LiveFormat, LiveSession, SmartTurn,
-};
+use vox_stt::{EvidenceRequest, EvidenceSource, LiveEvent, LiveFormat, LiveSession, SmartTurn};
 
 use super::{
     next_reply, send_command, sleep_until, start_reply, timeout, to_pcm, wire, Command,
@@ -741,25 +739,11 @@ async fn check_multilingual(client: &mut Client, root: &Path, vox: &Vox) -> Vec<
     failures
 }
 
-pub(super) async fn endpoint_holdout(
-    client: &mut Client,
-    root: &Path,
-    vox: &Vox,
-    candidate: bool,
-) -> bool {
+pub(super) async fn report_endpoint_holdout(client: &mut Client, root: &Path, vox: &Vox) {
     let trials = load_trials(root, "endpoint-holdout.jsonl");
     assert_eq!(trials.len(), 54);
-    let guard_path = root.join("endpoint-guard-results.json");
-    let guard: BTreeMap<String, String> = if candidate {
-        serde_json::from_slice(&fs::read(&guard_path).expect("guard arm results")).unwrap()
-    } else {
-        BTreeMap::new()
-    };
-    assert!(!candidate || guard.len() == trials.len());
-    let mut outcomes = BTreeMap::new();
     let mut groups = BTreeMap::<&str, Turns>::new();
     let mut holds = BTreeMap::<&str, usize>::new();
-    let mut regressions = Vec::new();
     for trial in &trials {
         let (language, _) = trial
             .cohort
@@ -776,16 +760,10 @@ pub(super) async fn endpoint_holdout(
         } else {
             outcome
         };
-        let guard_exact = candidate && guard[&trial.id] == "exact";
-        if guard_exact && !matches!(outcome, TurnResult::Exact(_)) {
-            regressions.push(trial.id.as_str());
-        }
-        outcomes.insert(trial.id.as_str(), outcome.name());
         *holds.entry(language).or_default() += usize::from(trial.resume_sample.is_some());
         let group = groups.entry(language).or_default();
         match outcome {
-            TurnResult::Exact(ms) if !candidate || guard_exact => group.exact_ms.push(ms),
-            TurnResult::Exact(_) => (),
+            TurnResult::Exact(ms) => group.exact_ms.push(ms),
             TurnResult::Wrong => group.wrong += 1,
             TurnResult::Missing => group.missing += 1,
             TurnResult::Cutoff => group.cutoff += 1,
@@ -801,37 +779,20 @@ pub(super) async fn endpoint_holdout(
             })
         );
     }
-    if !regressions.is_empty() {
-        println!(
-            "VOX_LIVE_GRPC {}",
-            json!({"kind": "endpoint_holdout_regressions", "ids": regressions})
-        );
-    }
-    if !candidate {
-        fs::write(guard_path, serde_json::to_vec(&outcomes).unwrap())
-            .expect("store guard arm results");
-    }
-    let mut passed = regressions.is_empty();
     for (language, mut group) in groups {
         let exact = group.exact_ms.len();
         let p50 = percentile(&mut group.exact_ms, 0.50);
         let p90 = percentile(&mut group.exact_ms, 0.90);
-        let latency_passed =
-            exact >= 8 && p50.is_some_and(|ms| ms <= 1200.0) && p90.is_some_and(|ms| ms <= 2000.0);
-        let safety_passed = group.cutoff == 0 && group.missing == 0 && group.duplicate == 0;
-        passed &= latency_passed && safety_passed;
         println!(
             "VOX_LIVE_GRPC {}",
             json!({
                 "kind": "endpoint_holdout_summary", "language": language, "holds": holds[language],
-                "matched_exact_for_latency": exact, "wrong": group.wrong, "missing": group.missing,
+                "exact": exact, "wrong": group.wrong, "missing": group.missing,
                 "cutoffs": group.cutoff, "duplicates": group.duplicate,
-                "p50_ms": p50, "p90_ms": p90, "latency_passed": latency_passed,
-                "safety_passed": safety_passed,
+                "p50_ms": p50, "p90_ms": p90,
             })
         );
     }
-    passed
 }
 
 fn covers_last_word(trial: &Trial, finals: &[ReceivedFinal]) -> bool {
@@ -889,7 +850,7 @@ async fn isolated_opening_evidence(
             sample_rate: SAMPLE_RATE,
             channels: 1,
         },
-        EndpointModels::Acoustic(model.clone()),
+        model.clone(),
         false,
     )?;
     let control = input.evidence_control();
