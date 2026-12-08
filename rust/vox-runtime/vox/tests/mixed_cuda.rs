@@ -136,7 +136,11 @@ async fn check_conversation_lifecycle(
                         cleared,
                         "agent received the turn before the old response was cleared"
                     );
+                    assert!(event.preview_id.is_none(), "previews are opt-in");
                     return event.transcript;
+                }
+                Reply::TurnPreview(_) | Reply::TurnPreviewRevoked(_) => {
+                    panic!("preview event without opt-in")
                 }
                 _ => (),
             }
@@ -154,6 +158,9 @@ async fn check_conversation_lifecycle(
                 heard_new_response = true;
             }
             Reply::ResponseDone(event) if event.generation_id == "g2" => break,
+            Reply::TurnPreview(_) | Reply::TurnPreviewRevoked(_) => {
+                panic!("preview event without opt-in")
+            }
             _ => (),
         }
     }

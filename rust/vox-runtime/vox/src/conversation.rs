@@ -540,17 +540,25 @@ impl Session {
             return Ok(());
         }
         self.revoke_preview().await?;
-        self.turn.preview = Some(TurnPreview {
-            id,
-            end_sample: segment.end_sample,
-        });
-        self.emit(Event::TurnPreview(wire::ConversationTurnPreview {
+        let event = Event::TurnPreview(wire::ConversationTurnPreview {
             preview_id: id,
             transcript: segment.text,
             start_ms: milliseconds(segment.start_sample),
             end_ms: milliseconds(segment.end_sample),
-        }))
-        .await
+        });
+        match self.output.try_send(event) {
+            Ok(()) => {
+                self.turn.preview = Some(TurnPreview {
+                    id,
+                    end_sample: segment.end_sample,
+                });
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(Status::cancelled("conversation client disconnected"))
+            }
+        }
     }
 
     async fn revoke_preview(&mut self) -> Result<(), Status> {

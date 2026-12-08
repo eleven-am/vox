@@ -143,6 +143,20 @@ async fn final_mismatch_cannot_release_an_earlier_draft() {
     assert_eq!(prepared.text, "I heard: Do it tomorrow.");
 }
 
+#[tokio::test]
+async fn revocation_aborts_an_in_flight_draft() {
+    let mut agent = Agent::default();
+    agent.preview(wire::ConversationTurnPreview {
+        preview_id: 7,
+        transcript: "Do it today.".into(),
+        ..Default::default()
+    });
+    agent.revoke(7).await;
+    assert_eq!(agent.revoked, 1);
+    assert_eq!(agent.cancelled, 1);
+    assert!(agent.draft.is_none());
+}
+
 async fn open(client: &mut ConversationServiceClient<Channel>) -> (Commands, Replies) {
     let (commands, requests) = tokio::sync::mpsc::channel(2);
     send_command(
@@ -185,10 +199,14 @@ async fn check_case(client: &mut ConversationServiceClient<Channel>, pcm: &[i16]
     let start = Instant::now();
     let last_word = start + Duration::from_secs_f64(pcm.len() as f64 / f64::from(SAMPLE_RATE));
     let tail = SAMPLE_RATE as usize * 5;
-    let ((), ()) = tokio::join!(
-        play(&commands, start, pcm, tail),
-        check_agent(&commands, replies, pause_ms, last_word),
-    );
+    let feed = play(&commands, start, pcm, tail);
+    tokio::pin!(feed);
+    let agent = check_agent(&commands, replies, pause_ms, last_word);
+    tokio::pin!(agent);
+    tokio::select! {
+        () = &mut agent => (),
+        () = &mut feed => agent.await,
+    }
 }
 
 async fn check_agent(
@@ -241,10 +259,17 @@ async fn check_agent(
         "no useful preview head start"
     );
     start_reply(commands, "committed", reply.text).await;
+    let mut response_id = None;
     loop {
         match next_reply(&mut replies).await {
-            Reply::ResponseCreated(event) => assert_eq!(event.generation_id, "committed"),
-            Reply::AudioDelta(_) => return,
+            Reply::ResponseCreated(event) => {
+                assert_eq!(event.generation_id, "committed");
+                response_id = Some(event.response_id);
+            }
+            Reply::AudioDelta(packet) => {
+                assert_eq!(response_id.as_deref(), Some(packet.response_id.as_str()));
+                return;
+            }
             Reply::Error(event) => panic!("committed reply rejected: {}", event.code),
             _ => (),
         }

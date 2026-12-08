@@ -341,12 +341,11 @@ async fn run_live(
                         emit(&transcripts, event).await?;
                     }
                     if let Decoded::Final(window) = decoded {
-                        if let Some(preview) = processor.segmenter.observe_recognition(&window) {
-                            if turn.stitched.is_none() {
-                                emit(&transcripts, preview).await?;
-                            }
-                        }
+                        let preview = processor.segmenter.observe_recognition(&window);
                         turn.accept_decode(window);
+                        if let Some(preview) = preview.filter(|_| turn.stitched.is_none()) {
+                            let _ = transcripts.try_send(preview);
+                        }
                     }
                 }
                 turn.start_candidate(&mut decoder);

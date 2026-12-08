@@ -258,7 +258,8 @@ requests for turn previews. Existing sessions do not receive preview events.
 It is a separate event from caption deltas and is not a completed user turn.
 Rust Vox can emit it when the existing decode finishes during a pause, without
 changing turn timing. It does not preview an unfinished assistant interruption
-or a user turn assembled across long-audio rollover windows.
+or a user turn assembled across long-audio rollover windows. It can omit a
+preview under backpressure; the final transcript still follows the normal path.
 
 A consumer can start one cancellable draft from the preview. It must not send
 the draft to TTS, write history, or execute tools. `turn_preview_revoked`
