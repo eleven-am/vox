@@ -94,6 +94,8 @@ pub(crate) async fn run(
         generations: HashSet::new(),
         next_candidate: 0,
         turn: TurnText::default(),
+        trace_interruption: std::env::var_os("VOX_LIVE_GRPC_TRACE_EVIDENCE")
+            .is_some_and(|value| value == "1"),
     };
     session.drive(commands, &mut audio, stt, tts).await
 }
@@ -109,6 +111,7 @@ struct Session {
     generations: HashSet<String>,
     next_candidate: u64,
     turn: TurnText,
+    trace_interruption: bool,
 }
 
 impl Session {
@@ -420,7 +423,11 @@ impl Session {
                 }))
                 .await
             }
-            LiveEvent::InterruptionEvidence { request, text } => {
+            LiveEvent::InterruptionEvidence {
+                request,
+                source,
+                text,
+            } => {
                 if !self.evidence.accepts(request) {
                     return Ok(());
                 }
@@ -428,8 +435,18 @@ impl Session {
                     .response
                     .as_mut()
                     .map_or(EarlyEvidence::Pending, |response| {
-                        response.observe_interruption_evidence(request, &text)
+                        response.observe_interruption_evidence(request, source, &text)
                     });
+                if let Some(response) = self.response.as_ref().filter(|_| self.trace_interruption) {
+                    if let Some(candidate) = &response.candidate {
+                        let now = Instant::now();
+                        let age_ms = candidate.hold_age(now).as_millis();
+                        let remaining_ms = candidate
+                            .deadline()
+                            .map(|deadline| deadline.saturating_duration_since(now).as_millis());
+                        eprintln!("VOX_INTERRUPTION_EVIDENCE response={} candidate={} source={source:?} decision={evidence:?} age_ms={age_ms} remaining_ms={remaining_ms:?}", response.id.response, request.candidate_id);
+                    }
+                }
                 match evidence {
                     EarlyEvidence::Confirm => self.confirm_interruption(&text).await,
                     EarlyEvidence::Echo => {

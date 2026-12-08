@@ -86,8 +86,16 @@ pub enum LiveEvent {
     },
     InterruptionEvidence {
         request: EvidenceRequest,
+        source: EvidenceSource,
         text: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EvidenceSource {
+    OpeningWindow,
+    RetryWindow,
+    PausedSpeech,
 }
 
 #[derive(Default)]
@@ -365,7 +373,7 @@ async fn run_live(
             .filter(|(scan, _)| !decoder.is_running() && *evidence.borrow() == Some(scan.request))
         {
             processor.segmenter.evidence.record(scan);
-            decoder.start_evidence(scan.request, samples);
+            decoder.start_evidence(scan, samples);
         }
     }
 }
@@ -418,24 +426,25 @@ enum Candidate {
 
 enum Decoded {
     Final(RecognizedWindow),
-    Evidence {
-        request: EvidenceRequest,
-        text: String,
-    },
+    Evidence { scan: EvidenceScan, text: String },
 }
 
 impl Decoded {
     fn take_interruption_evidence(&mut self, active: Option<EvidenceRequest>) -> Option<LiveEvent> {
         let active = active?;
-        let text = match self {
-            Self::Evidence { request, text } if *request == active => std::mem::take(text),
-            Self::Final(window) if window.matches_interruption(active) => {
-                window.recognition.text.clone()
+        let (source, text) = match self {
+            Self::Evidence { scan, text } if scan.request == active => {
+                (scan.attempt.source(), std::mem::take(text))
             }
+            Self::Final(window) if window.matches_interruption(active) => (
+                EvidenceSource::PausedSpeech,
+                window.recognition.text.clone(),
+            ),
             _ => return None,
         };
         Some(LiveEvent::InterruptionEvidence {
             request: active,
+            source,
             text,
         })
     }
@@ -584,7 +593,7 @@ struct InFlightDecode {
 #[derive(Clone, Copy)]
 enum DecodePurpose {
     Final(DecodeSpan),
-    Evidence(EvidenceRequest),
+    Evidence(EvidenceScan),
 }
 
 #[derive(Clone, Copy)]
@@ -635,10 +644,10 @@ impl LiveDecoder {
         );
     }
 
-    fn start_evidence(&mut self, request: EvidenceRequest, audio: Vec<f32>) {
+    fn start_evidence(&mut self, scan: EvidenceScan, audio: Vec<f32>) {
         self.dispatch(
             audio,
-            DecodePurpose::Evidence(request),
+            DecodePurpose::Evidence(scan),
             #[cfg(feature = "turn-replay")]
             None,
         );
@@ -681,7 +690,7 @@ impl LiveDecoder {
 
     fn discard_revoked_evidence(&mut self, active: Option<EvidenceRequest>) {
         if matches!(self, Self::Running(running) if matches!(running.purpose,
-            DecodePurpose::Evidence(request) if active != Some(request)))
+            DecodePurpose::Evidence(scan) if active != Some(scan.request)))
         {
             self.cancel_request();
         }
@@ -721,8 +730,8 @@ impl LiveDecoder {
                 speech_onset: span.speech_onset,
                 recognition,
             }),
-            DecodePurpose::Evidence(request) => Decoded::Evidence {
-                request,
+            DecodePurpose::Evidence(scan) => Decoded::Evidence {
+                scan,
                 text: recognition.text,
             },
         }))
@@ -842,6 +851,13 @@ enum EvidenceAttempt {
 }
 
 impl EvidenceAttempt {
+    fn source(self) -> EvidenceSource {
+        match self {
+            Self::Opening => EvidenceSource::OpeningWindow,
+            Self::Retry => EvidenceSource::RetryWindow,
+        }
+    }
+
     fn required_samples(self) -> u64 {
         match self {
             Self::Opening => EVIDENCE_SPEECH_SAMPLES,
@@ -1260,6 +1276,32 @@ mod tests {
     }
 
     #[test]
+    fn early_decodes_report_their_attempt_only_to_the_current_candidate() {
+        let request = EvidenceRequest {
+            speech_start: 2_048,
+            candidate_id: 3,
+        };
+        for (attempt, source) in [
+            (EvidenceAttempt::Opening, EvidenceSource::OpeningWindow),
+            (EvidenceAttempt::Retry, EvidenceSource::RetryWindow),
+        ] {
+            let mut decode = Decoded::Evidence {
+                scan: EvidenceScan { request, attempt },
+                text: "Wait please.".into(),
+            };
+            assert_eq!(decode.take_interruption_evidence(None), None);
+            assert_eq!(
+                decode.take_interruption_evidence(Some(request)),
+                Some(LiveEvent::InterruptionEvidence {
+                    request,
+                    source,
+                    text: "Wait please.".into()
+                })
+            );
+        }
+    }
+
+    #[test]
     fn only_a_matching_pause_decode_can_supply_interruption_evidence() {
         let window = RecognizedWindow {
             start_sample: 0,
@@ -1279,6 +1321,7 @@ mod tests {
         let mut decode = Decoded::Final(window);
         let evidence = Some(LiveEvent::InterruptionEvidence {
             request,
+            source: EvidenceSource::PausedSpeech,
             text: "Stop.".into(),
         });
         assert_eq!(decode.take_interruption_evidence(Some(request)), evidence);
@@ -1409,9 +1452,12 @@ mod tests {
         let mut turn = LiveTurn::default();
         let (output, mut events) = mpsc::channel(4);
         decoder.start_evidence(
-            EvidenceRequest {
-                speech_start: 200,
-                candidate_id: 1,
+            EvidenceScan {
+                request: EvidenceRequest {
+                    speech_start: 200,
+                    candidate_id: 1,
+                },
+                attempt: EvidenceAttempt::Opening,
             },
             vec![0.1; 8_000],
         );
@@ -1487,7 +1533,13 @@ mod tests {
             candidate_id: 1,
         };
         match queued {
-            QueuedDecode::InterruptionEvidence => decoder.start_evidence(request, vec![0.1; 8_000]),
+            QueuedDecode::InterruptionEvidence => decoder.start_evidence(
+                EvidenceScan {
+                    request,
+                    attempt: EvidenceAttempt::Opening,
+                },
+                vec![0.1; 8_000],
+            ),
             QueuedDecode::PauseTranscript => {
                 turn.set_candidate(audio_window(8_000), &mut decoder);
                 turn.start_candidate(&mut decoder);

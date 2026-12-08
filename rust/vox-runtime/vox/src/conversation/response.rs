@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use sherpa_onnx::LinearResampler;
 use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
-use vox_stt::EvidenceRequest;
+use vox_stt::{EvidenceRequest, EvidenceSource};
 use vox_tts::{Event, Kokoro, Pcm, Synthesis, TextInput, Tts};
 
 use super::settings::Settings;
@@ -20,6 +20,7 @@ pub(super) struct Identity {
 pub(super) struct Candidate {
     hold_started: Instant,
     has_tentative_speech: bool,
+    opening_word: Option<String>,
     evidence: EvidenceRequest,
     speech_started: Instant,
     speech_end: Option<u64>,
@@ -31,6 +32,7 @@ impl Candidate {
         Self {
             hold_started: now,
             has_tentative_speech: false,
+            opening_word: None,
             evidence,
             speech_started: now,
             speech_end: None,
@@ -45,6 +47,7 @@ impl Candidate {
         self.evidence.speech_start = sample;
         self.speech_started = now;
         self.speech_end = None;
+        self.opening_word = None;
         Some(self.evidence)
     }
 
@@ -57,9 +60,43 @@ impl Candidate {
         self.held.then_some(self.hold_started + duration)
     }
 
+    pub fn hold_age(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.hold_started)
+    }
+
     fn observe_tentative_speech(&mut self, now: Instant) {
-        if self.speech_end.is_none() && self.deadline().is_some_and(|deadline| now < deadline) {
+        if self.accepts_tentative_speech(now) {
             self.has_tentative_speech = true;
+        }
+    }
+
+    fn accepts_tentative_speech(&self, now: Instant) -> bool {
+        self.speech_end.is_none() && self.deadline().is_some_and(|deadline| now < deadline)
+    }
+
+    fn observe_early_word(
+        &mut self,
+        source: EvidenceSource,
+        word: Option<&str>,
+        now: Instant,
+    ) -> bool {
+        if !self.accepts_tentative_speech(now) {
+            return false;
+        }
+        match source {
+            EvidenceSource::OpeningWindow => {
+                self.opening_word = word.map(str::to_owned);
+                false
+            }
+            EvidenceSource::RetryWindow => {
+                let opening = self.opening_word.take();
+                let agrees = word.is_some() && opening.as_deref() == word;
+                if agrees {
+                    self.observe_tentative_speech(now);
+                }
+                agrees
+            }
+            EvidenceSource::PausedSpeech => false,
         }
     }
 
@@ -216,6 +253,7 @@ impl Response {
     pub fn observe_interruption_evidence(
         &mut self,
         request: EvidenceRequest,
+        source: EvidenceSource,
         text: &str,
     ) -> EarlyEvidence {
         let echo_reference = echo_reference(self.sequence, &self.generated);
@@ -226,11 +264,25 @@ impl Response {
         else {
             return EarlyEvidence::Pending;
         };
-        let classification = classify_early_evidence(text, echo_reference);
-        if classification == EarlyEvidence::TentativeSpeech {
-            candidate.observe_tentative_speech(Instant::now());
+        let heard = words(text);
+        let reference = words(echo_reference);
+        let now = Instant::now();
+        match classify_early_evidence(&heard, &reference) {
+            EarlyEvidence::TentativeSpeech => {
+                candidate.observe_tentative_speech(now);
+                EarlyEvidence::TentativeSpeech
+            }
+            EarlyEvidence::Pending
+                if candidate.observe_early_word(
+                    source,
+                    tentative_word(&heard, &reference),
+                    now,
+                ) =>
+            {
+                EarlyEvidence::TentativeSpeech
+            }
+            result => result,
         }
-        classification
     }
 
     pub fn take_echo_reference(&mut self) -> Option<String> {
@@ -335,16 +387,32 @@ fn is_strong_non_echo(words: &[String], assistant: &[String]) -> bool {
         && words.iter().filter(|word| assistant.contains(word)).count() * 4 < words.len() * 3
 }
 
-fn classify_early_evidence(text: &str, generated: &str) -> EarlyEvidence {
-    let heard = words(text);
-    let reference = words(generated);
-    if heard.len() >= 3 && is_verbatim_echo(&heard, &reference) {
+fn tentative_word<'a>(heard: &'a [String], reference: &[String]) -> Option<&'a str> {
+    let [word] = heard else {
+        return None;
+    };
+    let word_text = word.as_str();
+    if word_text.len() < 4
+        || !word_text.bytes().all(|byte| byte.is_ascii_alphabetic())
+        || matches!(
+            word_text,
+            "yeah" | "okay" | "sure" | "right" | "correct" | "hello" | "hmmm" | "uhhh" | "ummm"
+        )
+        || reference.contains(word)
+    {
+        return None;
+    }
+    Some(word_text)
+}
+
+fn classify_early_evidence(heard: &[String], reference: &[String]) -> EarlyEvidence {
+    if heard.len() >= 3 && is_verbatim_echo(heard, reference) {
         EarlyEvidence::Echo
-    } else if let [first, second] = heard.as_slice() {
+    } else if let [first, second] = heard {
         if first != second
             && !reference.contains(first)
             && !reference.contains(second)
-            && is_strong_non_echo(&heard, &reference)
+            && is_strong_non_echo(heard, reference)
             && !matches!(
                 (first.as_str(), second.as_str()),
                 ("all", "right") | ("yeah", "sure") | ("yes", "sure") | ("oh", "right")
@@ -354,7 +422,7 @@ fn classify_early_evidence(text: &str, generated: &str) -> EarlyEvidence {
         } else {
             EarlyEvidence::Pending
         }
-    } else if is_strong_non_echo(&heard, &reference) {
+    } else if is_strong_non_echo(heard, reference) {
         EarlyEvidence::Confirm
     } else {
         EarlyEvidence::Pending
@@ -424,6 +492,10 @@ async fn pump_response(
 mod tests {
     use super::*;
 
+    fn classify_early_evidence(text: &str, generated: &str) -> EarlyEvidence {
+        super::classify_early_evidence(&words(text), &words(generated))
+    }
+
     fn response_with_text(text: &str) -> Response {
         Response {
             id: Identity {
@@ -454,7 +526,7 @@ mod tests {
         };
         assert!(response.begin_candidate(request));
         assert_eq!(
-            response.observe_interruption_evidence(request, "Stop."),
+            response.observe_interruption_evidence(request, EvidenceSource::OpeningWindow, "Stop."),
             EarlyEvidence::Confirm
         );
         assert!(response.has_evidence("Stop."));
@@ -466,7 +538,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            response.observe_interruption_evidence(request, "Stop."),
+            response.observe_interruption_evidence(request, EvidenceSource::OpeningWindow, "Stop."),
             EarlyEvidence::Pending
         );
         assert!(!response.has_evidence("Stop."));
@@ -493,12 +565,17 @@ mod tests {
                     candidate_id: 6,
                     ..request
                 },
+                EvidenceSource::OpeningWindow,
                 "Approaching the shore."
             ),
             EarlyEvidence::Pending
         );
         assert_eq!(
-            response.observe_interruption_evidence(request, "Approaching the shore."),
+            response.observe_interruption_evidence(
+                request,
+                EvidenceSource::OpeningWindow,
+                "Approaching the shore."
+            ),
             EarlyEvidence::Echo
         );
         assert_eq!(response.release_hold(), Some(7));
@@ -528,11 +605,19 @@ mod tests {
         candidate.stop_speech(9_792);
         assert_eq!(candidate.speech_duration_ms(Instant::now()), 100);
         assert_eq!(
-            response.observe_interruption_evidence(initial_request, "Please change direction."),
+            response.observe_interruption_evidence(
+                initial_request,
+                EvidenceSource::OpeningWindow,
+                "Please change direction."
+            ),
             EarlyEvidence::Pending
         );
         assert_eq!(
-            response.observe_interruption_evidence(resumed, "Please change direction."),
+            response.observe_interruption_evidence(
+                resumed,
+                EvidenceSource::OpeningWindow,
+                "Please change direction."
+            ),
             EarlyEvidence::Confirm
         );
 
@@ -601,6 +686,159 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_current_decodes_can_extend_the_hold_without_cancelling_on_one_word() {
+        let mut response = response_with_text("The ferry is approaching the shore");
+        let request = EvidenceRequest {
+            speech_start: 512,
+            candidate_id: 7,
+        };
+        assert!(response.begin_candidate(request));
+        let original = response.candidate.as_ref().unwrap().deadline().unwrap();
+        assert_eq!(
+            response.observe_interruption_evidence(
+                request,
+                EvidenceSource::OpeningWindow,
+                "Saturday"
+            ),
+            EarlyEvidence::Pending
+        );
+        assert_eq!(
+            response.candidate.as_ref().unwrap().deadline(),
+            Some(original)
+        );
+        assert_eq!(
+            response.observe_interruption_evidence(
+                request,
+                EvidenceSource::RetryWindow,
+                "Saturday."
+            ),
+            EarlyEvidence::TentativeSpeech
+        );
+        assert_eq!(
+            response.candidate.as_ref().unwrap().deadline(),
+            Some(original - EVIDENCE_DEADLINE + SPEECH_EVIDENCE_DEADLINE)
+        );
+        assert!(!response.has_evidence("Saturday."));
+    }
+
+    #[test]
+    fn early_word_agreement_cannot_reopen_an_expired_or_stopped_hold() {
+        let start = Instant::now();
+        let request = EvidenceRequest {
+            speech_start: 512,
+            candidate_id: 7,
+        };
+        let mut candidate = Candidate::new(request, start);
+        let opening = start + Duration::from_millis(500);
+        let retry = start + Duration::from_millis(850);
+        assert!(!candidate.observe_early_word(
+            EvidenceSource::OpeningWindow,
+            Some("saturday"),
+            opening
+        ));
+        assert!(!candidate.observe_early_word(
+            EvidenceSource::RetryWindow,
+            Some("saturday"),
+            start + EVIDENCE_DEADLINE
+        ));
+        assert_eq!(candidate.deadline(), Some(start + EVIDENCE_DEADLINE));
+
+        let mut stopped = Candidate::new(request, start);
+        assert!(!stopped.observe_early_word(
+            EvidenceSource::OpeningWindow,
+            Some("saturday"),
+            opening
+        ));
+        stopped.stop_speech(1024);
+        assert!(!stopped.observe_early_word(EvidenceSource::RetryWindow, Some("saturday"), retry));
+        assert_eq!(stopped.deadline(), Some(start + EVIDENCE_DEADLINE));
+
+        let mut empty_retry = Candidate::new(request, start);
+        assert!(!empty_retry.observe_early_word(
+            EvidenceSource::OpeningWindow,
+            Some("saturday"),
+            opening
+        ));
+        assert!(!empty_retry.observe_early_word(EvidenceSource::RetryWindow, None, retry));
+        assert!(!empty_retry.observe_early_word(
+            EvidenceSource::RetryWindow,
+            Some("saturday"),
+            retry
+        ));
+        assert_eq!(empty_retry.deadline(), Some(start + EVIDENCE_DEADLINE));
+    }
+
+    #[tokio::test]
+    async fn early_word_agreement_does_not_cross_speech_onsets_or_accept_echo() {
+        let mut response = response_with_text("The ferry is approaching the shore");
+        response
+            .encode_audio(Pcm {
+                samples: vec![0.1; 480],
+                sample_rate: 24_000,
+            })
+            .unwrap()
+            .unwrap();
+        let request = EvidenceRequest {
+            speech_start: 512,
+            candidate_id: 7,
+        };
+        assert!(response.begin_candidate(request));
+        let original = response.candidate.as_ref().unwrap().deadline();
+        for word in ["ferry", "okay", "uh", "23"] {
+            assert_eq!(
+                response.observe_interruption_evidence(
+                    request,
+                    EvidenceSource::OpeningWindow,
+                    word
+                ),
+                EarlyEvidence::Pending
+            );
+            assert_eq!(
+                response.observe_interruption_evidence(request, EvidenceSource::RetryWindow, word),
+                EarlyEvidence::Pending
+            );
+        }
+        assert_eq!(
+            response.observe_interruption_evidence(
+                request,
+                EvidenceSource::OpeningWindow,
+                "Saturday"
+            ),
+            EarlyEvidence::Pending
+        );
+        assert_eq!(
+            response.observe_interruption_evidence(
+                request,
+                EvidenceSource::PausedSpeech,
+                "Saturday"
+            ),
+            EarlyEvidence::Pending
+        );
+        assert_eq!(
+            response.observe_interruption_evidence(request, EvidenceSource::RetryWindow, "Sunday"),
+            EarlyEvidence::Pending
+        );
+        assert_eq!(
+            response.observe_interruption_evidence(
+                request,
+                EvidenceSource::OpeningWindow,
+                "Saturday"
+            ),
+            EarlyEvidence::Pending
+        );
+        let resumed = response.continue_held_candidate(1024).unwrap();
+        assert_eq!(
+            response.observe_interruption_evidence(
+                resumed,
+                EvidenceSource::RetryWindow,
+                "Saturday"
+            ),
+            EarlyEvidence::Pending
+        );
+        assert_eq!(response.candidate.as_ref().unwrap().deadline(), original);
+    }
+
+    #[tokio::test]
     async fn only_current_non_echo_words_can_keep_a_reply_held() {
         let mut response = response_with_text("The ferry is approaching the shore");
         response
@@ -626,7 +864,11 @@ mod tests {
             "Yeah sure.",
         ] {
             assert_eq!(
-                response.observe_interruption_evidence(request, text),
+                response.observe_interruption_evidence(
+                    request,
+                    EvidenceSource::OpeningWindow,
+                    text
+                ),
                 EarlyEvidence::Pending
             );
         }
@@ -635,7 +877,11 @@ mod tests {
             ..request
         };
         assert_eq!(
-            response.observe_interruption_evidence(stale_request, "Wait please."),
+            response.observe_interruption_evidence(
+                stale_request,
+                EvidenceSource::OpeningWindow,
+                "Wait please."
+            ),
             EarlyEvidence::Pending
         );
         assert_eq!(
@@ -644,7 +890,11 @@ mod tests {
         );
 
         assert_eq!(
-            response.observe_interruption_evidence(request, "Wait please."),
+            response.observe_interruption_evidence(
+                request,
+                EvidenceSource::OpeningWindow,
+                "Wait please."
+            ),
             EarlyEvidence::TentativeSpeech
         );
         assert_eq!(
@@ -652,7 +902,11 @@ mod tests {
             Some(deadline - EVIDENCE_DEADLINE + SPEECH_EVIDENCE_DEADLINE)
         );
         assert_eq!(
-            response.observe_interruption_evidence(request, "Approaching the shore."),
+            response.observe_interruption_evidence(
+                request,
+                EvidenceSource::RetryWindow,
+                "Approaching the shore."
+            ),
             EarlyEvidence::Echo
         );
         assert_eq!(response.release_hold(), Some(request.candidate_id));

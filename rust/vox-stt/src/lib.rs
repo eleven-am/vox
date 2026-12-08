@@ -13,7 +13,8 @@ pub mod turn_replay;
 use std::{fmt, fs::File, io, path::PathBuf, sync::Arc};
 
 pub use live::{
-    EvidenceControl, EvidenceRequest, LiveEvent, LiveFormat, LiveInput, LiveOutput, LiveSession,
+    EvidenceControl, EvidenceRequest, EvidenceSource, LiveEvent, LiveFormat, LiveInput, LiveOutput,
+    LiveSession,
 };
 pub use parakeet::run_cuda_worker;
 pub use recording::RecordingSummary;

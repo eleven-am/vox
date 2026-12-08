@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc::Sender;
 use tonic::{transport::Channel, Streaming};
+use vox_stt::{EvidenceRequest, EvidenceSource, LiveEvent, LiveFormat, LiveSession, SmartTurn};
 
 use super::{
     next_reply, send_command, sleep_until, start_reply, timeout, to_pcm, wire, Command,
@@ -152,7 +153,12 @@ pub(super) struct AcceptanceFailures {
     pub resumed_replies: Vec<String>,
 }
 
-pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) -> AcceptanceFailures {
+pub(super) async fn run(
+    client: &mut Client,
+    root: &Path,
+    vox: &Vox,
+    model: &SmartTurn,
+) -> AcceptanceFailures {
     let manifest =
         fs::read_to_string(root.join("manifest.jsonl")).expect("read pinned live fixtures");
     let trials: Vec<Trial> = manifest
@@ -231,6 +237,7 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) -> Acceptan
     let mut real_stops = 0;
     let mut real_finals = 0;
     let mut real_resumed = Vec::new();
+    let mut audible_resume = None;
     for trial in &true_trials {
         let pcm = to_pcm(&root.join(format!("{}.wav", trial.id)));
         let (commands, mut replies) = open(client).await;
@@ -243,6 +250,9 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) -> Acceptan
             real_resumed.push(trial.id.clone());
         }
         report_overlap("real", &trial.id, &pcm, Some(&trial.expected), &observation);
+        if observation.played_after_resume && audible_resume.is_none() {
+            audible_resume = Some((trial.id.as_str(), response, pcm));
+        }
         disconnect(commands, replies, vox).await;
     }
 
@@ -332,11 +342,92 @@ pub(super) async fn run(client: &mut Client, root: &Path, vox: &Vox) -> Acceptan
         "echo control did not exercise a real hold followed by resumed audio"
     );
     assert_eq!(echo_audio_during_hold, 0, "echo hold leaked audio");
+    if let Some((id, response_id, pcm)) = audible_resume {
+        let report = match timeout(
+            Duration::from_secs(3),
+            isolated_opening_evidence(vox, model, &pcm),
+        )
+        .await
+        {
+            Ok(Ok(evidence)) => evidence,
+            Ok(Err(error)) => json!({"error": error.to_string()}),
+            Err(_) => json!({"error": "isolated STT diagnostic exceeded 3 s"}),
+        };
+        println!(
+            "VOX_LIVE_GRPC {}",
+            json!({"kind": "isolated_opening_evidence", "id": id, "response_id": response_id, "report": report})
+        );
+    }
     AcceptanceFailures {
         cutoffs,
         missing_finals,
         resumed_replies: real_resumed,
     }
+}
+
+async fn isolated_opening_evidence(
+    vox: &Vox,
+    model: &SmartTurn,
+    pcm: &[i16],
+) -> vox_stt::Result<serde_json::Value> {
+    let LiveSession {
+        mut input,
+        mut output,
+    } = vox.stt.open_conversation(
+        LiveFormat {
+            sample_rate: SAMPLE_RATE,
+            channels: 1,
+        },
+        model.clone(),
+    )?;
+    let control = input.evidence_control();
+    let start = Instant::now();
+    let opening = &pcm[..pcm.len().min(2 * SAMPLE_RATE as usize)];
+    let send = async {
+        let mut sent = 0;
+        for frame in opening.chunks(FRAME) {
+            sent += frame.len();
+            sleep_until(start + audio_time(sent)).await;
+            input.send_pcm16(frame).await?;
+        }
+        Ok::<(), vox_stt::Error>(())
+    };
+    let inspect = async {
+        let mut request = None;
+        let mut onset_ms = None;
+        let mut evidence = Vec::new();
+        while let Ok(event) =
+            tokio::time::timeout_at(start + Duration::from_millis(2800), output.next_event()).await
+        {
+            let Some(event) = event? else {
+                break;
+            };
+            match event {
+                LiveEvent::SpeechStarted { sample } if request.is_none() => {
+                    let active = EvidenceRequest {
+                        speech_start: sample,
+                        candidate_id: 1,
+                    };
+                    request = Some(active);
+                    onset_ms = Some(ms(start.elapsed()));
+                    control.request(request);
+                }
+                LiveEvent::InterruptionEvidence {
+                    request: active,
+                    source: source @ (EvidenceSource::OpeningWindow | EvidenceSource::RetryWindow),
+                    text,
+                } if Some(active) == request => {
+                    evidence.push(json!({"source": format!("{source:?}"), "received_ms": ms(start.elapsed()), "text": text}));
+                }
+                _ => (),
+            }
+        }
+        Ok(
+            json!({"speech_started_received_ms": onset_ms, "input_ms": ms(audio_time(opening.len())), "evidence": evidence}),
+        )
+    };
+    let ((), evidence) = tokio::try_join!(send, inspect)?;
+    Ok(evidence)
 }
 
 async fn check_overlap_before_first_audio(client: &mut Client, vox: &Vox, stop: &[i16]) {

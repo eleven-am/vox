@@ -36,7 +36,7 @@ async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
     let vox = Arc::new(Vox::start(stt, tts).unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(serve_listener(vox.clone(), model, listener, None));
+    let server = tokio::spawn(serve_listener(vox.clone(), model.clone(), listener, None));
     timeout(LIVE_ACCEPTANCE_TIMEOUT, async {
         let mut client = ConversationServiceClient::connect(format!("http://{address}"))
             .await
@@ -52,7 +52,7 @@ async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
         .await
         .expect("gRPC interruption, replacement, or disconnect did not finish");
         if let Some(fixtures) = fixtures {
-            let failures = grpc_metrics::run(&mut client, &fixtures, &vox).await;
+            let failures = grpc_metrics::run(&mut client, &fixtures, &vox, &model).await;
             assert!(
                 failures.cutoffs == 0 && failures.missing_finals == 0 && failures.resumed_replies.is_empty(),
                 "{} final transcript cutoffs; {} missing finals; replies resumed during real interruptions: {:?}",

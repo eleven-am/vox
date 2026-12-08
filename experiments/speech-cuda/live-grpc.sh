@@ -75,6 +75,7 @@ run() {
     export VOX_SMART_TURN_TEST_ONNX="$assets/smart-turn.onnx"
     export VOX_LIVE_GRPC_FIXTURES="$assets/replay"
     export VOX_LIVE_GRPC_SILERO=/usr/local/share/vox-stt/silero_vad.onnx
+    export VOX_LIVE_GRPC_TRACE_EVIDENCE=1
 
     setsid vox-live-grpc-test --ignored --exact grpc_final_then_interruption_clears_reply_and_accepts_replacement --nocapture &
     local test_pid=$!
