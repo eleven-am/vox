@@ -610,7 +610,6 @@ impl Session {
         }
         self.emit(Event::TranscriptDone(wire::ConversationTranscriptDone {
             transcript: turn.text,
-            language: "en".into(),
             start_ms: milliseconds(turn.first_sample.unwrap_or(end_sample)),
             end_ms: milliseconds(end_sample),
             eou_probability: turn.probability,

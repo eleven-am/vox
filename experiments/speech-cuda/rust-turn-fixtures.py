@@ -94,6 +94,60 @@ def natural_pcm(row):
     return np.frombuffer(output.stdout, dtype="<i2")
 
 
+def multilingual_rows(path, language):
+    complete = []
+    natural_hold = None
+    columns = ["id", "audio", "duration", "silence_spans", "words", "language"]
+    for batch in pq.ParquetFile(path).iter_batches(batch_size=64, columns=columns):
+        for row in batch.to_pylist():
+            if row["language"] != language or not row["words"] or not row["silence_spans"]:
+                continue
+            endpoint = row["silence_spans"][-1]
+            if endpoint["label"] != "eot":
+                continue
+            end = endpoint["start"]
+            holds = [span for span in row["silence_spans"] if span["label"] == "hold"]
+            if not holds and 1 <= end <= 3 and 3 <= len(row["words"]) <= 9 and len(complete) < 2:
+                complete.append(row)
+            if natural_hold is None and 3 <= end <= 10:
+                eligible = [span for span in holds if 1.8 <= span["end"] - span["start"] <= 3]
+                if eligible:
+                    natural_hold = row, max(eligible, key=lambda span: span["end"] - span["start"])
+            if len(complete) == 2 and natural_hold is not None:
+                return complete, natural_hold
+    raise ValueError(f"insufficient natural {language} endpoint coverage in {path.name}")
+
+
+def last_word_sample(row, pcm):
+    return min(len(pcm), round(row["silence_spans"][-1]["start"] * RATE))
+
+
+def save_multilingual(target, manifest, language, path):
+    complete, (paused, hold) = multilingual_rows(path, language)
+    opening, continuation = complete
+    prefix = natural_pcm(opening)
+    prefix = prefix[:last_word_sample(opening, prefix)]
+    suffix = natural_pcm(continuation)
+    suffix = suffix[:last_word_sample(continuation, suffix)]
+    prefix_text = reference_words(opening)
+    complete_id = f"eot-multilingual-{opening['id']}"
+    save(target, manifest, complete_id, f"{language}_complete", prefix, len(prefix), prefix_text)
+    pause_ms = 3000
+    pause = np.zeros(pause_ms * RATE // 1000, dtype="<i2")
+    paired = np.concatenate((prefix, pause, suffix))
+    save(
+        target, manifest, f"{complete_id}-continue", f"{language}_paired", paired, len(paired),
+        f"{prefix_text} {reference_words(continuation)}",
+        {"pause_ms": pause_ms, "resume_sample": len(prefix) + len(pause)},
+    )
+    pcm = natural_pcm(paused)
+    save(
+        target, manifest, f"eot-multilingual-{paused['id']}", f"{language}_natural_hold", pcm,
+        last_word_sample(paused, pcm), reference_words(paused),
+        {"pause_ms": round(1000 * (hold["end"] - hold["start"])), "resume_sample": round(hold["end"] * RATE)},
+    )
+
+
 def save(target, manifest, scenario_id, cohort, pcm, last_word, expected, hold=None):
     if not 0 < last_word <= min(len(pcm), MAX_TRIAL_SAMPLES) or not expected.strip():
         raise ValueError(f"invalid trial: {scenario_id}")
@@ -118,6 +172,7 @@ def main():
     parser.add_argument("original", type=Path)
     parser.add_argument("target", type=Path)
     parser.add_argument("parquet", nargs=2, type=Path)
+    parser.add_argument("--language", nargs=2, action="append", default=[])
     args = parser.parse_args()
     args.target.mkdir(parents=True, exist_ok=True)
     with (args.target / "manifest.jsonl").open("w") as manifest:
@@ -151,6 +206,10 @@ def main():
                 reference_words(row),
                 hold,
             )
+    if args.language:
+        with (args.target / "multilingual.jsonl").open("w") as manifest:
+            for language, path in args.language:
+                save_multilingual(args.target, manifest, language, Path(path))
 
 
 if __name__ == "__main__":

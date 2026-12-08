@@ -12,7 +12,7 @@ use tokio::{
 use crate::stitch::{Stitcher, Window, OVERLAP_SAMPLES};
 use crate::{parakeet::Recognition, scheduler::Admission, Error, Result, TranscriptSegment};
 use crate::{
-    turn_endpoint::{score_audio_span, TextEvidence, TurnEndpoint, FALLBACK_SILENCE, MAX_SILENCE},
+    turn_endpoint::{score_audio_span, TurnEndpoint, CONTINUATION_GUARD},
     SmartTurn, MAX_WINDOW_SAMPLES, SAMPLE_RATE,
 };
 use vox_runtime::cuda::checked_asset;
@@ -33,7 +33,7 @@ const MIN_SPEECH_SECONDS: f32 = 0.096;
 const EVIDENCE_SPEECH_SAMPLES: u64 = SAMPLE_RATE as u64 / 2;
 const EVIDENCE_RETRY_SAMPLES: u64 = SAMPLE_RATE as u64 * 85 / 100;
 const ONSET_LOOKAHEAD_SAMPLES: u64 = 5 * VAD_FRAME as u64;
-const MAX_SMART_PAUSE_SPAN: u64 = MAX_SILENCE + ONSET_LOOKAHEAD_SAMPLES;
+const MAX_SMART_PAUSE_SPAN: u64 = CONTINUATION_GUARD + ONSET_LOOKAHEAD_SAMPLES;
 const VAD_LOOKBACK: usize = 4 * VAD_FRAME + (SAMPLE_RATE as f32 * MIN_SPEECH_SECONDS) as usize;
 const MAX_ACTIVE_SAMPLES: usize = MAX_WINDOW_SAMPLES - VAD_LOOKBACK - OVERLAP_SAMPLES;
 const MAX_TURN_TAIL: u64 =
@@ -341,7 +341,7 @@ async fn run_live(
                         emit(&transcripts, event).await?;
                     }
                     if let Decoded::Final(window) = decoded {
-                        let preview = processor.segmenter.observe_recognition(&window);
+                        let preview = processor.segmenter.preview(&window);
                         turn.accept_decode(window);
                         if let Some(preview) = preview.filter(|_| turn.stitched.is_none()) {
                             let _ = transcripts.try_send(preview);
@@ -833,7 +833,7 @@ impl Silero {
             pause_from: None,
             rollover_end: None,
             speech_start: None,
-            scored_pause: None,
+            active_pause: None,
             last_pause: 0,
             evidence: EvidenceCadence::default(),
             mode: LiveMode::default(),
@@ -852,7 +852,7 @@ struct Segmenter {
     pause_from: Option<u64>,
     rollover_end: Option<u64>,
     speech_start: Option<u64>,
-    scored_pause: Option<ScoredPause>,
+    active_pause: Option<PauseId>,
     last_pause: u64,
     evidence: EvidenceCadence,
     mode: LiveMode,
@@ -924,19 +924,6 @@ struct AudioWindow {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PauseId(u64);
 
-struct ScoredPause {
-    id: PauseId,
-    text: Option<TextEvidence>,
-}
-
-impl ScoredPause {
-    fn observe(&mut self, id: Option<PauseId>, text: &str) {
-        if id == Some(self.id) {
-            self.text = Some(TextEvidence::from_transcript(text));
-        }
-    }
-}
-
 enum SegmenterEvent {
     Candidate(AudioWindow),
     Resumed,
@@ -992,7 +979,7 @@ impl Segmenter {
                 }));
             }
             if self.pause_from.take().is_some() {
-                self.scored_pause = None;
+                self.active_pause = None;
                 if let Some(endpoint) = &mut self.mode.endpoint {
                     endpoint.resume();
                 }
@@ -1037,7 +1024,7 @@ impl Segmenter {
         }
         if self.mode.endpoint.is_some()
             && self.rollover_end == Some(end)
-            && silence < FALLBACK_SILENCE
+            && silence < CONTINUATION_GUARD
         {
             return Ok(());
         }
@@ -1047,8 +1034,7 @@ impl Segmenter {
             .as_mut()
             .filter(|_| self.rollover_end != Some(end))
         {
-            let text = self.scored_pause.as_ref().and_then(|pause| pause.text);
-            let Some(probability) = endpoint.release(silence, text)? else {
+            let Some(probability) = endpoint.release(silence)? else {
                 return Ok(());
             };
             if self.mode.conversation_events {
@@ -1061,7 +1047,7 @@ impl Segmenter {
         self.tail_start = None;
         self.speech_gaps.reset();
         self.pause_from = None;
-        self.scored_pause = None;
+        self.active_pause = None;
         self.rollover_end = None;
         self.stop_speech(end, events);
         events.push(SegmenterEvent::Ended);
@@ -1120,17 +1106,16 @@ impl Segmenter {
         Ok(())
     }
 
-    fn observe_recognition(&mut self, window: &RecognizedWindow) -> Option<LiveEvent> {
-        let pause = self.scored_pause.as_mut()?;
-        if window.pause != Some(pause.id) {
-            return None;
-        }
-        pause.observe(window.pause, &window.recognition.text);
-        if !self.mode.turn_previews || window.recognition.text.trim().is_empty() {
+    fn preview(&self, window: &RecognizedWindow) -> Option<LiveEvent> {
+        let pause = self.active_pause?;
+        if !self.mode.turn_previews
+            || window.pause != Some(pause)
+            || window.recognition.text.trim().is_empty()
+        {
             return None;
         }
         Some(LiveEvent::TurnPreview {
-            id: pause.id.0,
+            id: pause.0,
             segment: TranscriptSegment {
                 text: window.recognition.text.clone(),
                 start_sample: window.start_sample,
@@ -1147,7 +1132,7 @@ impl Segmenter {
         if !eof {
             self.last_pause += 1;
             let id = PauseId(self.last_pause);
-            self.scored_pause = Some(ScoredPause { id, text: None });
+            self.active_pause = Some(id);
             window.pause = Some(id);
             let span = score_audio_span(window.start_sample, window.end_sample, cursor);
             let head = cursor - self.audio.len() as u64;
@@ -1281,21 +1266,9 @@ mod tests {
     }
 
     #[test]
-    fn a_late_result_cannot_release_the_next_pause() {
-        let mut pause = ScoredPause {
-            id: PauseId(2),
-            text: None,
-        };
-        pause.observe(Some(PauseId(1)), "Yes.");
-        assert!(pause.text.is_none());
-        pause.observe(Some(PauseId(2)), "Send it to.");
-        assert!(pause.text == Some(TextEvidence::MayContinue));
-    }
-
-    #[test]
     fn pause_uses_audio_clock_and_leaves_room_to_detect_resumption_at_each_boundary() {
         let end = SAMPLE_RATE as u64;
-        for boundary in [TURN_SILENCE_SAMPLES, FALLBACK_SILENCE, MAX_SILENCE] {
+        for boundary in [TURN_SILENCE_SAMPLES, CONTINUATION_GUARD] {
             assert!(confirmed_silence(end, end + boundary) < boundary);
             assert_eq!(
                 confirmed_silence(end, end + boundary + ONSET_LOOKAHEAD_SAMPLES),
@@ -1434,7 +1407,7 @@ mod tests {
         assert!(!tail_needs_rollover_for(start, smart_cursor - 1, true));
         assert!(tail_needs_rollover_for(start, smart_cursor, true));
         assert!(
-            smart_cursor + MAX_SILENCE + ONSET_LOOKAHEAD_SAMPLES + VAD_FRAME as u64
+            smart_cursor + CONTINUATION_GUARD + ONSET_LOOKAHEAD_SAMPLES + VAD_FRAME as u64
                 <= start + MAX_WINDOW_SAMPLES as u64
         );
     }

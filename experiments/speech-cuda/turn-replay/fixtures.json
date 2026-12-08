@@ -9,15 +9,13 @@
     { "min_pause_ms": 2500, "count": 1 }
   ],
   "live_grpc_baseline": {
-    "commit": "c0e3d8d27dcb4c29264e54f7f0c501d3b31523df",
+    "commit": "b6447e97397ddd20edc43ee810ae43e6040fd492",
     "reference_sha256": "a227563873c0386968a2c6bb675c9122b950e2b754e3c63ad1b45e7b46414456",
-    "exact": 39,
+    "exact": 41,
     "mismatches": [
       "original-3080-5032-0020-0",
       "original-AMI_EN2002a_H02_FEO072_0082025_0082238-0",
       "original-1320-122617-0014-2000",
-      "original-1320-122617-0014-2500",
-      "original-1320-122617-0014-3000",
       "original-3080-5032-0020-500",
       "original-3080-5032-0020-700",
       "original-3080-5032-0020-1000",
@@ -37,6 +35,10 @@
   "parquet": {
     "validation-00000-of-00002.parquet": "52bf7ff71e83d0214d744693839f8a6b14e78e0f26db20dfdb7f589453a50103",
     "validation-00001-of-00002.parquet": "9737b395ee1ee3479cbbc9ee58490e9526b82412d8e1827b5084c4d876f04a8b"
+  },
+  "multilingual_parquet": {
+    "es": "68570a61460318463e144db1ff271cb50ea3976aa2cd77e5850b56c6f26fd146",
+    "fr": "01514d120d29ddb6b44829c48c5e4bb3e89c77345436ad41b1960f5e96001e36"
   },
   "smart_turn": {
     "model": "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/f766f81d3cfdf7737ac64aad813d91bbfd56bf93/smart-turn-v3.2-cpu.onnx",

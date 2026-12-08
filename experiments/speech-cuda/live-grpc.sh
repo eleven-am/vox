@@ -20,7 +20,7 @@ SUMS
 }
 
 check_fixtures() {
-    bash "$root/turn-replay/stage.sh" "$assets"
+    bash "$root/turn-replay/stage.sh" "$assets" --multilingual
     python3 -B - "$assets/replay" <<'PYTHON'
 import json
 import sys
@@ -30,9 +30,13 @@ from pathlib import Path
 import numpy
 
 root = Path(sys.argv[1])
-trials = [json.loads(line) for line in (root / "manifest.jsonl").read_text().splitlines()]
-assert len(trials) == 58, len(trials)
-for trial in trials:
+english = [json.loads(line) for line in (root / "manifest.jsonl").read_text().splitlines()]
+multilingual = [json.loads(line) for line in (root / "multilingual.jsonl").read_text().splitlines()]
+assert len(english) == 58, len(english)
+assert {row["cohort"] for row in multilingual} == {
+    f"{language}_{kind}" for language in ("es", "fr") for kind in ("complete", "paired", "natural_hold")
+}, multilingual
+for trial in english + multilingual:
     with wave.open(str(root / (trial["id"] + ".wav")), "rb") as wav:
         assert wav.getnframes() == trial["last_word"], trial["id"]
         samples = numpy.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2").astype("int32")

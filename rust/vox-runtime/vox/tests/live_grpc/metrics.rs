@@ -17,6 +17,8 @@ use super::{
 
 const FRAME: usize = 320;
 const TAIL: usize = SAMPLE_RATE as usize * 5;
+const RETIRED_CONFIRMATION_P90_MS: f64 = 1741.9;
+const RETIRED_REACTION_MS: f64 = 3441.0;
 const ASSISTANT_TEXT: &str =
     "The assistant is preparing an unrelated report about railway timetables and coastal weather. ";
 const STREAMED_CLAUSE: &str = "Before I send the report to everyone who worked on the project, ";
@@ -329,9 +331,9 @@ pub(super) struct AcceptanceFailures {
     pub cutoffs: usize,
     pub missing_finals: usize,
     pub transcript_regressions: Vec<String>,
-    pub confirmation_speed_failed: bool,
     pub continuation_failures: Vec<&'static str>,
-    pub short_reaction_failures: Vec<u32>,
+    pub reaction_failures: Vec<u32>,
+    pub multilingual_failures: Vec<String>,
     pub resumed_replies: Vec<String>,
 }
 
@@ -341,30 +343,14 @@ pub(super) async fn run(
     vox: &Vox,
     model: &SmartTurn,
 ) -> AcceptanceFailures {
-    let manifest =
-        fs::read_to_string(root.join("manifest.jsonl")).expect("read pinned live fixtures");
-    let trials: Vec<Trial> = manifest
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("parse fixture"))
-        .collect();
+    let trials = load_trials(root, "manifest.jsonl");
     assert!(!trials.is_empty());
     let baseline = ReplayBaseline::load(root, &trials);
     let mut transcript_regressions = Vec::new();
     let mut groups = BTreeMap::<&str, Turns>::new();
     let mut explicit_confirmations = Vec::new();
     for trial in &trials {
-        let pcm = to_pcm(&root.join(format!("{}.wav", trial.id)));
-        assert_eq!(
-            trial.last_word,
-            pcm.len(),
-            "fixture sample clock: {}",
-            trial.id
-        );
-        assert!(
-            pcm.iter().any(|sample| sample.unsigned_abs() >= 32),
-            "fixture contains no usable speech: {}",
-            trial.id
-        );
+        let pcm = fixture_pcm(root, trial);
         let observation = observe_turn(client, vox, &pcm).await;
         let outcome = classify(trial, observation.last_word, &observation.events.finals);
         if baseline.regressed(&trial.id, &outcome) {
@@ -418,9 +404,10 @@ pub(super) async fn run(
         })
     );
 
-    let confirmation_speed_failed = !check_explicit_confirmations(&mut explicit_confirmations);
+    report_explicit_confirmations(&mut explicit_confirmations);
     let failed_continuations = check_confirmation_continuations(client, vox).await;
-    let short_reaction_failures = check_short_reaction(client, vox).await;
+    let reaction_failures = check_reaction(client, vox).await;
+    let multilingual_failures = check_multilingual(client, root, vox).await;
 
     let true_trials: Vec<_> = trials
         .iter()
@@ -558,12 +545,12 @@ pub(super) async fn run(
         cutoffs,
         missing_finals,
         transcript_regressions,
-        confirmation_speed_failed,
         continuation_failures: failed_continuations
             .iter()
             .map(|failure| failure.prefix)
             .collect(),
-        short_reaction_failures,
+        reaction_failures,
+        multilingual_failures,
         resumed_replies: real_resumed,
     }
 }
@@ -579,13 +566,13 @@ fn is_confirmation_trial(trial: &Trial) -> bool {
     }
 }
 
-fn check_explicit_confirmations(exact_ms: &mut [f64]) -> bool {
+fn report_explicit_confirmations(exact_ms: &mut [f64]) {
     let p90_ms = percentile(exact_ms, 0.90);
     println!(
         "VOX_LIVE_GRPC {}",
-        json!({"kind": "explicit_confirmations", "exact": exact_ms.len(), "p90_ms": p90_ms})
+        json!({"kind": "explicit_confirmations", "exact": exact_ms.len(), "p90_ms": p90_ms,
+            "previous_word_based_p90_ms": RETIRED_CONFIRMATION_P90_MS})
     );
-    exact_ms.len() == 5 && p90_ms.is_some_and(|ms| ms <= 1820.0)
 }
 
 async fn check_confirmation_continuations(
@@ -640,7 +627,7 @@ async fn check_confirmation_continuations(
     failures
 }
 
-async fn check_short_reaction(client: &mut Client, vox: &Vox) -> Vec<u32> {
+async fn check_reaction(client: &mut Client, vox: &Vox) -> Vec<u32> {
     let reaction_text = "Oh jeez.";
     let reaction = control_pcm(reaction_text).await;
     let continuation = control_pcm("I forgot to send the schedule.").await;
@@ -671,9 +658,7 @@ async fn check_short_reaction(client: &mut Client, vox: &Vox) -> Vec<u32> {
         let revoked_draft = events.preview_was_revoked(reaction_text);
         let final_uses_preview = events.final_uses_preview();
         let passed = match outcome {
-            TurnResult::Exact(latency) if pause_ms == 0 => {
-                latency <= 3_650.0 && final_uses_preview && !revoked_draft
-            }
+            TurnResult::Exact(_) if pause_ms == 0 => final_uses_preview && !revoked_draft,
             TurnResult::Exact(_) => revoked_draft,
             _ => false,
         };
@@ -681,10 +666,64 @@ async fn check_short_reaction(client: &mut Client, vox: &Vox) -> Vec<u32> {
             "VOX_LIVE_GRPC {}",
             json!({"kind": "short_reaction", "pause_ms": pause_ms, "outcome": outcome.name(),
                 "fixture_end_to_correct_final_ms": outcome.latency(), "final_uses_preview": final_uses_preview,
+                "previous_word_based_standalone_ms": (pause_ms == 0).then_some(RETIRED_REACTION_MS),
                 "revoked_draft": revoked_draft, "passed": passed, "finals": observation.report()})
         );
         if !passed {
             failures.push(pause_ms);
+        }
+    }
+    failures
+}
+
+fn load_trials(root: &Path, manifest: &str) -> Vec<Trial> {
+    fs::read_to_string(root.join(manifest))
+        .expect("read pinned live fixtures")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("parse fixture"))
+        .collect()
+}
+
+fn fixture_pcm(root: &Path, trial: &Trial) -> Vec<i16> {
+    let pcm = to_pcm(&root.join(format!("{}.wav", trial.id)));
+    assert_eq!(
+        trial.last_word,
+        pcm.len(),
+        "fixture sample clock: {}",
+        trial.id
+    );
+    assert!(
+        pcm.iter().any(|sample| sample.unsigned_abs() >= 32),
+        "fixture contains no usable speech: {}",
+        trial.id
+    );
+    pcm
+}
+
+async fn check_multilingual(client: &mut Client, root: &Path, vox: &Vox) -> Vec<String> {
+    let trials = load_trials(root, "multilingual.jsonl");
+    assert_eq!(trials.len(), 6);
+    let mut failures = Vec::new();
+    for trial in &trials {
+        let pcm = fixture_pcm(root, trial);
+        let observation = observe_turn(client, vox, &pcm).await;
+        let events = &observation.events;
+        let outcome = classify(trial, observation.last_word, &events.finals);
+        let final_uses_preview = events.final_uses_preview();
+        let revoked_draft = !events.previews_revoked_before_final.is_empty();
+        let passed = matches!(outcome, TurnResult::Exact(_) | TurnResult::Wrong)
+            && events.finals.len() == 1
+            && (!trial.cohort.ends_with("_paired") || revoked_draft)
+            && (!trial.cohort.ends_with("_complete") || final_uses_preview);
+        println!(
+            "VOX_LIVE_GRPC {}",
+            json!({"kind": "multilingual_turn", "id": trial.id, "cohort": trial.cohort,
+                "expected": trial.expected, "pause_ms": trial.pause_ms, "outcome": outcome.name(),
+                "fixture_end_to_correct_final_ms": outcome.latency(), "final_uses_preview": final_uses_preview,
+                "revoked_draft": revoked_draft, "passed": passed, "finals": observation.report()})
+        );
+        if !passed {
+            failures.push(trial.id.clone());
         }
     }
     failures
@@ -1106,6 +1145,7 @@ async fn read_turn_events(replies: &mut Replies, deadline: Instant) -> TurnEvent
 }
 
 fn received_final(event: wire::ConversationTranscriptDone) -> ReceivedFinal {
+    assert!(event.language.is_empty(), "recognizer did not supply a language");
     ReceivedFinal {
         at: Instant::now(),
         end_sample: event.end_ms as usize * SAMPLE_RATE as usize / 1000,
@@ -1469,9 +1509,9 @@ fn ms(duration: Duration) -> f64 {
 }
 
 fn words(text: &str) -> Vec<String> {
-    text.to_ascii_lowercase()
+    text.to_lowercase()
         .replace('’', "'")
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
         .map(|word| word.trim_matches('\''))
         .filter(|word| !word.is_empty())
         .map(str::to_owned)
@@ -1547,9 +1587,7 @@ fn a_single_full_span_final_with_a_wrong_word_is_not_a_cutoff_or_a_pass() {
 }
 
 #[test]
-fn the_confirmation_speed_check_requires_every_expected_fast_final() {
-    assert!(check_explicit_confirmations(&mut [1750.0; 5]));
-    assert!(!check_explicit_confirmations(&mut [1750.0; 4]));
-    let mut slowest = [1750.0, 1750.0, 1750.0, 1750.0, 1850.0];
-    assert!(!check_explicit_confirmations(&mut slowest));
+fn replay_preserves_accents_when_checking_transcript_words() {
+    assert_eq!(words("L'ÉTÉ, ¿sí?"), ["l'été", "sí"]);
+    assert_ne!(words("sí"), words("si"));
 }

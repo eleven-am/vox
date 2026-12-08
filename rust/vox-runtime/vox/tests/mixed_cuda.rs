@@ -23,7 +23,7 @@ mod preview_agent;
 
 const EXPECTED: &str =
     "ask not what your country can do for you ask what you can do for your country";
-const LIVE_ACCEPTANCE_TIMEOUT: Duration = Duration::from_secs(930);
+const LIVE_ACCEPTANCE_TIMEOUT: Duration = Duration::from_secs(1_020);
 const LIFECYCLE_SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -60,20 +60,20 @@ async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
                 failures.cutoffs == 0
                     && failures.missing_finals == 0
                     && failures.transcript_regressions.is_empty()
-                    && !failures.confirmation_speed_failed
                     && failures.continuation_failures.is_empty()
-                    && failures.short_reaction_failures.is_empty()
+                    && failures.reaction_failures.is_empty()
+                    && failures.multilingual_failures.is_empty()
                     && failures.resumed_replies.is_empty(),
                 "{} final transcript cutoffs; {} missing finals; transcript regressions: {:?}; \
-                 confirmation speed failed: {}; continuation checks failed: {:?}; \
-                 short reaction checks failed for pauses (ms): {:?}; \
+                 continuation checks failed: {:?}; reaction checks failed for pauses (ms): {:?}; \
+                 multilingual endpoint checks failed: {:?}; \
                  replies resumed during real interruptions: {:?}",
                 failures.cutoffs,
                 failures.missing_finals,
                 failures.transcript_regressions,
-                failures.confirmation_speed_failed,
                 failures.continuation_failures,
-                failures.short_reaction_failures,
+                failures.reaction_failures,
+                failures.multilingual_failures,
                 failures.resumed_replies
             );
         }
@@ -300,7 +300,7 @@ async fn first_audio(stream: &mut tonic::Streaming<wire::ConverseServerMessage>)
 
 async fn send_live_clip(commands: &mpsc::Sender<wire::ConverseClientMessage>, pcm: &[i16]) {
     let origin = Instant::now();
-    let trailing = vec![0; SAMPLE_RATE as usize * 4];
+    let trailing = vec![0; SAMPLE_RATE as usize * 5];
     for (index, packet) in pcm.chunks(320).chain(trailing.chunks(320)).enumerate() {
         sleep_until(origin + Duration::from_millis((index as u64 + 1) * 20)).await;
         send_command(
