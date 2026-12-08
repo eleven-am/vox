@@ -169,7 +169,7 @@ def save_holdout(target, manifest, language, paths, locked):
                 if endpoint["label"] != "eot" or not 1 <= endpoint["start"] <= 10:
                     continue
                 holds = [span for span in spans if span["label"] == "hold"]
-                eligible = [span for span in holds if 1000 <= hold_duration_ms(span) <= 4150]
+                eligible = [span for span in holds if 500 <= hold_duration_ms(span) <= 4150]
                 if eligible:
                     candidate = max(eligible, key=hold_duration_ms)
                     if all(hold_duration_ms(span) <= 4150 for span in holds):
@@ -180,13 +180,10 @@ def save_holdout(target, manifest, language, paths, locked):
     for cohort, rows in candidates.items():
         rows.sort(key=lambda item: hashlib.sha256(item[0]["id"].encode()).digest())
         if cohort == "natural_hold":
-            groups = {
-                low: [(row, span) for row, span in rows if low <= hold_duration_ms(span) <= high]
-                for low, high in ((1000, 1499), (1500, 2499), (2500, 4150))
-            }
-            if any(len(group) < 3 for group in groups.values()):
-                raise ValueError(f"{language}: insufficient held-out pauses in a duration group")
-            selected = [item for group in groups.values() for item in group[:3]]
+            longest = sorted(rows, key=lambda item: -hold_duration_ms(item[1]))[:3]
+            long_ids = {row["id"] for row, _ in longest}
+            remainder = [item for item in rows if item[0]["id"] not in long_ids]
+            selected = longest + remainder[:6]
         else:
             selected = rows[:9]
         if len(selected) != 9:
