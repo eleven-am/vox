@@ -9,6 +9,7 @@ use super::settings::Settings;
 use crate::grpc::wire::{ConversationAudioDelta, ConversationResponseOutput};
 
 const EVIDENCE_DEADLINE: Duration = Duration::from_millis(1000);
+const OPENING_RETRY_DEADLINE: Duration = Duration::from_millis(1200);
 const SPEECH_EVIDENCE_DEADLINE: Duration = Duration::from_millis(2400);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -54,6 +55,8 @@ impl Candidate {
     pub fn deadline(&self) -> Option<Instant> {
         let duration = if self.has_tentative_speech {
             SPEECH_EVIDENCE_DEADLINE
+        } else if self.speech_end.is_none() && self.opening_word.is_some() {
+            OPENING_RETRY_DEADLINE
         } else {
             EVIDENCE_DEADLINE
         };
@@ -64,14 +67,40 @@ impl Candidate {
         now.saturating_duration_since(self.hold_started)
     }
 
-    fn observe_tentative_speech(&mut self, now: Instant) {
-        if self.accepts_tentative_speech(now) {
-            self.has_tentative_speech = true;
+    fn observe_tentative_speech(&mut self, now: Instant) -> bool {
+        if !self.accepts_tentative_speech(now) {
+            return false;
         }
+        self.has_tentative_speech = true;
+        true
     }
 
     fn accepts_tentative_speech(&self, now: Instant) -> bool {
         self.speech_end.is_none() && self.deadline().is_some_and(|deadline| now < deadline)
+    }
+
+    fn observe_evidence(
+        &mut self,
+        source: EvidenceSource,
+        heard: &[String],
+        reference: &[String],
+        now: Instant,
+    ) -> EarlyEvidence {
+        let evidence = classify_early_evidence(heard, reference);
+        match evidence {
+            EarlyEvidence::Pending => {
+                let word = tentative_word(heard, reference);
+                if self.observe_early_word(source, word, now) {
+                    EarlyEvidence::TentativeSpeech
+                } else {
+                    EarlyEvidence::Pending
+                }
+            }
+            EarlyEvidence::TentativeSpeech if !self.observe_tentative_speech(now) => {
+                EarlyEvidence::Pending
+            }
+            result => result,
+        }
     }
 
     fn observe_early_word(
@@ -80,19 +109,19 @@ impl Candidate {
         word: Option<&str>,
         now: Instant,
     ) -> bool {
-        if !self.accepts_tentative_speech(now) {
-            return false;
-        }
+        let accepts = self.accepts_tentative_speech(now);
         match source {
             EvidenceSource::OpeningWindow => {
-                self.opening_word = word.map(str::to_owned);
+                if accepts {
+                    self.opening_word = word.map(str::to_owned);
+                }
                 false
             }
             EvidenceSource::RetryWindow => {
                 let opening = self.opening_word.take();
-                let agrees = word.is_some() && opening.as_deref() == word;
+                let agrees = accepts && word.is_some() && opening.as_deref() == word;
                 if agrees {
-                    self.observe_tentative_speech(now);
+                    self.has_tentative_speech = true;
                 }
                 agrees
             }
@@ -266,23 +295,7 @@ impl Response {
         };
         let heard = words(text);
         let reference = words(echo_reference);
-        let now = Instant::now();
-        match classify_early_evidence(&heard, &reference) {
-            EarlyEvidence::TentativeSpeech => {
-                candidate.observe_tentative_speech(now);
-                EarlyEvidence::TentativeSpeech
-            }
-            EarlyEvidence::Pending
-                if candidate.observe_early_word(
-                    source,
-                    tentative_word(&heard, &reference),
-                    now,
-                ) =>
-            {
-                EarlyEvidence::TentativeSpeech
-            }
-            result => result,
-        }
+        candidate.observe_evidence(source, &heard, &reference, Instant::now())
     }
 
     pub fn take_echo_reference(&mut self) -> Option<String> {
@@ -704,7 +717,7 @@ mod tests {
         );
         assert_eq!(
             response.candidate.as_ref().unwrap().deadline(),
-            Some(original)
+            Some(original - EVIDENCE_DEADLINE + OPENING_RETRY_DEADLINE)
         );
         assert_eq!(
             response.observe_interruption_evidence(
@@ -719,6 +732,61 @@ mod tests {
             Some(original - EVIDENCE_DEADLINE + SPEECH_EVIDENCE_DEADLINE)
         );
         assert!(!response.has_evidence("Saturday."));
+    }
+
+    #[test]
+    fn an_eligible_opening_keeps_the_hold_for_a_bounded_retry() {
+        let start = Instant::now();
+        let request = EvidenceRequest {
+            speech_start: 512,
+            candidate_id: 7,
+        };
+        let reference = words("The ferry is approaching the shore");
+        let mut candidate = Candidate::new(request, start);
+        assert_eq!(
+            candidate.observe_evidence(
+                EvidenceSource::OpeningWindow,
+                &words("Saturday."),
+                &reference,
+                start + Duration::from_millis(668),
+            ),
+            EarlyEvidence::Pending
+        );
+        assert_eq!(candidate.deadline(), Some(start + OPENING_RETRY_DEADLINE));
+
+        let retry_at = start + Duration::from_millis(1026);
+        assert_eq!(
+            candidate.observe_evidence(
+                EvidenceSource::RetryWindow,
+                &words("Saturday, August."),
+                &reference,
+                retry_at,
+            ),
+            EarlyEvidence::TentativeSpeech
+        );
+        assert_eq!(candidate.deadline(), Some(start + SPEECH_EVIDENCE_DEADLINE));
+    }
+
+    #[test]
+    fn a_retry_that_does_not_corroborate_drops_the_allowance() {
+        let start = Instant::now();
+        let request = EvidenceRequest {
+            speech_start: 512,
+            candidate_id: 7,
+        };
+        let mut candidate = Candidate::new(request, start);
+        candidate.observe_early_word(
+            EvidenceSource::OpeningWindow,
+            Some("saturday"),
+            start + Duration::from_millis(650),
+        );
+        assert_eq!(candidate.deadline(), Some(start + OPENING_RETRY_DEADLINE));
+        assert!(!candidate.observe_early_word(
+            EvidenceSource::RetryWindow,
+            Some("sunday"),
+            start + Duration::from_millis(1050),
+        ));
+        assert_eq!(candidate.deadline(), Some(start + EVIDENCE_DEADLINE));
     }
 
     #[test]
@@ -739,7 +807,7 @@ mod tests {
         assert!(!candidate.observe_early_word(
             EvidenceSource::RetryWindow,
             Some("saturday"),
-            start + EVIDENCE_DEADLINE
+            start + OPENING_RETRY_DEADLINE
         ));
         assert_eq!(candidate.deadline(), Some(start + EVIDENCE_DEADLINE));
 
