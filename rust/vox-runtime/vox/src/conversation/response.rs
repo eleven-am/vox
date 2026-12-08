@@ -11,6 +11,7 @@ use crate::grpc::wire::{ConversationAudioDelta, ConversationResponseOutput};
 const EVIDENCE_DEADLINE: Duration = Duration::from_millis(1000);
 const OPENING_RETRY_DEADLINE: Duration = Duration::from_millis(1200);
 const SPEECH_EVIDENCE_DEADLINE: Duration = Duration::from_millis(2400);
+const PLAYOUT_TIMER_GRACE: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Identity {
@@ -165,7 +166,7 @@ pub(super) struct Response {
     audio_rate: u32,
     synthesis_rate: u32,
     resampler: Option<LinearResampler>,
-    pub next_audio: Instant,
+    next_audio: Instant,
     pub synthesis_done: bool,
 }
 
@@ -305,7 +306,24 @@ impl Response {
 
     pub fn release_hold(&mut self) -> Option<u64> {
         let candidate = self.candidate.as_mut()?;
-        std::mem::replace(&mut candidate.held, false).then_some(candidate.evidence.candidate_id)
+        if !std::mem::replace(&mut candidate.held, false) {
+            return None;
+        }
+        self.next_audio = self.next_audio.max(Instant::now());
+        Some(candidate.evidence.candidate_id)
+    }
+
+    pub fn next_audio_at(&self) -> Instant {
+        self.next_audio
+    }
+
+    pub fn audio_sent(&mut self, samples: usize, sent_at: Instant) {
+        let duration = Duration::from_secs_f64(samples as f64 / f64::from(self.audio_rate));
+        let lateness = sent_at.saturating_duration_since(self.next_audio);
+        if self.sequence == 1 || lateness > PLAYOUT_TIMER_GRACE.min(duration / 2) {
+            self.next_audio = sent_at;
+        }
+        self.next_audio += duration;
     }
 
     pub fn encode_audio(
@@ -336,7 +354,6 @@ impl Response {
         &mut self,
         samples: Vec<f32>,
     ) -> Result<Option<ConversationAudioDelta>, &'static str> {
-        let duration = Duration::from_secs_f64(samples.len() as f64 / f64::from(self.audio_rate));
         let audio: Vec<_> = samples
             .into_iter()
             .flat_map(|sample| {
@@ -350,7 +367,6 @@ impl Response {
             .sequence
             .checked_add(1)
             .ok_or("response audio sequence exhausted")?;
-        self.next_audio = Instant::now() + duration;
         Ok(Some(ConversationAudioDelta {
             audio,
             sample_rate: self.audio_rate,
@@ -528,6 +544,71 @@ mod tests {
             next_audio: Instant::now(),
             synthesis_done: false,
         }
+    }
+
+    fn send_pacing_frame(response: &mut Response, sent_at: Instant) {
+        let frame = response
+            .encode_audio(Pcm {
+                samples: vec![0.1; 480],
+                sample_rate: 24_000,
+            })
+            .unwrap()
+            .unwrap();
+        response.audio_sent(frame.audio.len() / 2, sent_at);
+    }
+
+    #[tokio::test]
+    async fn scheduling_jitter_does_not_accumulate_over_a_continuous_reply() {
+        let mut response = response_with_text("A long reply.");
+        let frame = Duration::from_millis(20);
+        let start = response.next_audio_at() + Duration::from_millis(200);
+        for index in 0..50 {
+            let scheduled = start + frame * index;
+            let sent = if index == 0 {
+                scheduled
+            } else {
+                scheduled + Duration::from_millis(2)
+            };
+            send_pacing_frame(&mut response, sent);
+            assert_eq!(response.next_audio_at(), scheduled + frame);
+        }
+    }
+
+    #[tokio::test]
+    async fn late_synthesis_does_not_send_a_burst_to_recover_missed_time() {
+        let mut response = response_with_text("The next phrase took longer.");
+        let frame = Duration::from_millis(20);
+        let start = response.next_audio_at();
+        send_pacing_frame(&mut response, start);
+        let delayed = start + Duration::from_millis(200);
+        send_pacing_frame(&mut response, delayed);
+        assert_eq!(response.next_audio_at(), delayed + frame);
+        send_pacing_frame(&mut response, delayed + frame + Duration::from_millis(1));
+        assert_eq!(response.next_audio_at(), delayed + frame * 2);
+    }
+
+    #[tokio::test]
+    async fn releasing_a_hold_discards_a_stale_deadline_but_preserves_pending_playout() {
+        let mut response = response_with_text("Continue the interrupted reply.");
+        let stale = Instant::now() - Duration::from_secs(1);
+        response.next_audio = stale;
+        assert!(response.begin_candidate(EvidenceRequest {
+            speech_start: 512,
+            candidate_id: 7,
+        }));
+        let resumed = Instant::now();
+        assert_eq!(response.release_hold(), Some(7));
+        assert!(response.next_audio_at() >= resumed);
+
+        let upcoming = Instant::now() + Duration::from_secs(1);
+        response.next_audio = upcoming;
+        response.candidate = None;
+        assert!(response.begin_candidate(EvidenceRequest {
+            speech_start: 1024,
+            candidate_id: 8,
+        }));
+        assert_eq!(response.release_hold(), Some(8));
+        assert_eq!(response.next_audio_at(), upcoming);
     }
 
     #[tokio::test]

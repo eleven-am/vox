@@ -134,7 +134,7 @@ impl Session {
                 .as_ref()
                 .and_then(|response| response.candidate.as_ref())
                 .and_then(response::Candidate::deadline);
-            let next_audio = self.response.as_ref().map(|response| response.next_audio);
+            let next_audio = self.response.as_ref().map(Response::next_audio_at);
             let drain_done = self
                 .response
                 .as_ref()
@@ -664,8 +664,13 @@ impl Session {
     }
 
     async fn emit_audio(&mut self, audio: wire::ConversationAudioDelta) -> Result<(), Status> {
+        let samples = audio.audio.len() / std::mem::size_of::<i16>();
         self.transition(State::Speaking).await?;
-        self.emit(Event::AudioDelta(audio)).await
+        self.emit(Event::AudioDelta(audio)).await?;
+        if let Some(response) = &mut self.response {
+            response.audio_sent(samples, Instant::now());
+        }
+        Ok(())
     }
 
     async fn finish_response(&mut self) -> Result<(), Status> {
