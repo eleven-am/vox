@@ -1,0 +1,13 @@
+**
+!src/
+!src/vox/
+!src/vox/grpc/
+!src/vox/grpc/vox_pb2.py
+!src/vox/grpc/vox_pb2_grpc.py
+!experiments/
+!experiments/speech-cuda/
+!experiments/speech-cuda/vox-compare/
+!experiments/speech-cuda/vox-compare/replay.py
+!experiments/speech-cuda/vox-compare/test_replay.py
+!experiments/speech-cuda/vox-compare/run.sh
+!experiments/speech-cuda/vox-compare/serve.sh

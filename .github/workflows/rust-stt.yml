@@ -11,6 +11,7 @@ on:
       - proto/vox.proto
       - examples/*rust_mic_echo.py
       - experiments/speech-cuda/rust-turn-fixtures.py
+      - experiments/speech-cuda/vox-compare/**
       - .github/workflows/rust-stt.yml
   pull_request:
     paths:
@@ -23,6 +24,10 @@ on:
     inputs:
       publish_live_grpc_v2:
         description: Publish the isolated Rust Vox v2 live gRPC test image
+        type: boolean
+        default: false
+      publish_vox_comparison:
+        description: Publish only the commit-tagged Python vs Rust replay image
         type: boolean
         default: false
 
@@ -95,6 +100,36 @@ jobs:
         run: docker run --rm "$IMAGE" check-fixtures
       - name: Push only the live gRPC test tag
         if: github.event_name == 'workflow_dispatch' && inputs.publish_live_grpc_v2
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE"
+
+  vox-comparison:
+    if: github.ref == 'refs/heads/codex/rust-turn-replay' && (github.event_name == 'push' || inputs.publish_vox_comparison)
+    needs: [build, mic-client]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/eleven-am/speech-cuda-probes:vox-compare-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build current Rust Vox and the shared replay client
+        run: |
+          docker build --platform linux/amd64 --target live-grpc-test --tag vox-comparison-base:ci --file rust/Dockerfile .
+          docker build --platform linux/amd64 --build-arg VOX_BENCH_BASE=vox-comparison-base:ci \
+            --tag "$IMAGE" --file experiments/speech-cuda/vox-compare/Dockerfile .
+      - name: Verify the shared replay client and multilingual fixtures
+        run: docker run --rm "$IMAGE" check
+      - name: Publish only the isolated comparison tag
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_vox_comparison
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

@@ -1,0 +1,117 @@
+import asyncio
+import tempfile
+import unittest
+import wave
+from pathlib import Path
+
+import grpc
+
+from replay import Final, Result, Trial, compare, non_silent, replay, trial_report, words
+from vox.grpc import vox_pb2 as wire
+from vox.grpc.vox_pb2_grpc import (
+    ConversationServiceServicer,
+    ConversationServiceStub,
+    add_ConversationServiceServicer_to_server,
+)
+
+
+class ReplayMeasurements(unittest.TestCase):
+    def setUp(self):
+        self.trial = Trial("es-pause", "Sí, mañana.", "es_natural_hold", 48000, 32000)
+
+    def test_a_final_delivered_before_the_last_word_is_a_cutoff_for_both_arms(self):
+        result = Result(finals=[Final(received_at=99, speech_end_ms=1300, text="Sí")])
+        for arm in ("python", "rust"):
+            self.assertTrue(trial_report(self.trial, 100, result, arm)["cutoff"])
+
+    def test_a_rust_boundary_short_of_last_word_is_reported_separately(self):
+        result = Result(finals=[Final(received_at=101.2, speech_end_ms=2390, text="Sí")])
+        report = trial_report(self.trial, 100, result, "rust")
+        self.assertFalse(report["cutoff"])
+        self.assertTrue(report["suspected_cutoff"])
+        self.assertTrue(report["rust_boundary_cutoff"])
+
+    def test_padded_python_boundary_leaves_a_late_prefix_as_suspected(self):
+        complete = Final(received_at=101.2, speech_end_ms=3820, text="Sí, mañana")
+        fragment = Final(received_at=101.2, speech_end_ms=3820, text="Sí")
+        self.assertFalse(trial_report(self.trial, 100, Result(finals=[complete]), "python")["suspected_cutoff"])
+        report = trial_report(self.trial, 100, Result(finals=[fragment]), "python")
+        self.assertFalse(report["cutoff"])
+        self.assertTrue(report["suspected_cutoff"])
+        self.assertTrue(report["wrong_final"])
+
+    def test_correct_final_and_first_audio_share_the_last_word_clock(self):
+        result = Result(
+            finals=[Final(101.25, 3000, "SÍ mañana")],
+            first_pcm_at=101.5,
+            reply_expected=True,
+        )
+        report = trial_report(self.trial, 100, result, "rust")
+        self.assertEqual(report["language"], "es")
+        self.assertTrue(report["exact"])
+        self.assertEqual(report["correct_final_ms"], 1250)
+        self.assertEqual(report["first_reply_pcm_ms"], 1500)
+
+    def test_multiple_finals_never_contribute_latency_for_correct_text(self):
+        exact = Final(101.25, 3000, "Sí mañana")
+        report = trial_report(self.trial, 100, Result(finals=[exact, exact]), "rust")
+        self.assertTrue(report["duplicate_final"])
+        self.assertIsNone(report["correct_final_ms"])
+
+    def test_silence_is_not_first_reply_audio(self):
+        self.assertFalse(non_silent(wire.ConversationAudioDelta(audio=bytes(16), sample_rate=16000)))
+        self.assertTrue(non_silent(wire.ConversationAudioDelta(audio=b"\x00\x80", sample_rate=16000)))
+
+    def test_unicode_words_keep_accents_and_internal_apostrophes(self):
+        self.assertEqual(words("L’école; mañana!"), ["l'école", "mañana"])
+
+    def test_compare_rejects_an_arm_that_did_not_finish(self):
+        incomplete = [{"arm": "rust", "fixtures": "same"}] + [{"id": n} for n in range(118)]
+        completed = [{"arm": "python", "fixtures": "same"}, *incomplete[1:], {"completed": 118}]
+        with self.assertRaisesRegex(ValueError, "did not complete"):
+            compare(completed, incomplete)
+
+
+class FixtureServer(ConversationServiceServicer):
+    async def Converse(self, messages, context):
+        request = await anext(messages)
+        yield wire.ConverseServerMessage(session_created=wire.ConversationSessionCreated(
+            turn_previews=request.session_update.turn_previews,
+        ))
+        sent = False
+        async for message in messages:
+            kind = message.WhichOneof("msg")
+            if kind == "audio_append" and not sent:
+                sent = True
+                yield wire.ConverseServerMessage(transcript_done=wire.ConversationTranscriptDone(
+                    transcript="Bonjour.", end_ms=20,
+                ))
+            elif kind == "response_start":
+                yield wire.ConverseServerMessage(response_created=wire.ConversationResponseCreated(
+                    response_id="reply", generation_id=message.response_start.generation_id,
+                ))
+            elif kind == "response_commit":
+                yield wire.ConverseServerMessage(audio_delta=wire.ConversationAudioDelta(
+                    response_id="reply", sample_rate=16000, audio=b"\x00\x80",
+                ))
+
+
+class SharedGrpcReplay(unittest.IsolatedAsyncioTestCase):
+    async def test_same_rpc_receives_session_final_and_reply_audio(self):
+        server = grpc.aio.server()
+        add_ConversationServiceServicer_to_server(FixtureServer(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        await server.start()
+        self.addAsyncCleanup(server.stop, 0)
+        trial = Trial("sample", "Bonjour.", "fr_complete", 320)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with wave.open(str(root / "sample.wav"), "wb") as wav:
+                wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                wav.writeframes(bytes(640))
+            async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
+                measured = await asyncio.wait_for(
+                    replay(ConversationServiceStub(channel), "rust", root, trial, tail=0.1), timeout=3,
+                )
+        self.assertTrue(measured["exact"])
+        self.assertIsNotNone(measured["first_reply_pcm_ms"])
