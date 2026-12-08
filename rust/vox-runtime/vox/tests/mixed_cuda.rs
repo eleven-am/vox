@@ -59,17 +59,20 @@ async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
             assert!(
                 failures.cutoffs == 0
                     && failures.missing_finals == 0
+                    && failures.duplicate_finals == 0
                     && failures.transcript_regressions.is_empty()
                     && failures.continuation_failures.is_empty()
                     && failures.reaction_failures.is_empty()
                     && failures.multilingual_failures.is_empty()
                     && failures.resumed_replies.is_empty(),
-                "{} final transcript cutoffs; {} missing finals; transcript regressions: {:?}; \
+                "{} final transcript cutoffs; {} missing finals; {} duplicate finals; \
+                 transcript regressions: {:?}; \
                  continuation checks failed: {:?}; reaction checks failed for pauses (ms): {:?}; \
                  multilingual endpoint checks failed: {:?}; \
                  replies resumed during real interruptions: {:?}",
                 failures.cutoffs,
                 failures.missing_finals,
+                failures.duplicate_finals,
                 failures.transcript_regressions,
                 failures.continuation_failures,
                 failures.reaction_failures,

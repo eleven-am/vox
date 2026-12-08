@@ -801,7 +801,8 @@ Payload includes:
 Client behavior:
 
 - Display or store the final user transcript.
-- Use `eou_probability` as metadata only. Vox already uses it internally for turn timing.
+- Use `eou_probability` as metadata only. The Rust live conversation path reports the score but does not shorten its pause guard based on the score.
+- An empty `language` means the recognizer did not report a language; it does not mean English.
 
 ### `turn.eou.predicted`
 

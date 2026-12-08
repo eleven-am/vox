@@ -17,6 +17,7 @@ use super::{
 
 const FRAME: usize = 320;
 const TAIL: usize = SAMPLE_RATE as usize * 5;
+const ANNOTATION_TOLERANCE: usize = SAMPLE_RATE as usize * 300 / 1_000;
 const RETIRED_CONFIRMATION_P90_MS: f64 = 1741.9;
 const RETIRED_REACTION_MS: f64 = 3441.0;
 const ASSISTANT_TEXT: &str =
@@ -325,11 +326,13 @@ struct Turns {
     wrong: usize,
     missing: usize,
     cutoff: usize,
+    duplicate: usize,
 }
 
 pub(super) struct AcceptanceFailures {
     pub cutoffs: usize,
     pub missing_finals: usize,
+    pub duplicate_finals: usize,
     pub transcript_regressions: Vec<String>,
     pub continuation_failures: Vec<&'static str>,
     pub reaction_failures: Vec<u32>,
@@ -367,6 +370,7 @@ pub(super) async fn run(
             TurnResult::Wrong => group.wrong += 1,
             TurnResult::Missing => group.missing += 1,
             TurnResult::Cutoff => group.cutoff += 1,
+            TurnResult::Duplicate => group.duplicate += 1,
         }
         println!(
             "VOX_LIVE_GRPC {}",
@@ -384,11 +388,13 @@ pub(super) async fn run(
     let mut cutoffs = 0;
     let mut missing_finals = 0;
     let mut wrong_finals = 0;
+    let mut duplicate_finals = 0;
     for (cohort, group) in groups {
         exact.extend_from_slice(&group.exact_ms);
         cutoffs += group.cutoff;
         missing_finals += group.missing;
         wrong_finals += group.wrong;
+        duplicate_finals += group.duplicate;
         print_turns(cohort, group);
     }
     let count = exact.len();
@@ -397,6 +403,7 @@ pub(super) async fn run(
         json!({
             "kind": "final_summary", "trials": trials.len(), "exact_uncut": count,
             "cutoffs": cutoffs, "missing_finals": missing_finals, "wrong_finals": wrong_finals,
+            "duplicate_finals": duplicate_finals,
             "baseline_commit": baseline.commit, "transcript_regressions": transcript_regressions,
             "turn_previews": true,
             "endpoint_reference": "mixed_rms_trimmed_and_annotated_eot",
@@ -544,6 +551,7 @@ pub(super) async fn run(
     AcceptanceFailures {
         cutoffs,
         missing_finals,
+        duplicate_finals,
         transcript_regressions,
         continuation_failures: failed_continuations
             .iter()
@@ -711,8 +719,12 @@ async fn check_multilingual(client: &mut Client, root: &Path, vox: &Vox) -> Vec<
         let outcome = classify(trial, observation.last_word, &events.finals);
         let final_uses_preview = events.final_uses_preview();
         let revoked_draft = !events.previews_revoked_before_final.is_empty();
+        let final_covers_speech = matches!(
+            events.finals.as_slice(),
+            [final_text] if final_text.end_sample + ANNOTATION_TOLERANCE >= trial.last_word
+        );
         let passed = matches!(outcome, TurnResult::Exact(_) | TurnResult::Wrong)
-            && events.finals.len() == 1
+            && final_covers_speech
             && (!trial.cohort.ends_with("_paired") || revoked_draft)
             && (!trial.cohort.ends_with("_complete") || final_uses_preview);
         println!(
@@ -720,7 +732,8 @@ async fn check_multilingual(client: &mut Client, root: &Path, vox: &Vox) -> Vec<
             json!({"kind": "multilingual_turn", "id": trial.id, "cohort": trial.cohort,
                 "expected": trial.expected, "pause_ms": trial.pause_ms, "outcome": outcome.name(),
                 "fixture_end_to_correct_final_ms": outcome.latency(), "final_uses_preview": final_uses_preview,
-                "revoked_draft": revoked_draft, "passed": passed, "finals": observation.report()})
+                "revoked_draft": revoked_draft, "final_covers_speech": final_covers_speech,
+                "passed": passed, "finals": observation.report()})
         );
         if !passed {
             failures.push(trial.id.clone());
@@ -1145,7 +1158,10 @@ async fn read_turn_events(replies: &mut Replies, deadline: Instant) -> TurnEvent
 }
 
 fn received_final(event: wire::ConversationTranscriptDone) -> ReceivedFinal {
-    assert!(event.language.is_empty(), "recognizer did not supply a language");
+    assert!(
+        event.language.is_empty(),
+        "recognizer did not supply a language"
+    );
     ReceivedFinal {
         at: Instant::now(),
         end_sample: event.end_ms as usize * SAMPLE_RATE as usize / 1000,
@@ -1176,6 +1192,7 @@ enum TurnResult {
     Wrong,
     Missing,
     Cutoff,
+    Duplicate,
 }
 
 impl TurnResult {
@@ -1185,6 +1202,7 @@ impl TurnResult {
             Self::Wrong => "wrong",
             Self::Missing => "missing",
             Self::Cutoff => "cutoff",
+            Self::Duplicate => "duplicate",
         }
     }
 
@@ -1210,7 +1228,8 @@ fn classify(trial: &Trial, last_word: Instant, finals: &[ReceivedFinal]) -> Turn
         [event] if words(&event.text) == words(&trial.expected) => {
             TurnResult::Exact(ms(event.at.duration_since(last_word)))
         }
-        _ => TurnResult::Wrong,
+        [_] => TurnResult::Wrong,
+        _ => TurnResult::Duplicate,
     }
 }
 
@@ -1220,6 +1239,7 @@ fn print_turns(cohort: &str, mut group: Turns) {
         json!({
             "kind":"cohort", "cohort":cohort, "exact":group.exact_ms.len(), "wrong":group.wrong,
             "missing":group.missing, "cutoff":group.cutoff, "p50_ms":percentile(&mut group.exact_ms, 0.50),
+            "duplicate":group.duplicate,
             "p90_ms":percentile(&mut group.exact_ms, 0.90),
         })
     );
@@ -1583,6 +1603,30 @@ fn a_single_full_span_final_with_a_wrong_word_is_not_a_cutoff_or_a_pass() {
     assert!(matches!(
         classify(&trial, last_word, &[recognized]),
         TurnResult::Wrong
+    ));
+}
+
+#[test]
+fn two_late_finals_are_not_an_ordinary_word_mismatch() {
+    let trial = Trial {
+        id: "duplicate".into(),
+        cohort: "original".into(),
+        expected: "Keep going".into(),
+        last_word: 48_000,
+        resume_sample: None,
+        pause_ms: 0,
+    };
+    let last_word = Instant::now();
+    let wrong = || ReceivedFinal {
+        at: last_word + Duration::from_secs(2),
+        end_sample: trial.last_word,
+        text: "Keeps going".into(),
+        eou_probability: None,
+        preview_id: None,
+    };
+    assert!(matches!(
+        classify(&trial, last_word, &[wrong(), wrong()]),
+        TurnResult::Duplicate
     ));
 }
 
