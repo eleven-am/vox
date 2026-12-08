@@ -1,8 +1,8 @@
 set -euo pipefail
 
 scripts=$(cd -- "$(dirname -- "$0")" && pwd)
-if [[ "$#" != 1 && ( "$#" != 2 || "${2:-}" != --multilingual ) ]]; then
-    echo 'Usage: stage.sh <directory> [--multilingual]' >&2
+if [[ "$#" != 1 && ( "$#" != 2 || ( "${2:-}" != --multilingual && "${2:-}" != --endpoint-holdout ) ) ]]; then
+    echo 'Usage: stage.sh <directory> [--multilingual|--endpoint-holdout]' >&2
     exit 2
 fi
 target=$1
@@ -30,7 +30,7 @@ done < <(jq -er '.parquet | to_entries[] | [.key,.value] | @tsv' "$manifest")
 SPEECH_REPLAY_MANIFEST="$scripts/../replay-clips.tsv" \
     bash "$scripts/../fetch-replay.sh" "$target/original"
 language_inputs=()
-if [[ "$multilingual" == --multilingual ]]; then
+if [[ -n "$multilingual" ]]; then
     while IFS=$'\t' read -r language digest; do
         name=validation-00000-of-00001.parquet
         path="$target/$language-$name"
@@ -38,7 +38,11 @@ if [[ "$multilingual" == --multilingual ]]; then
         language_inputs+=(--language "$language" "$path")
     done < <(jq -er '.multilingual_parquet | to_entries[] | [.key,.value] | @tsv' "$manifest")
 fi
-python3 -B "$scripts/../rust-turn-fixtures.py" "$target/original" "$target/replay" "${inputs[@]}" "${language_inputs[@]}"
+holdout=()
+if [[ "$multilingual" == --endpoint-holdout ]]; then
+    holdout+=(--holdout)
+fi
+python3 -B "$scripts/../rust-turn-fixtures.py" "$target/original" "$target/replay" "${inputs[@]}" "${language_inputs[@]}" "${holdout[@]}"
 reference_sha=$(jq -er '.live_grpc_baseline.reference_sha256' "$manifest")
 actual_reference_sha=$(jq -sc '[.[] | [.id, .cohort, .expected, (.pause_ms // 0)]] | sort_by(.[0])' \
     "$target/replay/manifest.jsonl" | sha256sum)

@@ -9,21 +9,12 @@ use ort::{
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
-use tokio::task::AbortHandle;
 
-use crate::{Error, Result};
+use crate::{AbortQueuedScore, Error, Result};
 
 pub const MODEL_SHA256: &str = "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f";
 pub(crate) const AUDIO_LIMIT: usize = WINDOW_SAMPLES;
 pub const COMPLETE_THRESHOLD: f32 = 0.5;
-
-struct AbortQueuedScore(AbortHandle);
-
-impl Drop for AbortQueuedScore {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
 
 #[derive(Clone)]
 pub struct SmartTurn(Arc<Mutex<Scorer>>);

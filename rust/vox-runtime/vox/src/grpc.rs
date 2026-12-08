@@ -8,7 +8,7 @@ use tokio::{
 };
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{transport::Server, Request, Response, Status, Streaming};
-use vox_stt::SmartTurn;
+use vox_stt::EndpointModels;
 
 use crate::{conversation, Vox};
 
@@ -26,36 +26,36 @@ const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub async fn serve(
     vox: Arc<Vox>,
-    smart_turn: SmartTurn,
+    endpoint_models: EndpointModels,
     listen: SocketAddr,
     key: Option<String>,
 ) -> Result<(), tonic::transport::Error> {
     Server::builder()
-        .add_service(service(vox, smart_turn, key))
+        .add_service(service(vox, endpoint_models, key))
         .serve(listen)
         .await
 }
 
 pub async fn serve_listener(
     vox: Arc<Vox>,
-    smart_turn: SmartTurn,
+    endpoint_models: EndpointModels,
     listener: TcpListener,
     key: Option<String>,
 ) -> Result<(), tonic::transport::Error> {
     Server::builder()
-        .add_service(service(vox, smart_turn, key))
+        .add_service(service(vox, endpoint_models, key))
         .serve_with_incoming(TcpListenerStream::new(listener))
         .await
 }
 
 fn service(
     vox: Arc<Vox>,
-    smart_turn: SmartTurn,
+    endpoint_models: EndpointModels,
     key: Option<String>,
 ) -> ConversationServiceServer<Service> {
     ConversationServiceServer::new(Service {
         vox,
-        smart_turn,
+        endpoint_models,
         key,
         calls: Arc::new(Semaphore::new(16)),
     })
@@ -63,7 +63,7 @@ fn service(
 
 struct Service {
     vox: Arc<Vox>,
-    smart_turn: SmartTurn,
+    endpoint_models: EndpointModels,
     key: Option<String>,
     calls: Arc<Semaphore>,
 }
@@ -96,7 +96,7 @@ impl ConversationService for Service {
         let (commands, command_input) = mpsc::channel(1);
         let (event_output, mut replies) = mpsc::channel(1);
         let vox = self.vox.clone();
-        let smart_turn = self.smart_turn.clone();
+        let endpoint_models = self.endpoint_models.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let read = async move {
@@ -107,7 +107,7 @@ impl ConversationService for Service {
                 }
                 Ok::<_, Status>(())
             };
-            let call = conversation::run(vox, smart_turn, update, command_input, event_output);
+            let call = conversation::run(vox, endpoint_models, update, command_input, event_output);
             let handle = async {
                 let drive = async {
                     tokio::pin!(read);

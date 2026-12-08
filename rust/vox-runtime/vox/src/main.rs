@@ -38,7 +38,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let smart_turn = vox_stt::SmartTurn::load(Path::new(smart_turn))?;
             smart_turn.warm().await?;
             let vox = Arc::new(start_models(parakeet, warmup, silero, kokoro)?);
-            vox::grpc::serve(vox, smart_turn, listen, key).await?;
+            vox::grpc::serve(vox, vox_stt::EndpointModels::Acoustic(smart_turn), listen, key)
+                .await?;
             Ok(())
         }
         _ => Err("Usage: vox check-models <parakeet-dir> <warmup-wav> <silero-onnx> <kokoro-dir>\n       vox serve <parakeet-dir> <warmup-wav> <silero-onnx> <kokoro-dir> <smart-turn-onnx> <listen-address>".into()),

@@ -157,22 +157,28 @@ async fn revocation_aborts_an_in_flight_draft() {
     assert!(agent.draft.is_none());
 }
 
-pub(super) async fn check(client: &mut ConversationServiceClient<Channel>, root: &Path) {
+pub(super) async fn check(client: &mut ConversationServiceClient<Channel>, root: &Path) -> bool {
     let initial = to_pcm(&root.join("original-7127-75947-0034-0.wav"));
     let continuation = control_pcm("Unless we make a different offer.").await;
+    let mut passed = true;
     for (pause_ms, silence) in [(0, None), (1600, Some(1600)), (2000, Some(2000))] {
         let mut pcm = initial.clone();
         if let Some(silence) = silence {
             pcm.resize(pcm.len() + SAMPLE_RATE as usize * silence / 1000, 0);
             pcm.extend_from_slice(&continuation);
         }
-        timeout(Duration::from_secs(22), check_case(client, &pcm, pause_ms))
+        passed &= timeout(Duration::from_secs(22), check_case(client, &pcm, pause_ms))
             .await
             .expect("preview test timed out");
     }
+    passed
 }
 
-async fn check_case(client: &mut ConversationServiceClient<Channel>, pcm: &[i16], pause_ms: u32) {
+async fn check_case(
+    client: &mut ConversationServiceClient<Channel>,
+    pcm: &[i16],
+    pause_ms: u32,
+) -> bool {
     let (commands, replies) = open_with_previews(client).await;
     let start = Instant::now();
     let last_word = start + Duration::from_secs_f64(pcm.len() as f64 / f64::from(SAMPLE_RATE));
@@ -182,12 +188,17 @@ async fn check_case(client: &mut ConversationServiceClient<Channel>, pcm: &[i16]
     let agent = check_agent(&commands, replies, pause_ms, last_word);
     tokio::pin!(agent);
     tokio::select! {
-        () = &mut agent => (),
+        passed = &mut agent => passed,
         () = &mut feed => agent.await,
     }
 }
 
-async fn check_agent(commands: &Commands, mut replies: Replies, pause_ms: u32, last_word: Instant) {
+async fn check_agent(
+    commands: &Commands,
+    mut replies: Replies,
+    pause_ms: u32,
+    last_word: Instant,
+) -> bool {
     let mut agent = Agent::default();
     let mut early_reply_rejected = false;
     let mut final_text = None;
@@ -217,10 +228,13 @@ async fn check_agent(commands: &Commands, mut replies: Replies, pause_ms: u32, l
             _ => (),
         }
     }
-    assert!(
-        Instant::now() >= last_word,
-        "final cut off the continuation"
-    );
+    if Instant::now() < last_word {
+        println!(
+            "VOX_LIVE_GRPC {}",
+            json!({"kind": "preview_agent_cutoff", "pause_ms": pause_ms})
+        );
+        return false;
+    }
     assert!(early_reply_rejected);
     assert_eq!(agent.revoked, usize::from(pause_ms != 0));
     let final_text = final_text.unwrap();
@@ -244,7 +258,14 @@ async fn check_agent(commands: &Commands, mut replies: Replies, pause_ms: u32, l
             }
             Reply::AudioDelta(packet) => {
                 assert_eq!(response_id.as_deref(), Some(packet.response_id.as_str()));
-                return;
+                println!(
+                    "VOX_LIVE_GRPC {}",
+                    json!({
+                        "kind": "preview_agent_first_audio", "pause_ms": pause_ms,
+                        "last_word_to_first_pcm_ms": last_word.elapsed().as_millis(),
+                    })
+                );
+                return true;
             }
             Reply::Error(event) => panic!("committed reply rejected: {}", event.code),
             _ => (),

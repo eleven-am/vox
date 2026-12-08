@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import io
 import json
 import subprocess
@@ -152,6 +153,66 @@ def save_multilingual(target, manifest, language, path):
         last_word_sample(paused, pcm), reference_words(paused),
         {"pause_ms": hold_duration_ms(hold), "resume_sample": round(hold["end"] * RATE)},
     )
+    return {opening["id"], continuation["id"], paused["id"]}
+
+
+def save_holdout(target, manifest, language, paths, locked):
+    candidates = {"complete": [], "natural_hold": []}
+    columns = ["id", "silence_spans", "words"]
+    for path in paths:
+        for batch in pq.ParquetFile(path).iter_batches(batch_size=64, columns=columns):
+            for row in batch.to_pylist():
+                spans = row["silence_spans"]
+                if row["id"] in locked or not row["words"] or not spans:
+                    continue
+                endpoint = spans[-1]
+                if endpoint["label"] != "eot" or not 1 <= endpoint["start"] <= 10:
+                    continue
+                holds = [span for span in spans if span["label"] == "hold"]
+                eligible = [span for span in holds if 1000 <= hold_duration_ms(span) <= 4150]
+                if eligible:
+                    candidate = max(eligible, key=hold_duration_ms)
+                    if all(hold_duration_ms(span) <= 4150 for span in holds):
+                        candidates["natural_hold"].append((row, candidate))
+                elif not holds:
+                    candidates["complete"].append((row, None))
+    selected_by_id = {}
+    for cohort, rows in candidates.items():
+        rows.sort(key=lambda item: hashlib.sha256(item[0]["id"].encode()).digest())
+        if cohort == "natural_hold":
+            groups = {
+                low: [(row, span) for row, span in rows if low <= hold_duration_ms(span) <= high]
+                for low, high in ((1000, 1499), (1500, 2499), (2500, 4150))
+            }
+            if any(len(group) < 3 for group in groups.values()):
+                raise ValueError(f"{language}: insufficient held-out pauses in a duration group")
+            selected = [item for group in groups.values() for item in group[:3]]
+        else:
+            selected = rows[:9]
+        if len(selected) != 9:
+            raise ValueError(f"{language}: insufficient held-out {cohort} turns")
+        for row, pause in selected:
+            selected_by_id[row["id"]] = cohort, row, pause
+    for path in paths:
+        for batch in pq.ParquetFile(path).iter_batches(batch_size=64, columns=["id", "audio"]):
+            for audio in batch.to_pylist():
+                item = selected_by_id.pop(audio["id"], None)
+                if item is None:
+                    continue
+                cohort, row, pause = item
+                pcm = natural_pcm(audio)
+                hold = (
+                    {"pause_ms": hold_duration_ms(pause), "resume_sample": round(pause["end"] * RATE)}
+                    if pause
+                    else None
+                )
+                save(
+                    target, manifest, f"holdout-{language}-{row['id']}", f"{language}_{cohort}",
+                    pcm, last_word_sample(row, pcm), reference_words(row), hold,
+                )
+            if not selected_by_id:
+                return
+    raise ValueError(f"{language}: missing held-out audio: {sorted(selected_by_id)}")
 
 
 def save(target, manifest, scenario_id, cohort, pcm, last_word, expected, hold=None):
@@ -179,8 +240,10 @@ def main():
     parser.add_argument("target", type=Path)
     parser.add_argument("parquet", nargs=2, type=Path)
     parser.add_argument("--language", nargs=2, action="append", default=[])
+    parser.add_argument("--holdout", action="store_true")
     args = parser.parse_args()
     args.target.mkdir(parents=True, exist_ok=True)
+    locked = set()
     with (args.target / "manifest.jsonl").open("w") as manifest:
         for trial in load_trials(args.original, PAUSES_MS):
             hold = {"pause_ms": trial.pause_ms, "resume_sample": trial.resume_sample} if trial.pause_ms else None
@@ -195,6 +258,7 @@ def main():
                 hold,
             )
         for row, pause in natural_rows(args.parquet):
+            locked.add(row["id"])
             pcm = natural_pcm(row)
             last_word = min(len(pcm), round(row["silence_spans"][-1]["start"] * RATE))
             hold = (
@@ -215,7 +279,11 @@ def main():
     if args.language:
         with (args.target / "multilingual.jsonl").open("w") as manifest:
             for language, path in args.language:
-                save_multilingual(args.target, manifest, language, Path(path))
+                locked.update(save_multilingual(args.target, manifest, language, Path(path)))
+    if args.holdout:
+        with (args.target / "endpoint-holdout.jsonl").open("w") as manifest:
+            for language, paths in [("en", args.parquet), *((lang, [Path(path)]) for lang, path in args.language)]:
+                save_holdout(args.target, manifest, language, paths, locked)
 
 
 if __name__ == "__main__":

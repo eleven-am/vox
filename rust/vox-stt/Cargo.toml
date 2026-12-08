@@ -7,6 +7,7 @@ publish = false
 
 [features]
 turn-replay = []
+multilingual-endpoint = ["dep:tokenizers"]
 
 [dependencies]
 brisvox-inference = { version = "=0.1.4", default-features = false }
@@ -14,6 +15,7 @@ ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 sherpa-onnx = { version = "=2.0.3", default-features = false, features = ["shared"] }
+tokenizers = { version = "=0.22.2", default-features = false, features = ["fancy-regex"], optional = true }
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 vox-runtime = { path = "../vox-runtime" }
 

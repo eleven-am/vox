@@ -5,6 +5,9 @@ edition = "2021"
 rust-version = "1.99"
 publish = false
 
+[features]
+multilingual-endpoint = ["vox-stt/multilingual-endpoint"]
+
 [dependencies]
 prost = "0.14"
 prost-types = "0.14"

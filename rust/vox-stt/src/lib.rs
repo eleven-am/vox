@@ -6,6 +6,8 @@ mod recording;
 mod scheduler;
 mod smart_turn;
 mod stitch;
+#[cfg(feature = "multilingual-endpoint")]
+mod transcript_completion;
 mod turn_endpoint;
 #[cfg(feature = "turn-replay")]
 pub mod turn_replay;
@@ -21,6 +23,17 @@ pub use recording::RecordingSummary;
 pub use scheduler::Load;
 pub use smart_turn::SmartTurn;
 pub use smart_turn::COMPLETE_THRESHOLD as SMART_TURN_THRESHOLD;
+#[cfg(feature = "multilingual-endpoint")]
+pub use transcript_completion::TranscriptCompletion;
+pub use turn_endpoint::EndpointModels;
+
+struct AbortQueuedScore(tokio::task::AbortHandle);
+
+impl Drop for AbortQueuedScore {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 use parakeet::CudaWorker;
 use scheduler::Scheduler;
@@ -161,11 +174,11 @@ impl Stt {
     pub fn open_conversation(
         &self,
         format: LiveFormat,
-        model: SmartTurn,
+        models: EndpointModels,
         turn_previews: bool,
     ) -> Result<LiveSession> {
         let admission = self.scheduler.admit(scheduler::Work::Live)?;
-        LiveSession::conversation(admission, &self.live, format, model, turn_previews)
+        LiveSession::conversation(admission, &self.live, format, models, turn_previews)
     }
 
     pub async fn transcribe_recording(
