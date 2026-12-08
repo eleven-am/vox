@@ -58,15 +58,17 @@ async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
                     && failures.missing_finals == 0
                     && failures.transcript_regressions.is_empty()
                     && !failures.confirmation_speed_failed
+                    && !failures.confident_statement_speed_failed
                     && failures.continuation_failures.is_empty()
                     && failures.resumed_replies.is_empty(),
                 "{} final transcript cutoffs; {} missing finals; transcript regressions: {:?}; \
-                 confirmation speed failed: {}; continuation checks failed: {:?}; \
+                 confirmation speed failed: {}; confident statement speed failed: {}; continuation checks failed: {:?}; \
                  replies resumed during real interruptions: {:?}",
                 failures.cutoffs,
                 failures.missing_finals,
                 failures.transcript_regressions,
                 failures.confirmation_speed_failed,
+                failures.confident_statement_speed_failed,
                 failures.continuation_failures,
                 failures.resumed_replies
             );

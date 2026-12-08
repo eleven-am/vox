@@ -11,7 +11,10 @@ pub(crate) const MAX_SILENCE: u64 = SAMPLE_RATE as u64 * 42 / 10;
 pub(crate) const FALLBACK_SILENCE: u64 = SAMPLE_RATE as u64 * 35 / 10;
 const MAX_SCORE_TAIL: u64 = SAMPLE_RATE as u64 / 5;
 const CONFIDENT_END: f32 = 0.85;
+const CONFIDENT_COMPLETE_STATEMENT: f32 = 0.95;
 const CONFIDENT_CONFIRMATION: f32 = 0.96;
+const COMPLETE_STATEMENT_MIN_WORDS: usize = 8;
+const CONFIRM_COMPLETE_STATEMENT: u64 = SAMPLE_RATE as u64 * 12 / 10;
 const CONFIRM_EXPLICIT: u64 = SAMPLE_RATE as u64 * 15 / 10;
 const CONFIRM_STATEMENT: u64 = SAMPLE_RATE as u64 * 21 / 10;
 const CONFIRM_UNCERTAIN: u64 = SAMPLE_RATE as u64 * 30 / 10;
@@ -31,6 +34,7 @@ pub(crate) fn score_audio_span(
 pub(crate) enum TextEvidence {
     Direct,
     ExplicitConfirmation,
+    CompleteStatement,
     Statement,
     MayContinue,
     Empty,
@@ -75,10 +79,8 @@ impl TextEvidence {
         {
             return Self::MayContinue;
         }
-        if text
-            .trim_end_matches(['"', '”', '’', ')', ']', ' '])
-            .ends_with('?')
-        {
+        let ending = text.trim_end().trim_end_matches(['"', '”', '’', ')', ']']);
+        if ending.ends_with('?') {
             return Self::Direct;
         }
         if is_explicit_confirmation(&words) {
@@ -101,6 +103,12 @@ impl TextEvidence {
                 Self::Direct
             }
             [_, _] | [_, _, _] => Self::MayContinue,
+            _ if words.len() >= COMPLETE_STATEMENT_MIN_WORDS
+                && ending.ends_with(['.', '!'])
+                && !ending.ends_with("...") =>
+            {
+                Self::CompleteStatement
+            }
             _ => Self::Statement,
         }
     }
@@ -239,13 +247,22 @@ fn release(
         Some(TextEvidence::ExplicitConfirmation) if probability >= CONFIDENT_CONFIRMATION => {
             CONFIRM_EXPLICIT
         }
-        Some(TextEvidence::ExplicitConfirmation | TextEvidence::Statement)
-            if probability >= CONFIDENT_END =>
+        Some(TextEvidence::CompleteStatement) if probability >= CONFIDENT_COMPLETE_STATEMENT => {
+            CONFIRM_COMPLETE_STATEMENT
+        }
+        Some(
+            TextEvidence::ExplicitConfirmation
+            | TextEvidence::CompleteStatement
+            | TextEvidence::Statement,
+        ) if probability >= CONFIDENT_END =>
         {
             CONFIRM_STATEMENT
         }
         Some(
-            TextEvidence::Direct | TextEvidence::ExplicitConfirmation | TextEvidence::Statement,
+            TextEvidence::Direct
+            | TextEvidence::ExplicitConfirmation
+            | TextEvidence::CompleteStatement
+            | TextEvidence::Statement,
         ) if probability > COMPLETE_THRESHOLD => CONFIRM_UNCERTAIN,
         Some(TextEvidence::MayContinue) | None => MAX_SILENCE,
         _ => FALLBACK_SILENCE,
@@ -419,6 +436,42 @@ mod tests {
             release(Some(0.9), CONFIRM_STATEMENT, declaration).unwrap(),
             Some(0.9)
         );
+    }
+
+    #[test]
+    fn only_a_confident_complete_statement_uses_the_faster_statement_window() {
+        let text = "I have already sent the revised schedule to everyone.";
+        let evidence = Some(TextEvidence::from_transcript(text));
+        assert_eq!(
+            release(Some(0.98), CONFIRM_COMPLETE_STATEMENT - 1, evidence).unwrap(),
+            None
+        );
+        assert_eq!(
+            release(Some(0.98), CONFIRM_COMPLETE_STATEMENT, evidence).unwrap(),
+            Some(0.98)
+        );
+        assert_eq!(
+            release(Some(0.94), CONFIRM_STATEMENT - 1, evidence).unwrap(),
+            None
+        );
+        assert_eq!(
+            release(Some(0.94), CONFIRM_STATEMENT, evidence).unwrap(),
+            Some(0.94)
+        );
+
+        for unfinished in [
+            "I have already sent the revised schedule to everyone",
+            "I have already sent the revised schedule to everyone...",
+            "I have already sent the revised schedule to everyone,",
+            "I have already sent the revised schedule to everyone but.",
+        ] {
+            let evidence = Some(TextEvidence::from_transcript(unfinished));
+            assert_eq!(
+                release(Some(0.99), CONFIRM_COMPLETE_STATEMENT, evidence).unwrap(),
+                None,
+                "{unfinished}"
+            );
+        }
     }
 
     #[test]
