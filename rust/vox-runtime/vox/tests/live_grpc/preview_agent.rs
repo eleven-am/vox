@@ -6,8 +6,8 @@ use tonic::{transport::Channel, Streaming};
 
 use super::{
     grpc_metrics::{control_pcm, play},
-    next_reply, normalize, send_command, start_reply, timeout, to_pcm, wire, Command,
-    ConversationServiceClient, Duration, Instant, ReceiverStream, Reply, SAMPLE_RATE,
+    next_reply, next_wire_reply, normalize, send_command, start_reply, timeout, to_pcm, wire,
+    Command, ConversationServiceClient, Duration, Instant, ReceiverStream, Reply, SAMPLE_RATE,
 };
 
 type Commands = Sender<wire::ConverseClientMessage>;
@@ -214,7 +214,7 @@ async fn check_agent(commands: &Commands, mut replies: Replies, pause_ms: u32, l
     let mut early_reply_rejected = false;
     let mut final_text = None;
     while final_text.is_none() {
-        match next_reply(&mut replies).await {
+        match next_wire_reply(&mut replies).await {
             Reply::TurnPreview(preview) => {
                 agent.preview(preview);
                 if !early_reply_rejected {

@@ -257,7 +257,7 @@ requests for turn previews. Existing sessions do not receive preview events.
 `turn_preview` carries a transcript snapshot and a session-scoped `preview_id`.
 It is a separate event from caption deltas and is not a completed user turn.
 Rust Vox can emit it when the existing decode finishes during a pause, without
-changing turn timing. It does not preview an unfinished assistant interruption
+changing the turn-release policy. It does not preview an unfinished assistant interruption
 or a user turn assembled across long-audio rollover windows. It can omit a
 preview under backpressure; the final transcript still follows the normal path.
 

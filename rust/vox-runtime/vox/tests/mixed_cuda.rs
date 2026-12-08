@@ -54,8 +54,8 @@ async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
         .await
         .expect("gRPC interruption, replacement, or disconnect did not finish");
         if let Some(fixtures) = fixtures {
-            preview_agent::check(&mut client, &fixtures).await;
             let failures = grpc_metrics::run(&mut client, &fixtures, &vox, &model).await;
+            preview_agent::check(&mut client, &fixtures).await;
             assert!(
                 failures.cutoffs == 0
                     && failures.missing_finals == 0
@@ -97,9 +97,10 @@ async fn check_conversation_lifecycle(
         .await
         .unwrap()
         .into_inner();
-    let Reply::SessionCreated(_) = next_reply(&mut replies).await else {
+    let Reply::SessionCreated(session) = next_reply(&mut replies).await else {
         panic!("missing session creation");
     };
+    assert!(!session.turn_previews);
 
     let ((), initial) = tokio::join!(send_live_clip(&commands, pcm), final_text(&mut replies));
     assert_eq!(normalize(&initial), EXPECTED);
@@ -259,17 +260,28 @@ async fn send_command(commands: &mpsc::Sender<wire::ConverseClientMessage>, comm
 }
 
 async fn next_reply(stream: &mut tonic::Streaming<wire::ConverseServerMessage>) -> Reply {
-    let reply = stream.message().await.unwrap().unwrap().msg.unwrap();
+    let reply = next_wire_reply(stream).await;
     if let Reply::Error(error) = &reply {
         panic!("{}: {}", error.code, error.message);
     }
     reply
 }
 
+async fn next_wire_reply(stream: &mut tonic::Streaming<wire::ConverseServerMessage>) -> Reply {
+    stream.message().await.unwrap().unwrap().msg.unwrap()
+}
+
 async fn final_text(stream: &mut tonic::Streaming<wire::ConverseServerMessage>) -> String {
     loop {
-        if let Reply::TranscriptDone(event) = next_reply(stream).await {
-            return event.transcript;
+        match next_reply(stream).await {
+            Reply::TranscriptDone(event) => {
+                assert!(event.preview_id.is_none(), "previews are opt-in");
+                return event.transcript;
+            }
+            Reply::TurnPreview(_) | Reply::TurnPreviewRevoked(_) => {
+                panic!("preview event without opt-in")
+            }
+            _ => (),
         }
     }
 }
