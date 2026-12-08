@@ -209,12 +209,7 @@ async fn check_case(client: &mut ConversationServiceClient<Channel>, pcm: &[i16]
     }
 }
 
-async fn check_agent(
-    commands: &Commands,
-    mut replies: Replies,
-    pause_ms: u32,
-    last_word: Instant,
-) {
+async fn check_agent(commands: &Commands, mut replies: Replies, pause_ms: u32, last_word: Instant) {
     let mut agent = Agent::default();
     let mut early_reply_rejected = false;
     let mut final_text = None;
@@ -244,7 +239,10 @@ async fn check_agent(
             _ => (),
         }
     }
-    assert!(Instant::now() >= last_word, "final cut off the continuation");
+    assert!(
+        Instant::now() >= last_word,
+        "final cut off the continuation"
+    );
     assert!(early_reply_rejected);
     assert_eq!(agent.revoked, usize::from(pause_ms != 0));
     let final_text = final_text.unwrap();
