@@ -139,6 +139,26 @@ struct ReceivedFinal {
     eou_probability: Option<f32>,
 }
 
+struct TurnObservation {
+    last_word: Instant,
+    finals: Vec<ReceivedFinal>,
+}
+
+impl TurnObservation {
+    fn report(&self) -> Vec<serde_json::Value> {
+        self.finals
+            .iter()
+            .map(|value| value.replay_measurement(self.last_word))
+            .collect()
+    }
+}
+
+struct FailedContinuation {
+    prefix: &'static str,
+    expected: String,
+    uninterrupted_pcm: Vec<i16>,
+}
+
 #[derive(Deserialize)]
 struct ReplayBaseline {
     commit: String,
@@ -177,6 +197,8 @@ pub(super) struct AcceptanceFailures {
     pub cutoffs: usize,
     pub missing_finals: usize,
     pub transcript_regressions: Vec<String>,
+    pub confirmation_speed_failed: bool,
+    pub continuation_failures: Vec<&'static str>,
     pub resumed_replies: Vec<String>,
 }
 
@@ -210,13 +232,8 @@ pub(super) async fn run(
             "fixture contains no usable speech: {}",
             trial.id
         );
-        let (commands, mut replies) = open(client).await;
-        let start = Instant::now();
-        let last_word = start + audio_time(trial.last_word);
-        let send = play(&commands, start, &pcm, TAIL);
-        let listen = read_finals(&mut replies, start + audio_time(pcm.len() + TAIL));
-        let ((), finals) = tokio::join!(send, listen);
-        let outcome = classify(trial, last_word, &finals);
+        let observation = observe_turn(client, vox, &pcm).await;
+        let outcome = classify(trial, observation.last_word, &observation.finals);
         if baseline.regressed(&trial.id, &outcome) {
             transcript_regressions.push(trial.id.clone());
         }
@@ -239,10 +256,9 @@ pub(super) async fn run(
                 "endpoint_reference": if trial.cohort == "original" { "rms_trimmed" } else { "annotated_eot" },
                 "expected": trial.expected, "outcome": outcome.name(), "endpoint_to_correct_final_ms": outcome.latency(),
                 "mid_turn_resume_ms": trial.resume_sample.map(|sample| ms(audio_time(sample))),
-                "finals": finals.iter().map(|value| value.replay_measurement(last_word)).collect::<Vec<_>>(),
+                "finals": observation.report(),
             })
         );
-        disconnect(commands, replies, vox).await;
     }
 
     let mut exact = Vec::new();
@@ -268,8 +284,8 @@ pub(super) async fn run(
         })
     );
 
-    report_explicit_confirmations(&mut explicit_confirmations);
-    check_confirmation_continuations(client, vox).await;
+    let confirmation_speed_failed = !check_explicit_confirmations(&mut explicit_confirmations);
+    let failed_continuations = check_confirmation_continuations(client, vox).await;
 
     let true_trials: Vec<_> = trials
         .iter()
@@ -400,10 +416,18 @@ pub(super) async fn run(
             json!({"kind": "isolated_opening_evidence", "id": id, "response_id": response_id, "report": report})
         );
     }
+    for failure in &failed_continuations {
+        report_uninterrupted_control(client, vox, failure).await;
+    }
     AcceptanceFailures {
         cutoffs,
         missing_finals,
         transcript_regressions,
+        confirmation_speed_failed,
+        continuation_failures: failed_continuations
+            .iter()
+            .map(|failure| failure.prefix)
+            .collect(),
         resumed_replies: real_resumed,
     }
 }
@@ -419,57 +443,89 @@ fn is_confirmation_trial(trial: &Trial) -> bool {
     }
 }
 
-fn report_explicit_confirmations(exact_ms: &mut [f64]) {
-    assert_eq!(exact_ms.len(), 5, "missing a correct explicit confirmation");
-    let p90_ms = percentile(exact_ms, 0.90).unwrap();
+fn check_explicit_confirmations(exact_ms: &mut [f64]) -> bool {
+    let p90_ms = percentile(exact_ms, 0.90);
     println!(
         "VOX_LIVE_GRPC {}",
         json!({"kind": "explicit_confirmations", "exact": exact_ms.len(), "p90_ms": p90_ms})
     );
-    assert!(
-        p90_ms <= 1820.0,
-        "explicit confirmation p90 was {p90_ms:.1} ms"
-    );
+    exact_ms.len() == 5 && p90_ms.is_some_and(|ms| ms <= 1820.0)
 }
 
-async fn check_confirmation_continuations(client: &mut Client, vox: &Vox) {
+async fn check_confirmation_continuations(
+    client: &mut Client,
+    vox: &Vox,
+) -> Vec<FailedContinuation> {
+    let mut failures = Vec::new();
     for (prefix, continuation, pause_ms) in [
         ("Yes.", "But actually make it Tuesday.", 1_600),
         ("Yes, correct.", "But actually make it Tuesday.", 1_400),
         ("Tomorrow morning.", "Would work for me.", 3_000),
     ] {
-        let mut pcm = control_pcm(prefix).await;
-        pcm.resize(pcm.len() + SAMPLE_RATE as usize * pause_ms / 1000, 0);
-        let resume_sample = pcm.len();
-        pcm.extend(control_pcm(continuation).await);
-        let (commands, mut replies) = open(client).await;
-        let start = Instant::now();
-        let deadline = start + audio_time(pcm.len() + TAIL);
-        let ((), finals) = tokio::join!(
-            play(&commands, start, &pcm, TAIL),
-            read_finals(&mut replies, deadline),
-        );
-        let [final_text] = finals.as_slice() else {
-            panic!("expected one final after {prefix:?} and {pause_ms} ms of silence");
+        let prefix_pcm = control_pcm(prefix).await;
+        let continuation_pcm = control_pcm(continuation).await;
+        let resume_sample = prefix_pcm.len() + SAMPLE_RATE as usize * pause_ms / 1000;
+        let mut pcm = prefix_pcm.clone();
+        pcm.resize(resume_sample, 0);
+        pcm.extend_from_slice(&continuation_pcm);
+        let trial = Trial {
+            id: prefix.into(),
+            cohort: "confirmation_continuation".into(),
+            expected: format!("{prefix} {continuation}"),
+            last_word: pcm.len(),
+            resume_sample: Some(resume_sample),
+            pause_ms: pause_ms as u32,
         };
-        assert!(
-            final_text.end_sample > resume_sample && final_text.at >= start + audio_time(pcm.len()),
-            "committed {prefix:?} before the continuation"
-        );
-        let expected = words(prefix)
-            .into_iter()
-            .chain(words(continuation))
-            .collect::<Vec<_>>();
-        assert!(
-            words(&final_text.text) == expected,
-            "continuation control returned incomplete text: {:?}",
-            final_text.text
-        );
+        let observation = observe_turn(client, vox, &pcm).await;
+        let outcome = classify(&trial, observation.last_word, &observation.finals);
         println!(
             "VOX_LIVE_GRPC {}",
-            json!({"kind": "confirmation_continuation_passed", "prefix": prefix, "pause_ms": pause_ms})
+            json!({"kind": "confirmation_continuation", "prefix": prefix, "pause_ms": pause_ms,
+                "expected": trial.expected, "outcome": outcome.name(), "finals": observation.report()})
         );
-        disconnect(commands, replies, vox).await;
+        if !matches!(outcome, TurnResult::Exact(_)) {
+            failures.push(FailedContinuation {
+                prefix,
+                expected: trial.expected,
+                uninterrupted_pcm: [prefix_pcm, continuation_pcm].concat(),
+            });
+        }
+    }
+    failures
+}
+
+async fn report_uninterrupted_control(
+    client: &mut Client,
+    vox: &Vox,
+    failure: &FailedContinuation,
+) {
+    let result = timeout(
+        Duration::from_secs(12),
+        observe_turn(client, vox, &failure.uninterrupted_pcm),
+    )
+    .await;
+    let report = match result {
+        Ok(observation) => json!({"finals": observation.report()}),
+        Err(_) => json!({"error": "uninterrupted control exceeded 12 seconds"}),
+    };
+    println!(
+        "VOX_LIVE_GRPC {}",
+        json!({"kind": "uninterrupted_confirmation_control", "prefix": failure.prefix,
+            "expected": failure.expected, "report": report})
+    );
+}
+
+async fn observe_turn(client: &mut Client, vox: &Vox, pcm: &[i16]) -> TurnObservation {
+    let (commands, mut replies) = open(client).await;
+    let start = Instant::now();
+    let ((), finals) = tokio::join!(
+        play(&commands, start, pcm, TAIL),
+        read_finals(&mut replies, start + audio_time(pcm.len() + TAIL)),
+    );
+    disconnect(commands, replies, vox).await;
+    TurnObservation {
+        last_word: start + audio_time(pcm.len()),
+        finals,
     }
 }
 
@@ -1231,4 +1287,35 @@ fn delayed_fragment_from_before_the_resumption_is_still_a_cutoff() {
         classify(&trial, last, &[delayed_fragment]),
         TurnResult::Cutoff
     ));
+}
+
+#[test]
+fn a_single_full_span_final_with_a_wrong_word_is_not_a_cutoff_or_a_pass() {
+    let trial = Trial {
+        id: "long_pause".into(),
+        cohort: "confirmation_continuation".into(),
+        expected: "Tomorrow morning would work for me".into(),
+        last_word: 80_000,
+        resume_sample: Some(64_000),
+        pause_ms: 3_000,
+    };
+    let last_word = Instant::now();
+    let recognized = ReceivedFinal {
+        at: last_word + Duration::from_secs(2),
+        end_sample: trial.last_word,
+        text: "Tomorrow morning. What work for me?".into(),
+        eou_probability: None,
+    };
+    assert!(matches!(
+        classify(&trial, last_word, &[recognized]),
+        TurnResult::Wrong
+    ));
+}
+
+#[test]
+fn the_confirmation_speed_check_requires_every_expected_fast_final() {
+    assert!(check_explicit_confirmations(&mut [1750.0; 5]));
+    assert!(!check_explicit_confirmations(&mut [1750.0; 4]));
+    let mut slowest = [1750.0, 1750.0, 1750.0, 1750.0, 1850.0];
+    assert!(!check_explicit_confirmations(&mut slowest));
 }
