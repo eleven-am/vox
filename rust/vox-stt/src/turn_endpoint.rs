@@ -254,10 +254,7 @@ fn release(
             TextEvidence::ExplicitConfirmation
             | TextEvidence::CompleteStatement
             | TextEvidence::Statement,
-        ) if probability >= CONFIDENT_END =>
-        {
-            CONFIRM_STATEMENT
-        }
+        ) if probability >= CONFIDENT_END => CONFIRM_STATEMENT,
         Some(
             TextEvidence::Direct
             | TextEvidence::ExplicitConfirmation

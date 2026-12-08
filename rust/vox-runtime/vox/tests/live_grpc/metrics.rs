@@ -400,8 +400,8 @@ pub(super) async fn run(
         json!({"kind": "confident_statements", "exact": confident_statements.len(),
             "p90_ms": confident_p90_ms})
     );
-    let confident_statement_speed_failed = confident_statements.len() != 3
-        || confident_p90_ms.is_none_or(|latency| latency > 1650.0);
+    let confident_statement_speed_failed =
+        confident_statements.len() != 3 || confident_p90_ms.is_none_or(|latency| latency > 1650.0);
     let failed_continuations = check_confirmation_continuations(client, vox).await;
 
     let true_trials: Vec<_> = trials
