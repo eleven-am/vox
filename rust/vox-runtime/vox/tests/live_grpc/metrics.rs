@@ -167,6 +167,7 @@ pub(super) async fn run(
         .collect();
     assert!(!trials.is_empty());
     let mut groups = std::collections::BTreeMap::<&str, Turns>::new();
+    let mut explicit_confirmations = Vec::new();
     for trial in &trials {
         let pcm = to_pcm(&root.join(format!("{}.wav", trial.id)));
         assert_eq!(
@@ -189,7 +190,12 @@ pub(super) async fn run(
         let outcome = classify(trial, last_word, &finals);
         let group = groups.entry(&trial.cohort).or_default();
         match outcome {
-            TurnResult::Exact(ms) => group.exact_ms.push(ms),
+            TurnResult::Exact(ms) => {
+                group.exact_ms.push(ms);
+                if is_confirmation_trial(trial) {
+                    explicit_confirmations.push(ms);
+                }
+            }
             TurnResult::Wrong => group.wrong += 1,
             TurnResult::Missing => group.missing += 1,
             TurnResult::Cutoff => group.cutoff += 1,
@@ -228,6 +234,9 @@ pub(super) async fn run(
             "p50_ms": percentile(&mut exact, 0.50), "p90_ms": percentile(&mut exact, 0.90),
         })
     );
+
+    report_explicit_confirmations(&mut explicit_confirmations);
+    check_confirmation_continuations(client, vox).await;
 
     let true_trials: Vec<_> = trials
         .iter()
@@ -362,6 +371,71 @@ pub(super) async fn run(
         cutoffs,
         missing_finals,
         resumed_replies: real_resumed,
+    }
+}
+
+fn is_confirmation_trial(trial: &Trial) -> bool {
+    if trial.cohort != "short_reply" {
+        return false;
+    }
+    match words(&trial.expected).as_slice() {
+        [word] => word == "correct",
+        [first, second] => first == "yes" && second == "correct",
+        _ => false,
+    }
+}
+
+fn report_explicit_confirmations(exact_ms: &mut [f64]) {
+    assert_eq!(exact_ms.len(), 5, "missing a correct explicit confirmation");
+    let p90_ms = percentile(exact_ms, 0.90).unwrap();
+    println!(
+        "VOX_LIVE_GRPC {}",
+        json!({"kind": "explicit_confirmations", "exact": exact_ms.len(), "p90_ms": p90_ms})
+    );
+    assert!(
+        p90_ms <= 1820.0,
+        "explicit confirmation p90 was {p90_ms:.1} ms"
+    );
+}
+
+async fn check_confirmation_continuations(client: &mut Client, vox: &Vox) {
+    for (prefix, continuation, pause_ms) in [
+        ("Yes.", "But actually make it Tuesday.", 1_600),
+        ("Yes, correct.", "But actually make it Tuesday.", 1_400),
+        ("Tomorrow morning.", "Would work for me.", 3_000),
+    ] {
+        let mut pcm = control_pcm(prefix).await;
+        pcm.resize(pcm.len() + SAMPLE_RATE as usize * pause_ms / 1000, 0);
+        let resume_sample = pcm.len();
+        pcm.extend(control_pcm(continuation).await);
+        let (commands, mut replies) = open(client).await;
+        let start = Instant::now();
+        let deadline = start + audio_time(pcm.len() + TAIL);
+        let ((), finals) = tokio::join!(
+            play(&commands, start, &pcm, TAIL),
+            read_finals(&mut replies, deadline),
+        );
+        let [final_text] = finals.as_slice() else {
+            panic!("expected one final after {prefix:?} and {pause_ms} ms of silence");
+        };
+        assert!(
+            final_text.end_sample > resume_sample && final_text.at >= start + audio_time(pcm.len()),
+            "committed {prefix:?} before the continuation"
+        );
+        let expected = words(prefix)
+            .into_iter()
+            .chain(words(continuation))
+            .collect::<Vec<_>>();
+        assert!(
+            words(&final_text.text) == expected,
+            "continuation control returned incomplete text: {:?}",
+            final_text.text
+        );
+        println!(
+            "VOX_LIVE_GRPC {}",
+            json!({"kind": "confirmation_continuation_passed", "prefix": prefix, "pause_ms": pause_ms})
+        );
+        disconnect(commands, replies, vox).await;
     }
 }
 

@@ -21,7 +21,7 @@ mod grpc_metrics;
 
 const EXPECTED: &str =
     "ask not what your country can do for you ask what you can do for your country";
-const LIVE_ACCEPTANCE_TIMEOUT: Duration = Duration::from_secs(780);
+const LIVE_ACCEPTANCE_TIMEOUT: Duration = Duration::from_secs(820);
 const LIFECYCLE_SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

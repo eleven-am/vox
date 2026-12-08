@@ -9,12 +9,14 @@ on:
     paths:
       - rust/**
       - proto/vox.proto
+      - examples/*rust_mic_echo.py
       - experiments/speech-cuda/rust-turn-fixtures.py
       - .github/workflows/rust-stt.yml
   pull_request:
     paths:
       - rust/**
       - proto/vox.proto
+      - examples/*rust_mic_echo.py
       - .github/workflows/rust-stt.yml
       - src/vox/streaming/assets/silero_vad.onnx
   workflow_dispatch:
@@ -28,6 +30,23 @@ permissions:
   contents: read
 
 jobs:
+  mic-client:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Verify the private microphone client
+        env:
+          PYTHONPATH: src
+        run: |
+          python -m pip install --only-binary=:all: 'grpcio>=1.80.0' 'protobuf>=6.31.1,<7'
+          python -B -m unittest discover -s examples -p test_rust_mic_echo.py -v
+
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -54,7 +73,7 @@ jobs:
 
   live-grpc-test-image:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/rust-turn-replay' && inputs.publish_live_grpc_v2
-    needs: build
+    needs: [build, mic-client]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:

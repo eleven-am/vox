@@ -11,6 +11,8 @@ pub(crate) const MAX_SILENCE: u64 = SAMPLE_RATE as u64 * 42 / 10;
 pub(crate) const FALLBACK_SILENCE: u64 = SAMPLE_RATE as u64 * 35 / 10;
 const MAX_SCORE_TAIL: u64 = SAMPLE_RATE as u64 / 5;
 const CONFIDENT_END: f32 = 0.85;
+const CONFIDENT_CONFIRMATION: f32 = 0.96;
+const CONFIRM_EXPLICIT: u64 = SAMPLE_RATE as u64 * 15 / 10;
 const CONFIRM_STATEMENT: u64 = SAMPLE_RATE as u64 * 21 / 10;
 const CONFIRM_UNCERTAIN: u64 = SAMPLE_RATE as u64 * 30 / 10;
 const SCORE_DEADLINE: Duration = Duration::from_secs(3);
@@ -28,6 +30,7 @@ pub(crate) fn score_audio_span(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TextEvidence {
     Direct,
+    ExplicitConfirmation,
     Statement,
     MayContinue,
     Empty,
@@ -78,6 +81,9 @@ impl TextEvidence {
         {
             return Self::Direct;
         }
+        if is_explicit_confirmation(&words) {
+            return Self::ExplicitConfirmation;
+        }
         if is_acknowledgment(&words) {
             return Self::Statement;
         }
@@ -97,6 +103,14 @@ impl TextEvidence {
             [_, _] | [_, _, _] => Self::MayContinue,
             _ => Self::Statement,
         }
+    }
+}
+
+fn is_explicit_confirmation(words: &[String]) -> bool {
+    match words {
+        [word] => word == "correct",
+        [first, second] => first == "yes" && second == "correct",
+        _ => false,
     }
 }
 
@@ -222,8 +236,15 @@ fn release(
     let required = match text {
         Some(TextEvidence::Empty) => 0,
         Some(TextEvidence::Direct) if probability >= CONFIDENT_END => 0,
-        Some(TextEvidence::Statement) if probability >= CONFIDENT_END => CONFIRM_STATEMENT,
-        Some(TextEvidence::Direct | TextEvidence::Statement)
+        Some(TextEvidence::ExplicitConfirmation) if probability >= CONFIDENT_CONFIRMATION => {
+            CONFIRM_EXPLICIT
+        }
+        Some(TextEvidence::ExplicitConfirmation | TextEvidence::Statement)
+            if probability >= CONFIDENT_END =>
+        {
+            CONFIRM_STATEMENT
+        }
+        Some(TextEvidence::Direct | TextEvidence::ExplicitConfirmation | TextEvidence::Statement)
             if probability > COMPLETE_THRESHOLD =>
         {
             CONFIRM_UNCERTAIN
@@ -326,7 +347,6 @@ mod tests {
             ("Yes.", 0.9759293),
             ("Okay.", 0.95),
             ("No.", 0.95),
-            ("Yes, correct.", 0.9875312),
             ("Yes, sir.", 0.9719372),
             ("No, ma’am.", 0.95),
         ] {
@@ -340,6 +360,29 @@ mod tests {
                 release(Some(score), CONFIRM_STATEMENT, evidence).unwrap(),
                 Some(score),
                 "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_high_confidence_explicit_confirmation_releases_at_the_shorter_boundary() {
+        for text in ["Correct.", "Yes, correct."] {
+            let evidence = Some(TextEvidence::from_transcript(text));
+            assert_eq!(
+                release(Some(0.98), CONFIRM_EXPLICIT - 1, evidence).unwrap(),
+                None
+            );
+            assert_eq!(
+                release(Some(0.98), CONFIRM_EXPLICIT, evidence).unwrap(),
+                Some(0.98)
+            );
+            assert_eq!(
+                release(Some(0.95), CONFIRM_EXPLICIT, evidence).unwrap(),
+                None
+            );
+            assert_eq!(
+                release(Some(0.95), CONFIRM_STATEMENT, evidence).unwrap(),
+                Some(0.95)
             );
         }
     }
