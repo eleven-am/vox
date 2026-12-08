@@ -158,9 +158,14 @@ impl Stt {
         LiveSession::new(admission, &self.live, format)
     }
 
-    pub fn open_conversation(&self, format: LiveFormat, model: SmartTurn) -> Result<LiveSession> {
+    pub fn open_conversation(
+        &self,
+        format: LiveFormat,
+        model: SmartTurn,
+        turn_previews: bool,
+    ) -> Result<LiveSession> {
         let admission = self.scheduler.admit(scheduler::Work::Live)?;
-        LiveSession::conversation(admission, &self.live, format, model)
+        LiveSession::conversation(admission, &self.live, format, model, turn_previews)
     }
 
     pub async fn transcribe_recording(

@@ -36,6 +36,8 @@ from vox.streaming.types import TARGET_SAMPLE_RATE
 def conversation_session_update_to_command(
     update: vox_pb2.ConversationSessionUpdate,
 ) -> SessionUpdateCommand:
+    if update.turn_previews:
+        raise InvalidConfigError("turn previews are unavailable on this Vox server")
     policy_overrides = {}
     if update.HasField("policy"):
         policy_overrides = conversation_turn_policy_overrides(update.policy)

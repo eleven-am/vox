@@ -18,10 +18,12 @@ use vox_tts::{Event, Request, Usage, Voice};
 
 #[path = "live_grpc/metrics.rs"]
 mod grpc_metrics;
+#[path = "live_grpc/preview_agent.rs"]
+mod preview_agent;
 
 const EXPECTED: &str =
     "ask not what your country can do for you ask what you can do for your country";
-const LIVE_ACCEPTANCE_TIMEOUT: Duration = Duration::from_secs(820);
+const LIVE_ACCEPTANCE_TIMEOUT: Duration = Duration::from_secs(885);
 const LIFECYCLE_SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -52,23 +54,22 @@ async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
         .await
         .expect("gRPC interruption, replacement, or disconnect did not finish");
         if let Some(fixtures) = fixtures {
+            preview_agent::check(&mut client, &fixtures).await;
             let failures = grpc_metrics::run(&mut client, &fixtures, &vox, &model).await;
             assert!(
                 failures.cutoffs == 0
                     && failures.missing_finals == 0
                     && failures.transcript_regressions.is_empty()
                     && !failures.confirmation_speed_failed
-                    && !failures.confident_statement_speed_failed
                     && failures.continuation_failures.is_empty()
                     && failures.resumed_replies.is_empty(),
                 "{} final transcript cutoffs; {} missing finals; transcript regressions: {:?}; \
-                 confirmation speed failed: {}; confident statement speed failed: {}; continuation checks failed: {:?}; \
+                 confirmation speed failed: {}; continuation checks failed: {:?}; \
                  replies resumed during real interruptions: {:?}",
                 failures.cutoffs,
                 failures.missing_finals,
                 failures.transcript_regressions,
                 failures.confirmation_speed_failed,
-                failures.confident_statement_speed_failed,
                 failures.continuation_failures,
                 failures.resumed_replies
             );

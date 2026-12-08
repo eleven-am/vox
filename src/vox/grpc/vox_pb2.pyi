@@ -645,7 +645,7 @@ class RtcControlAttach(_message.Message):
     def __init__(self, session_id: _Optional[str] = ...) -> None: ...
 
 class ConverseServerMessage(_message.Message):
-    __slots__ = ("session_created", "speech_started", "speech_stopped", "transcript_done", "response_created", "audio_delta", "response_done", "response_cancelled", "state_changed", "error", "response_committed", "audio_clear", "interruption_detected", "interruption_false_positive", "turn_eou_predicted", "transcript_delta", "audio_suspend", "audio_resume", "response_spoken_text")
+    __slots__ = ("session_created", "speech_started", "speech_stopped", "transcript_done", "response_created", "audio_delta", "response_done", "response_cancelled", "state_changed", "error", "response_committed", "audio_clear", "interruption_detected", "interruption_false_positive", "turn_eou_predicted", "transcript_delta", "audio_suspend", "audio_resume", "response_spoken_text", "turn_preview", "turn_preview_revoked")
     SESSION_CREATED_FIELD_NUMBER: _ClassVar[int]
     SPEECH_STARTED_FIELD_NUMBER: _ClassVar[int]
     SPEECH_STOPPED_FIELD_NUMBER: _ClassVar[int]
@@ -665,6 +665,8 @@ class ConverseServerMessage(_message.Message):
     AUDIO_SUSPEND_FIELD_NUMBER: _ClassVar[int]
     AUDIO_RESUME_FIELD_NUMBER: _ClassVar[int]
     RESPONSE_SPOKEN_TEXT_FIELD_NUMBER: _ClassVar[int]
+    TURN_PREVIEW_FIELD_NUMBER: _ClassVar[int]
+    TURN_PREVIEW_REVOKED_FIELD_NUMBER: _ClassVar[int]
     session_created: ConversationSessionCreated
     speech_started: ConversationSpeechStarted
     speech_stopped: ConversationSpeechStopped
@@ -684,7 +686,9 @@ class ConverseServerMessage(_message.Message):
     audio_suspend: ConversationAudioSuspend
     audio_resume: ConversationAudioResume
     response_spoken_text: ConversationResponseSpokenText
-    def __init__(self, session_created: _Optional[_Union[ConversationSessionCreated, _Mapping]] = ..., speech_started: _Optional[_Union[ConversationSpeechStarted, _Mapping]] = ..., speech_stopped: _Optional[_Union[ConversationSpeechStopped, _Mapping]] = ..., transcript_done: _Optional[_Union[ConversationTranscriptDone, _Mapping]] = ..., response_created: _Optional[_Union[ConversationResponseCreated, _Mapping]] = ..., audio_delta: _Optional[_Union[ConversationAudioDelta, _Mapping]] = ..., response_done: _Optional[_Union[ConversationResponseDone, _Mapping]] = ..., response_cancelled: _Optional[_Union[ConversationResponseCancelled, _Mapping]] = ..., state_changed: _Optional[_Union[ConversationStateChanged, _Mapping]] = ..., error: _Optional[_Union[ConversationError, _Mapping]] = ..., response_committed: _Optional[_Union[ConversationResponseCommitted, _Mapping]] = ..., audio_clear: _Optional[_Union[ConversationAudioClear, _Mapping]] = ..., interruption_detected: _Optional[_Union[ConversationInterruptionDetected, _Mapping]] = ..., interruption_false_positive: _Optional[_Union[ConversationInterruptionFalsePositive, _Mapping]] = ..., turn_eou_predicted: _Optional[_Union[ConversationTurnEouPredicted, _Mapping]] = ..., transcript_delta: _Optional[_Union[ConversationTranscriptDelta, _Mapping]] = ..., audio_suspend: _Optional[_Union[ConversationAudioSuspend, _Mapping]] = ..., audio_resume: _Optional[_Union[ConversationAudioResume, _Mapping]] = ..., response_spoken_text: _Optional[_Union[ConversationResponseSpokenText, _Mapping]] = ...) -> None: ...
+    turn_preview: ConversationTurnPreview
+    turn_preview_revoked: ConversationTurnPreviewRevoked
+    def __init__(self, session_created: _Optional[_Union[ConversationSessionCreated, _Mapping]] = ..., speech_started: _Optional[_Union[ConversationSpeechStarted, _Mapping]] = ..., speech_stopped: _Optional[_Union[ConversationSpeechStopped, _Mapping]] = ..., transcript_done: _Optional[_Union[ConversationTranscriptDone, _Mapping]] = ..., response_created: _Optional[_Union[ConversationResponseCreated, _Mapping]] = ..., audio_delta: _Optional[_Union[ConversationAudioDelta, _Mapping]] = ..., response_done: _Optional[_Union[ConversationResponseDone, _Mapping]] = ..., response_cancelled: _Optional[_Union[ConversationResponseCancelled, _Mapping]] = ..., state_changed: _Optional[_Union[ConversationStateChanged, _Mapping]] = ..., error: _Optional[_Union[ConversationError, _Mapping]] = ..., response_committed: _Optional[_Union[ConversationResponseCommitted, _Mapping]] = ..., audio_clear: _Optional[_Union[ConversationAudioClear, _Mapping]] = ..., interruption_detected: _Optional[_Union[ConversationInterruptionDetected, _Mapping]] = ..., interruption_false_positive: _Optional[_Union[ConversationInterruptionFalsePositive, _Mapping]] = ..., turn_eou_predicted: _Optional[_Union[ConversationTurnEouPredicted, _Mapping]] = ..., transcript_delta: _Optional[_Union[ConversationTranscriptDelta, _Mapping]] = ..., audio_suspend: _Optional[_Union[ConversationAudioSuspend, _Mapping]] = ..., audio_resume: _Optional[_Union[ConversationAudioResume, _Mapping]] = ..., response_spoken_text: _Optional[_Union[ConversationResponseSpokenText, _Mapping]] = ..., turn_preview: _Optional[_Union[ConversationTurnPreview, _Mapping]] = ..., turn_preview_revoked: _Optional[_Union[ConversationTurnPreviewRevoked, _Mapping]] = ...) -> None: ...
 
 class RtcSessionAttached(_message.Message):
     __slots__ = ("session_id", "provider")
@@ -745,7 +749,7 @@ class ConversationTurnPolicy(_message.Message):
     def __init__(self, allow_interrupt_while_speaking: bool = ..., min_interrupt_duration_ms: _Optional[int] = ..., max_endpointing_delay_ms: _Optional[int] = ..., false_interruption_timeout_ms: _Optional[int] = ..., min_interrupt_words: _Optional[int] = ..., partial_interrupts: bool = ..., dynamic_endpointing: bool = ..., min_endpointing_delay_ms: _Optional[int] = ..., speaking_interrupt_min_duration_ms: _Optional[int] = ..., speaking_interrupt_min_words: _Optional[int] = ..., self_echo_min_words: _Optional[int] = ..., self_echo_min_overlap: _Optional[float] = ..., aec_warmup_ms: _Optional[int] = ..., backchannel_end_cooldown_ms: _Optional[int] = ..., vad_min_silence_ms: _Optional[int] = ...) -> None: ...
 
 class ConversationSessionUpdate(_message.Message):
-    __slots__ = ("stt_model", "tts_model", "voice", "language", "sample_rate", "policy", "vad_backend", "turn_detector", "turn_profile", "include_word_timestamps", "speech_context")
+    __slots__ = ("stt_model", "tts_model", "voice", "language", "sample_rate", "policy", "vad_backend", "turn_detector", "turn_profile", "include_word_timestamps", "speech_context", "turn_previews")
     STT_MODEL_FIELD_NUMBER: _ClassVar[int]
     TTS_MODEL_FIELD_NUMBER: _ClassVar[int]
     VOICE_FIELD_NUMBER: _ClassVar[int]
@@ -757,6 +761,7 @@ class ConversationSessionUpdate(_message.Message):
     TURN_PROFILE_FIELD_NUMBER: _ClassVar[int]
     INCLUDE_WORD_TIMESTAMPS_FIELD_NUMBER: _ClassVar[int]
     SPEECH_CONTEXT_FIELD_NUMBER: _ClassVar[int]
+    TURN_PREVIEWS_FIELD_NUMBER: _ClassVar[int]
     stt_model: str
     tts_model: str
     voice: str
@@ -768,7 +773,8 @@ class ConversationSessionUpdate(_message.Message):
     turn_profile: str
     include_word_timestamps: bool
     speech_context: bool
-    def __init__(self, stt_model: _Optional[str] = ..., tts_model: _Optional[str] = ..., voice: _Optional[str] = ..., language: _Optional[str] = ..., sample_rate: _Optional[int] = ..., policy: _Optional[_Union[ConversationTurnPolicy, _Mapping]] = ..., vad_backend: _Optional[str] = ..., turn_detector: _Optional[str] = ..., turn_profile: _Optional[str] = ..., include_word_timestamps: bool = ..., speech_context: bool = ...) -> None: ...
+    turn_previews: bool
+    def __init__(self, stt_model: _Optional[str] = ..., tts_model: _Optional[str] = ..., voice: _Optional[str] = ..., language: _Optional[str] = ..., sample_rate: _Optional[int] = ..., policy: _Optional[_Union[ConversationTurnPolicy, _Mapping]] = ..., vad_backend: _Optional[str] = ..., turn_detector: _Optional[str] = ..., turn_profile: _Optional[str] = ..., include_word_timestamps: bool = ..., speech_context: bool = ..., turn_previews: bool = ...) -> None: ...
 
 class ConversationAudioAppend(_message.Message):
     __slots__ = ("pcm16", "sample_rate")
@@ -835,12 +841,14 @@ class ConversationResponseReplaceText(_message.Message):
     def __init__(self, text: _Optional[str] = ..., allow_interruptions: bool = ...) -> None: ...
 
 class ConversationSessionCreated(_message.Message):
-    __slots__ = ("turn_profile", "policy")
+    __slots__ = ("turn_profile", "policy", "turn_previews")
     TURN_PROFILE_FIELD_NUMBER: _ClassVar[int]
     POLICY_FIELD_NUMBER: _ClassVar[int]
+    TURN_PREVIEWS_FIELD_NUMBER: _ClassVar[int]
     turn_profile: str
     policy: ConversationTurnPolicy
-    def __init__(self, turn_profile: _Optional[str] = ..., policy: _Optional[_Union[ConversationTurnPolicy, _Mapping]] = ...) -> None: ...
+    turn_previews: bool
+    def __init__(self, turn_profile: _Optional[str] = ..., policy: _Optional[_Union[ConversationTurnPolicy, _Mapping]] = ..., turn_previews: bool = ...) -> None: ...
 
 class ConversationSpeechStarted(_message.Message):
     __slots__ = ("timestamp_ms",)
@@ -864,8 +872,26 @@ class ConversationTranscriptDelta(_message.Message):
     end_ms: int
     def __init__(self, delta: _Optional[str] = ..., start_ms: _Optional[int] = ..., end_ms: _Optional[int] = ...) -> None: ...
 
+class ConversationTurnPreview(_message.Message):
+    __slots__ = ("preview_id", "transcript", "start_ms", "end_ms")
+    PREVIEW_ID_FIELD_NUMBER: _ClassVar[int]
+    TRANSCRIPT_FIELD_NUMBER: _ClassVar[int]
+    START_MS_FIELD_NUMBER: _ClassVar[int]
+    END_MS_FIELD_NUMBER: _ClassVar[int]
+    preview_id: int
+    transcript: str
+    start_ms: int
+    end_ms: int
+    def __init__(self, preview_id: _Optional[int] = ..., transcript: _Optional[str] = ..., start_ms: _Optional[int] = ..., end_ms: _Optional[int] = ...) -> None: ...
+
+class ConversationTurnPreviewRevoked(_message.Message):
+    __slots__ = ("preview_id",)
+    PREVIEW_ID_FIELD_NUMBER: _ClassVar[int]
+    preview_id: int
+    def __init__(self, preview_id: _Optional[int] = ...) -> None: ...
+
 class ConversationTranscriptDone(_message.Message):
-    __slots__ = ("transcript", "language", "start_ms", "end_ms", "eou_probability", "entities", "topics", "words", "speech_context")
+    __slots__ = ("transcript", "language", "start_ms", "end_ms", "eou_probability", "entities", "topics", "words", "speech_context", "preview_id")
     TRANSCRIPT_FIELD_NUMBER: _ClassVar[int]
     LANGUAGE_FIELD_NUMBER: _ClassVar[int]
     START_MS_FIELD_NUMBER: _ClassVar[int]
@@ -875,6 +901,7 @@ class ConversationTranscriptDone(_message.Message):
     TOPICS_FIELD_NUMBER: _ClassVar[int]
     WORDS_FIELD_NUMBER: _ClassVar[int]
     SPEECH_CONTEXT_FIELD_NUMBER: _ClassVar[int]
+    PREVIEW_ID_FIELD_NUMBER: _ClassVar[int]
     transcript: str
     language: str
     start_ms: int
@@ -884,7 +911,8 @@ class ConversationTranscriptDone(_message.Message):
     topics: _containers.RepeatedScalarFieldContainer[str]
     words: _containers.RepeatedCompositeFieldContainer[WordTimestamp]
     speech_context: _struct_pb2.Struct
-    def __init__(self, transcript: _Optional[str] = ..., language: _Optional[str] = ..., start_ms: _Optional[int] = ..., end_ms: _Optional[int] = ..., eou_probability: _Optional[float] = ..., entities: _Optional[_Iterable[_Union[Entity, _Mapping]]] = ..., topics: _Optional[_Iterable[str]] = ..., words: _Optional[_Iterable[_Union[WordTimestamp, _Mapping]]] = ..., speech_context: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
+    preview_id: int
+    def __init__(self, transcript: _Optional[str] = ..., language: _Optional[str] = ..., start_ms: _Optional[int] = ..., end_ms: _Optional[int] = ..., eou_probability: _Optional[float] = ..., entities: _Optional[_Iterable[_Union[Entity, _Mapping]]] = ..., topics: _Optional[_Iterable[str]] = ..., words: _Optional[_Iterable[_Union[WordTimestamp, _Mapping]]] = ..., speech_context: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ..., preview_id: _Optional[int] = ...) -> None: ...
 
 class ConversationResponseCreated(_message.Message):
     __slots__ = ("response_id", "generation_id", "output", "supersedes_generation_id")

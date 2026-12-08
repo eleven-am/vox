@@ -67,6 +67,7 @@ pub(crate) async fn run(
                 channels: 1,
             },
             model,
+            settings.turn_previews,
         )
         .map_err(|error| match error {
             vox_stt::Error::Busy => Status::resource_exhausted(error.to_string()),
@@ -80,6 +81,7 @@ pub(crate) async fn run(
         Event::SessionCreated(wire::ConversationSessionCreated {
             turn_profile: settings.turn_profile.clone(),
             policy: Some(settings.policy()),
+            turn_previews: settings.turn_previews,
         }),
     )
     .await?;
@@ -481,12 +483,14 @@ impl Session {
                 ))
                 .await
             }
+            LiveEvent::TurnPreview { id, segment } => self.offer_preview(id, segment).await,
             LiveEvent::Transcript(segment) => self.turn.append(segment),
             LiveEvent::UtteranceCompleted { end_sample } => self.finish_turn(end_sample).await,
         }
     }
 
     async fn speech_started(&mut self, sample: u64) -> Result<(), Status> {
+        self.revoke_preview().await?;
         self.turn.speech_start.get_or_insert(sample);
         self.emit(Event::SpeechStarted(wire::ConversationSpeechStarted {
             timestamp_ms: milliseconds(sample),
@@ -531,7 +535,47 @@ impl Session {
         }
     }
 
+    async fn offer_preview(&mut self, id: u64, segment: TranscriptSegment) -> Result<(), Status> {
+        if self.response.is_some() || self.turn.retired_reply.is_some() {
+            return Ok(());
+        }
+        self.revoke_preview().await?;
+        self.turn.preview = Some(TurnPreview {
+            id,
+            end_sample: segment.end_sample,
+        });
+        self.emit(Event::TurnPreview(wire::ConversationTurnPreview {
+            preview_id: id,
+            transcript: segment.text,
+            start_ms: milliseconds(segment.start_sample),
+            end_ms: milliseconds(segment.end_sample),
+        }))
+        .await
+    }
+
+    async fn revoke_preview(&mut self) -> Result<(), Status> {
+        if let Some(preview) = self.turn.preview.take() {
+            self.emit(Event::TurnPreviewRevoked(
+                wire::ConversationTurnPreviewRevoked {
+                    preview_id: preview.id,
+                },
+            ))
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn finish_turn(&mut self, end_sample: u64) -> Result<(), Status> {
+        if self.response.is_some()
+            || self.turn.retired_reply.is_some()
+            || self.turn.text.is_empty()
+            || self
+                .turn
+                .preview
+                .is_some_and(|preview| preview.end_sample != end_sample)
+        {
+            self.revoke_preview().await?;
+        }
         let turn = std::mem::take(&mut self.turn);
         if let Some(response) = &self.response {
             if response.candidate.is_some() && response.has_evidence(&turn.text) {
@@ -562,6 +606,7 @@ impl Session {
             start_ms: milliseconds(turn.first_sample.unwrap_or(end_sample)),
             end_ms: milliseconds(end_sample),
             eou_probability: turn.probability,
+            preview_id: turn.preview.map(|preview| preview.id),
             ..Default::default()
         }))
         .await?;
@@ -834,6 +879,13 @@ struct TurnText {
     first_sample: Option<u64>,
     probability: Option<f32>,
     retired_reply: Option<String>,
+    preview: Option<TurnPreview>,
+}
+
+#[derive(Clone, Copy)]
+struct TurnPreview {
+    id: u64,
+    end_sample: u64,
 }
 
 impl TurnText {

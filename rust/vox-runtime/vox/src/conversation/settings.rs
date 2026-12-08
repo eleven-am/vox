@@ -13,6 +13,7 @@ pub(super) struct Settings {
     pub allow_interruptions: bool,
     pub partial_interrupts: bool,
     pub turn_profile: String,
+    pub turn_previews: bool,
 }
 
 pub(super) struct SynthesisOutput {
@@ -91,6 +92,7 @@ impl Settings {
             },
             allow_interruptions: policy.allow_interrupt_while_speaking.unwrap_or(true),
             partial_interrupts: policy.partial_interrupts.unwrap_or(true),
+            turn_previews: update.turn_previews,
             turn_profile: if update.turn_profile.is_empty() {
                 "default".into()
             } else {

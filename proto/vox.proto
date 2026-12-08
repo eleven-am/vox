@@ -458,6 +458,8 @@ message ConverseServerMessage {
     ConversationAudioSuspend audio_suspend = 19;
     ConversationAudioResume audio_resume = 20;
     ConversationResponseSpokenText response_spoken_text = 21;
+    ConversationTurnPreview turn_preview = 22;
+    ConversationTurnPreviewRevoked turn_preview_revoked = 23;
   }
   reserved 16, 17;
   reserved "rtc_session_attached", "client_event";
@@ -510,6 +512,7 @@ message ConversationSessionUpdate {
   string turn_profile = 9;
   bool include_word_timestamps = 10;
   bool speech_context = 11;
+  bool turn_previews = 12;
 }
 
 message ConversationAudioAppend {
@@ -554,6 +557,7 @@ message ConversationResponseReplaceText {
 message ConversationSessionCreated {
   string turn_profile = 1;
   ConversationTurnPolicy policy = 2;
+  bool turn_previews = 3;
 }
 
 message ConversationSpeechStarted {
@@ -570,6 +574,17 @@ message ConversationTranscriptDelta {
   uint32 end_ms = 3;
 }
 
+message ConversationTurnPreview {
+  uint64 preview_id = 1;
+  string transcript = 2;
+  uint32 start_ms = 3;
+  uint32 end_ms = 4;
+}
+
+message ConversationTurnPreviewRevoked {
+  uint64 preview_id = 1;
+}
+
 message ConversationTranscriptDone {
   string transcript = 1;
   string language = 2;
@@ -580,6 +595,7 @@ message ConversationTranscriptDone {
   repeated string topics = 7;
   repeated WordTimestamp words = 8;
   google.protobuf.Struct speech_context = 9;
+  optional uint64 preview_id = 10;
 }
 
 message ConversationResponseCreated {

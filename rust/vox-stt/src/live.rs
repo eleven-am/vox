@@ -75,6 +75,10 @@ impl EvidenceControl {
 #[derive(Clone, Debug, PartialEq)]
 pub enum LiveEvent {
     Transcript(TranscriptSegment),
+    TurnPreview {
+        id: u64,
+        segment: TranscriptSegment,
+    },
     UtteranceCompleted {
         end_sample: u64,
     },
@@ -106,6 +110,7 @@ pub enum EvidenceSource {
 struct LiveMode {
     endpoint: Option<TurnEndpoint>,
     conversation_events: bool,
+    turn_previews: bool,
     #[cfg(feature = "turn-replay")]
     trace: Option<Trace>,
 }
@@ -120,6 +125,7 @@ impl LiveSession {
         silero: &Silero,
         format: LiveFormat,
         model: SmartTurn,
+        turn_previews: bool,
     ) -> Result<Self> {
         Self::start(
             admission,
@@ -128,6 +134,7 @@ impl LiveSession {
             LiveMode {
                 endpoint: Some(TurnEndpoint::new(model)),
                 conversation_events: true,
+                turn_previews,
                 ..LiveMode::default()
             },
         )
@@ -334,7 +341,11 @@ async fn run_live(
                         emit(&transcripts, event).await?;
                     }
                     if let Decoded::Final(window) = decoded {
-                        processor.observe_recognition(&window);
+                        if let Some(preview) = processor.segmenter.observe_recognition(&window) {
+                            if turn.stitched.is_none() {
+                                emit(&transcripts, preview).await?;
+                            }
+                        }
                         turn.accept_decode(window);
                     }
                 }
@@ -398,10 +409,6 @@ struct ProcessedInput {
 }
 
 impl LiveProcessor {
-    fn observe_recognition(&mut self, window: &RecognizedWindow) {
-        self.segmenter.observe_recognition(window);
-    }
-
     fn accept(mut self, packet: Input, request: Option<EvidenceRequest>) -> Result<ProcessedInput> {
         let (samples, end) = match packet {
             Input::Pcm(pcm) => (self.audio.normalize(&pcm, false), false),
@@ -1114,10 +1121,23 @@ impl Segmenter {
         Ok(())
     }
 
-    fn observe_recognition(&mut self, window: &RecognizedWindow) {
-        if let Some(pause) = &mut self.scored_pause {
-            pause.observe(window.pause, &window.recognition.text);
+    fn observe_recognition(&mut self, window: &RecognizedWindow) -> Option<LiveEvent> {
+        let pause = self.scored_pause.as_mut()?;
+        if window.pause != Some(pause.id) {
+            return None;
         }
+        pause.observe(window.pause, &window.recognition.text);
+        if !self.mode.turn_previews || window.recognition.text.trim().is_empty() {
+            return None;
+        }
+        Some(LiveEvent::TurnPreview {
+            id: pause.id.0,
+            segment: TranscriptSegment {
+                text: window.recognition.text.clone(),
+                start_sample: window.start_sample,
+                end_sample: window.end_sample,
+            },
+        })
     }
 
     fn score_pause(&mut self, window: AudioWindow, eof: bool, cursor: u64) -> AudioWindow {

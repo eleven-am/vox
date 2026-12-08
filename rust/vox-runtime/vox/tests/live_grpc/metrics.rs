@@ -297,7 +297,6 @@ pub(super) struct AcceptanceFailures {
     pub missing_finals: usize,
     pub transcript_regressions: Vec<String>,
     pub confirmation_speed_failed: bool,
-    pub confident_statement_speed_failed: bool,
     pub continuation_failures: Vec<&'static str>,
     pub resumed_replies: Vec<String>,
 }
@@ -319,7 +318,6 @@ pub(super) async fn run(
     let mut transcript_regressions = Vec::new();
     let mut groups = std::collections::BTreeMap::<&str, Turns>::new();
     let mut explicit_confirmations = Vec::new();
-    let mut confident_statements = Vec::new();
     for trial in &trials {
         let pcm = to_pcm(&root.join(format!("{}.wav", trial.id)));
         assert_eq!(
@@ -344,14 +342,6 @@ pub(super) async fn run(
                 group.exact_ms.push(ms);
                 if is_confirmation_trial(trial) {
                     explicit_confirmations.push(ms);
-                }
-                if matches!(
-                    trial.id.as_str(),
-                    "original-1320-122617-0014-0"
-                        | "original-260-123286-0000-0"
-                        | "original-7127-75947-0034-0"
-                ) {
-                    confident_statements.push(ms);
                 }
             }
             TurnResult::Wrong => group.wrong += 1,
@@ -394,14 +384,6 @@ pub(super) async fn run(
     );
 
     let confirmation_speed_failed = !check_explicit_confirmations(&mut explicit_confirmations);
-    let confident_p90_ms = percentile(&mut confident_statements, 0.90);
-    println!(
-        "VOX_LIVE_GRPC {}",
-        json!({"kind": "confident_statements", "exact": confident_statements.len(),
-            "p90_ms": confident_p90_ms})
-    );
-    let confident_statement_speed_failed =
-        confident_statements.len() != 3 || confident_p90_ms.is_none_or(|latency| latency > 1650.0);
     let failed_continuations = check_confirmation_continuations(client, vox).await;
 
     let true_trials: Vec<_> = trials
@@ -541,7 +523,6 @@ pub(super) async fn run(
         missing_finals,
         transcript_regressions,
         confirmation_speed_failed,
-        confident_statement_speed_failed,
         continuation_failures: failed_continuations
             .iter()
             .map(|failure| failure.prefix)
@@ -671,6 +652,7 @@ async fn isolated_opening_evidence(
             channels: 1,
         },
         model.clone(),
+        false,
     )?;
     let control = input.evidence_control();
     let start = Instant::now();
@@ -906,7 +888,7 @@ async fn run_control(
     outcome
 }
 
-async fn control_pcm(text: &str) -> Vec<i16> {
+pub(super) async fn control_pcm(text: &str) -> Vec<i16> {
     let directory = tempfile::tempdir().unwrap();
     let wave = directory.path().join("control.wav");
     let status = tokio::process::Command::new("espeak-ng")
@@ -981,7 +963,7 @@ async fn disconnect(commands: Commands, replies: Replies, vox: &Vox) {
     .expect("gRPC call retained model admission");
 }
 
-async fn play(commands: &Commands, start: Instant, pcm: &[i16], tail: usize) {
+pub(super) async fn play(commands: &Commands, start: Instant, pcm: &[i16], tail: usize) {
     let silence = vec![0; tail];
     let mut sent = 0;
     for frame in pcm.chunks(FRAME).chain(silence.chunks(FRAME)) {

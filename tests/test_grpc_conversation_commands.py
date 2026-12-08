@@ -50,6 +50,11 @@ def test_grpc_session_update_decodes_to_shared_command_shape():
     assert config.speech_context is True
 
 
+def test_python_grpc_rejects_rust_turn_preview_opt_in():
+    with pytest.raises(InvalidConfigError, match="turn previews are unavailable"):
+        conversation_session_update_to_command(vox_pb2.ConversationSessionUpdate(turn_previews=True))
+
+
 def test_grpc_session_update_preserves_every_operation_owned_policy_override():
     command = conversation_session_update_to_command(
         vox_pb2.ConversationSessionUpdate(

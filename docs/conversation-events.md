@@ -248,6 +248,26 @@ ConversationService.Converse(stream ConverseClientMessage) returns (stream Conve
 The gRPC fields mirror the conversation event names. For example,
 `response.audio.delta` maps to gRPC `audio_delta`.
 
+#### Rust gRPC: opt-in preparation before the final transcript
+
+An agent can request `session_update.turn_previews` and must verify
+`session_created.turn_previews` before using this feature. Python Vox rejects
+requests for turn previews. Existing sessions do not receive preview events.
+
+`turn_preview` carries a transcript snapshot and a session-scoped `preview_id`.
+It is a separate event from caption deltas and is not a completed user turn.
+Rust Vox can emit it when the existing decode finishes during a pause, without
+changing turn timing. It does not preview an unfinished assistant interruption
+or a user turn assembled across long-audio rollover windows.
+
+A consumer can start one cancellable draft from the preview. It must not send
+the draft to TTS, write history, or execute tools. `turn_preview_revoked`
+invalidates the named draft when speech resumes, and closing the stream
+invalidates all unfinished work. Ignore any result that arrives after revocation.
+Only `transcript_done` authorizes acting on the turn. Reuse a draft only if its
+ID and exact text match that final; otherwise cancel it and prepare from the
+final text. The final's preview ID is absent when there is no eligible draft.
+
 ## Internal Transport Boundary
 
 PondSocket and gRPC are wire adapters over the same conversation runtime. They
