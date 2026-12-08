@@ -109,13 +109,19 @@ def multilingual_rows(path, language):
             holds = [span for span in row["silence_spans"] if span["label"] == "hold"]
             if not holds and 1 <= end <= 3 and 3 <= len(row["words"]) <= 9 and len(complete) < 2:
                 complete.append(row)
-            if natural_hold is None and 3 <= end <= 10:
-                eligible = [span for span in holds if 1.8 <= span["end"] - span["start"] <= 3]
+            if 3 <= end <= 10:
+                eligible = [span for span in holds if 1000 <= hold_duration_ms(span) <= 3500]
                 if eligible:
-                    natural_hold = row, max(eligible, key=lambda span: span["end"] - span["start"])
-            if len(complete) == 2 and natural_hold is not None:
-                return complete, natural_hold
+                    longest = max(eligible, key=hold_duration_ms)
+                    if natural_hold is None or hold_duration_ms(longest) > hold_duration_ms(natural_hold[1]):
+                        natural_hold = row, longest
+    if len(complete) == 2 and natural_hold is not None:
+        return complete, natural_hold
     raise ValueError(f"insufficient natural {language} endpoint coverage in {path.name}")
+
+
+def hold_duration_ms(span):
+    return round(1000 * (span["end"] - span["start"]))
 
 
 def last_word_sample(row, pcm):
@@ -144,7 +150,7 @@ def save_multilingual(target, manifest, language, path):
     save(
         target, manifest, f"eot-multilingual-{paused['id']}", f"{language}_natural_hold", pcm,
         last_word_sample(paused, pcm), reference_words(paused),
-        {"pause_ms": round(1000 * (hold["end"] - hold["start"])), "resume_sample": round(hold["end"] * RATE)},
+        {"pause_ms": hold_duration_ms(hold), "resume_sample": round(hold["end"] * RATE)},
     )
 
 
