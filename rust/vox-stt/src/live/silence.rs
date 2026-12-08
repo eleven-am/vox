@@ -1,0 +1,150 @@
+use std::{collections::VecDeque, ops::Range};
+
+use crate::SAMPLE_RATE;
+
+const MIN_GAP_SAMPLES: u64 = SAMPLE_RATE as u64 * 2;
+const SPEECH_PADDING: u64 = SAMPLE_RATE as u64 * 3 / 10;
+
+#[derive(Default)]
+pub(super) struct SpeechGaps {
+    last_speech_end: Option<u64>,
+    cuts: Vec<Range<u64>>,
+}
+
+impl SpeechGaps {
+    pub fn observe(&mut self, speech: Range<u64>, window_start: u64) {
+        self.cuts.retain(|cut| cut.start >= window_start);
+        if let Some(previous_end) = self.last_speech_end {
+            if speech.start.saturating_sub(previous_end) >= MIN_GAP_SAMPLES {
+                self.cuts
+                    .push(previous_end + SPEECH_PADDING..speech.start - SPEECH_PADDING);
+            }
+        }
+        self.last_speech_end = Some(speech.end);
+    }
+
+    pub fn reset(&mut self) {
+        self.last_speech_end = None;
+        self.cuts.clear();
+    }
+
+    pub fn prepare(&self, audio: &VecDeque<f32>, head: u64, span: Range<u64>) -> DecodeAudio {
+        let mut samples = Vec::new();
+        let mut offsets = OriginalOffsets::default();
+        let mut cursor = span.start;
+        for cut in &self.cuts {
+            if cut.start < cursor || cut.end > span.end {
+                continue;
+            }
+            samples.extend(audio.range((cursor - head) as usize..(cut.start - head) as usize));
+            offsets.cuts.push(Removal {
+                at: samples.len() as u32,
+                length: (cut.end - cut.start) as u32,
+            });
+            cursor = cut.end;
+        }
+        samples.extend(audio.range((cursor - head) as usize..(span.end - head) as usize));
+        DecodeAudio { samples, offsets }
+    }
+}
+
+pub(super) struct DecodeAudio {
+    pub samples: Vec<f32>,
+    pub offsets: OriginalOffsets,
+}
+
+impl DecodeAudio {
+    pub fn unchanged(samples: Vec<f32>) -> Self {
+        Self {
+            samples,
+            offsets: OriginalOffsets::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct OriginalOffsets {
+    cuts: Vec<Removal>,
+}
+
+struct Removal {
+    at: u32,
+    length: u32,
+}
+
+impl OriginalOffsets {
+    pub fn restore(&self, offsets: &mut [u32]) {
+        let mut cuts = self.cuts.iter().peekable();
+        let mut removed = 0;
+        for offset in offsets {
+            while cuts.peek().is_some_and(|cut| cut.at <= *offset) {
+                removed += cuts.next().unwrap().length;
+            }
+            *offset += removed;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortening_an_internal_gap_preserves_both_edges_and_leaves_short_gaps_alone() {
+        let rate = u64::from(SAMPLE_RATE);
+        let audio: VecDeque<_> = (0..7 * rate).map(|sample| sample as f32).collect();
+        let mut gaps = SpeechGaps::default();
+        gaps.observe(rate..2 * rate, rate);
+        gaps.observe(4 * rate..5 * rate, rate);
+        gaps.observe(6 * rate..7 * rate, rate);
+        let decoded = gaps.prepare(&audio, 0, rate..7 * rate);
+        let kept_before = (2 * rate + SPEECH_PADDING - rate) as usize;
+        let kept_after = (4 * rate - SPEECH_PADDING) as f32;
+        assert_eq!(decoded.samples.len() as u64, 4 * rate + 2 * SPEECH_PADDING);
+        assert_eq!(decoded.samples[0], rate as f32);
+        assert_eq!(
+            decoded.samples[kept_before - 1],
+            (2 * rate + SPEECH_PADDING - 1) as f32
+        );
+        assert_eq!(decoded.samples[kept_before], kept_after);
+        assert_eq!(decoded.samples.last(), Some(&((7 * rate - 1) as f32)));
+        assert!(decoded.samples.contains(&((5 * rate + rate / 2) as f32)));
+    }
+
+    #[test]
+    fn tokens_including_cut_boundaries_are_restored_to_the_original_sample_clock() {
+        let rate = SAMPLE_RATE;
+        let audio = std::iter::repeat_n(0.0, (8 * rate) as usize).collect();
+        let mut gaps = SpeechGaps::default();
+        gaps.observe(0..rate.into(), 0);
+        gaps.observe((3 * rate).into()..(4 * rate).into(), 0);
+        gaps.observe((7 * rate).into()..(8 * rate).into(), 0);
+        let decoded = gaps.prepare(&audio, 0, 0..(8 * rate).into());
+        let first = rate + rate * 3 / 10;
+        let second = 4 * rate + rate * 3 / 10 - rate * 14 / 10;
+        let mut offsets = [0, first - 1, first, second, decoded.samples.len() as u32];
+        decoded.offsets.restore(&mut offsets);
+        assert_eq!(
+            offsets,
+            [0, first - 1, rate * 27 / 10, rate * 67 / 10, 8 * rate]
+        );
+    }
+
+    #[test]
+    fn cuts_outside_a_rolled_window_or_from_a_previous_turn_are_not_used() {
+        let rate = u64::from(SAMPLE_RATE);
+        let audio = std::iter::repeat_n(0.0, (5 * rate) as usize).collect();
+        let mut gaps = SpeechGaps::default();
+        gaps.observe(0..rate, 0);
+        gaps.observe(4 * rate..5 * rate, 0);
+        assert_eq!(
+            gaps.prepare(&audio, 0, 3 * rate..5 * rate).samples.len() as u64,
+            2 * rate
+        );
+        gaps.reset();
+        assert_eq!(
+            gaps.prepare(&audio, 0, 0..5 * rate).samples.len() as u64,
+            5 * rate
+        );
+    }
+}

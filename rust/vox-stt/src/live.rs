@@ -1,3 +1,5 @@
+mod silence;
+
 use std::{collections::VecDeque, future::Future, path::Path, pin::Pin};
 
 use sherpa_onnx::{LinearResampler, SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
@@ -14,6 +16,8 @@ use crate::{
     SmartTurn, MAX_WINDOW_SAMPLES, SAMPLE_RATE,
 };
 use vox_runtime::cuda::checked_asset;
+
+use self::silence::{DecodeAudio, SpeechGaps};
 
 #[cfg(feature = "turn-replay")]
 use crate::turn_replay::{PauseTrace, Trace};
@@ -632,12 +636,12 @@ impl LiveDecoder {
     fn start(&mut self, window: AudioWindow) {
         let purpose = DecodePurpose::Final(DecodeSpan {
             start_sample: window.start_sample,
-            end_sample: window.end_sample(),
+            end_sample: window.end_sample,
             pause: window.pause,
             speech_onset: window.speech_onset,
         });
         self.dispatch(
-            window.samples,
+            window.audio,
             purpose,
             #[cfg(feature = "turn-replay")]
             window.trace,
@@ -646,7 +650,7 @@ impl LiveDecoder {
 
     fn start_evidence(&mut self, scan: EvidenceScan, audio: Vec<f32>) {
         self.dispatch(
-            audio,
+            DecodeAudio::unchanged(audio),
             DecodePurpose::Evidence(scan),
             #[cfg(feature = "turn-replay")]
             None,
@@ -655,7 +659,7 @@ impl LiveDecoder {
 
     fn dispatch(
         &mut self,
-        audio: Vec<f32>,
+        audio: DecodeAudio,
         purpose: DecodePurpose,
         #[cfg(feature = "turn-replay")] trace: Option<PauseTrace>,
     ) {
@@ -667,14 +671,16 @@ impl LiveDecoder {
             admission,
             purpose,
             work: Box::pin(async move {
+                let DecodeAudio { samples, offsets } = audio;
                 match purpose {
-                    DecodePurpose::Evidence(_) => job_admission.decode_evidence(audio).await,
+                    DecodePurpose::Evidence(_) => job_admission.decode_evidence(samples).await,
                     DecodePurpose::Final(_) => {
                         #[cfg(not(feature = "turn-replay"))]
-                        let result = job_admission.decode(audio).await;
+                        let mut result = job_admission.decode(samples).await?;
                         #[cfg(feature = "turn-replay")]
-                        let result = job_admission.decode_replay(audio, trace).await;
-                        result
+                        let mut result = job_admission.decode_replay(samples, trace).await?;
+                        offsets.restore(&mut result.offsets);
+                        Ok(result)
                     }
                 }
             }),
@@ -817,6 +823,7 @@ impl Silero {
             active_samples: 0,
             audio: VecDeque::with_capacity(LIVE_AUDIO_CAPACITY),
             tail_start: None,
+            speech_gaps: SpeechGaps::default(),
             pause_from: None,
             rollover_end: None,
             speech_start: None,
@@ -835,6 +842,7 @@ struct Segmenter {
     active_samples: usize,
     audio: VecDeque<f32>,
     tail_start: Option<u64>,
+    speech_gaps: SpeechGaps,
     pause_from: Option<u64>,
     rollover_end: Option<u64>,
     speech_start: Option<u64>,
@@ -899,7 +907,8 @@ enum Boundary {
 
 struct AudioWindow {
     start_sample: u64,
-    samples: Vec<f32>,
+    end_sample: u64,
+    audio: DecodeAudio,
     pause: Option<PauseId>,
     speech_onset: Option<u64>,
     #[cfg(feature = "turn-replay")]
@@ -919,12 +928,6 @@ impl ScoredPause {
         if id == Some(self.id) {
             self.text = Some(TextEvidence::from_transcript(text));
         }
-    }
-}
-
-impl AudioWindow {
-    fn end_sample(&self) -> u64 {
-        self.start_sample + self.samples.len() as u64
     }
 }
 
@@ -1050,6 +1053,7 @@ impl Segmenter {
             }
         }
         self.tail_start = None;
+        self.speech_gaps.reset();
         self.pause_from = None;
         self.scored_pause = None;
         self.rollover_end = None;
@@ -1084,6 +1088,9 @@ impl Segmenter {
                 continue;
             }
             let start_sample = *self.tail_start.get_or_insert(start);
+            if self.mode.endpoint.is_some() {
+                self.speech_gaps.observe(start..end, start_sample);
+            }
             let window = self.window(start_sample, end, cursor)?;
             match boundary {
                 Boundary::Silence => {
@@ -1123,7 +1130,7 @@ impl Segmenter {
             let id = PauseId(self.last_pause);
             self.scored_pause = Some(ScoredPause { id, text: None });
             window.pause = Some(id);
-            let span = score_audio_span(window.start_sample, window.end_sample(), cursor);
+            let span = score_audio_span(window.start_sample, window.end_sample, cursor);
             let head = cursor - self.audio.len() as u64;
             let indices = (span.start - head) as usize..(span.end - head) as usize;
             let snapshot = self.audio.range(indices).copied().collect();
@@ -1176,10 +1183,13 @@ impl Segmenter {
         {
             return Err(Error::Model("Silero exceeded the live window bound".into()));
         }
-        let range = (start_sample - head) as usize..(end_sample - head) as usize;
+        let audio = self
+            .speech_gaps
+            .prepare(&self.audio, head, start_sample..end_sample);
         Ok(AudioWindow {
             start_sample,
-            samples: self.audio.range(range).copied().collect(),
+            end_sample,
+            audio,
             pause: None,
             speech_onset: None,
             #[cfg(feature = "turn-replay")]
@@ -1446,6 +1456,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn final_decode_shortens_a_gap_but_publishes_the_original_turn_span() {
+        let rate = u64::from(SAMPLE_RATE);
+        let scheduler = Scheduler::start(Limits::default(), || {
+            Ok(|audio: &[f32]| {
+                Ok(Recognition {
+                    text: audio.len().to_string(),
+                    tokens: vec![audio.len().to_string()],
+                    offsets: vec![SAMPLE_RATE * 2],
+                })
+            })
+        })
+        .unwrap();
+        let mut decoder = LiveDecoder::new(scheduler.admit(Work::Live).unwrap());
+        let mut turn = LiveTurn::default();
+        let (output, mut events) = mpsc::channel(4);
+        let audio = std::iter::repeat_n(0.0, (5 * rate) as usize).collect();
+        let mut gaps = SpeechGaps::default();
+        gaps.observe(0..rate, 0);
+        gaps.observe(4 * rate..5 * rate, 0);
+        let mut window = audio_window(0);
+        window.end_sample = window.start_sample + 5 * rate;
+        window.audio = gaps.prepare(&audio, 0, 0..5 * rate);
+
+        turn.set_candidate(window, &mut decoder);
+        turn.start_candidate(&mut decoder);
+        let Some(Decoded::Final(recognized)) = decoder.completed().await.unwrap() else {
+            panic!("expected final decode");
+        };
+        assert_eq!(recognized.recognition.text, "41600");
+        assert_eq!(recognized.recognition.offsets, [SAMPLE_RATE * 44 / 10]);
+        turn.accept_decode(recognized);
+        assert!(events.try_recv().is_err());
+        turn.finish(&mut decoder, &output).await.unwrap();
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            LiveEvent::Transcript(segment) if segment.start_sample == 200 && segment.end_sample == 200 + 5 * rate
+        ));
+        assert_eq!(
+            events.try_recv().unwrap(),
+            LiveEvent::UtteranceCompleted {
+                end_sample: 200 + 5 * rate
+            }
+        );
+    }
+
+    #[tokio::test]
     async fn pause_final_replaces_in_flight_interruption_evidence() {
         let (scheduler, gate, mut windows) = gated_recording_of_decodes();
         let mut decoder = LiveDecoder::new(scheduler.admit(Work::Live).unwrap());
@@ -1647,7 +1703,8 @@ mod tests {
     fn audio_window(samples: usize) -> AudioWindow {
         AudioWindow {
             start_sample: 200,
-            samples: vec![0.1; samples],
+            end_sample: 200 + samples as u64,
+            audio: DecodeAudio::unchanged(vec![0.1; samples]),
             pause: None,
             speech_onset: None,
             #[cfg(feature = "turn-replay")]
