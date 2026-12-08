@@ -5,9 +5,9 @@ use tokio::{sync::mpsc::Sender, task::JoinHandle, time::sleep};
 use tonic::{transport::Channel, Streaming};
 
 use super::{
-    grpc_metrics::{control_pcm, play},
+    grpc_metrics::{control_pcm, open_with_previews, play},
     next_reply, next_wire_reply, normalize, send_command, start_reply, timeout, to_pcm, wire,
-    Command, ConversationServiceClient, Duration, Instant, ReceiverStream, Reply, SAMPLE_RATE,
+    Command, ConversationServiceClient, Duration, Instant, Reply, SAMPLE_RATE,
 };
 
 type Commands = Sender<wire::ConverseClientMessage>;
@@ -157,28 +157,6 @@ async fn revocation_aborts_an_in_flight_draft() {
     assert!(agent.draft.is_none());
 }
 
-async fn open(client: &mut ConversationServiceClient<Channel>) -> (Commands, Replies) {
-    let (commands, requests) = tokio::sync::mpsc::channel(2);
-    send_command(
-        &commands,
-        Command::SessionUpdate(wire::ConversationSessionUpdate {
-            turn_previews: true,
-            ..Default::default()
-        }),
-    )
-    .await;
-    let mut replies = client
-        .converse(ReceiverStream::new(requests))
-        .await
-        .unwrap()
-        .into_inner();
-    let Reply::SessionCreated(event) = next_reply(&mut replies).await else {
-        panic!("missing session creation");
-    };
-    assert!(event.turn_previews);
-    (commands, replies)
-}
-
 pub(super) async fn check(client: &mut ConversationServiceClient<Channel>, root: &Path) {
     let initial = to_pcm(&root.join("original-7127-75947-0034-0.wav"));
     let continuation = control_pcm("Unless we make a different offer.").await;
@@ -195,7 +173,7 @@ pub(super) async fn check(client: &mut ConversationServiceClient<Channel>, root:
 }
 
 async fn check_case(client: &mut ConversationServiceClient<Channel>, pcm: &[i16], pause_ms: u32) {
-    let (commands, replies) = open(client).await;
+    let (commands, replies) = open_with_previews(client).await;
     let start = Instant::now();
     let last_word = start + Duration::from_secs_f64(pcm.len() as f64 / f64::from(SAMPLE_RATE));
     let tail = SAMPLE_RATE as usize * 5;

@@ -15,6 +15,7 @@ const CONFIDENT_CONFIRMATION: f32 = 0.96;
 const CONFIRM_EXPLICIT: u64 = SAMPLE_RATE as u64 * 15 / 10;
 const CONFIRM_STATEMENT: u64 = SAMPLE_RATE as u64 * 21 / 10;
 const CONFIRM_UNCERTAIN: u64 = SAMPLE_RATE as u64 * 30 / 10;
+const CONFIRM_SHORT_REACTION: u64 = SAMPLE_RATE as u64 * 32 / 10;
 const SCORE_DEADLINE: Duration = Duration::from_secs(3);
 
 pub(crate) fn score_audio_span(
@@ -31,6 +32,7 @@ pub(crate) fn score_audio_span(
 pub(crate) enum TextEvidence {
     Direct,
     ExplicitConfirmation,
+    ShortReaction,
     Statement,
     MayContinue,
     Empty,
@@ -74,6 +76,16 @@ impl TextEvidence {
         ) || text.trim_end().ends_with([',', ':', ';', '…'])
         {
             return Self::MayContinue;
+        }
+        if matches!(words.as_slice(), [first, second]
+            if first == "oh" && matches!(second.as_str(), "jeez" | "geez"))
+        {
+            let ending = text.trim_end();
+            return if ending.ends_with("...") || ending.ends_with(['—', '–', '-']) {
+                Self::MayContinue
+            } else {
+                Self::ShortReaction
+            };
         }
         if text
             .trim_end_matches(['"', '”', '’', ')', ']', ' '])
@@ -247,7 +259,10 @@ fn release(
         Some(
             TextEvidence::Direct | TextEvidence::ExplicitConfirmation | TextEvidence::Statement,
         ) if probability > COMPLETE_THRESHOLD => CONFIRM_UNCERTAIN,
-        Some(TextEvidence::MayContinue) | None => MAX_SILENCE,
+        Some(TextEvidence::ShortReaction) if probability > COMPLETE_THRESHOLD => {
+            CONFIRM_SHORT_REACTION
+        }
+        Some(TextEvidence::ShortReaction | TextEvidence::MayContinue) | None => MAX_SILENCE,
         _ => FALLBACK_SILENCE,
     };
     Ok((silence >= required).then_some(probability))
@@ -336,6 +351,36 @@ mod tests {
                 Some(score),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn a_short_reaction_with_endpoint_evidence_keeps_a_3200_ms_pause_guard() {
+        let boundary = u64::from(SAMPLE_RATE) * 3_200 / 1_000;
+        for text in ["Oh jeez.", "Oh, geez!", "Oh jeez?"] {
+            let evidence = Some(TextEvidence::from_transcript(text));
+            assert_eq!(release(Some(0.845), boundary - 1, evidence).unwrap(), None);
+            assert_eq!(
+                release(Some(0.845), boundary, evidence).unwrap(),
+                Some(0.845)
+            );
+            assert_eq!(
+                release(Some(COMPLETE_THRESHOLD), MAX_SILENCE - 1, evidence).unwrap(),
+                None
+            );
+            assert_eq!(
+                release(Some(COMPLETE_THRESHOLD), MAX_SILENCE, evidence).unwrap(),
+                Some(COMPLETE_THRESHOLD)
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_reaction_with_open_punctuation_keeps_the_full_continuation_window() {
+        for text in ["Oh jeez,", "Oh geez...", "Oh jeez…", "Oh jeez—"] {
+            let evidence = Some(TextEvidence::from_transcript(text));
+            assert_eq!(release(Some(0.99), MAX_SILENCE - 1, evidence).unwrap(), None);
+            assert_eq!(release(Some(0.99), MAX_SILENCE, evidence).unwrap(), Some(0.99));
         }
     }
 

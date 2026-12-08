@@ -1,4 +1,8 @@
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 use serde::Deserialize;
 use serde_json::json;
@@ -236,19 +240,48 @@ struct ReceivedFinal {
     end_sample: usize,
     text: String,
     eou_probability: Option<f32>,
+    preview_id: Option<u64>,
 }
 
 struct TurnObservation {
     last_word: Instant,
-    finals: Vec<ReceivedFinal>,
+    events: TurnEvents,
 }
 
 impl TurnObservation {
     fn report(&self) -> Vec<serde_json::Value> {
-        self.finals
+        self.events
+            .finals
             .iter()
             .map(|value| value.replay_measurement(self.last_word))
             .collect()
+    }
+}
+
+#[derive(Default)]
+struct TurnEvents {
+    finals: Vec<ReceivedFinal>,
+    previews: BTreeMap<u64, String>,
+    previews_revoked_before_final: BTreeSet<u64>,
+}
+
+impl TurnEvents {
+    fn preview_was_revoked(&self, transcript: &str) -> bool {
+        let expected = words(transcript);
+        self.previews_revoked_before_final
+            .iter()
+            .filter_map(|id| self.previews.get(id))
+            .any(|text| words(text) == expected)
+    }
+
+    fn final_uses_preview(&self) -> bool {
+        let [final_text] = self.finals.as_slice() else {
+            return false;
+        };
+        final_text.preview_id.is_some_and(|id| {
+            !self.previews_revoked_before_final.contains(&id)
+                && self.previews.get(&id) == Some(&final_text.text)
+        })
     }
 }
 
@@ -298,6 +331,7 @@ pub(super) struct AcceptanceFailures {
     pub transcript_regressions: Vec<String>,
     pub confirmation_speed_failed: bool,
     pub continuation_failures: Vec<&'static str>,
+    pub short_reaction_failures: Vec<u32>,
     pub resumed_replies: Vec<String>,
 }
 
@@ -316,7 +350,7 @@ pub(super) async fn run(
     assert!(!trials.is_empty());
     let baseline = ReplayBaseline::load(root, &trials);
     let mut transcript_regressions = Vec::new();
-    let mut groups = std::collections::BTreeMap::<&str, Turns>::new();
+    let mut groups = BTreeMap::<&str, Turns>::new();
     let mut explicit_confirmations = Vec::new();
     for trial in &trials {
         let pcm = to_pcm(&root.join(format!("{}.wav", trial.id)));
@@ -332,7 +366,7 @@ pub(super) async fn run(
             trial.id
         );
         let observation = observe_turn(client, vox, &pcm).await;
-        let outcome = classify(trial, observation.last_word, &observation.finals);
+        let outcome = classify(trial, observation.last_word, &observation.events.finals);
         if baseline.regressed(&trial.id, &outcome) {
             transcript_regressions.push(trial.id.clone());
         }
@@ -378,6 +412,7 @@ pub(super) async fn run(
             "kind": "final_summary", "trials": trials.len(), "exact_uncut": count,
             "cutoffs": cutoffs, "missing_finals": missing_finals, "wrong_finals": wrong_finals,
             "baseline_commit": baseline.commit, "transcript_regressions": transcript_regressions,
+            "turn_previews": true,
             "endpoint_reference": "mixed_rms_trimmed_and_annotated_eot",
             "p50_ms": percentile(&mut exact, 0.50), "p90_ms": percentile(&mut exact, 0.90),
         })
@@ -385,6 +420,7 @@ pub(super) async fn run(
 
     let confirmation_speed_failed = !check_explicit_confirmations(&mut explicit_confirmations);
     let failed_continuations = check_confirmation_continuations(client, vox).await;
+    let short_reaction_failures = check_short_reaction(client, vox).await;
 
     let true_trials: Vec<_> = trials
         .iter()
@@ -527,6 +563,7 @@ pub(super) async fn run(
             .iter()
             .map(|failure| failure.prefix)
             .collect(),
+        short_reaction_failures,
         resumed_replies: real_resumed,
     }
 }
@@ -586,7 +623,7 @@ async fn check_confirmation_continuations(
             pause_ms: pause_ms as u32,
         };
         let observation = observe_turn(client, vox, &pcm).await;
-        let outcome = classify(&trial, observation.last_word, &observation.finals);
+        let outcome = classify(&trial, observation.last_word, &observation.events.finals);
         println!(
             "VOX_LIVE_GRPC {}",
             json!({"kind": "confirmation_continuation", "prefix": prefix, "pause_ms": pause_ms,
@@ -598,6 +635,56 @@ async fn check_confirmation_continuations(
                 expected: trial.expected,
                 uninterrupted_pcm: [prefix_pcm, continuation_pcm].concat(),
             });
+        }
+    }
+    failures
+}
+
+async fn check_short_reaction(client: &mut Client, vox: &Vox) -> Vec<u32> {
+    let reaction_text = "Oh jeez.";
+    let reaction = control_pcm(reaction_text).await;
+    let continuation = control_pcm("I forgot to send the schedule.").await;
+    let mut failures = Vec::new();
+    for (pause_ms, expected) in [
+        (0, reaction_text),
+        (2_000, "Oh jeez. I forgot to send the schedule."),
+        (3_000, "Oh jeez. I forgot to send the schedule."),
+    ] {
+        let mut pcm = reaction.clone();
+        let resume_sample = (pause_ms != 0)
+            .then(|| reaction.len() + SAMPLE_RATE as usize * pause_ms as usize / 1_000);
+        if let Some(resume_sample) = resume_sample {
+            pcm.resize(resume_sample, 0);
+            pcm.extend_from_slice(&continuation);
+        }
+        let trial = Trial {
+            id: "short_reaction".into(),
+            cohort: "short_reaction".into(),
+            expected: expected.into(),
+            last_word: pcm.len(),
+            resume_sample,
+            pause_ms,
+        };
+        let observation = observe_turn(client, vox, &pcm).await;
+        let events = &observation.events;
+        let outcome = classify(&trial, observation.last_word, &events.finals);
+        let revoked_draft = events.preview_was_revoked(reaction_text);
+        let final_uses_preview = events.final_uses_preview();
+        let passed = match outcome {
+            TurnResult::Exact(latency) if pause_ms == 0 => {
+                latency <= 3_650.0 && final_uses_preview && !revoked_draft
+            }
+            TurnResult::Exact(_) => revoked_draft,
+            _ => false,
+        };
+        println!(
+            "VOX_LIVE_GRPC {}",
+            json!({"kind": "short_reaction", "pause_ms": pause_ms, "outcome": outcome.name(),
+                "fixture_end_to_correct_final_ms": outcome.latency(), "final_uses_preview": final_uses_preview,
+                "revoked_draft": revoked_draft, "passed": passed, "finals": observation.report()})
+        );
+        if !passed {
+            failures.push(pause_ms);
         }
     }
     failures
@@ -625,16 +712,16 @@ async fn report_uninterrupted_control(
 }
 
 async fn observe_turn(client: &mut Client, vox: &Vox, pcm: &[i16]) -> TurnObservation {
-    let (commands, mut replies) = open(client).await;
+    let (commands, mut replies) = open_with_previews(client).await;
     let start = Instant::now();
-    let ((), finals) = tokio::join!(
+    let ((), events) = tokio::join!(
         play(&commands, start, pcm, TAIL),
-        read_finals(&mut replies, start + audio_time(pcm.len() + TAIL)),
+        read_turn_events(&mut replies, start + audio_time(pcm.len() + TAIL)),
     );
     disconnect(commands, replies, vox).await;
     TurnObservation {
         last_word: start + audio_time(pcm.len()),
-        finals,
+        events,
     }
 }
 
@@ -808,11 +895,11 @@ async fn check_cancel_during_user_pause(client: &mut Client, vox: &Vox, speech: 
     assert_eq!(rejection.code, "response_rejected_user_speech");
     assert!(rejection.recoverable);
     let start = Instant::now();
-    let ((), finals) = tokio::join!(
+    let ((), events) = tokio::join!(
         play(&commands, start, &[], TAIL),
-        read_finals(&mut replies, start + audio_time(TAIL)),
+        read_turn_events(&mut replies, start + audio_time(TAIL)),
     );
-    assert!(matches!(finals.as_slice(), [event] if words(&event.text).as_slice() == ["stop"]));
+    assert!(matches!(events.finals.as_slice(), [event] if words(&event.text).as_slice() == ["stop"]));
     start_reply(&commands, "after_final", "I heard you.".into()).await;
     timeout(Duration::from_secs(5), async {
         let (response, _) = capture_audio(&mut replies, FRAME).await;
@@ -919,6 +1006,17 @@ async fn open(client: &mut Client) -> (Commands, Replies) {
     open_with_policy(client, None).await
 }
 
+pub(super) async fn open_with_previews(client: &mut Client) -> (Commands, Replies) {
+    open_conversation(
+        client,
+        wire::ConversationSessionUpdate {
+            turn_previews: true,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
 async fn open_with_policy(
     client: &mut Client,
     policy: Option<wire::ConversationTurnPolicy>,
@@ -938,16 +1036,17 @@ async fn open_conversation(
     update: wire::ConversationSessionUpdate,
 ) -> (Commands, Replies) {
     let (commands, requests) = tokio::sync::mpsc::channel(2);
+    let turn_previews = update.turn_previews;
     send_command(&commands, Command::SessionUpdate(update)).await;
     let mut replies = client
         .converse(ReceiverStream::new(requests))
         .await
         .unwrap()
         .into_inner();
-    assert!(matches!(
-        next_reply(&mut replies).await,
-        Reply::SessionCreated(_)
-    ));
+    let Reply::SessionCreated(session) = next_reply(&mut replies).await else {
+        panic!("missing session creation");
+    };
+    assert_eq!(session.turn_previews, turn_previews);
     (commands, replies)
 }
 
@@ -983,14 +1082,23 @@ pub(super) async fn play(commands: &Commands, start: Instant, pcm: &[i16], tail:
     }
 }
 
-async fn read_finals(replies: &mut Replies, deadline: Instant) -> Vec<ReceivedFinal> {
-    let mut finals = Vec::new();
+async fn read_turn_events(replies: &mut Replies, deadline: Instant) -> TurnEvents {
+    let mut events = TurnEvents::default();
     while let Ok(event) = tokio::time::timeout_at(deadline, next_reply(replies)).await {
-        if let Reply::TranscriptDone(event) = event {
-            finals.push(received_final(event));
+        match event {
+            Reply::TranscriptDone(event) => events.finals.push(received_final(event)),
+            Reply::TurnPreview(event) => {
+                events.previews.insert(event.preview_id, event.transcript);
+            }
+            Reply::TurnPreviewRevoked(event) if events.finals.is_empty() => {
+                if events.previews.contains_key(&event.preview_id) {
+                    events.previews_revoked_before_final.insert(event.preview_id);
+                }
+            }
+            _ => (),
         }
     }
-    finals
+    events
 }
 
 fn received_final(event: wire::ConversationTranscriptDone) -> ReceivedFinal {
@@ -999,6 +1107,7 @@ fn received_final(event: wire::ConversationTranscriptDone) -> ReceivedFinal {
         end_sample: event.end_ms as usize * SAMPLE_RATE as usize / 1000,
         text: event.transcript,
         eou_probability: event.eou_probability,
+        preview_id: event.preview_id,
     }
 }
 
@@ -1175,6 +1284,7 @@ fn barge_in_requires_the_only_correct_final_after_input_and_clear() {
             end_sample: input_samples,
             text: "Wait, please.".into(),
             eou_probability: None,
+            preview_id: None,
         }],
         ..Default::default()
     };
@@ -1380,6 +1490,7 @@ fn delayed_fragment_from_before_the_resumption_is_still_a_cutoff() {
         end_sample: 48000,
         text: "Keep going.".into(),
         eou_probability: None,
+        preview_id: None,
     };
     assert_eq!(classify(&trial, last, &[correct]).latency(), Some(900.0));
     let fragment = ReceivedFinal {
@@ -1387,6 +1498,7 @@ fn delayed_fragment_from_before_the_resumption_is_still_a_cutoff() {
         end_sample: 18000,
         text: "Keep".into(),
         eou_probability: None,
+        preview_id: None,
     };
     assert!(matches!(
         classify(&trial, last, std::slice::from_ref(&fragment)),
@@ -1422,6 +1534,7 @@ fn a_single_full_span_final_with_a_wrong_word_is_not_a_cutoff_or_a_pass() {
         end_sample: trial.last_word,
         text: "Tomorrow morning. What work for me?".into(),
         eou_probability: None,
+        preview_id: None,
     };
     assert!(matches!(
         classify(&trial, last_word, &[recognized]),

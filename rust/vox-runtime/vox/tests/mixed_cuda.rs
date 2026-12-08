@@ -23,7 +23,7 @@ mod preview_agent;
 
 const EXPECTED: &str =
     "ask not what your country can do for you ask what you can do for your country";
-const LIVE_ACCEPTANCE_TIMEOUT: Duration = Duration::from_secs(885);
+const LIVE_ACCEPTANCE_TIMEOUT: Duration = Duration::from_secs(930);
 const LIFECYCLE_SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -62,15 +62,18 @@ async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
                     && failures.transcript_regressions.is_empty()
                     && !failures.confirmation_speed_failed
                     && failures.continuation_failures.is_empty()
+                    && failures.short_reaction_failures.is_empty()
                     && failures.resumed_replies.is_empty(),
                 "{} final transcript cutoffs; {} missing finals; transcript regressions: {:?}; \
                  confirmation speed failed: {}; continuation checks failed: {:?}; \
+                 short reaction checks failed for pauses (ms): {:?}; \
                  replies resumed during real interruptions: {:?}",
                 failures.cutoffs,
                 failures.missing_finals,
                 failures.transcript_regressions,
                 failures.confirmation_speed_failed,
                 failures.continuation_failures,
+                failures.short_reaction_failures,
                 failures.resumed_replies
             );
         }
