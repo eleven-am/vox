@@ -244,11 +244,9 @@ fn release(
         {
             CONFIRM_STATEMENT
         }
-        Some(TextEvidence::Direct | TextEvidence::ExplicitConfirmation | TextEvidence::Statement)
-            if probability > COMPLETE_THRESHOLD =>
-        {
-            CONFIRM_UNCERTAIN
-        }
+        Some(
+            TextEvidence::Direct | TextEvidence::ExplicitConfirmation | TextEvidence::Statement,
+        ) if probability > COMPLETE_THRESHOLD => CONFIRM_UNCERTAIN,
         Some(TextEvidence::MayContinue) | None => MAX_SILENCE,
         _ => FALLBACK_SILENCE,
     };
