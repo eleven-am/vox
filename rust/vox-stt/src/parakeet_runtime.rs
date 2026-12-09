@@ -140,7 +140,11 @@ fn load(directory: &Path, warmup: &Path, device: u32, startup: &Path) -> Result<
     let recognizer = create_recognizer(&config)?;
     verify_warmup(&recognizer, &warmup)?;
     let serving_window = serving_warmup_window(&warmup)?;
-    verify_warmup(&recognizer, &serving_window)?;
+    if recognize(&recognizer, &serving_window)?.text.is_empty() {
+        return Err(Error::Model(
+            "Parakeet's maximum-window startup decode returned no speech".into(),
+        ));
+    }
     Ok(recognizer)
 }
 
