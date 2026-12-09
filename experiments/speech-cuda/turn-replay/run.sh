@@ -52,6 +52,7 @@ case "${1:-}" in
         [[ "$#" == 2 ]]
         export VOX_STT_CUDA_TEST_ASSETS="$2/parakeet"
         export VOX_STT_CUDA_TEST_WORKER=/usr/local/bin/vox-stt-cuda-worker
+        export VOX_STT_CUDA_TEST_SILERO="$assets/silero.onnx"
         run_guarded vox-stt-cuda-test --ignored --exact reused_worker_transcribes_varied_lengths_up_to_the_recording_window_limit --nocapture
         ;;
     *)

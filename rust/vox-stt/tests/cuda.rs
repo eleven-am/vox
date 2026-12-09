@@ -24,8 +24,12 @@ fn settings() -> (Config, PathBuf) {
                 .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_vox-stt-cuda-worker"))),
             cuda_device: 0,
             parakeet_directory: assets,
-            silero_model: Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../src/vox/streaming/assets/silero_vad.onnx"),
+            silero_model: env::var_os("VOX_STT_CUDA_TEST_SILERO")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../src/vox/streaming/assets/silero_vad.onnx")
+                }),
             cuda_warmup_wav: speech.clone(),
             limits: Limits {
                 live_sessions: 2,

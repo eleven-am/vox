@@ -61,5 +61,4 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg util-lin
     /opt/replay/bin/pip install --no-cache-dir 'numpy==2.3.5' 'pyarrow==22.0.0' 'soundfile==0.13.1' 'onnxruntime==1.28.0'
 COPY --from=verification /usr/local/bin/vox-turn-replay /usr/local/bin/vox-turn-replay
 COPY --from=verification /usr/local/bin/vox-stt-cuda-test /usr/local/bin/vox-stt-cuda-test
-COPY --from=verification /work/src/vox/streaming/assets/silero_vad.onnx /work/src/vox/streaming/assets/silero_vad.onnx
 ENTRYPOINT ["/bin/bash", "/work/fixtures/turn-replay/run.sh"]
