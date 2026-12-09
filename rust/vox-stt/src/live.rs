@@ -1040,7 +1040,8 @@ impl Segmenter {
                 silence,
                 #[cfg(feature = "turn-replay")]
                 cursor,
-            )? else {
+            )?
+            else {
                 return Ok(());
             };
             if self.mode.conversation_events {
