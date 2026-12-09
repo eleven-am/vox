@@ -132,7 +132,9 @@ fn trace_placement(trace: &[u8], stage: &str) -> Result<Placement, String> {
         };
         let is_text_embedding = stage == "text_conditioner" && operator == "Gather";
         if !is_text_embedding
-            && !COMPUTE_FAMILIES.iter().any(|family| operator.contains(family))
+            && !COMPUTE_FAMILIES
+                .iter()
+                .any(|family| operator.contains(family))
         {
             continue;
         }
