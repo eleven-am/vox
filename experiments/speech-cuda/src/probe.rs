@@ -84,7 +84,7 @@ impl CudaRun {
         let mut all_cuda = true;
         for (stage, path) in stages.iter().zip(traces) {
             let trace = fs::read(&path).map_err(|error| error.to_string())?;
-            let placement = trace_placement(&trace)?;
+            let placement = trace_placement(&trace, stage)?;
             println!(
                 "stage={stage} cuda_compute={} fallback_compute={} fallback_operators={:?}",
                 placement.cuda_count, placement.fallback_count, placement.fallback_operators
@@ -119,7 +119,7 @@ struct Placement {
     fallback_operators: BTreeMap<String, usize>,
 }
 
-fn trace_placement(trace: &[u8]) -> Result<Placement, String> {
+fn trace_placement(trace: &[u8], stage: &str) -> Result<Placement, String> {
     let events: Vec<Value> = serde_json::from_slice(trace).map_err(|error| error.to_string())?;
     let mut placement = Placement::default();
     for event in events {
@@ -130,9 +130,9 @@ fn trace_placement(trace: &[u8]) -> Result<Placement, String> {
         let Some(operator) = args["op_name"].as_str() else {
             continue;
         };
-        if !COMPUTE_FAMILIES
-            .iter()
-            .any(|family| operator.contains(family))
+        let is_text_embedding = stage == "text_conditioner" && operator == "Gather";
+        if !is_text_embedding
+            && !COMPUTE_FAMILIES.iter().any(|family| operator.contains(family))
         {
             continue;
         }
@@ -217,7 +217,7 @@ mod tests {
             {"cat":"Node","args":{"op_name":"LSTM","provider":"CPUExecutionProvider"}},
             {"cat":"Node","args":{"op_name":"Shape","provider":"CPUExecutionProvider"}}
         ]"#;
-        let placement = trace_placement(trace).unwrap();
+        let placement = trace_placement(trace, "encoder").unwrap();
         assert_eq!(placement.cuda_count, 1);
         assert_eq!(placement.fallback_count, 1);
         assert_eq!(
@@ -226,6 +226,18 @@ mod tests {
                 .get("LSTM on CPUExecutionProvider"),
             Some(&1)
         );
+    }
+
+    #[test]
+    fn text_embedding_gather_requires_cuda_without_counting_other_stage_bookkeeping() {
+        let trace = br#"[
+            {"cat":"Node","args":{"op_name":"Gather","provider":"CUDAExecutionProvider"}},
+            {"cat":"Node","args":{"op_name":"Gather","provider":"CPUExecutionProvider"}}
+        ]"#;
+        let embedding = trace_placement(trace, "text_conditioner").unwrap();
+        assert_eq!((embedding.cuda_count, embedding.fallback_count), (1, 1));
+        let decoder = trace_placement(trace, "audio_decoder").unwrap();
+        assert_eq!((decoder.cuda_count, decoder.fallback_count), (0, 0));
     }
 
     #[test]
