@@ -13,7 +13,7 @@ use crate::{Error, Result, MAX_WINDOW_SAMPLES, SAMPLE_RATE};
 
 use super::{valid_result, Recognition};
 
-const CUDA_ARENA_BYTES: u64 = 1664 * 1024 * 1024;
+const CUDA_ARENA_BYTES: u64 = 2304 * 1024 * 1024;
 const WAV_SHA256: &str = "148b936b43ce7c546a866e64da059f0458aee2d65e617f16e9d94f06e8d99ed6";
 const WARMUP_TEXT: &str =
     "ask not what your country can do for you ask what you can do for your country";
@@ -139,7 +139,21 @@ fn load(directory: &Path, warmup: &Path, device: u32, startup: &Path) -> Result<
         Some(provider(startup, device, CUDA_ARENA_BYTES, false).map_err(model_error)?);
     let recognizer = create_recognizer(&config)?;
     verify_warmup(&recognizer, &warmup)?;
+    let serving_window = serving_warmup_window(&warmup)?;
+    verify_warmup(&recognizer, &serving_window)?;
     Ok(recognizer)
+}
+
+fn serving_warmup_window(speech: &[f32]) -> Result<Vec<f32>> {
+    if speech.is_empty() || speech.len() > MAX_WINDOW_SAMPLES {
+        return Err(Error::Configuration(
+            "expected Parakeet warm-up speech to fit in a serving window",
+        ));
+    }
+    let mut window = Vec::with_capacity(MAX_WINDOW_SAMPLES);
+    window.extend_from_slice(speech);
+    window.resize(MAX_WINDOW_SAMPLES, 0.0);
+    Ok(window)
 }
 
 fn create_recognizer(config: &OfflineRecognizerConfig) -> Result<OfflineRecognizer> {
@@ -214,4 +228,24 @@ fn token_offset(seconds: f32, samples: usize) -> Result<u32> {
         ));
     }
     Ok((offset as usize).min(samples) as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serving_checks_the_largest_supported_decode_without_altering_speech() {
+        let speech = &[0.25, -0.5, 0.125];
+        let window = serving_warmup_window(speech).unwrap();
+        assert_eq!(window.len(), MAX_WINDOW_SAMPLES);
+        assert_eq!(&window[..speech.len()], speech);
+        assert!(window[speech.len()..].iter().all(|&sample| sample == 0.0));
+    }
+
+    #[test]
+    fn invalid_warmup_cannot_mark_the_worker_ready() {
+        assert!(serving_warmup_window(&[]).is_err());
+        assert!(serving_warmup_window(&vec![0.1; MAX_WINDOW_SAMPLES + 1]).is_err());
+    }
 }
