@@ -130,11 +130,13 @@ fn mp3_packets(
         loop {
             let count = tokio::select! {
                 result = &mut feed, if !fed => {
-                    result?;
                     fed = true;
-                    continue;
+                    result.map(|()| None)
                 }
-                read = stdout.read(&mut buffer) => read?,
+                read = stdout.read(&mut buffer) => read.map(Some),
+            }?;
+            let Some(count) = count else {
+                continue;
             };
             if count == 0 {
                 break;
