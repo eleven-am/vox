@@ -1,8 +1,8 @@
 set -euo pipefail
 
 scripts=$(cd -- "$(dirname -- "$0")" && pwd)
-if [[ "$#" != 1 && ( "$#" != 2 || ( "${2:-}" != --multilingual && "${2:-}" != --endpoint-holdout ) ) ]]; then
-    echo 'Usage: stage.sh <directory> [--multilingual|--endpoint-holdout]' >&2
+if [[ "$#" != 1 && ( "$#" != 2 || ( "${2:-}" != --multilingual && "${2:-}" != --endpoint-holdout && "${2:-}" != --adaptive ) ) ]]; then
+    echo 'Usage: stage.sh <directory> [--multilingual|--endpoint-holdout|--adaptive]' >&2
     exit 2
 fi
 target=$1
@@ -11,6 +11,9 @@ mkdir -p "$target"
 manifest="$scripts/fixtures.json"
 
 download() {
+    if [[ -f "$3" ]] && printf '%s  %s\n' "$2" "$3" | sha256sum --check --status; then
+        return
+    fi
     curl -fsSL --retry 2 --max-time 300 "$1" -o "$3"
     printf '%s  %s\n' "$2" "$3" | sha256sum --check --status
 }
@@ -39,8 +42,11 @@ if [[ -n "$multilingual" ]]; then
     done < <(jq -er '.multilingual_parquet | to_entries[] | [.key,.value] | @tsv' "$manifest")
 fi
 holdout=()
-if [[ "$multilingual" == --endpoint-holdout ]]; then
+if [[ "$multilingual" == --endpoint-holdout || "$multilingual" == --adaptive ]]; then
     holdout+=(--holdout)
+fi
+if [[ "$multilingual" == --adaptive ]]; then
+    holdout+=(--fresh --calibration-per-language "$(jq -er .adaptive.calibration_per_language "$manifest")")
 fi
 python3 -B "$scripts/../rust-turn-fixtures.py" "$target/original" "$target/replay" "${inputs[@]}" "${language_inputs[@]}" "${holdout[@]}"
 reference_sha=$(jq -er '.live_grpc_baseline.reference_sha256' "$manifest")

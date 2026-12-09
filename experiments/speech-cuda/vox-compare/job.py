@@ -38,10 +38,14 @@ def claim_name(run_id):
 
 def assets_claim(run_id):
     return {
-        "apiVersion": "v1", "kind": "PersistentVolumeClaim",
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
         "metadata": {"name": claim_name(run_id), "namespace": "default"},
-        "spec": {"storageClassName": "blizzard-storage", "accessModes": ["ReadWriteOnce"],
-                 "resources": {"requests": {"storage": "12Gi"}}},
+        "spec": {
+            "storageClassName": "blizzard-storage",
+            "accessModes": ["ReadWriteOnce"],
+            "resources": {"requests": {"storage": "12Gi"}},
+        },
     }
 
 
@@ -51,10 +55,13 @@ def asset_volume(run_id, name="staged-assets"):
 
 def batch_job(name, pod, deadline):
     return {
-        "apiVersion": "batch/v1", "kind": "Job",
+        "apiVersion": "batch/v1",
+        "kind": "Job",
         "metadata": {"name": name, "namespace": "default"},
         "spec": {
-            "backoffLimit": 0, "activeDeadlineSeconds": deadline, "ttlSecondsAfterFinished": 1800,
+            "backoffLimit": 0,
+            "activeDeadlineSeconds": deadline,
+            "ttlSecondsAfterFinished": 1800,
             "template": {"spec": {"restartPolicy": "Never", "automountServiceAccountToken": False, **pod}},
         },
     }
@@ -63,10 +70,15 @@ def batch_job(name, pod, deadline):
 def copy_stage(build, paths):
     copy = "test -f /staged/staged; cp -R --no-preserve=mode,ownership " + " ".join(paths) + " /assets/"
     return {
-        "name": "copy-inputs", "image": build, "command": ["/bin/bash", "-ec"], "args": [copy],
+        "name": "copy-inputs",
+        "image": build,
+        "command": ["/bin/bash", "-ec"],
+        "args": [copy],
         "resources": {"requests": {"cpu": "250m", "memory": "512Mi"}, "limits": {"memory": "3Gi"}},
-        "volumeMounts": [{"name": "assets", "mountPath": "/assets"},
-                         {"name": "staged-assets", "mountPath": "/staged", "readOnly": True}],
+        "volumeMounts": [
+            {"name": "assets", "mountPath": "/assets"},
+            {"name": "staged-assets", "mountPath": "/staged", "readOnly": True},
+        ],
     }
 
 
@@ -76,67 +88,88 @@ def scratch_volume():
 
 def preflight_job(build, run_id):
     stage = {
-        "name": "stage", "image": build,
+        "name": "stage",
+        "image": build,
         "command": ["/bin/bash", "-ec"],
         "args": ["bash /opt/vox-compare/run.sh stage rust; touch /assets/staged"],
         "volumeMounts": [{"name": "staged-assets", "mountPath": "/assets"}],
         "resources": {"requests": {"cpu": "250m", "memory": "512Mi"}, "limits": {"memory": "3Gi"}},
     }
     devices = {
-        "name": "gpu", "image": PYTHON_IMAGE,
+        "name": "gpu",
+        "image": PYTHON_IMAGE,
         "command": ["nvidia-smi", "--query-gpu=name,memory.free", "--format=csv,noheader,nounits"],
         "resources": {"limits": {GPU: 1}},
     }
-    return batch_job(f"vox-compare-preflight-{run_id}", {
-        "runtimeClassName": RUNTIME_CLASS,
-        "initContainers": [stage, copy_stage(build, FIXTURES + RUST_MODELS)],
-        "containers": [devices], "volumes": [scratch_volume(), asset_volume(run_id)],
-    }, 1200)
+    return batch_job(
+        f"vox-compare-preflight-{run_id}",
+        {
+            "runtimeClassName": RUNTIME_CLASS,
+            "initContainers": [stage, copy_stage(build, FIXTURES + RUST_MODELS)],
+            "containers": [devices],
+            "volumes": [scratch_volume(), asset_volume(run_id)],
+        },
+        1200,
+    )
 
 
 def python_runtime_job(run_id):
     prepare = {
-        "name": "prepare", "image": PYTHON_IMAGE,
+        "name": "prepare",
+        "image": PYTHON_IMAGE,
         "command": ["/bin/bash", "-ec"],
-        "args": ["/usr/local/bin/vox-entrypoint.sh /home/vox/app/.venv/bin/python -B -c " +
-                 shlex.quote(KOKORO_BOOTSTRAP) +
-                 f"; tar -C /assets -cf /staged/{PYTHON_RUNTIME_ARCHIVE} python-home; touch /staged/python-ready"],
-        "env": [{"name": "VOX_HOME", "value": "/assets/python-home"},
-                {"name": "CUDA_VISIBLE_DEVICES", "value": ""}],
+        "args": [
+            "/usr/local/bin/vox-entrypoint.sh /home/vox/app/.venv/bin/python -B -c "
+            + shlex.quote(KOKORO_BOOTSTRAP)
+            + f"; tar -C /assets -cf /staged/{PYTHON_RUNTIME_ARCHIVE} python-home; touch /staged/python-ready"
+        ],
+        "env": [{"name": "VOX_HOME", "value": "/assets/python-home"}, {"name": "CUDA_VISIBLE_DEVICES", "value": ""}],
         "resources": {"requests": {"cpu": "250m", "memory": "1Gi"}, "limits": {"cpu": "2", "memory": "6Gi"}},
-        "volumeMounts": [{"name": "assets", "mountPath": "/assets"},
-                         {"name": "staged-python", "mountPath": "/staged"}],
+        "volumeMounts": [{"name": "assets", "mountPath": "/assets"}, {"name": "staged-python", "mountPath": "/staged"}],
     }
-    return batch_job(f"vox-compare-python-runtime-{run_id}", {
-        "containers": [prepare], "volumes": [scratch_volume(), asset_volume(run_id, "staged-python")],
-    }, 1200)
+    return batch_job(
+        f"vox-compare-python-runtime-{run_id}",
+        {
+            "containers": [prepare],
+            "volumes": [scratch_volume(), asset_volume(run_id, "staged-python")],
+        },
+        1200,
+    )
 
 
 def copy_python_runtime(build):
     return {
-        "name": "copy-python-runtime", "image": build, "command": ["/bin/bash", "-ec"],
-        "args": [f"test -f /staged/python-ready; tar --no-same-owner --no-same-permissions -C /assets -xf /staged/{PYTHON_RUNTIME_ARCHIVE}"],
+        "name": "copy-python-runtime",
+        "image": build,
+        "command": ["/bin/bash", "-ec"],
+        "args": [
+            "test -f /staged/python-ready; "
+            f"tar --no-same-owner --no-same-permissions -C /assets -xf /staged/{PYTHON_RUNTIME_ARCHIVE}"
+        ],
         "resources": {"requests": {"cpu": "250m", "memory": "512Mi"}, "limits": {"memory": "3Gi"}},
-        "volumeMounts": [{"name": "assets", "mountPath": "/assets"},
-                         {"name": "staged-python", "mountPath": "/staged", "readOnly": True}],
+        "volumeMounts": [
+            {"name": "assets", "mountPath": "/assets"},
+            {"name": "staged-python", "mountPath": "/staged", "readOnly": True},
+        ],
     }
 
 
 def replay_job(arm, build, run_id, runtime_id=None):
     paths = FIXTURES + RUST_MODELS if arm == "rust" else FIXTURES
     server = {
-        "name": "vox", "image": PYTHON_IMAGE if arm == "python" else build,
+        "name": "vox",
+        "image": PYTHON_IMAGE if arm == "python" else build,
         "command": ["/bin/bash", "/assets/compare-serve.sh", arm],
         "resources": {
             "requests": {"cpu": "500m", "memory": "1Gi", "ephemeral-storage": "5Gi"},
-            "limits": {"cpu": "4", "memory": "24Gi" if arm == "python" else "6Gi",
-                       "ephemeral-storage": "28Gi", GPU: 1},
+            "limits": {"cpu": "4", "memory": "24Gi" if arm == "python" else "6Gi", "ephemeral-storage": "28Gi", GPU: 1},
         },
     }
     replay = {
-        "name": "replay", "image": build, "args": [arm],
-        "resources": {"requests": {"cpu": "250m", "memory": "128Mi"},
-                      "limits": {"memory": "512Mi"}},
+        "name": "replay",
+        "image": build,
+        "args": [arm],
+        "resources": {"requests": {"cpu": "250m", "memory": "128Mi"}, "limits": {"memory": "512Mi"}},
     }
     for container in (server, replay):
         container["volumeMounts"] = [{"name": "assets", "mountPath": "/assets"}]
@@ -145,65 +178,122 @@ def replay_job(arm, build, run_id, runtime_id=None):
     if arm == "python" and runtime_id:
         stages.append(copy_python_runtime(build))
         volumes.append(asset_volume(runtime_id, "staged-python"))
-        server["command"] = ["/bin/bash", "-ec",
-                             "chown -R vox:vox /assets/python-home; "
-                             "exec /bin/bash /assets/compare-serve.sh python"]
-    return batch_job(f"vox-compare-{arm}-{run_id}", {
-        "runtimeClassName": RUNTIME_CLASS, "initContainers": stages,
-        "containers": [server, replay], "volumes": volumes,
-    }, 4200)
+        server["command"] = [
+            "/bin/bash",
+            "-ec",
+            "chown -R vox:vox /assets/python-home; exec /bin/bash /assets/compare-serve.sh python",
+        ]
+    return batch_job(
+        f"vox-compare-{arm}-{run_id}",
+        {
+            "runtimeClassName": RUNTIME_CLASS,
+            "initContainers": stages,
+            "containers": [server, replay],
+            "volumes": volumes,
+        },
+        4200,
+    )
+
+
+def adaptive_fixtures_command():
+    script = "/harness/rust-turn-fixtures.py"
+    return (
+        "bash /opt/vox-gpu-fixtures/live-grpc.sh check-fixtures; "
+        f"PYTHONPATH=/opt/vox-gpu-fixtures python3 -B {script} /assets/original /assets/replay "
+        "/assets/validation-00000-of-00002.parquet /assets/validation-00001-of-00002.parquet "
+        "--language es /assets/es-validation-00000-of-00001.parquet "
+        "--language fr /assets/fr-validation-00000-of-00001.parquet --holdout --fresh"
+    )
+
+
+def isolated_job(action, image, client, run_id):
+    assets = {"name": "assets", "mountPath": "/assets"}
+    harness = {"name": "harness", "mountPath": "/harness", "readOnly": True}
+    fixtures = {
+        "name": "fixtures",
+        "image": client,
+        "command": ["/bin/bash", "/opt/vox-gpu-fixtures/live-grpc.sh", "check-fixtures"],
+        "volumeMounts": [assets, harness],
+    }
+    if action == "adaptive":
+        fixtures["command"] = ["/bin/bash", "-ec"]
+        fixtures["args"] = [adaptive_fixtures_command()]
+    return batch_job(
+        f"vox-compare-{action}-{run_id}",
+        {
+            "runtimeClassName": RUNTIME_CLASS,
+            "initContainers": [
+                fixtures,
+                {
+                    "name": "reference",
+                    "image": image,
+                    "command": ["espeak-ng", "-w", "/assets/pocket-smoke.wav", "This is a synthetic test voice."],
+                    "volumeMounts": [assets],
+                },
+            ],
+            "containers": [
+                {
+                    "name": "vox",
+                    "image": image,
+                    "command": ["/bin/bash", "/harness/serve.sh", "bundled"],
+                    "resources": {
+                        "requests": {"cpu": "500m", "memory": "1Gi"},
+                        "limits": {"cpu": "4", "memory": "6Gi", GPU: 1},
+                    },
+                    "volumeMounts": [assets, harness],
+                },
+                {
+                    "name": "replay",
+                    "image": client,
+                    "command": [
+                        "/bin/bash",
+                        "-ec",
+                        "trap 'touch /assets/client-done' EXIT; "
+                        f"PYTHONPATH=/opt/vox-compare python -B /harness/replay.py {action} /assets/replay",
+                    ],
+                    "resources": {
+                        "requests": {"cpu": "250m", "memory": "128Mi"},
+                        "limits": {"memory": "512Mi"},
+                    },
+                    "volumeMounts": [assets, harness],
+                },
+            ],
+            "volumes": [
+                scratch_volume(),
+                {"name": "harness", "configMap": {"name": f"vox-compare-{action}-{run_id}"}},
+            ],
+        },
+        4200,
+    )
 
 
 def bundled_job(image, client, run_id):
-    assets = {"name": "assets", "mountPath": "/assets"}
-    harness = {"name": "harness", "mountPath": "/harness", "readOnly": True}
-    return batch_job(f"vox-compare-bundled-{run_id}", {
-        "runtimeClassName": RUNTIME_CLASS,
-        "initContainers": [
-            {
-                "name": "fixtures", "image": client,
-                "command": ["/bin/bash", "/opt/vox-gpu-fixtures/live-grpc.sh", "check-fixtures"],
-                "volumeMounts": [assets],
-            },
-            {
-                "name": "reference", "image": image,
-                "command": ["espeak-ng", "-w", "/assets/pocket-smoke.wav",
-                            "This is a synthetic test voice."],
-                "volumeMounts": [assets],
-            },
-        ],
-        "containers": [
-            {
-                "name": "vox", "image": image,
-                "command": ["/bin/bash", "/harness/serve.sh", "bundled"],
-                "resources": {
-                    "requests": {"cpu": "500m", "memory": "1Gi"},
-                    "limits": {"cpu": "4", "memory": "6Gi", GPU: 1},
-                },
-                "volumeMounts": [assets, harness],
-            },
-            {
-                "name": "replay", "image": client,
-                "command": ["/bin/bash", "-ec",
-                            "trap 'touch /assets/client-done' EXIT; "
-                            "PYTHONPATH=/opt/vox-compare python -B /harness/replay.py bundled /assets/replay"],
-                "resources": {
-                    "requests": {"cpu": "250m", "memory": "128Mi"},
-                    "limits": {"memory": "512Mi"},
-                },
-                "volumeMounts": [assets, harness],
-            },
-        ],
-        "volumes": [
-            scratch_volume(),
-            {"name": "harness", "configMap": {"name": f"vox-compare-bundled-{run_id}"}},
-        ],
-    }, 4200)
+    return isolated_job("bundled", image, client, run_id)
+
+
+def adaptive_job(image, client, run_id):
+    return isolated_job("adaptive", image, client, run_id)
+
+
+def adaptive_locked_job(image, client, run_id):
+    return isolated_job("adaptive-locked", image, client, run_id)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("assets", "preflight", "python-runtime", "python", "rust", "bundled"))
+    parser.add_argument(
+        "action",
+        choices=(
+            "assets",
+            "preflight",
+            "python-runtime",
+            "python",
+            "rust",
+            "bundled",
+            "adaptive",
+            "adaptive-locked",
+        ),
+    )
     parser.add_argument("image")
     parser.add_argument("run_id")
     parser.add_argument("--python-runtime-id")
@@ -212,11 +302,11 @@ def main():
     image_pattern = r"ghcr\.io/eleven-am/speech-cuda-probes@sha256:[a-f0-9]{64}"
     if not re.fullmatch(image_pattern, args.image):
         parser.error("provide the benchmark image by digest")
-    if args.action == "bundled":
+    if args.action in ("bundled", "adaptive", "adaptive-locked"):
         if not re.fullmatch(image_pattern, args.client_image or ""):
             parser.error("provide the existing replay client image by digest")
     elif args.client_image is not None:
-        parser.error("--client-image is only for the bundled arm")
+        parser.error("--client-image is only for a bundled or adaptive replay")
     if not re.fullmatch(r"[a-z0-9]{6,12}", args.run_id):
         parser.error("run_id must be 6–12 lowercase ASCII letters or digits")
     if args.python_runtime_id is not None and (
@@ -233,6 +323,10 @@ def main():
         manifest = python_runtime_job(args.run_id)
     elif args.action == "bundled":
         manifest = bundled_job(args.image, args.client_image, args.run_id)
+    elif args.action == "adaptive":
+        manifest = adaptive_job(args.image, args.client_image, args.run_id)
+    elif args.action == "adaptive-locked":
+        manifest = adaptive_locked_job(args.image, args.client_image, args.run_id)
     else:
         manifest = replay_job(args.action, args.image, args.run_id, args.python_runtime_id)
     print(json.dumps(manifest))

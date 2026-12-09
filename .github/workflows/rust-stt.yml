@@ -141,7 +141,9 @@ jobs:
       - name: Verify the shared replay client and multilingual fixtures
         run: docker run --rm "$IMAGE" check
       - name: Verify the isolated job launcher
-        run: python3 -B -m unittest discover -s experiments/speech-cuda/vox-compare -p test_job.py -v
+        run: |
+          python3 -B -m unittest discover -s experiments/speech-cuda/vox-compare -p test_job.py -v
+          docker run --rm --entrypoint /bin/bash "$IMAGE" -ec +            'cd /opt/vox-compare; python3 -B -m unittest discover -p test_replay.py -v'
       - name: Publish only the isolated comparison tag
         if: github.event_name == 'workflow_dispatch' && inputs.publish_vox_comparison
         env:

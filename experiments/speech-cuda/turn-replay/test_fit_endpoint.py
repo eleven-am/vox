@@ -1,0 +1,164 @@
+import json
+import math
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from fit_endpoint import (
+    Model,
+    Pause,
+    calibrate,
+    clips_are_disjoint,
+    earliest_release,
+    f32,
+    fit,
+    labeled_pauses,
+    load_evidence,
+    rust_source,
+    training_loss,
+)
+
+
+def trace_pause(end, score, label, cursor, seen):
+    return {
+        "speech_end_sample": end,
+        "score": {"probability": score},
+        "score_seen": None if seen is None else {"cursor": end + seen, "confirmed_silence": seen},
+        "outcome": {label: {"cursor": cursor, "confirmed_silence": cursor - end - 512}},
+        "prior_resumes": 0,
+        "prior_pause_samples": 0,
+        "voiced_samples": 32_000,
+    }
+
+
+def example():
+    return {
+        "id": "trial",
+        "group": "recording",
+        "last_word_sample": 39_000,
+        "resume_sample": 22_000,
+        "pauses": [
+            trace_pause(12_000, 0.9, "resumed", 22_000, 1_000),
+            trace_pause(39_300, 0.8, "eof", 100_000, 1_000),
+        ],
+    }
+
+
+def examples():
+    return tuple(
+        Pause(
+            f"resume-{index}",
+            0.1 + 0.015 * index,
+            index % 3,
+            300 * index,
+            32_000,
+            7_000,
+            10_000 + 900 * index,
+            10_000 + 900 * index,
+        )
+        for index in range(24)
+    ) + tuple(
+        Pause(f"final-{index}", 0.95 - 0.008 * index, index % 2, 32 * index, 36_000, 5_000, 80_000, None)
+        for index in range(30)
+    )
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_reads_only_complete_observe_only_replay(self):
+        trial = example()
+        case = f"case={json.dumps(trial)}"
+        summary = {"arm": "collect", "count": 1, "fingerprint": "2" * 64}
+        log = f"{case}\nsummary={json.dumps(summary)}\n"
+        with patch.object(Path, "read_text", return_value=log):
+            evidence = load_evidence(Path("fixture.log"))
+        self.assertEqual(evidence.identities, {"trial": "recording"})
+        self.assertEqual([pause.resumed_at for pause in evidence.pauses], [10_000, None])
+        self.assertEqual(evidence.pauses[0].horizon, 9_488)
+        with (
+            patch.object(Path, "read_text", return_value=case),
+            self.assertRaisesRegex(ValueError, "missing or incomplete"),
+        ):
+            load_evidence(Path("fixture.log"))
+
+    def test_runtime_commit_is_not_ground_truth(self):
+        trial = example()
+        trial["pauses"][0]["outcome"] = {"committed": {"cursor": 18_000}}
+        with self.assertRaisesRegex(ValueError, "decision, not an observed pause outcome"):
+            list(labeled_pauses(trial))
+
+    def test_a_completed_end_can_follow_the_last_word_on_the_vad_clock(self):
+        pauses = list(labeled_pauses(example()))
+        self.assertEqual(len(pauses), 2)
+        self.assertIsNone(pauses[1].resumed_at)
+
+    def test_does_not_infer_safety_if_annotated_resumption_was_never_observed(self):
+        trial = example()
+        trial["pauses"].pop(0)
+        with self.assertRaisesRegex(ValueError, "labeled mid-turn resumption was not observed"):
+            list(labeled_pauses(trial))
+
+    def test_resumption_before_the_score_is_visible_is_not_a_calibration_opportunity(self):
+        trial = example()
+        trial["pauses"][0]["score_seen"] = None
+        self.assertEqual([pause.resumed_at for pause in labeled_pauses(trial)], [None])
+        trial["pauses"][0]["score_seen"] = {"cursor": 21_800, "confirmed_silence": 9_800}
+        self.assertEqual([pause.resumed_at for pause in labeled_pauses(trial)], [None])
+
+    def test_distinct_clips_of_one_recording_cannot_cross_partitions(self):
+        with self.assertRaisesRegex(ValueError, "group recording crosses training and holdout"):
+            clips_are_disjoint({"training": {"clip-a": "recording"}, "holdout": {"clip-b": "recording"}})
+        clips_are_disjoint({"training": {"a": "group", "b": "group"}, "holdout": {"c": "other"}})
+
+
+class FitTests(unittest.TestCase):
+    def test_joint_likelihood_gradient_matches_finite_differences(self):
+        pauses = examples()
+        weights = [0.2, -0.3, 0.1, 0.4, -0.1, 0.3, 0.1]
+        _, gradient = training_loss(weights, pauses)
+        for index, derivative in enumerate(gradient):
+            with self.subTest(parameter=index):
+                left, right = weights.copy(), weights.copy()
+                left[index] -= 1e-5
+                right[index] += 1e-5
+                estimated = (training_loss(right, pauses)[0] - training_loss(left, pauses)[0]) / 2e-5
+                self.assertAlmostEqual(estimated, derivative, places=6)
+
+    def test_fit_retains_the_final_mass_and_uses_score_and_pause_history(self):
+        model = fit(examples())
+        self.assertLess(model.prior[1], 0)
+        self.assertTrue(all(weight != 0.0 for weight in model.prior))
+        resume, final = examples()[0], examples()[-1]
+        self.assertLess(model.risk(final, 0), model.risk(resume, 0))
+        self.assertGreater(model.risk(resume, 0), model.risk(resume, 20_000))
+        self.assertGreater(model.risk(resume, 20_000), model.risk(resume, 50_000))
+        self.assertGreater(model.risk(resume, 50_000), 0.0)
+
+    def test_release_is_never_predicted_before_the_score_is_published_or_after_eof(self):
+        model = Model((0.3, -1.0, 0.0, 0.0, 0.0), 0.3, 0.4)
+        final = Pause("final", 0.9, 0, 0, 9_000, 1_600, 80_000, None)
+        self.assertEqual(earliest_release(model, final, 0.9), final.entry)
+        self.assertIsNone(earliest_release(model, final, 0.0))
+        at_sample = f32(model.risk(final, 25_000))
+        self.assertEqual(earliest_release(model, final, at_sample), 25_000)
+
+    def test_calibration_protects_the_worst_continuation_and_counts_recording_groups(self):
+        model = Model((0.3, -1.0, 0.0, 0.0, 0.0), 0.3, 0.4)
+        pauses = (
+            Pause("one", 0.3, 0, 0, 7_200, 1_600, 5_500, 6_012),
+            Pause("one", 0.9, 0, 0, 9_000, 1_600, 6_000, 6_512),
+            Pause("two", 0.7, 0, 0, 9_000, 1_600, 26_000, 26_512),
+            Pause("three", 0.9, 0, 0, 24_000, 1_600, 80_000, None),
+        )
+        report = calibrate(model, pauses)
+        self.assertEqual(report["scored_resume_groups"], 2)
+        self.assertEqual(report["scored_resumes"], 3)
+        self.assertAlmostEqual(report["future_eligible_continuation_group_cutoff_upper_bound"], 1 - math.sqrt(0.05))
+        for pause in pauses[:-1]:
+            self.assertLess(report["max_resume_risk"], f32(model.risk(pause, pause.horizon)))
+        result = rust_source(model, report["max_resume_risk"])
+        self.assertIn("pub(crate) const MAX_RESUME_RISK: f32", result)
+        self.assertIn("pub(crate) fn risk(", result)
+
+
+if __name__ == "__main__":
+    unittest.main()

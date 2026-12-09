@@ -4,13 +4,13 @@ import hashlib
 import json
 import math
 import re
-import sys
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import grpc
 import numpy as np
+
 from vox.grpc import vox_pb2 as wire
 from vox.grpc.vox_pb2_grpc import ConversationServiceStub
 
@@ -67,19 +67,43 @@ def words(text):
 
 
 def load_trials(root):
-    trials = [
-        Trial(**json.loads(line))
-        for manifest in GROUPS for line in (root / manifest).read_text().splitlines()
-    ]
+    trials = [Trial(**json.loads(line)) for manifest in GROUPS for line in (root / manifest).read_text().splitlines()]
     if len(trials) != 118 or len({trial.id for trial in trials}) != 118:
         raise ValueError("expected 118 unique replay fixtures")
     return trials
 
 
+def load_adaptive_trials(root):
+    trials = [Trial(**json.loads(line)) for line in (root / "adaptive.jsonl").read_text().splitlines()]
+    identities = {
+        row["id"]: row for row in map(json.loads, (root / "adaptive-exclusions.jsonl").read_text().splitlines())
+    }
+    roles = {identity["role"] for identity in identities.values()}
+    if not trials or len(trials) != len(identities) or {trial.id for trial in trials} != identities.keys():
+        raise ValueError("adaptive fixtures and source identities differ")
+    if roles != {"ack", "sentence"}:
+        raise ValueError("adaptive fixtures require acknowledgement and sentence roles")
+    if {identity["language"] for identity in identities.values() if identity["role"] == "sentence"} != {
+        "en",
+        "es",
+        "fr",
+    }:
+        raise ValueError("adaptive sentence fixtures require English, Spanish, and French")
+    coverage = {(identity["language"], identity["label"]) for identity in identities.values()}
+    if coverage != {(language, label) for language in ("en", "es", "fr") for label in ("clean", "hold")}:
+        raise ValueError("adaptive fixtures require clean and natural-hold cases per language")
+    if len({identity["group"] for identity in identities.values()}) != len(identities):
+        raise ValueError("adaptive fixtures must use disjoint source groups")
+    return trials, identities
+
+
 def read_pcm(root, trial):
     with wave.open(str(root / f"{trial.id}.wav"), "rb") as wav:
         if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth(), wav.getnframes()) != (
-            RATE, 1, 2, trial.last_word,
+            RATE,
+            1,
+            2,
+            trial.last_word,
         ):
             raise ValueError(f"{trial.id}: invalid PCM or fixture clock")
         return wav.readframes(trial.last_word)
@@ -104,15 +128,14 @@ def continuation_prefix(trial, final):
     observed = words(final.text)
     expected = words(trial.expected)
     return (
-        trial.resume_sample is not None
-        and 0 < len(observed) < len(expected)
-        and observed == expected[:len(observed)]
+        trial.resume_sample is not None and 0 < len(observed) < len(expected) and observed == expected[: len(observed)]
     )
 
 
 def rust_boundary_cutoff(trial, final):
     return (
-        trial.resume_sample is not None and final.speech_end_ms <= trial.resume_sample * 1000 / RATE
+        trial.resume_sample is not None
+        and final.speech_end_ms <= trial.resume_sample * 1000 / RATE
         or final.speech_end_ms + END_COVERAGE_MS < trial.last_word * 1000 / RATE
     )
 
@@ -121,34 +144,44 @@ def trial_report(trial, last_word, result, arm):
     finals = result.finals
     cutoff = any(final.received_at < last_word for final in finals)
     suspected_cutoff = not cutoff and any(continuation_prefix(trial, final) for final in finals)
-    boundary_cutoff = (
-        any(rust_boundary_cutoff(trial, final) for final in finals) if arm == "rust" else None
-    )
+    boundary_cutoff = any(rust_boundary_cutoff(trial, final) for final in finals) if arm == "rust" else None
     exact = len(finals) == 1 and not cutoff and words(finals[0].text) == words(trial.expected)
     return {
-        "id": trial.id, "language": trial.language, "cohort": trial.cohort,
-        "pause_ms": trial.pause_ms, "cutoff": cutoff, "exact": exact,
-        "suspected_cutoff": suspected_cutoff, "rust_boundary_cutoff": boundary_cutoff,
+        "id": trial.id,
+        "language": trial.language,
+        "cohort": trial.cohort,
+        "pause_ms": trial.pause_ms,
+        "cutoff": cutoff,
+        "exact": exact,
+        "suspected_cutoff": suspected_cutoff,
+        "rust_boundary_cutoff": boundary_cutoff,
         "last_word_write_lag_ms": result.last_word_write_lag_ms,
-        "missing_final": not finals, "duplicate_final": len(finals) > 1,
+        "missing_final": not finals,
+        "duplicate_final": len(finals) > 1,
         "wrong_final": len(finals) == 1 and not cutoff and not exact,
         "finals": [
-            {"received_ms": round((final.received_at - last_word) * 1000, 1),
-             "end_ms": final.speech_end_ms, "text": final.text}
+            {
+                "received_ms": round((final.received_at - last_word) * 1000, 1),
+                "end_ms": final.speech_end_ms,
+                "text": final.text,
+            }
             for final in finals
         ],
         "correct_final_ms": round((finals[0].received_at - last_word) * 1000, 1) if exact else None,
         "first_reply_pcm_ms": round((result.first_pcm_at - last_word) * 1000, 1)
-        if result.first_pcm_at is not None else None,
+        if result.first_pcm_at is not None
+        else None,
         "missing_reply_audio": result.reply_expected and result.first_pcm_at is None,
         "endpoint_verdicts": result.endpoint_verdicts,
-        "previews": len(result.previews), "preview_revocations": len(result.revocations),
+        "previews": len(result.previews),
+        "preview_revocations": len(result.revocations),
         "continuation_previews": sum(
             trial.resume_sample is not None and end_ms <= trial.resume_sample * 1000 / RATE
             for end_ms in result.previews.values()
         ),
         "unrevoked_continuation_previews": sum(
-            trial.resume_sample is not None and end_ms <= trial.resume_sample * 1000 / RATE
+            trial.resume_sample is not None
+            and end_ms <= trial.resume_sample * 1000 / RATE
             and preview_id not in result.revocations
             for preview_id, end_ms in result.previews.items()
         ),
@@ -156,15 +189,21 @@ def trial_report(trial, last_word, result, arm):
 
 
 async def send_reply(call, generation=GENERATION, output=None, text=REPLY):
-    await call.write(wire.ConverseClientMessage(
-        response_start=wire.ConversationResponseStart(generation_id=generation, output=output),
-    ))
-    await call.write(wire.ConverseClientMessage(
-        response_delta=wire.ConversationResponseDelta(generation_id=generation, delta=text),
-    ))
-    await call.write(wire.ConverseClientMessage(
-        response_commit=wire.ConversationResponseCommit(generation_id=generation),
-    ))
+    await call.write(
+        wire.ConverseClientMessage(
+            response_start=wire.ConversationResponseStart(generation_id=generation, output=output),
+        )
+    )
+    await call.write(
+        wire.ConverseClientMessage(
+            response_delta=wire.ConversationResponseDelta(generation_id=generation, delta=text),
+        )
+    )
+    await call.write(
+        wire.ConverseClientMessage(
+            response_commit=wire.ConversationResponseCommit(generation_id=generation),
+        )
+    )
 
 
 async def receive(call, trial, last_word, request_reply, result, arm):
@@ -190,9 +229,7 @@ async def receive(call, trial, last_word, request_reply, result, arm):
                 raise RuntimeError(f"{trial.id}: a final referenced a revoked preview")
             final = Final(received, item.end_ms, item.transcript)
             result.finals.append(final)
-            before_end = (
-                rust_boundary_cutoff(trial, final) if arm == "rust" else continuation_prefix(trial, final)
-            )
+            before_end = rust_boundary_cutoff(trial, final) if arm == "rust" else continuation_prefix(trial, final)
             eligible = not before_end
             if received >= last_word and eligible and not result.reply_expected:
                 result.reply_expected = True
@@ -218,9 +255,11 @@ async def write_replay(call, pcm, origin, request_reply, result, tail):
         stop = min(start + packet_bytes, edge)
         await asyncio.sleep(max(0, origin + stop / (RATE * 2) - clock.time()))
         payload = bytes(samples[start:stop]).ljust(stop - start, b"\0")
-        await call.write(wire.ConverseClientMessage(
-            audio_append=wire.ConversationAudioAppend(pcm16=payload, sample_rate=RATE),
-        ))
+        await call.write(
+            wire.ConverseClientMessage(
+                audio_append=wire.ConversationAudioAppend(pcm16=payload, sample_rate=RATE),
+            )
+        )
         if stop == len(pcm):
             result.last_word_write_lag_ms = round(max(0, clock.time() - origin - stop / (RATE * 2)) * 1000, 1)
         if request_reply.is_set() and not reply_sent:
@@ -245,11 +284,18 @@ async def replay(stub, arm, root, trial, *, tail=LISTEN_TAIL):
     request_reply = asyncio.Event()
     call = stub.Converse(timeout=10 + trial.last_word / RATE + tail + REPLY_TIMEOUT)
     try:
-        await call.write(wire.ConverseClientMessage(session_update=wire.ConversationSessionUpdate(
-            stt_model="parakeet-stt:tdt-0.6b-v3", tts_model="kokoro-tts:v1.0", voice="af_heart",
-            sample_rate=RATE, turn_profile="browser_default" if arm == "python" else "default",
-            turn_previews=arm == "rust",
-        )))
+        await call.write(
+            wire.ConverseClientMessage(
+                session_update=wire.ConversationSessionUpdate(
+                    stt_model="parakeet-stt:tdt-0.6b-v3",
+                    tts_model="kokoro-tts:v1.0",
+                    voice="af_heart",
+                    sample_rate=RATE,
+                    turn_profile="browser_default" if arm == "python" else "default",
+                    turn_previews=arm == "rust",
+                )
+            )
+        )
         first = await asyncio.wait_for(call.read(), timeout=8)
         if not isinstance(first, wire.ConverseServerMessage) or first.WhichOneof("msg") != "session_created":
             raise RuntimeError("isolated Vox did not acknowledge the session")
@@ -293,16 +339,31 @@ def compare(python, rust):
     for language in ("en", "fr", "es"):
         ids = [case for case in left if left[case]["language"] == language]
         matched = [case for case in ids if left[case]["exact"] and right[case]["exact"]]
-        paired_audio = [case for case in matched if all(
-            arm[case]["first_reply_pcm_ms"] is not None for arm in (left, right)
-        )]
+        paired_audio = [
+            case for case in matched if all(arm[case]["first_reply_pcm_ms"] is not None for arm in (left, right))
+        ]
         for name, arm in (("python", left), ("rust", right)):
-            report = {"arm": name, "language": language, "clips": len(ids),
-                      "paired_correct_finals": len(matched), "paired_reply_audio": len(paired_audio),
-                      "max_last_word_write_lag_ms": max(arm[case]["last_word_write_lag_ms"] for case in ids)}
-            for key in ("exact", "cutoff", "suspected_cutoff", "wrong_final", "missing_final", "duplicate_final",
-                        "missing_reply_audio", "previews", "preview_revocations",
-                        "continuation_previews", "unrevoked_continuation_previews"):
+            report = {
+                "arm": name,
+                "language": language,
+                "clips": len(ids),
+                "paired_correct_finals": len(matched),
+                "paired_reply_audio": len(paired_audio),
+                "max_last_word_write_lag_ms": max(arm[case]["last_word_write_lag_ms"] for case in ids),
+            }
+            for key in (
+                "exact",
+                "cutoff",
+                "suspected_cutoff",
+                "wrong_final",
+                "missing_final",
+                "duplicate_final",
+                "missing_reply_audio",
+                "previews",
+                "preview_revocations",
+                "continuation_previews",
+                "unrevoked_continuation_previews",
+            ):
                 report[key] = sum(arm[case][key] for case in ids)
             if name == "rust":
                 report["rust_boundary_cutoff"] = sum(arm[case]["rust_boundary_cutoff"] for case in ids)
@@ -318,9 +379,14 @@ async def check_pocket_lifecycle(stub):
     call = stub.Converse(timeout=120)
     clock = asyncio.get_running_loop()
     try:
-        await call.write(wire.ConverseClientMessage(session_update=wire.ConversationSessionUpdate(
-            sample_rate=RATE, turn_previews=True,
-        )))
+        await call.write(
+            wire.ConverseClientMessage(
+                session_update=wire.ConversationSessionUpdate(
+                    sample_rate=RATE,
+                    turn_previews=True,
+                )
+            )
+        )
         first = await asyncio.wait_for(call.read(), timeout=8)
         if first is grpc.aio.EOF or first.WhichOneof("msg") != "session_created":
             raise RuntimeError("bundled Vox did not acknowledge the model-switch session")
@@ -331,9 +397,14 @@ async def check_pocket_lifecycle(stub):
             ("kokoro-after", kokoro, False),
         ):
             start = clock.time()
-            output = wire.ConversationResponseOutput(
-                model=model, voice="configured" if model == pocket else "af_heart",
-            ) if model else None
+            output = (
+                wire.ConversationResponseOutput(
+                    model=model,
+                    voice="configured" if model == pocket else "af_heart",
+                )
+                if model
+                else None
+            )
             await send_reply(call, generation, output, REPLY * (12 if cancel else 1))
             response_id = None
             first_pcm = None
@@ -358,9 +429,11 @@ async def check_pocket_lifecycle(stub):
                     if first_pcm is None and non_silent(event.audio_delta):
                         first_pcm = round((clock.time() - start) * 1000, 1)
                         if cancel:
-                            await call.write(wire.ConverseClientMessage(
-                                response_cancel=wire.ConversationResponseCancel(generation_id=generation),
-                            ))
+                            await call.write(
+                                wire.ConverseClientMessage(
+                                    response_cancel=wire.ConversationResponseCancel(generation_id=generation),
+                                )
+                            )
                 elif kind == "audio_clear":
                     if not cancel or first_pcm is None or event.audio_clear.response_id != response_id:
                         raise RuntimeError(f"{generation}: unexpected audio clear")
@@ -370,10 +443,18 @@ async def check_pocket_lifecycle(stub):
                     expected = "response_cancelled" if cancel else "response_done"
                     if kind != expected or outcome.response_id != response_id or first_pcm is None or cancel != clear:
                         raise RuntimeError(f"{generation}: incorrect synthesis or cancellation lifecycle")
-                    print("VOX_BUNDLE_TTS " + json.dumps({
-                        "case": generation, "model": model or kokoro, "first_pcm_ms": first_pcm,
-                        "outcome": kind,
-                    }), flush=True)
+                    print(
+                        "VOX_BUNDLE_TTS "
+                        + json.dumps(
+                            {
+                                "case": generation,
+                                "model": model or kokoro,
+                                "first_pcm_ms": first_pcm,
+                                "outcome": kind,
+                            }
+                        ),
+                        flush=True,
+                    )
                     break
     finally:
         call.cancel()
@@ -395,17 +476,20 @@ def check_endpoint_controls(reports):
     return observed
 
 
-async def run(arm, root, bundled=False):
-    trials = load_trials(root)
+async def wait_for_server():
     starts = Path("/assets/server-ready")
     for _ in range(SERVER_START_TIMEOUT + 5):
         if starts.exists():
             if starts.read_text().strip() != "ready":
                 raise RuntimeError("isolated Vox did not start; inspect its container logs")
-            break
+            return
         await asyncio.sleep(1)
-    else:
-        raise RuntimeError("isolated Vox startup exceeded 20 minutes")
+    raise RuntimeError("isolated Vox startup exceeded 20 minutes")
+
+
+async def run(arm, root, bundled=False):
+    trials = load_trials(root)
+    await wait_for_server()
     async with grpc.aio.insecure_channel("127.0.0.1:9090") as channel:
         await asyncio.wait_for(channel.channel_ready(), timeout=20)
         stub = ConversationServiceStub(channel)
@@ -431,22 +515,89 @@ async def run(arm, root, bundled=False):
         print("VOX_COMPARE " + json.dumps({"completed": len(trials)}), flush=True)
 
 
+def adaptive_semantics(report):
+    return report["exact"] and not any(
+        report[key] for key in ("cutoff", "suspected_cutoff", "missing_final", "duplicate_final")
+    )
+
+
+async def run_adaptive(root):
+    trials, identities = load_adaptive_trials(root)
+    await wait_for_server()
+    failures = []
+    async with grpc.aio.insecure_channel("127.0.0.1:9090") as channel:
+        await asyncio.wait_for(channel.channel_ready(), timeout=20)
+        stub = ConversationServiceStub(channel)
+        print(
+            "VOX_ADAPTIVE "
+            + json.dumps(
+                {
+                    "fixtures": fixture_digest(root, trials),
+                    "sources": [identities[trial.id] for trial in trials],
+                }
+            ),
+            flush=True,
+        )
+        for trial in trials:
+            identity = identities[trial.id]
+            try:
+                report = await replay(stub, "rust", root, trial)
+                passed = adaptive_semantics(report)
+                observation = {**report, "source": identity, "passed": passed}
+            except Exception as error:
+                passed = False
+                observation = {
+                    "id": trial.id,
+                    "source": identity,
+                    "passed": False,
+                    "error": f"{type(error).__name__}: {error}",
+                }
+            print("VOX_ADAPTIVE " + json.dumps(observation), flush=True)
+            if not passed:
+                failures.append(trial.id)
+    print(
+        "VOX_ADAPTIVE "
+        + json.dumps(
+            {
+                "completed": len(trials),
+                "passed": len(trials) - len(failures),
+                "failed": failures,
+            }
+        ),
+        flush=True,
+    )
+    if failures:
+        raise RuntimeError(f"adaptive semantics failed for {len(failures)} fixture(s)")
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("python", "rust", "bundled", "compare"))
+    parser.add_argument(
+        "action",
+        choices=("python", "rust", "bundled", "adaptive", "adaptive-locked", "compare"),
+    )
     parser.add_argument("inputs", nargs="+", type=Path)
     args = parser.parse_args()
     match (args.action, args.inputs):
         case "compare", [python, rust]:
+
             def rows(path):
                 with path.open() as stream:
-                    return [json.loads(line.removeprefix("VOX_COMPARE ")) for line in stream
-                            if line.startswith("VOX_COMPARE ")]
+                    return [
+                        json.loads(line.removeprefix("VOX_COMPARE "))
+                        for line in stream
+                        if line.startswith("VOX_COMPARE ")
+                    ]
+
             compare(rows(python), rows(rust))
         case ("python" | "rust") as arm, [fixtures]:
             asyncio.run(run(arm, fixtures))
         case "bundled", [fixtures]:
             asyncio.run(run("rust", fixtures, bundled=True))
+        case "adaptive", [fixtures]:
+            asyncio.run(run_adaptive(fixtures))
+        case "adaptive-locked", [fixtures]:
+            asyncio.run(run("rust", fixtures))
         case _:
             parser.error("supply one fixture directory or two replay logs")
 

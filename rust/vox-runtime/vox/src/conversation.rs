@@ -477,7 +477,7 @@ impl Session {
                 self.emit(Event::TurnEouPredicted(
                     wire::ConversationTurnEouPredicted {
                         probability,
-                        threshold: vox_stt::SMART_TURN_THRESHOLD,
+                        threshold: vox_stt::ENDPOINT_COMPLETION_THRESHOLD,
                         decision: if complete { "complete" } else { "incomplete" }.into(),
                         action: if complete { "commit" } else { "wait" }.into(),
                         delay_ms: 0,

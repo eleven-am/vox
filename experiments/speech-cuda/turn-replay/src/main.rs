@@ -46,7 +46,7 @@ impl Arm {
     fn endpoint_policy(self) -> &'static str {
         match self {
             Self::Baseline => "silence",
-            Self::SmartTurn => "model-verdict",
+            Self::SmartTurn => "adaptive-resumption-risk",
         }
     }
 }
@@ -54,12 +54,18 @@ impl Arm {
 #[derive(Deserialize)]
 struct Trial {
     id: String,
+    #[serde(default)]
     cohort: String,
     last_word: usize,
+    #[serde(default)]
     expected: String,
     #[serde(default)]
     pause_ms: u32,
     resume_sample: Option<u64>,
+    #[serde(default)]
+    resume_samples: Vec<u64>,
+    group: Option<String>,
+    language: Option<String>,
 }
 
 struct Cases {
@@ -74,6 +80,7 @@ struct CaseResult<'a> {
     pause_ms: u32,
     cutoff: bool,
     exact: bool,
+    duplicate: bool,
     final_ms: Option<f64>,
     predictions: usize,
     paired_requests: usize,
@@ -81,6 +88,8 @@ struct CaseResult<'a> {
     overlap_ms: f64,
     last_word_sample: usize,
     pauses: Vec<PauseEvidence>,
+    last_onset: Option<u64>,
+    last_segment: Option<(u64, u64)>,
 }
 
 fn valid_case_set(trials: &[Trial]) -> bool {
@@ -144,6 +153,9 @@ fn main() -> Result<()> {
             println!("{}", score_reference_features(model, input)?);
             Ok(())
         }
+        [command, fixtures, manifest, silero, model] if command == Path::new("collect") => {
+            collect(fixtures, manifest, silero, SmartTurn::load(model)?)
+        }
         [command, baseline, smart] if command == Path::new("compare") => compare(baseline, smart),
         [command, smart] if command == Path::new("sweep") => sweep(smart),
         [arm, fixtures, checkpoint, warmup, silero, worker, model] => {
@@ -180,10 +192,58 @@ fn main() -> Result<()> {
             "usage: vox-turn-replay <baseline|smart-turn> <fixtures> <checkpoint> ",
             "<warmup.wav> <silero.onnx> <worker> <smart-turn.onnx>; ",
             "or score <smart-turn.onnx> <16k.wav>; or score-features <smart-turn.onnx> <features.f32le>; ",
-            "or compare <baseline.log> <smart-turn.log>; or sweep <smart-turn.log>"
+            "or compare <baseline.log> <smart-turn.log>; or sweep <smart-turn.log>; ",
+            "or collect <fixtures> <manifest.jsonl> <silero.onnx> <smart-turn.onnx>"
         )
         .into()),
     }
+}
+
+fn collect(root: &Path, manifest: &Path, silero: &Path, detector: SmartTurn) -> Result<()> {
+    let manifest = fs::read_to_string(manifest)?;
+    let trials = parse_trials(&manifest)?;
+    if trials.is_empty() {
+        return Err("calibration manifest has no trials".into());
+    }
+    let mut ids = HashSet::new();
+    let mut digest = Sha256::new();
+    digest.update(manifest.as_bytes());
+    for trial in &trials {
+        validate_id(trial, &mut ids)?;
+        let group = trial
+            .group
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or("missing source group")?;
+        let language = trial
+            .language
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or("missing language")?;
+        let wav = root.join(format!("{}.wav", trial.id));
+        digest.update(fs::read(&wav)?);
+        let mut pcm = read_pcm(&wav)?;
+        validate_audio(trial, &pcm)?;
+        pcm.resize(pcm.len() + TAIL, 0);
+        let observation = vox_stt::collect_turn_audio(silero, detector.clone(), &pcm)?;
+        println!(
+            "case={}",
+            serde_json::json!({
+                "id": trial.id, "group": group, "language": language,
+                "last_word_sample": trial.last_word, "resume_sample": trial.resume_sample,
+                "resume_samples": trial.resume_samples,
+                "pauses": observation.pauses, "last_onset": observation.last_onset,
+                "last_segment": observation.last_segment,
+            })
+        );
+    }
+    println!(
+        "summary={}",
+        serde_json::json!({
+            "arm": "collect", "count": trials.len(), "fingerprint": format!("{:x}", digest.finalize())
+        })
+    );
+    Ok(())
 }
 
 fn score_reference_features(model: &Path, path: &Path) -> Result<f32> {
@@ -224,21 +284,44 @@ fn load_cases(root: &Path) -> Result<Cases> {
     }
     let mut ids = HashSet::new();
     for trial in &trials {
-        if !ids.insert(&trial.id)
-            || trial.id.is_empty()
-            || !trial
-                .id
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-        {
-            return Err("invalid or duplicate trial id".into());
-        }
+        validate_id(trial, &mut ids)?;
         digest.update(fs::read(root.join(format!("{}.wav", trial.id)))?);
     }
     Ok(Cases {
         trials,
         digest: format!("{:x}", digest.finalize()),
     })
+}
+
+fn validate_id<'a>(trial: &'a Trial, ids: &mut HashSet<&'a str>) -> Result<()> {
+    if trial.id.is_empty()
+        || !trial
+            .id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        || !ids.insert(&trial.id)
+    {
+        return Err("invalid or duplicate trial id".into());
+    }
+    Ok(())
+}
+
+fn validate_audio(trial: &Trial, pcm: &[i16]) -> Result<()> {
+    let mid_turn = |sample| sample > 0 && sample < pcm.len() as u64;
+    if pcm.len() != trial.last_word
+        || !trial
+            .resume_sample
+            .into_iter()
+            .chain(trial.resume_samples.iter().copied())
+            .all(mid_turn)
+        || !trial
+            .resume_samples
+            .windows(2)
+            .all(|pair| pair[0] < pair[1])
+    {
+        return Err("fixture timestamps did not match audio".into());
+    }
+    Ok(())
 }
 
 fn parse_trials(manifest: &str) -> Result<Vec<Trial>> {
@@ -271,7 +354,12 @@ async fn run(
     detector: Option<SmartTurn>,
 ) -> Result<()> {
     let warmup = replay(root, stt, detector.clone(), &cases.trials[0]).await?;
-    if warmup.final_ms.is_none() || (detector.is_some() && warmup.predictions == 0) {
+    let warmed = if detector.is_some() {
+        warmup.predictions > 0 && warmup.paired_requests > 0
+    } else {
+        warmup.final_ms.is_some()
+    };
+    if !warmed {
         return Err("warm-up did not exercise the requested path".into());
     }
     let cpu_start = cpu_usec()?;
@@ -310,13 +398,7 @@ async fn replay<'a>(
     trial: &'a Trial,
 ) -> Result<CaseResult<'a>> {
     let mut pcm = read_pcm(&root.join(format!("{}.wav", trial.id)))?;
-    if pcm.len() != trial.last_word
-        || trial
-            .resume_sample
-            .is_some_and(|sample| sample >= pcm.len() as u64)
-    {
-        return Err("fixture timestamps did not match audio".into());
-    }
+    validate_audio(trial, &pcm)?;
     pcm.resize(pcm.len() + TAIL, 0);
     let format = LiveFormat {
         sample_rate: SAMPLE_RATE,
@@ -401,16 +483,22 @@ fn score(
         item.delivered_at < last_word
             || trial
                 .resume_sample
-                .is_some_and(|resume| item.end_sample <= resume)
+                .into_iter()
+                .chain(trial.resume_samples.iter().copied())
+                .any(|resume| item.end_sample <= resume)
     });
     let first = finals.iter().find(|item| item.delivered_at >= last_word);
-    let exact = !cutoff && first.is_some_and(|item| words(&item.text) == words(&trial.expected));
+    let duplicate = finals.len() > 1;
+    let exact = !cutoff
+        && !duplicate
+        && first.is_some_and(|item| words(&item.text) == words(&trial.expected));
     CaseResult {
         id: &trial.id,
         cohort: &trial.cohort,
         pause_ms: trial.pause_ms,
         cutoff,
         exact,
+        duplicate,
         final_ms: first
             .map(|item| item.delivered_at.duration_since(last_word).as_secs_f64() * 1000.0),
         predictions: observation.predictions,
@@ -419,6 +507,8 @@ fn score(
         overlap_ms: observation.overlap_ms,
         last_word_sample: trial.last_word,
         pauses: observation.pauses,
+        last_onset: observation.last_onset,
+        last_segment: observation.last_segment,
     }
 }
 
@@ -626,7 +716,9 @@ impl EarlyLane {
                 continue;
             };
             match pause.outcome {
-                Some(PauseOutcome::Resumed { cursor: resumed }) => cutoff |= cursor < resumed,
+                Some(PauseOutcome::Resumed {
+                    cursor: resumed, ..
+                }) => cutoff |= cursor < resumed,
                 Some(PauseOutcome::Committed { cursor: committed }) if cursor < committed => {
                     cutoff |= cursor < last_word;
                     saved = saved.max(committed - cursor);
@@ -745,6 +837,9 @@ mod tests {
     fn a_confident_score_before_resumption_would_cut_off_the_turn() {
         let pause = PauseEvidence {
             speech_end_sample: 16_000,
+            prior_resumes: 0,
+            prior_pause_samples: 0,
+            voiced_samples: 16_000,
             score: Some(PauseScore {
                 probability: 0.98846483,
                 ready_after_candidate_ms: 20.0,
@@ -753,7 +848,10 @@ mod tests {
                 cursor: 31_360,
                 confirmed_silence: 12_800,
             }),
-            outcome: Some(PauseOutcome::Resumed { cursor: 82_176 }),
+            outcome: Some(PauseOutcome::Resumed {
+                cursor: 82_176,
+                confirmed_silence: 66_176,
+            }),
         };
         let case = ReportRow {
             id: "continued".into(),
@@ -779,12 +877,18 @@ mod tests {
     fn an_unobserved_score_or_a_score_at_resumption_cannot_commit() {
         let mut pause = PauseEvidence {
             speech_end_sample: 16_000,
+            prior_resumes: 0,
+            prior_pause_samples: 0,
+            voiced_samples: 16_000,
             score: Some(PauseScore {
                 probability: 1.0,
                 ready_after_candidate_ms: 20.0,
             }),
             score_seen: None,
-            outcome: Some(PauseOutcome::Resumed { cursor: 31_360 }),
+            outcome: Some(PauseOutcome::Resumed {
+                cursor: 31_360,
+                confirmed_silence: 15_360,
+            }),
         };
         assert_eq!(early_release_sample(&pause, 0.98), None);
         pause.score_seen = Some(ScoreObservation {
@@ -816,6 +920,9 @@ mod tests {
             expected: "Call Alex".into(),
             pause_ms,
             resume_sample: (pause_ms != 0).then_some(5),
+            resume_samples: Vec::new(),
+            group: None,
+            language: None,
         };
         let mut trials = Vec::new();
         trials.extend((0..34).map(|_| fixture("original", 0)));
@@ -837,6 +944,9 @@ mod tests {
             expected: "Call Alex".into(),
             pause_ms: 2_000,
             resume_sample: Some(5),
+            resume_samples: Vec::new(),
+            group: None,
+            language: None,
         };
         let now = Instant::now();
         let finals = vec![Final {

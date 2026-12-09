@@ -2,6 +2,10 @@
   "dataset": "https://huggingface.co/datasets/livekit/eot-bench-data",
   "revision": "ae834af9e9bddf73d1f550c190aaeb99bf31f523",
   "license": "CC-BY-4.0",
+  "adaptive": {
+    "calibration_per_language": 32,
+    "optimizer": "scipy==1.16.3"
+  },
   "natural_holds": [
     { "min_pause_ms": 1000, "count": 4 },
     { "min_pause_ms": 1500, "count": 4 },

@@ -6,7 +6,15 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{live::LiveSession, scheduler::Work, Error, LiveFormat, Result, SmartTurn, Stt};
-type Runs = Arc<Mutex<Vec<PauseRun>>>;
+type Runs = Arc<Mutex<TraceState>>;
+
+#[derive(Default)]
+struct TraceState {
+    pauses: Vec<PauseRun>,
+    last_onset: Option<u64>,
+    last_segment: Option<(u64, u64)>,
+    previews: usize,
+}
 
 #[derive(Clone, Copy, Default)]
 struct WorkSpan {
@@ -25,6 +33,12 @@ struct PauseRun {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PauseEvidence {
     pub speech_end_sample: u64,
+    #[serde(default)]
+    pub prior_resumes: u32,
+    #[serde(default)]
+    pub prior_pause_samples: u64,
+    #[serde(default)]
+    pub voiced_samples: u64,
     pub score: Option<PauseScore>,
     pub score_seen: Option<ScoreObservation>,
     pub outcome: Option<PauseOutcome>,
@@ -45,8 +59,18 @@ pub struct ScoreObservation {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PauseOutcome {
-    Resumed { cursor: u64 },
-    Committed { cursor: u64 },
+    Resumed {
+        cursor: u64,
+        #[serde(default)]
+        confirmed_silence: u64,
+    },
+    Committed {
+        cursor: u64,
+    },
+    Eof {
+        cursor: u64,
+        confirmed_silence: u64,
+    },
 }
 
 #[derive(Default)]
@@ -56,22 +80,44 @@ pub struct Observation {
     pub overlaps: usize,
     pub overlap_ms: f64,
     pub pauses: Vec<PauseEvidence>,
+    pub last_onset: Option<u64>,
+    pub last_segment: Option<(u64, u64)>,
+    pub previews: usize,
 }
 
 #[derive(Clone)]
 pub struct Trace(Runs);
 
 impl Trace {
+    pub(crate) fn new() -> Self {
+        Self(Runs::default())
+    }
+
+    pub(crate) fn speech_onset(&self, cursor: u64) {
+        self.0.lock().unwrap().last_onset = Some(cursor);
+    }
+
+    pub(crate) fn segment(&self, start: u64, end: u64) {
+        self.0.lock().unwrap().last_segment = Some((start, end));
+    }
+
+    pub(crate) fn preview(&self) {
+        self.0.lock().unwrap().previews += 1;
+    }
+
     pub(crate) fn begin_pause(&self, speech_end_sample: u64) -> PauseTrace {
         let mut runs = self.0.lock().unwrap();
-        let index = runs.len();
-        runs.push(PauseRun {
+        let index = runs.pauses.len();
+        runs.pauses.push(PauseRun {
             detector: WorkSpan::default(),
             parakeet: WorkSpan::default(),
             cancelled: false,
             started: Instant::now(),
             evidence: PauseEvidence {
                 speech_end_sample,
+                prior_resumes: 0,
+                prior_pause_samples: 0,
+                voiced_samples: 0,
                 score: None,
                 score_seen: None,
                 outcome: None,
@@ -85,8 +131,13 @@ impl Trace {
 
     pub fn finish(self) -> Result<Observation> {
         let runs = self.0.lock().unwrap();
-        let mut observation = Observation::default();
-        for run in runs.iter() {
+        let mut observation = Observation {
+            last_onset: runs.last_onset,
+            last_segment: runs.last_segment,
+            previews: runs.previews,
+            ..Observation::default()
+        };
+        for run in &runs.pauses {
             observation.pauses.push(run.evidence.clone());
             let Some(detector_end) = run.detector.finished else {
                 if run.cancelled {
@@ -114,10 +165,9 @@ impl Trace {
 }
 
 pub fn open(stt: &Stt, format: LiveFormat, model: SmartTurn) -> Result<(LiveSession, Trace)> {
-    let runs = Runs::default();
     let admission = stt.scheduler.admit(Work::Live)?;
-    let trace = Trace(runs);
-    let live = LiveSession::with_replay(admission, &stt.live, format, model, trace.clone())?;
+    let trace = Trace::new();
+    let live = LiveSession::with_replay(admission, &stt.live, format, model, trace.clone(), false)?;
     Ok((live, trace))
 }
 
@@ -128,9 +178,22 @@ pub(crate) struct PauseTrace {
 }
 
 impl PauseTrace {
+    pub(crate) fn features(
+        &self,
+        prior_resumes: u32,
+        prior_pause_samples: u64,
+        voiced_samples: u64,
+    ) {
+        let mut runs = self.runs.lock().unwrap();
+        let evidence = &mut runs.pauses[self.index].evidence;
+        evidence.prior_resumes = prior_resumes;
+        evidence.prior_pause_samples = prior_pause_samples;
+        evidence.voiced_samples = voiced_samples;
+    }
+
     pub(crate) fn score_ready(&self, probability: f32) {
         let mut runs = self.runs.lock().unwrap();
-        let run = &mut runs[self.index];
+        let run = &mut runs.pauses[self.index];
         run.evidence.score = Some(PauseScore {
             probability,
             ready_after_candidate_ms: run.started.elapsed().as_secs_f64() * 1_000.0,
@@ -138,32 +201,44 @@ impl PauseTrace {
     }
 
     pub(crate) fn score_seen(&self, cursor: u64, confirmed_silence: u64) {
-        self.runs.lock().unwrap()[self.index].evidence.score_seen = Some(ScoreObservation {
+        self.runs.lock().unwrap().pauses[self.index]
+            .evidence
+            .score_seen = Some(ScoreObservation {
             cursor,
             confirmed_silence,
         });
     }
 
     pub(crate) fn close(&self, outcome: PauseOutcome) {
-        self.runs.lock().unwrap()[self.index].evidence.outcome = Some(outcome);
+        self.runs.lock().unwrap().pauses[self.index]
+            .evidence
+            .outcome = Some(outcome);
     }
 
     pub(crate) fn detector_started(&self) {
-        self.runs.lock().unwrap()[self.index].detector.started = Some(Instant::now());
+        self.runs.lock().unwrap().pauses[self.index]
+            .detector
+            .started = Some(Instant::now());
     }
 
     pub(crate) fn detector_finished(&self) {
-        self.runs.lock().unwrap()[self.index].detector.finished = Some(Instant::now());
+        self.runs.lock().unwrap().pauses[self.index]
+            .detector
+            .finished = Some(Instant::now());
     }
 
     pub(crate) fn detector_cancelled(&self) {
-        self.runs.lock().unwrap()[self.index].cancelled = true;
+        self.runs.lock().unwrap().pauses[self.index].cancelled = true;
     }
     pub(crate) fn parakeet_started(&self) {
-        self.runs.lock().unwrap()[self.index].parakeet.started = Some(Instant::now());
+        self.runs.lock().unwrap().pauses[self.index]
+            .parakeet
+            .started = Some(Instant::now());
     }
 
     pub(crate) fn parakeet_finished(&self) {
-        self.runs.lock().unwrap()[self.index].parakeet.finished = Some(Instant::now());
+        self.runs.lock().unwrap().pauses[self.index]
+            .parakeet
+            .finished = Some(Instant::now());
     }
 }

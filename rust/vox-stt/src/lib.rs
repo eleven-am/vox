@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod endpoint_calibration;
 mod live;
 mod parakeet;
 mod recording;
@@ -12,6 +13,8 @@ pub mod turn_replay;
 
 use std::{fmt, fs::File, io, path::PathBuf, sync::Arc};
 
+#[cfg(feature = "turn-replay")]
+pub use live::collect_turn_audio;
 pub use live::{
     EvidenceControl, EvidenceRequest, EvidenceSource, LiveEvent, LiveFormat, LiveInput, LiveOutput,
     LiveSession,
@@ -21,6 +24,7 @@ pub use recording::RecordingSummary;
 pub use scheduler::Load;
 pub use smart_turn::SmartTurn;
 pub use smart_turn::COMPLETE_THRESHOLD as SMART_TURN_THRESHOLD;
+pub use turn_endpoint::ENDPOINT_COMPLETION_THRESHOLD;
 
 use parakeet::CudaWorker;
 use scheduler::Scheduler;

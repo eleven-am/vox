@@ -12,7 +12,7 @@ use tokio::{
 use crate::stitch::{Stitcher, Window, OVERLAP_SAMPLES};
 use crate::{parakeet::Recognition, scheduler::Admission, Error, Result, TranscriptSegment};
 use crate::{
-    turn_endpoint::{score_audio_span, TurnEndpoint},
+    turn_endpoint::{score_audio_span, PauseHistory, TurnEndpoint},
     SmartTurn, MAX_WINDOW_SAMPLES, SAMPLE_RATE,
 };
 use vox_runtime::cuda::checked_asset;
@@ -20,7 +20,7 @@ use vox_runtime::cuda::checked_asset;
 use self::silence::{DecodeAudio, SpeechGaps};
 
 #[cfg(feature = "turn-replay")]
-use crate::turn_replay::{PauseTrace, Trace};
+use crate::turn_replay::{Observation, PauseTrace, Trace};
 
 const VAD_FRAME: usize = 512;
 const VAD_CONTEXT_SAMPLES: usize = 64;
@@ -114,7 +114,61 @@ struct LiveMode {
     conversation_events: bool,
     turn_previews: bool,
     #[cfg(feature = "turn-replay")]
+    collect: bool,
+    #[cfg(feature = "turn-replay")]
     trace: Option<Trace>,
+}
+
+impl LiveMode {
+    fn collecting(&self) -> bool {
+        #[cfg(feature = "turn-replay")]
+        {
+            self.collect
+        }
+        #[cfg(not(feature = "turn-replay"))]
+        {
+            false
+        }
+    }
+
+    fn detect_boundaries(&self) -> bool {
+        #[cfg(feature = "turn-replay")]
+        if self.trace.is_some() {
+            return true;
+        }
+        self.conversation_events
+    }
+}
+
+#[cfg(feature = "turn-replay")]
+pub fn collect_turn_audio(
+    silero_path: &Path,
+    model: SmartTurn,
+    samples: &[i16],
+) -> Result<Observation> {
+    if Handle::try_current().is_ok() {
+        return Err(Error::Configuration(
+            "synchronous replay must run outside Tokio",
+        ));
+    }
+    let trace = Trace::new();
+    let silero = Silero::load(silero_path)?;
+    let mut segmenter = silero.segmenter()?;
+    segmenter.mode = LiveMode {
+        endpoint: Some(TurnEndpoint::for_collection(model)),
+        collect: true,
+        trace: Some(trace.clone()),
+        ..LiveMode::default()
+    };
+    let mut audio = LiveAudio::new(LiveFormat {
+        sample_rate: SAMPLE_RATE,
+        channels: 1,
+    })?;
+    for frame in samples.chunks(VAD_FRAME) {
+        segmenter.accept(audio.normalize(frame, false), false)?;
+    }
+    segmenter.accept(audio.normalize(&[], true), true)?;
+    trace.finish()
 }
 
 impl LiveSession {
@@ -149,6 +203,7 @@ impl LiveSession {
         format: LiveFormat,
         model: SmartTurn,
         trace: Trace,
+        collect: bool,
     ) -> Result<Self> {
         Self::start(
             admission,
@@ -157,6 +212,8 @@ impl LiveSession {
             LiveMode {
                 endpoint: Some(TurnEndpoint::new(model)),
                 trace: Some(trace),
+                collect,
+                turn_previews: true,
                 ..LiveMode::default()
             },
         )
@@ -327,6 +384,10 @@ async fn run_live(
     let cpu_slot = admission.hold_slot();
     let mut decoder = LiveDecoder::new(admission);
     let mut turn = LiveTurn::default();
+    #[cfg(feature = "turn-replay")]
+    {
+        turn.trace = processor.segmenter.mode.trace.clone();
+    }
     loop {
         let frame = tokio::select! {
             biased;
@@ -361,13 +422,18 @@ async fn run_live(
             *evidence.borrow()
         };
         let slot = cpu_slot.clone();
-        let processed = tokio::task::spawn_blocking(move || {
+        let mut processed = tokio::task::spawn_blocking(move || {
             let _slot = slot;
             processor.accept(frame, request)
         })
         .await
         .map_err(live_cpu_error)??;
         processor = processed.processor;
+        processor.segmenter.release_after_packet(
+            !end && frames.is_empty(),
+            turn.recognized_pause(),
+            &mut processed.events,
+        )?;
         for event in processed.events {
             match event {
                 SegmenterEvent::Candidate(window) => turn.set_candidate(window, &mut decoder),
@@ -380,7 +446,8 @@ async fn run_live(
                 }
                 SegmenterEvent::Ended => turn.finish(&mut decoder, &transcripts).await?,
                 SegmenterEvent::Committed { preview } => {
-                    turn.commit(&mut decoder, &transcripts, preview).await?;
+                    turn.commit_ready(&mut decoder, &transcripts, preview)
+                        .await?;
                 }
                 SegmenterEvent::Notify(event) => emit(&transcripts, event).await?,
             }
@@ -435,6 +502,8 @@ struct LiveTurn {
     candidate: Option<Candidate>,
     stitched: Option<StitchedTurn>,
     offered_preview: Option<PauseId>,
+    #[cfg(feature = "turn-replay")]
+    trace: Option<Trace>,
 }
 
 enum Candidate {
@@ -474,6 +543,19 @@ struct StitchedTurn {
 }
 
 impl LiveTurn {
+    fn recognized_pause(&self) -> Option<RecognizedPause> {
+        if let Some(Candidate::Recognized(window)) = &self.candidate {
+            return Some(RecognizedPause {
+                pause: window.pause,
+                end_sample: window.end_sample,
+            });
+        }
+        self.stitched.as_ref().map(|stitched| RecognizedPause {
+            pause: None,
+            end_sample: stitched.end_sample,
+        })
+    }
+
     fn set_candidate(&mut self, window: AudioWindow, decoder: &mut LiveDecoder) {
         decoder.cancel_request();
         self.candidate = Some(Candidate::Pending(window));
@@ -510,6 +592,10 @@ impl LiveTurn {
                 .is_ok()
         {
             self.offered_preview = Some(id);
+            #[cfg(feature = "turn-replay")]
+            if let Some(trace) = &self.trace {
+                trace.preview();
+            }
         }
     }
 
@@ -566,16 +652,36 @@ impl LiveTurn {
         decoder: &mut LiveDecoder,
         transcripts: &mpsc::Sender<LiveEvent>,
     ) -> Result<()> {
-        self.commit(decoder, transcripts, None).await
+        let recognized = self.take_recognized(decoder).await?;
+        self.publish_final(recognized, transcripts, None).await
     }
 
-    async fn commit(
+    async fn commit_ready(
         &mut self,
         decoder: &mut LiveDecoder,
         transcripts: &mpsc::Sender<LiveEvent>,
         preview: Option<PauseId>,
     ) -> Result<()> {
-        if let Some(window) = self.take_recognized(decoder).await? {
+        let recognized = match self.candidate.take() {
+            Some(Candidate::Recognized(window)) => Some(window),
+            None if self.stitched.is_some() => None,
+            _ => {
+                return Err(Error::Model(
+                    "endpoint released without a matching transcript".into(),
+                ));
+            }
+        };
+        decoder.cancel_request();
+        self.publish_final(recognized, transcripts, preview).await
+    }
+
+    async fn publish_final(
+        &mut self,
+        recognized: Option<RecognizedWindow>,
+        transcripts: &mpsc::Sender<LiveEvent>,
+        preview: Option<PauseId>,
+    ) -> Result<()> {
+        if let Some(window) = recognized {
             if self.stitched.is_some() {
                 self.append_window(window, transcripts).await?;
             } else {
@@ -904,6 +1010,7 @@ impl Silero {
             pause_from: None,
             rollover_end: None,
             rollover_pause_pending: false,
+            pause_history: PauseHistory::default(),
             speech_start: None,
             active_pause: None,
             last_pause: 0,
@@ -924,6 +1031,7 @@ struct Segmenter {
     pause_from: Option<u64>,
     rollover_end: Option<u64>,
     rollover_pause_pending: bool,
+    pause_history: PauseHistory,
     speech_start: Option<u64>,
     active_pause: Option<PauseId>,
     last_pause: u64,
@@ -997,6 +1105,18 @@ struct AudioWindow {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PauseId(u64);
 
+#[derive(Clone, Copy)]
+struct RecognizedPause {
+    pause: Option<PauseId>,
+    end_sample: u64,
+}
+
+impl RecognizedPause {
+    fn matches(self, pause: Option<PauseId>, end_sample: u64, retained: bool) -> bool {
+        self.end_sample == end_sample && (self.pause == pause || (self.pause.is_none() && retained))
+    }
+}
+
 struct PreviewDraft {
     id: PauseId,
     segment: TranscriptSegment,
@@ -1010,6 +1130,23 @@ enum SegmenterEvent {
     Ended,
     Committed { preview: Option<PauseId> },
     Notify(LiveEvent),
+}
+
+fn release_candidate(
+    backlog_drained: bool,
+    recognized: Option<RecognizedPause>,
+    packet_events: &[SegmenterEvent],
+) -> Option<RecognizedPause> {
+    if !backlog_drained {
+        return None;
+    }
+    if packet_events
+        .iter()
+        .any(|event| matches!(event, SegmenterEvent::Resumed))
+    {
+        return None;
+    }
+    recognized
 }
 
 impl Segmenter {
@@ -1026,6 +1163,11 @@ impl Segmenter {
         }
         pending.drain(..processed);
         if end {
+            #[cfg(feature = "turn-replay")]
+            if let (Some(endpoint), Some(pause_end)) = (&self.mode.endpoint, self.pause_from) {
+                let decision_cursor = self.real_samples - pending.len() as u64;
+                endpoint.observe_eof(self.real_samples, decision_cursor.saturating_sub(pause_end));
+            }
             if let Some(endpoint) = &mut self.mode.endpoint {
                 endpoint.resume();
             }
@@ -1054,8 +1196,8 @@ impl Segmenter {
         self.retain_paused_window(cursor, events);
         let boundary = self.vad_boundary(self.detector.detected(), cursor, events);
         self.drain(events, boundary, cursor, false)?;
-        self.score_rollover_pause(cursor, events);
-        self.finish_silent_turn(cursor, events)?;
+        self.score_rollover_pause(cursor, events)?;
+        self.finish_silent_turn(cursor, None, events)?;
         Ok(())
     }
 
@@ -1069,17 +1211,28 @@ impl Segmenter {
             self.active_samples = 0;
             return Boundary::Silence;
         }
-        if self.mode.conversation_events && self.speech_start.is_none() {
+        if self.speech_start.is_none() && self.mode.detect_boundaries() {
             self.speech_start = Some(cursor);
-            events.push(SegmenterEvent::Notify(LiveEvent::SpeechStarted {
-                sample: cursor,
-            }));
+            #[cfg(feature = "turn-replay")]
+            if let Some(trace) = &self.mode.trace {
+                trace.speech_onset(cursor);
+            }
+            if self.mode.conversation_events {
+                events.push(SegmenterEvent::Notify(LiveEvent::SpeechStarted {
+                    sample: cursor,
+                }));
+            }
         }
-        if self.pause_from.take().is_some() {
+        if let Some(end) = self.pause_from.take() {
             self.active_pause = None;
             if let Some(endpoint) = &mut self.mode.endpoint {
+                let pause_samples = cursor.saturating_sub(end);
+                self.pause_history.observe_resumption(pause_samples);
                 #[cfg(feature = "turn-replay")]
-                endpoint.observe_resumption(cursor);
+                endpoint.observe_resumption(
+                    cursor,
+                    cursor.saturating_sub(VAD_FRAME as u64).saturating_sub(end),
+                );
                 endpoint.resume();
             }
             events.push(SegmenterEvent::Resumed);
@@ -1103,17 +1256,24 @@ impl Segmenter {
         }
     }
 
-    fn finish_silent_turn(&mut self, cursor: u64, events: &mut Vec<SegmenterEvent>) -> Result<()> {
+    fn finish_silent_turn(
+        &mut self,
+        cursor: u64,
+        recognized: Option<RecognizedPause>,
+        events: &mut Vec<SegmenterEvent>,
+    ) -> Result<()> {
         let Some(end) = self.pause_from else {
             return Ok(());
         };
+        let can_release = !self.mode.collecting()
+            && recognized.is_some_and(|ready| {
+                ready.matches(self.active_pause, end, self.tail_start.is_none())
+            });
         let terminal = if let Some(endpoint) = &mut self.mode.endpoint {
-            if cursor.saturating_sub(end) < ONSET_LOOKAHEAD_SAMPLES {
-                return Ok(());
-            }
             let Some(verdict) = endpoint.poll(
-                #[cfg(feature = "turn-replay")]
-                confirmed_silence(end, cursor),
+                &self.pause_history,
+                cursor.saturating_sub(end),
+                can_release,
                 #[cfg(feature = "turn-replay")]
                 cursor,
             )?
@@ -1124,10 +1284,10 @@ impl Segmenter {
                 events.push(SegmenterEvent::Notify(LiveEvent::EndpointScored {
                     probability: verdict.probability,
                     end_sample: end,
-                    complete: verdict.complete,
+                    complete: verdict.release,
                 }));
             }
-            if !verdict.complete {
+            if !verdict.release {
                 return Ok(());
             }
             #[cfg(feature = "turn-replay")]
@@ -1146,8 +1306,25 @@ impl Segmenter {
         self.active_pause = None;
         self.rollover_end = None;
         self.rollover_pause_pending = false;
+        self.pause_history = PauseHistory::default();
         self.stop_speech(end, events);
         events.push(terminal);
+        Ok(())
+    }
+
+    fn release_after_packet(
+        &mut self,
+        backlog_drained: bool,
+        recognized: Option<RecognizedPause>,
+        events: &mut Vec<SegmenterEvent>,
+    ) -> Result<()> {
+        if self.mode.endpoint.is_some() {
+            let Some(ready) = release_candidate(backlog_drained, recognized, events) else {
+                return Ok(());
+            };
+            let cursor = self.real_samples - self.pending.len() as u64;
+            self.finish_silent_turn(cursor, Some(ready), events)?;
+        }
         Ok(())
     }
 
@@ -1165,12 +1342,16 @@ impl Segmenter {
         }
     }
 
-    fn score_rollover_pause(&mut self, cursor: u64, events: &mut Vec<SegmenterEvent>) {
+    fn score_rollover_pause(
+        &mut self,
+        cursor: u64,
+        events: &mut Vec<SegmenterEvent>,
+    ) -> Result<()> {
         let Some(end) = self.rollover_end.filter(|_| self.rollover_pause_pending) else {
-            return;
+            return Ok(());
         };
         if self.detector.detected() {
-            return;
+            return Ok(());
         }
         if self.mode.endpoint.is_none() {
             self.rollover_pause_pending = false;
@@ -1185,11 +1366,12 @@ impl Segmenter {
                 cursor,
                 #[cfg(feature = "turn-replay")]
                 trace,
-            );
+            )?;
             self.rollover_pause_pending = false;
             self.pause_from = Some(end);
             self.stop_speech(end, events);
         }
+        Ok(())
     }
 
     fn retain_audio(&mut self, audio: &[f32]) {
@@ -1220,11 +1402,16 @@ impl Segmenter {
             let start_sample = *self.tail_start.get_or_insert(start);
             if self.mode.endpoint.is_some() {
                 self.speech_gaps.observe(start..end, start_sample);
+                self.pause_history.observe_voice(start, end);
+                #[cfg(feature = "turn-replay")]
+                if let Some(trace) = &self.mode.trace {
+                    trace.segment(start, end);
+                }
             }
             let window = self.window(start_sample, end, cursor)?;
             match boundary {
                 Boundary::Silence => {
-                    let mut window = self.score_pause(window, eof, cursor);
+                    let mut window = self.score_pause(window, eof, cursor)?;
                     if !eof && start_sample == start && self.rollover_end.is_none() {
                         window.speech_onset = self.speech_start;
                     }
@@ -1252,7 +1439,7 @@ impl Segmenter {
         window.preview()
     }
 
-    fn score_pause(&mut self, window: AudioWindow, eof: bool, cursor: u64) -> AudioWindow {
+    fn score_pause(&mut self, window: AudioWindow, eof: bool, cursor: u64) -> Result<AudioWindow> {
         let mut window = window;
         if !eof && self.mode.endpoint.is_some() {
             self.last_pause += 1;
@@ -1273,9 +1460,9 @@ impl Segmenter {
                 cursor,
                 #[cfg(feature = "turn-replay")]
                 window.trace.clone(),
-            );
+            )?;
         }
-        window
+        Ok(window)
     }
 
     fn start_pause_score(
@@ -1284,19 +1471,27 @@ impl Segmenter {
         end: u64,
         cursor: u64,
         #[cfg(feature = "turn-replay")] trace: Option<PauseTrace>,
-    ) {
+    ) -> Result<()> {
         let Some(endpoint) = &mut self.mode.endpoint else {
-            return;
+            return Ok(());
         };
         let head = cursor - self.audio.len() as u64;
         let span = score_audio_span(start.max(head), end, cursor);
         let indices = (span.start - head) as usize..(span.end - head) as usize;
         let snapshot = self.audio.range(indices).copied().collect();
+        #[cfg(feature = "turn-replay")]
+        if let Some(trace) = &trace {
+            self.pause_history.trace(trace);
+        }
         endpoint.start(
             snapshot,
             #[cfg(feature = "turn-replay")]
             trace,
-        );
+            #[cfg(feature = "turn-replay")]
+            cursor,
+            #[cfg(feature = "turn-replay")]
+            cursor.saturating_sub(end),
+        )
     }
 
     fn evidence_audio(&self, request: EvidenceRequest) -> Option<(EvidenceScan, Vec<f32>)> {
@@ -1321,7 +1516,7 @@ impl Segmenter {
     }
 
     fn stop_speech(&mut self, sample: u64, events: &mut Vec<SegmenterEvent>) {
-        if self.speech_start.take().is_some() {
+        if self.speech_start.take().is_some() && self.mode.conversation_events {
             events.push(SegmenterEvent::Notify(LiveEvent::SpeechStopped { sample }));
         }
     }
@@ -1605,6 +1800,59 @@ mod tests {
         assert_final(&mut events, 8_000);
     }
 
+    #[test]
+    fn a_ready_transcript_must_belong_to_the_current_pause() {
+        let recognized = RecognizedPause {
+            pause: Some(PauseId(3)),
+            end_sample: 8_000,
+        };
+        assert!(recognized.matches(Some(PauseId(3)), 8_000, false));
+        assert!(!recognized.matches(Some(PauseId(4)), 8_000, true));
+        assert!(!recognized.matches(Some(PauseId(3)), 16_000, false));
+        let retained = RecognizedPause {
+            pause: None,
+            end_sample: recognized.end_sample,
+        };
+        assert!(!retained.matches(Some(PauseId(3)), 8_000, false));
+        assert!(retained.matches(Some(PauseId(3)), 8_000, true));
+        assert!(retained.matches(None, 8_000, false));
+    }
+
+    #[test]
+    fn a_ready_transcript_cannot_commit_a_pause_when_accepted_audio_resumes_speech() {
+        let recognized = Some(RecognizedPause {
+            pause: Some(PauseId(3)),
+            end_sample: 8_000,
+        });
+        let mut events = vec![SegmenterEvent::Notify(LiveEvent::EndpointScored {
+            probability: 0.1,
+            end_sample: 8_000,
+            complete: false,
+        })];
+        assert!(release_candidate(true, recognized, &events).is_some());
+        assert!(release_candidate(false, recognized, &events).is_none());
+        events.push(SegmenterEvent::Resumed);
+        assert!(release_candidate(true, recognized, &events).is_none());
+    }
+
+    #[tokio::test]
+    async fn automatic_release_does_not_dispatch_an_unrecognized_window() {
+        let (scheduler, _gate, mut windows) = gated_recording_of_decodes();
+        let mut decoder = LiveDecoder::new(scheduler.admit(Work::Live).unwrap());
+        let mut turn = LiveTurn::default();
+        let (output, mut events) = mpsc::channel(4);
+        turn.set_candidate(audio_window(8_000), &mut decoder);
+        let outcome = timeout(
+            Duration::from_secs(2),
+            turn.commit_ready(&mut decoder, &output, None),
+        )
+        .await
+        .expect("automatic release must not wait for recognition");
+        assert!(matches!(outcome, Err(Error::Model(_))));
+        assert!(windows.try_recv().is_err());
+        assert!(events.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn a_long_pause_retains_its_words_without_committing_until_later_speech() {
         let scheduler = Scheduler::start(Limits::default(), || Ok(recognized_length)).unwrap();
@@ -1628,7 +1876,7 @@ mod tests {
             speech_onset: None,
             recognition: recognized_length(&[0.0; 8_000]).unwrap(),
         });
-        turn.commit(&mut decoder, &output, Some(PauseId(2)))
+        turn.commit_ready(&mut decoder, &output, Some(PauseId(2)))
             .await
             .unwrap();
         for (start_sample, end_sample) in [(0, 8_000), (320_000, 328_000)] {
@@ -1667,7 +1915,7 @@ mod tests {
                 turn.offer_preview(window.preview().unwrap(), &output);
             }
             turn.accept_decode(window);
-            turn.commit(&mut decoder, &output, Some(PauseId(1)))
+            turn.commit_ready(&mut decoder, &output, Some(PauseId(1)))
                 .await
                 .unwrap();
             assert!(matches!(

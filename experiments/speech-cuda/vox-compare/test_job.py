@@ -1,7 +1,16 @@
 import subprocess
 import unittest
 
-from job import GPU, assets_claim, bundled_job, preflight_job, python_runtime_job, replay_job
+from job import (
+    GPU,
+    adaptive_job,
+    adaptive_locked_job,
+    assets_claim,
+    bundled_job,
+    preflight_job,
+    python_runtime_job,
+    replay_job,
+)
 
 
 class CompareJobTest(unittest.TestCase):
@@ -20,7 +29,8 @@ class CompareJobTest(unittest.TestCase):
                 self.assertEqual(pod["runtimeClassName"], "nvidia")
                 self.assertFalse(pod["automountServiceAccountToken"])
                 self.assertEqual(
-                    sum(container["resources"]["limits"].get(GPU, 0) for container in pod["containers"]), 1,
+                    sum(container["resources"]["limits"].get(GPU, 0) for container in pod["containers"]),
+                    1,
                 )
 
     def test_preflight_exercises_the_rust_replay_copy(self):
@@ -46,6 +56,29 @@ class CompareJobTest(unittest.TestCase):
         self.assertEqual(server["resources"]["limits"][GPU], 1)
         self.assertEqual(replay["image"], client)
         self.assertFalse(any("persistentVolumeClaim" in volume for volume in pod["volumes"]))
+
+    def test_adaptive_job_stages_a_separate_fresh_split_and_reuses_the_bundled_server(self):
+        client = self.build[:-64] + "b" * 64
+        job = adaptive_job(self.build, client, self.run_id)
+        pod = job["spec"]["template"]["spec"]
+        fixtures, reference = pod["initContainers"]
+        server, replay = pod["containers"]
+        self.assertEqual(job["metadata"]["name"], f"vox-compare-adaptive-{self.run_id}")
+        self.assertEqual(fixtures["command"], ["/bin/bash", "-ec"])
+        self.assertIn("--holdout --fresh", fixtures["args"][0])
+        subprocess.run(["bash", "-n", "-c", fixtures["args"][0]], check=True)
+        self.assertEqual(reference["command"][0], "espeak-ng")
+        self.assertEqual(server["image"], self.build)
+        self.assertIn("replay.py adaptive /assets/replay", replay["command"][-1])
+        self.assertEqual(
+            pod["volumes"][-1]["configMap"]["name"],
+            f"vox-compare-adaptive-{self.run_id}",
+        )
+
+        locked = adaptive_locked_job(self.build, client, self.run_id)
+        locked_pod = locked["spec"]["template"]["spec"]
+        self.assertNotIn("args", locked_pod["initContainers"][0])
+        self.assertIn("replay.py adaptive-locked /assets/replay", locked_pod["containers"][1]["command"][-1])
 
     def test_python_runtime_archive_stages_without_a_gpu_and_is_read_only_to_the_replay(self):
         staging = python_runtime_job(self.run_id)["spec"]["template"]["spec"]

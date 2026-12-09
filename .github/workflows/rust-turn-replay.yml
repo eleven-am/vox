@@ -27,7 +27,7 @@ defaults:
 jobs:
   linux:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,6 +36,36 @@ jobs:
         run: docker build --platform linux/amd64 --tag vox-turn-replay:ci --file experiments/speech-cuda/turn-replay/Dockerfile .
       - name: Verify the fixture set and reference-model parity without a GPU
         run: docker run --rm --env NVIDIA_VISIBLE_DEVICES=void vox-turn-replay:ci stage /tmp/replay-assets
+      - name: Verify endpoint calibration fitting and labeled observation rules
+        run: |
+          python3 -m venv "$RUNNER_TEMP/vox-fit"
+          "$RUNNER_TEMP/vox-fit/bin/python" -m pip install --only-binary=:all: "$(jq -er .adaptive.optimizer experiments/speech-cuda/turn-replay/fixtures.json)"
+          "$RUNNER_TEMP/vox-fit/bin/python" -B -m unittest discover -s experiments/speech-cuda/turn-replay -p test_fit_endpoint.py -v
+      - name: Collect native pause evidence on separate calibration recordings
+        run: |
+          mkdir -p "$RUNNER_TEMP/endpoint"
+          docker run --rm --env NVIDIA_VISIBLE_DEVICES=void --entrypoint /bin/bash \
+            --volume "$RUNNER_TEMP/endpoint:/evidence" vox-turn-replay:ci -euc '
+              bash /work/fixtures/turn-replay/stage.sh /tmp/calibration-assets --adaptive
+              root=/tmp/calibration-assets/replay
+              for split in fit validation; do
+                vox-turn-replay collect "$root/calibration" "$root/calibration/calibration-$split.jsonl" \
+                  /usr/local/share/vox-turn-replay/silero.onnx /tmp/calibration-assets/smart-turn.onnx \
+                  > "/evidence/$split.log"
+              done
+              cp "$root/locked-exclusions.jsonl" "$root/adaptive-exclusions.jsonl" /evidence/
+            '
+          cd "$RUNNER_TEMP/endpoint"
+          "$RUNNER_TEMP/vox-fit/bin/python" -B "$GITHUB_WORKSPACE/experiments/speech-cuda/turn-replay/fit_endpoint.py" \
+            --train fit.log --calibration validation.log --locked locked-exclusions.jsonl --holdout adaptive-exclusions.jsonl |
+            tee native-calibration.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-endpoint-calibration
+          path: ${{ runner.temp }}/endpoint/
+          if-no-files-found: ignore
+          retention-days: 1
       - name: Export the verified replay image
         if: &publish_replay (github.event_name == 'push' && github.ref == 'refs/tags/rust-turn-replay-v1') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/rust-turn-replay' && inputs.publish_turn_evidence)
         run: docker save vox-turn-replay:ci | gzip -1 > "$RUNNER_TEMP/vox-turn-replay.tar.gz"

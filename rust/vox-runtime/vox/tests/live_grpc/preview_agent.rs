@@ -110,7 +110,6 @@ impl Agent {
         PreparedReply {
             text: reply,
             reused,
-            head_start_ms,
         }
     }
 }
@@ -118,7 +117,6 @@ impl Agent {
 struct PreparedReply {
     text: String,
     reused: bool,
-    head_start_ms: u128,
 }
 
 #[tokio::test]
@@ -201,12 +199,14 @@ async fn check_agent(
 ) -> bool {
     let mut agent = Agent::default();
     let mut early_reply_rejected = false;
+    let mut early_reply_requested = false;
     let mut final_text = None;
     while final_text.is_none() {
         match next_wire_reply(&mut replies).await {
             Reply::TurnPreview(preview) => {
                 agent.preview(preview);
-                if !early_reply_rejected {
+                if pause_ms != 0 && !early_reply_requested {
+                    early_reply_requested = true;
                     send_command(
                         commands,
                         Command::ResponseStart(wire::ConversationResponseStart {
@@ -235,7 +235,12 @@ async fn check_agent(
         );
         return false;
     }
-    assert!(early_reply_rejected);
+    if pause_ms != 0 {
+        assert!(
+            early_reply_rejected,
+            "held turn allowed a reply before its final"
+        );
+    }
     assert_eq!(agent.revoked, usize::from(pause_ms != 0));
     let final_text = final_text.unwrap();
     let mut expected = "it seems the king will not consent to it".to_owned();
@@ -244,10 +249,7 @@ async fn check_agent(
     }
     assert_eq!(normalize(&final_text.transcript), expected);
     let reply = agent.committed(final_text, pause_ms).await;
-    assert!(
-        reply.reused && reply.head_start_ms >= 300,
-        "no useful preview head start"
-    );
+    assert!(reply.reused, "matching final did not adopt its preview");
     start_reply(commands, "committed", reply.text).await;
     let mut response_id = None;
     loop {

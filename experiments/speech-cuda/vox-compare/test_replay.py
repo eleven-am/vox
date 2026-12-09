@@ -1,12 +1,26 @@
 import asyncio
+import json
 import tempfile
 import unittest
 import wave
 from pathlib import Path
 
 import grpc
+from replay import (
+    ENDPOINT_CONTROLS,
+    Final,
+    Result,
+    Trial,
+    adaptive_semantics,
+    check_endpoint_controls,
+    compare,
+    load_adaptive_trials,
+    non_silent,
+    replay,
+    trial_report,
+    words,
+)
 
-from replay import ENDPOINT_CONTROLS, Final, Result, Trial, check_endpoint_controls, compare, non_silent, replay, trial_report, words
 from vox.grpc import vox_pb2 as wire
 from vox.grpc.vox_pb2_grpc import (
     ConversationServiceServicer,
@@ -85,29 +99,86 @@ class ReplayMeasurements(unittest.TestCase):
         observed[incomplete].update(endpoint_verdicts=[("incomplete", "wait")], missing_final=True)
         self.assertEqual(check_endpoint_controls(observed), {complete: "commit", incomplete: "wait"})
 
+    def test_adaptive_semantics_require_the_whole_microphone_sentence(self):
+        report = trial_report(
+            self.trial,
+            100,
+            Result(finals=[Final(101, 3000, "Sí, mañana.")]),
+            "rust",
+        )
+        self.assertTrue(adaptive_semantics(report))
+        partial = trial_report(
+            self.trial,
+            100,
+            Result(finals=[Final(101, 3000, "Sí")]),
+            "rust",
+        )
+        self.assertFalse(adaptive_semantics(partial))
+
+    def test_adaptive_split_requires_ack_and_multilingual_sentence_sources(self):
+        trials = [
+            {
+                "id": f"{language}-{label}",
+                "expected": "Okay." if language == "en" and label == "clean" else "Sentence.",
+                "cohort": f"{language}_adaptive_{label}",
+                "last_word": 320,
+            }
+            for language in ("en", "es", "fr")
+            for label in ("clean", "hold")
+        ]
+        identities = [
+            {
+                "id": row["id"],
+                "group": row["id"],
+                "language": row["cohort"][:2],
+                "label": row["id"].split("-", 1)[1],
+                "role": "ack" if row["id"] == "en-clean" else "sentence",
+            }
+            for row in trials
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "adaptive.jsonl").write_text("".join(json.dumps(row) + "\n" for row in trials))
+            (root / "adaptive-exclusions.jsonl").write_text("".join(json.dumps(row) + "\n" for row in identities))
+            loaded, sources = load_adaptive_trials(root)
+        self.assertEqual([trial.id for trial in loaded], [row["id"] for row in trials])
+        self.assertEqual(set(sources), {row["id"] for row in trials})
+
 
 class FixtureServer(ConversationServiceServicer):
     async def Converse(self, messages, context):
         request = await anext(messages)
-        yield wire.ConverseServerMessage(session_created=wire.ConversationSessionCreated(
-            turn_previews=request.session_update.turn_previews,
-        ))
+        yield wire.ConverseServerMessage(
+            session_created=wire.ConversationSessionCreated(
+                turn_previews=request.session_update.turn_previews,
+            )
+        )
         sent = False
         async for message in messages:
             kind = message.WhichOneof("msg")
             if kind == "audio_append" and not sent:
                 sent = True
-                yield wire.ConverseServerMessage(transcript_done=wire.ConversationTranscriptDone(
-                    transcript="Bonjour.", end_ms=20,
-                ))
+                yield wire.ConverseServerMessage(
+                    transcript_done=wire.ConversationTranscriptDone(
+                        transcript="Bonjour.",
+                        end_ms=20,
+                    )
+                )
             elif kind == "response_start":
-                yield wire.ConverseServerMessage(response_created=wire.ConversationResponseCreated(
-                    response_id="reply", generation_id=message.response_start.generation_id,
-                ))
+                yield wire.ConverseServerMessage(
+                    response_created=wire.ConversationResponseCreated(
+                        response_id="reply",
+                        generation_id=message.response_start.generation_id,
+                    )
+                )
             elif kind == "response_commit":
-                yield wire.ConverseServerMessage(audio_delta=wire.ConversationAudioDelta(
-                    response_id="reply", sample_rate=16000, audio=b"\x00\x80",
-                ))
+                yield wire.ConverseServerMessage(
+                    audio_delta=wire.ConversationAudioDelta(
+                        response_id="reply",
+                        sample_rate=16000,
+                        audio=b"\x00\x80",
+                    )
+                )
 
 
 class SharedGrpcReplay(unittest.IsolatedAsyncioTestCase):
@@ -125,7 +196,8 @@ class SharedGrpcReplay(unittest.IsolatedAsyncioTestCase):
                 wav.writeframes(bytes(640))
             async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
                 measured = await asyncio.wait_for(
-                    replay(ConversationServiceStub(channel), "rust", root, trial, tail=0.1), timeout=3,
+                    replay(ConversationServiceStub(channel), "rust", root, trial, tail=0.1),
+                    timeout=3,
                 )
         self.assertTrue(measured["exact"])
         self.assertIsNotNone(measured["first_reply_pcm_ms"])
