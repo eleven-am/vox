@@ -516,8 +516,12 @@ def attach_preview_scores(evidence, rows, scorer):
         raise ValueError("preview collection is missing planned English trials")
     for trial_id, row in rows.items():
         last_word = samples(row["last_word_sample"], "text replay last word")
-        if evidence.pcm_hashes and row.get("pcm_sha256") != evidence.pcm_hashes.get(trial_id):
-            raise ValueError(f"{trial_id}: text and acoustic PCM differ")
+        if evidence.pcm_hashes is not None:
+            fingerprint = evidence.pcm_hashes.get(trial_id, "")
+            if not re.fullmatch(r"[a-f0-9]{64}", fingerprint):
+                raise ValueError(f"{trial_id}: missing or invalid native PCM fingerprint")
+            if row.get("pcm_sha256") != fingerprint:
+                raise ValueError(f"{trial_id}: text and acoustic PCM differ")
         for pause in pauses_by_trial[trial_id]:
             if pause.end_sample - last_word != pause.vad_end_from_last_word:
                 raise ValueError(f"{trial_id}: text and acoustic sample clocks differ")
@@ -588,17 +592,27 @@ def text_calibration(incumbent, threshold, training, calibration, preview_rows, 
     scorer.score("Are we ready?")
     fitted, training_ms = attach_preview_scores(training, preview_rows["fit"], scorer)
     observed, calibration_ms = attach_preview_scores(calibration, preview_rows["validation"], scorer)
-    policy = fit_text_policy(incumbent, fitted)
-    control = fit_text_policy(incumbent, fitted, text_weight=False)
     baseline = [p for p in observed if p.resumed_at is None]
     holds = [p for p in observed if p.resumed_at is not None]
-    scored_long_holds = sum(p.labeled_long_hold and p.text_score is not None for p in holds)
-    if not baseline or not scored_long_holds:
-        raise ValueError("text calibration requires independent actionable long holds and ordinary endings")
+    long_holds = [p for p in holds if p.labeled_long_hold]
+    counts = {
+        "ordinary_available": len(baseline),
+        "ordinary_with_text": sum(p.text_score is not None for p in baseline),
+        "long_holds": len(long_holds),
+        "fit_text_long_holds": sum(p.labeled_long_hold and p.text_score is not None for p in fitted),
+        "validation_text_long_holds": sum(p.text_score is not None for p in long_holds),
+    }
+    if not all(counts[key] for key in ("ordinary_with_text", "fit_text_long_holds", "validation_text_long_holds")):
+        return {
+            "accepted": False,
+            "reason": "No usable preview for at least one required pace cohort",
+            **counts,
+        }
+    policy = fit_text_policy(incumbent, fitted)
+    control = fit_text_policy(incumbent, fitted, text_weight=False)
     times = points(training_ms + calibration_ms)
     cpu_budget = math.ceil(times["p90"] * RATE / 1000)
     pairs = paired_text_pauses(baseline, incumbent, policy, threshold, cpu_budget)
-    long_holds = [p for p in holds if p.labeled_long_hold]
     base_cutoffs = pause_cutoffs(holds, incumbent, threshold)
     text_cutoffs = pause_cutoffs(holds, incumbent, threshold, policy, cpu_budget)
     control_cutoffs = pause_cutoffs(holds, incumbent, threshold, control, cpu_budget)
@@ -629,11 +643,7 @@ def text_calibration(incumbent, threshold, training, calibration, preview_rows, 
         "baseline_last_word_to_eligible_samples": without,
         "text_last_word_to_eligible_samples": with_text,
         "ordinary_paired": len(pairs),
-        "ordinary_available": len(baseline),
-        "ordinary_with_text": sum(p.text_score is not None for p in baseline),
-        "long_holds": len(long_holds),
-        "fit_text_long_holds": sum(p.labeled_long_hold and p.text_score is not None for p in fitted),
-        "validation_text_long_holds": scored_long_holds,
+        **counts,
         "baseline_cutoffs": len(base_cutoffs),
         "text_cutoffs": len(text_cutoffs),
         "new_cutoffs": new_cutoffs,

@@ -113,6 +113,17 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "text and acoustic PCM differ"):
             attach_preview_scores(evidence, {"trial": row}, FlashTurn.__new__(FlashTurn))
 
+    def test_missing_pcm_hashes_on_both_sides_do_not_verify_a_trial(self):
+        trial = example()
+        evidence = Evidence(
+            {"trial": "recording", "another": "different"}, "a" * 64, tuple(labeled_pauses(trial)), 0,
+            {"another": "b" * 64},
+        )
+        with self.assertRaisesRegex(ValueError, "missing or invalid native PCM fingerprint"):
+            attach_preview_scores(
+                evidence, {"trial": {"last_word_sample": 39_000, "previews": []}}, FlashTurn.__new__(FlashTurn)
+            )
+
     def test_late_text_cannot_prevent_a_release_already_allowed_by_audio(self):
         baseline = Model((0.0, 0.0, 0.0, 0.0, 0.0), 0.0, 0.0)
         policy = TextPolicy(baseline, 0.0, 2.0)
