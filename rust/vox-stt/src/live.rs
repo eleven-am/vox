@@ -981,6 +981,8 @@ impl Segmenter {
             if self.pause_from.take().is_some() {
                 self.active_pause = None;
                 if let Some(endpoint) = &mut self.mode.endpoint {
+                    #[cfg(feature = "turn-replay")]
+                    endpoint.observe_resumption(cursor);
                     endpoint.resume();
                 }
                 events.push(SegmenterEvent::Resumed);
@@ -1034,7 +1036,11 @@ impl Segmenter {
             .as_mut()
             .filter(|_| self.rollover_end != Some(end))
         {
-            let Some(probability) = endpoint.release(silence)? else {
+            let Some(probability) = endpoint.release(
+                silence,
+                #[cfg(feature = "turn-replay")]
+                cursor,
+            )? else {
                 return Ok(());
             };
             if self.mode.conversation_events {
@@ -1140,7 +1146,11 @@ impl Segmenter {
             let snapshot = self.audio.range(indices).copied().collect();
             #[cfg(feature = "turn-replay")]
             {
-                window.trace = self.mode.trace.as_ref().map(Trace::begin_pause);
+                window.trace = self
+                    .mode
+                    .trace
+                    .as_ref()
+                    .map(|trace| trace.begin_pause(window.end_sample));
             }
             endpoint.start(
                 snapshot,

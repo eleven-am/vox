@@ -5,7 +5,7 @@ use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 use crate::{Error, Result, SmartTurn, SAMPLE_RATE};
 
 #[cfg(feature = "turn-replay")]
-use crate::turn_replay::PauseTrace;
+use crate::turn_replay::{PauseOutcome, PauseTrace};
 
 pub(crate) const CONTINUATION_GUARD: u64 = SAMPLE_RATE as u64 * 42 / 10;
 const MAX_SCORE_TAIL: u64 = SAMPLE_RATE as u64 / 5;
@@ -66,7 +66,7 @@ impl TurnEndpoint {
                 model.score_owned(
                     audio,
                     #[cfg(feature = "turn-replay")]
-                    scoring_trace,
+                    scoring_trace.clone(),
                 ),
             )
             .await
@@ -75,6 +75,10 @@ impl TurnEndpoint {
                     "Smart Turn exceeded its scoring deadline".into(),
                 ))
             });
+            #[cfg(feature = "turn-replay")]
+            if let (Some(trace), Ok(probability)) = (&scoring_trace, &result) {
+                trace.score_ready(*probability);
+            }
             let _ = sender.send(result);
         });
         self.score = Some(Score {
@@ -90,13 +94,30 @@ impl TurnEndpoint {
         self.score = None;
     }
 
-    pub(crate) fn release(&mut self, silence: u64) -> Result<Option<f32>> {
+    #[cfg(feature = "turn-replay")]
+    pub(crate) fn observe_resumption(&self, cursor: u64) {
+        if let Some(trace) = self.score.as_ref().and_then(|score| score.trace.as_ref()) {
+            trace.close(PauseOutcome::Resumed { cursor });
+        }
+    }
+
+    pub(crate) fn release(
+        &mut self,
+        silence: u64,
+        #[cfg(feature = "turn-replay")] cursor: u64,
+    ) -> Result<Option<f32>> {
         let Some(score) = &mut self.score else {
             return Err(Error::Model("missing Smart Turn score for pause".into()));
         };
         if score.probability.is_none() {
             match score.receiver.try_recv() {
-                Ok(result) => score.probability = Some(result?),
+                Ok(result) => {
+                    score.probability = Some(result?);
+                    #[cfg(feature = "turn-replay")]
+                    if let Some(trace) = &score.trace {
+                        trace.score_seen(cursor, silence);
+                    }
+                }
                 Err(oneshot::error::TryRecvError::Empty) => (),
                 Err(oneshot::error::TryRecvError::Closed) => {
                     return Err(Error::Model("Smart Turn scoring stopped".into()))
@@ -105,6 +126,10 @@ impl TurnEndpoint {
         }
         let release = release(score.probability, silence);
         if release.is_some() {
+            #[cfg(feature = "turn-replay")]
+            if let Some(trace) = &score.trace {
+                trace.close(PauseOutcome::Committed { cursor });
+            }
             self.resume();
         }
         Ok(release)

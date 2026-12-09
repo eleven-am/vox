@@ -11,13 +11,22 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::time::{sleep_until, timeout, Instant};
 use vox_stt::{
-    turn_replay::{self, Observation},
+    turn_replay::{self, Observation, PauseEvidence, PauseOutcome},
     Config, Limits, LiveEvent, LiveFormat, LiveSession, SmartTurn, Stt, SAMPLE_RATE,
 };
 
 const FRAME: usize = 320;
 const TAIL: usize = SAMPLE_RATE as usize * 5;
 const MAX_SPEECH: usize = SAMPLE_RATE as usize * 13;
+const EARLY_SCORE_THRESHOLDS: [f32; 5] = [0.85, 0.90, 0.95, 0.98, 0.99];
+const MULTILINGUAL_CONTROLS: [&str; 6] = [
+    "es_complete",
+    "es_natural_hold",
+    "es_paired",
+    "fr_complete",
+    "fr_natural_hold",
+    "fr_paired",
+];
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Clone, Copy)]
@@ -63,6 +72,8 @@ struct CaseResult<'a> {
     paired_requests: usize,
     overlaps: usize,
     overlap_ms: f64,
+    last_word_sample: usize,
+    pauses: Vec<PauseEvidence>,
 }
 
 fn valid_case_set(trials: &[Trial]) -> bool {
@@ -127,6 +138,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         [command, baseline, smart] if command == Path::new("compare") => compare(baseline, smart),
+        [command, smart] if command == Path::new("sweep") => sweep(smart),
         [arm, fixtures, checkpoint, warmup, silero, worker, model] => {
             let arm = match arm.to_str() {
                 Some("baseline") => Arm::Baseline,
@@ -161,7 +173,7 @@ fn main() -> Result<()> {
             "usage: vox-turn-replay <baseline|smart-turn> <fixtures> <checkpoint> ",
             "<warmup.wav> <silero.onnx> <worker> <smart-turn.onnx>; ",
             "or score <smart-turn.onnx> <16k.wav>; or score-features <smart-turn.onnx> <features.f32le>; ",
-            "or compare <baseline.log> <smart-turn.log>"
+            "or compare <baseline.log> <smart-turn.log>; or sweep <smart-turn.log>"
         )
         .into()),
     }
@@ -183,12 +195,26 @@ fn score_reference_features(model: &Path, path: &Path) -> Result<f32> {
 
 fn load_cases(root: &Path) -> Result<Cases> {
     let manifest = fs::read_to_string(root.join("manifest.jsonl"))?;
-    let trials: Vec<Trial> = manifest
-        .lines()
-        .map(serde_json::from_str)
-        .collect::<std::result::Result<_, _>>()?;
+    let mut trials = parse_trials(&manifest)?;
+    if !valid_case_set(&trials) {
+        return Err("incomplete benchmark fixtures".into());
+    }
     let mut digest = Sha256::new();
     digest.update(manifest.as_bytes());
+    match fs::read_to_string(root.join("multilingual.jsonl")) {
+        Ok(controls) => {
+            let extra = parse_trials(&controls)?;
+            let mut cohorts: Vec<_> = extra.iter().map(|trial| trial.cohort.as_str()).collect();
+            cohorts.sort_unstable();
+            if cohorts != MULTILINGUAL_CONTROLS {
+                return Err("incomplete multilingual development controls".into());
+            }
+            digest.update(controls.as_bytes());
+            trials.extend(extra);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
     let mut ids = HashSet::new();
     for trial in &trials {
         if !ids.insert(&trial.id)
@@ -202,13 +228,17 @@ fn load_cases(root: &Path) -> Result<Cases> {
         }
         digest.update(fs::read(root.join(format!("{}.wav", trial.id)))?);
     }
-    if !valid_case_set(&trials) {
-        return Err("incomplete benchmark fixtures".into());
-    }
     Ok(Cases {
         trials,
         digest: format!("{:x}", digest.finalize()),
     })
+}
+
+fn parse_trials(manifest: &str) -> Result<Vec<Trial>> {
+    Ok(manifest
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?)
 }
 
 fn read_pcm(path: &Path) -> Result<Vec<i16>> {
@@ -379,13 +409,15 @@ fn score(
         paired_requests: observation.paired_requests,
         overlaps: observation.overlaps,
         overlap_ms: observation.overlap_ms,
+        last_word_sample: trial.last_word,
+        pauses: observation.pauses,
     }
 }
 
 fn words(text: &str) -> Vec<String> {
-    text.to_ascii_lowercase()
+    text.to_lowercase()
         .replace('’', "'")
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
         .map(|word| word.trim_matches('\''))
         .filter(|word| !word.is_empty())
         .map(str::to_owned)
@@ -415,6 +447,10 @@ struct ReportRow {
     cutoff: bool,
     exact: bool,
     final_ms: Option<f64>,
+    #[serde(default)]
+    last_word_sample: Option<u64>,
+    #[serde(default)]
+    pauses: Option<Vec<PauseEvidence>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -559,6 +595,110 @@ fn compare(baseline: &Path, smart: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct EarlyLane {
+    new_cutoffs: Vec<String>,
+    saved_ms: Vec<f64>,
+}
+
+impl EarlyLane {
+    fn observe(&mut self, case: &ReportRow, last_word: u64, pauses: &[PauseEvidence], threshold: f32) {
+        let mut saved = 0;
+        let mut cutoff = false;
+        for pause in pauses {
+            let Some(cursor) = early_release_sample(pause, threshold) else {
+                continue;
+            };
+            match pause.outcome {
+                Some(PauseOutcome::Resumed { cursor: resumed }) => cutoff |= cursor < resumed,
+                Some(PauseOutcome::Committed { cursor: committed }) if cursor < committed => {
+                    cutoff |= cursor < last_word;
+                    saved = saved.max(committed - cursor);
+                }
+                _ => (),
+            }
+        }
+        if cutoff && !case.cutoff {
+            self.new_cutoffs.push(case.id.clone());
+        }
+        if case.exact && !cutoff {
+            self.saved_ms
+                .push(samples_duration(saved as usize).as_secs_f64() * 1_000.0);
+        }
+    }
+
+    fn report(mut self, threshold: f32) -> serde_json::Value {
+        self.new_cutoffs.sort_unstable();
+        serde_json::json!({
+            "score_threshold": threshold,
+            "new_cutoff_count": self.new_cutoffs.len(),
+            "new_cutoff_cases": self.new_cutoffs,
+            "correct_uncut_cases": self.saved_ms.len(),
+            "faster_correct_cases": self.saved_ms.iter().filter(|ms| **ms > 0.0).count(),
+            "potential_release_savings_p50_ms": percentile(&mut self.saved_ms, 0.5),
+            "potential_release_savings_p90_ms": percentile(&mut self.saved_ms, 0.9),
+        })
+    }
+}
+
+fn early_release_sample(pause: &PauseEvidence, threshold: f32) -> Option<u64> {
+    let score = pause.score?;
+    let seen = pause.score_seen?;
+    (score.probability >= threshold).then_some(seen.cursor)
+}
+
+fn sweep(report: &Path) -> Result<()> {
+    let (summary, cases) = read_report(report)?;
+    if summary.arm != "smart-turn" || !matches!(cases.len(), 58 | 64) {
+        return Err("expected a finished Smart Turn development replay".into());
+    }
+    let mut lanes: [EarlyLane; EARLY_SCORE_THRESHOLDS.len()] = Default::default();
+    let mut scored_pauses = 0;
+    let mut resumed_pauses = 0;
+    let mut unresolved_pauses = 0;
+    let mut scores_seen_before_resume = 0;
+    let mut highest_seen_resumed_score: Option<f32> = None;
+    for case in cases.values() {
+        let last_word = case.last_word_sample.ok_or("replay lacks last-word evidence")?;
+        let pauses = case.pauses.as_deref().ok_or("replay lacks pause evidence")?;
+        for pause in pauses {
+            scored_pauses += usize::from(pause.score.is_some());
+            unresolved_pauses += usize::from(pause.outcome.is_none());
+            if matches!(pause.outcome, Some(PauseOutcome::Resumed { .. })) {
+                resumed_pauses += 1;
+                if let (Some(score), Some(_)) = (pause.score, pause.score_seen) {
+                    scores_seen_before_resume += 1;
+                    highest_seen_resumed_score = Some(highest_seen_resumed_score.map_or(
+                        score.probability,
+                        |highest| highest.max(score.probability),
+                    ));
+                }
+            }
+        }
+        for (lane, threshold) in lanes.iter_mut().zip(EARLY_SCORE_THRESHOLDS) {
+            lane.observe(case, last_word, pauses, threshold);
+        }
+    }
+    let lanes: Vec<_> = lanes
+        .into_iter()
+        .zip(EARLY_SCORE_THRESHOLDS)
+        .map(|(lane, threshold)| lane.report(threshold))
+        .collect();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "development_fixture_fingerprint": summary.fingerprint, "cases": cases.len(),
+            "multilingual_controls": cases.len() == 64,
+            "scored_pauses": scored_pauses, "resumed_pauses": resumed_pauses,
+            "unresolved_pauses": unresolved_pauses,
+            "scores_seen_before_resume": scores_seen_before_resume,
+            "highest_seen_resumed_score": highest_seen_resumed_score,
+            "acoustic_early_lane": lanes,
+        }))?
+    );
+    Ok(())
+}
+
 fn percentile(values: &mut [f64], fraction: f64) -> Option<f64> {
     if values.is_empty() {
         return None;
@@ -573,6 +713,73 @@ fn percentile(values: &mut [f64], fraction: f64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use turn_replay::{PauseScore, ScoreObservation};
+
+    #[test]
+    fn a_confident_score_before_resumption_would_cut_off_the_turn() {
+        let pause = PauseEvidence {
+            speech_end_sample: 16_000,
+            score: Some(PauseScore {
+                probability: 0.98846483,
+                ready_after_candidate_ms: 20.0,
+            }),
+            score_seen: Some(ScoreObservation {
+                cursor: 31_360,
+                confirmed_silence: 12_800,
+            }),
+            outcome: Some(PauseOutcome::Resumed { cursor: 82_176 }),
+        };
+        let case = ReportRow {
+            id: "continued".into(),
+            cohort: "original".into(),
+            pause_ms: 4_136,
+            cutoff: false,
+            exact: true,
+            final_ms: Some(4_360.0),
+            last_word_sample: Some(90_000),
+            pauses: None,
+        };
+        let mut lane = EarlyLane::default();
+        lane.observe(&case, 90_000, std::slice::from_ref(&pause), 0.98);
+        assert_eq!(lane.new_cutoffs, ["continued"]);
+        assert!(lane.saved_ms.is_empty());
+        let mut stricter = EarlyLane::default();
+        stricter.observe(&case, 90_000, &[pause], 0.99);
+        assert!(stricter.new_cutoffs.is_empty());
+        assert_eq!(stricter.saved_ms, [0.0]);
+    }
+
+    #[test]
+    fn an_unobserved_score_or_a_score_at_resumption_cannot_commit() {
+        let mut pause = PauseEvidence {
+            speech_end_sample: 16_000,
+            score: Some(PauseScore {
+                probability: 1.0,
+                ready_after_candidate_ms: 20.0,
+            }),
+            score_seen: None,
+            outcome: Some(PauseOutcome::Resumed { cursor: 31_360 }),
+        };
+        assert_eq!(early_release_sample(&pause, 0.98), None);
+        pause.score_seen = Some(ScoreObservation {
+            cursor: 31_360,
+            confirmed_silence: 12_800,
+        });
+        let case = ReportRow {
+            id: "resumed".into(),
+            cohort: "original".into(),
+            pause_ms: 960,
+            cutoff: false,
+            exact: true,
+            final_ms: Some(4_360.0),
+            last_word_sample: Some(90_000),
+            pauses: None,
+        };
+        let mut lane = EarlyLane::default();
+        lane.observe(&case, 90_000, &[pause], 0.98);
+        assert!(lane.new_cutoffs.is_empty());
+        assert_eq!(lane.saved_ms, [0.0]);
+    }
 
     #[test]
     fn fixture_validation_accepts_the_pinned_pause_distribution_only() {

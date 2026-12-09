@@ -61,6 +61,12 @@ done
 
 status=0
 wait "$probe_pid" || status=$?
+if [[ "$1" == tts-benchmark && "$peak_gpu_mib" == 0 ]]; then
+    peak_gpu_mib=unavailable
+fi
+if [[ "$1" == tts-benchmark && "$peak_rss_kib" == 0 ]]; then
+    peak_rss_kib=unavailable
+fi
 printf 'peak_process_vram_mib=%s\npeak_process_rss_kib=%s\n' "$peak_gpu_mib" "$peak_rss_kib"
 if [[ -r /sys/fs/cgroup/memory.peak ]]; then
     printf 'peak_container_ram_bytes=%s\n' "$(< /sys/fs/cgroup/memory.peak)"
