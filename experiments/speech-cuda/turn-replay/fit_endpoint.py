@@ -24,7 +24,7 @@ class Pause:
     entry: int
     horizon: int
     resumed_at: int | None
-    deadline: int | None = None
+    labeled_long_hold: bool = False
 
     def features(self):
         return (
@@ -166,7 +166,7 @@ def observed_pauses(case, unmatched):
         if not previous_cursor <= end < cursor:
             raise ValueError("pause boundaries are out of order")
         previous_cursor = cursor
-        deadline = None
+        labeled_long_hold = False
         if label == "resumed":
             if end >= last_word:
                 raise ValueError("detected resumption follows the labeled last word")
@@ -175,7 +175,7 @@ def observed_pauses(case, unmatched):
             if excerpt:
                 if not aligned:
                     continue
-                deadline = min(aligned) - end
+                labeled_long_hold = True
         elif label == "eof":
             if index != len(pauses) - 1 or cursor <= last_word:
                 raise ValueError("final pause is not observed beyond the labeled last word")
@@ -202,8 +202,6 @@ def observed_pauses(case, unmatched):
             continue
         if ordinary and event is not None:
             continue
-        if deadline is not None and deadline <= entry:
-            continue
         prior_resumes = samples(pause["prior_resumes"], "prior resumes")
         if prior_resumes >= 2**32:
             raise ValueError("prior resumes exceeds runtime representation")
@@ -216,7 +214,7 @@ def observed_pauses(case, unmatched):
             entry,
             horizon,
             event,
-            deadline,
+            labeled_long_hold,
         )
     if expected_resumes:
         if unmatched is None:
@@ -356,12 +354,12 @@ def points(values):
 
 
 def long_pause_cutoffs(model, holds, threshold):
-    return sum(f32(model.risk(pause, min(pause.horizon, pause.deadline - 1))) <= threshold for pause in holds)
+    return sum(f32(model.risk(pause, pause.horizon)) <= threshold for pause in holds)
 
 
-def select_latency_policy(baseline, baseline_threshold, fitted, calibration):
+def select_latency_policy(baseline, baseline_threshold, fitted, calibration, additional_models=()):
     ordinary = [pause for pause in calibration if pause.resumed_at is None]
-    holds = [pause for pause in calibration if pause.deadline is not None]
+    holds = [pause for pause in calibration if pause.labeled_long_hold]
     if not ordinary or not holds:
         raise ValueError("latency selection requires observable ordinary endings and labeled long holds")
     base_releases = [earliest_release(baseline, pause, baseline_threshold) for pause in ordinary]
@@ -372,9 +370,9 @@ def select_latency_policy(baseline, baseline_threshold, fitted, calibration):
         raise ValueError("baseline never released an ordinary turn in calibration")
     limits = points([release for _, release in baseline_pairs])
     base_cutoffs = long_pause_cutoffs(baseline, holds, baseline_threshold)
-    feasible = []
-    for model in (baseline, fitted):
-        release_risks = [f32(model.risk(pause, min(pause.horizon, pause.deadline - 1))) for pause in holds]
+    alternatives = []
+    for model in (baseline, fitted, *additional_models):
+        release_risks = [f32(model.risk(pause, pause.horizon)) for pause in holds]
         thresholds = {baseline_threshold, *(previous_f32(risk) for risk in release_risks if risk > 0)}
         thresholds.update(
             f32(model.risk(pause, target))
@@ -388,8 +386,8 @@ def select_latency_policy(baseline, baseline_threshold, fitted, calibration):
                 continue
             latency = points(released)
             cutoffs = long_pause_cutoffs(model, holds, threshold)
-            if cutoffs < base_cutoffs and all(latency[key] <= limits[key] for key in limits):
-                feasible.append((cutoffs, latency["p50"], latency["p90"], model, threshold, latency))
+            if cutoffs < base_cutoffs:
+                alternatives.append((cutoffs, latency["p50"], latency["p90"], model, threshold, latency))
     summary = {
         "ordinary_scored": len(ordinary),
         "ordinary_paired": len(baseline_pairs),
@@ -398,7 +396,11 @@ def select_latency_policy(baseline, baseline_threshold, fitted, calibration):
         "baseline_cutoffs": base_cutoffs,
         "baseline_release_silence_samples": limits,
     }
+    feasible = [lane for lane in alternatives if all(lane[-1][key] <= limits[key] for key in limits)]
     if not feasible:
+        fastest = min(alternatives, key=lambda lane: (lane[1], lane[2], lane[0]), default=None)
+        if fastest is not None:
+            summary["fastest_cutoff_reduction"] = {"cutoffs": fastest[0], "release_silence_samples": fastest[-1]}
         return None, {**summary, "accepted": False}
     cutoffs, _, _, model, threshold, latency = min(feasible, key=lambda lane: lane[:3])
     return (model, threshold), {
@@ -463,27 +465,34 @@ def main():
     parser.add_argument("--locked", required=True, type=Path)
     parser.add_argument("--holdout", required=True, type=Path)
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--additional-training", type=Path)
     parser.add_argument("--format", choices=("json", "rust"), default="json")
     args = parser.parse_args()
     try:
         training, calibration = load_evidence(args.train), load_evidence(args.calibration)
         if training.fingerprint == calibration.fingerprint:
             raise ValueError("training and calibration have the same fixture fingerprint")
-        clips_are_disjoint(
-            {
-                "training": training.identities,
-                "calibration": calibration.identities,
-                "locked": load_exclusions(args.locked),
-                "holdout": load_exclusions(args.holdout),
-            }
-        )
+        partitions = {
+            "training": training.identities,
+            "calibration": calibration.identities,
+            "locked": load_exclusions(args.locked),
+            "holdout": load_exclusions(args.holdout),
+        }
+        supplemental = None
+        if args.additional_training:
+            if not args.baseline:
+                raise ValueError("additional training requires latency selection")
+            supplemental = load_evidence(args.additional_training)
+            partitions["additional training"] = supplemental.identities
+        clips_are_disjoint(partitions)
         model = fit(training.pauses)
         if args.baseline:
             baseline = json.loads(args.baseline.read_text())
             source = baseline["model"]
             incumbent = Model(tuple(source["prior"]), source["log_scale"], source["log_shape"])
+            extra = (fit(supplemental.pauses + training.pauses),) if supplemental else ()
             chosen, report = select_latency_policy(
-                incumbent, f32(baseline["calibration"]["max_resume_risk"]), model, calibration.pauses
+                incumbent, f32(baseline["calibration"]["max_resume_risk"]), model, calibration.pauses, extra
             )
             if chosen is not None:
                 model, _ = chosen

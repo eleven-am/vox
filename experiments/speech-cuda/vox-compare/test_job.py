@@ -7,6 +7,7 @@ from job import (
     adaptive_locked_job,
     assets_claim,
     bundled_job,
+    isolated_job,
     preflight_job,
     python_runtime_job,
     replay_job,
@@ -83,6 +84,16 @@ class CompareJobTest(unittest.TestCase):
         locked_pod = locked["spec"]["template"]["spec"]
         self.assertNotIn("args", locked_pod["initContainers"][0])
         self.assertIn("replay.py adaptive-locked /assets/replay", locked_pod["containers"][1]["command"][-1])
+
+    def test_latency_replay_stages_the_same_blind_selection_on_either_image(self):
+        client = self.build[:-64] + "b" * 64
+        job = isolated_job("latency", self.build, client, self.run_id)
+        pod = job["spec"]["template"]["spec"]
+        command = pod["initContainers"][0]["args"][0]
+        subprocess.run(["bash", "-n", "-c", command], check=True)
+        self.assertIn("--latency-exclude /assets/replay/calibration/calibration-fit.jsonl", command)
+        self.assertIn("--latency-exclude /assets/replay/calibration/calibration-validation.jsonl", command)
+        self.assertIn("replay.py latency /assets/replay", pod["containers"][1]["command"][-1])
 
     def test_python_runtime_archive_stages_without_a_gpu_and_is_read_only_to_the_replay(self):
         staging = python_runtime_job(self.run_id)["spec"]["template"]["spec"]

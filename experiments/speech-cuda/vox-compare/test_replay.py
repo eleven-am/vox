@@ -14,6 +14,7 @@ from replay import (
     adaptive_semantics,
     check_endpoint_controls,
     compare,
+    compare_latency,
     load_adaptive_trials,
     non_silent,
     replay,
@@ -84,6 +85,39 @@ class ReplayMeasurements(unittest.TestCase):
         completed = [{"arm": "python", "fixtures": "same"}, *incomplete[1:], {"completed": 118}]
         with self.assertRaisesRegex(ValueError, "did not complete"):
             compare(completed, incomplete)
+
+    def test_paired_latency_gate_does_not_trade_normal_reply_speed_for_fewer_cutoffs(self):
+        def replay_rows(first_audio, cutoff, exact=True):
+            ordinary = {
+                "id": "ordinary",
+                "cohort": "en_latency_normal",
+                "exact": exact,
+                "rust_boundary_cutoff": False,
+                "correct_final_ms": 780 if exact else None,
+                "first_reply_pcm_ms": first_audio,
+                "missing_final": False,
+                "duplicate_final": False,
+            }
+            hold = {
+                **ordinary,
+                "id": "hold",
+                "cohort": "en_latency_hold",
+                "cutoff_before_resume": cutoff,
+                "continuation_previews": 1,
+                "unrevoked_continuation_previews": int(cutoff),
+            }
+            return [{"fixtures": "same", "previews": True}, ordinary, hold, {"completed": 2}]
+
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = Path(directory) / "baseline.log"
+            candidate = Path(directory) / "candidate.log"
+            baseline.write_text("".join(f"VOX_LATENCY {json.dumps(row)}\n" for row in replay_rows(1000, True)))
+            for first_audio, exact, accepted in ((1001, True, False), (940, False, False), (940, True, True)):
+                with self.subTest(first_audio=first_audio, exact=exact):
+                    candidate.write_text(
+                        "".join(f"VOX_LATENCY {json.dumps(row)}\n" for row in replay_rows(first_audio, False, exact))
+                    )
+                    self.assertEqual(compare_latency(baseline, candidate)["accepted"], accepted)
 
     def test_control_rejects_the_old_guard_even_if_both_transcripts_were_correct(self):
         complete, incomplete = ENDPOINT_CONTROLS

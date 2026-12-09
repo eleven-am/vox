@@ -135,7 +135,7 @@ class FitTests(unittest.TestCase):
     def test_latency_gate_rejects_protection_that_slows_normal_replies(self):
         baseline = Model((0.3, 0.0, 0.0, 0.0, 0.0), 0.3, 0.4)
         normal = Pause("end", 0.98, 0, 0, 24_000, 6_400, 80_000, None)
-        hold = Pause("hold", 0.01, 0, 0, 24_000, 6_400, 36_000, 37_000, 35_800)
+        hold = Pause("hold", 0.01, 0, 0, 24_000, 6_400, 36_000, 37_000, True)
         threshold = f32(baseline.risk(normal, 24_000))
         chosen, report = select_latency_policy(baseline, threshold, baseline, [normal, hold])
         self.assertIsNone(chosen)
@@ -146,7 +146,7 @@ class FitTests(unittest.TestCase):
         baseline = Model((0.3, 0.0, 0.0, 0.0, 0.0), 0.3, 0.4)
         fitted = Model((0.3, -4.0, 0.0, 0.0, 0.0), 0.3, 0.4)
         normal = Pause("end", 0.98, 0, 0, 24_000, 6_400, 80_000, None)
-        hold = Pause("hold", 0.01, 0, 0, 24_000, 6_400, 36_000, 37_000, 35_800)
+        hold = Pause("hold", 0.01, 0, 0, 24_000, 6_400, 36_000, 37_000, True)
         threshold = f32(baseline.risk(normal, 24_000))
         chosen, report = select_latency_policy(baseline, threshold, fitted, [normal, hold])
         self.assertEqual(chosen[0], fitted)

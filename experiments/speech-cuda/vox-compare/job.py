@@ -195,14 +195,28 @@ def replay_job(arm, build, run_id, runtime_id=None):
     )
 
 
-def adaptive_fixtures_command():
+def adaptive_fixtures_command(latency=False):
     script = "/harness/rust-turn-fixtures.py"
-    return (
-        "bash /opt/vox-gpu-fixtures/live-grpc.sh check-fixtures; "
+    selector = (
         f"PYTHONPATH=/opt/vox-gpu-fixtures python3 -B {script} /assets/original /assets/replay "
         "/assets/validation-00000-of-00002.parquet /assets/validation-00001-of-00002.parquet "
         "--language es /assets/es-validation-00000-of-00001.parquet "
-        "--language fr /assets/fr-validation-00000-of-00001.parquet --holdout --fresh"
+        "--language fr /assets/fr-validation-00000-of-00001.parquet"
+    )
+    prepare = f"bash /opt/vox-gpu-fixtures/live-grpc.sh check-fixtures; {selector} --holdout --fresh"
+    if not latency:
+        return prepare
+    sources = (
+        "locked-exclusions.jsonl",
+        "adaptive-exclusions.jsonl",
+        "calibration/calibration-fit.jsonl",
+        "calibration/calibration-validation.jsonl",
+    )
+    exclusions = " ".join(f"--latency-exclude /assets/replay/{name}" for name in sources)
+    return (
+        f"{prepare} --calibration-per-language "
+        ' "$(jq -er .adaptive.calibration_per_language /harness/turn-replay/fixtures.json)"; '
+        f"{selector} {exclusions}"
     )
 
 
@@ -215,9 +229,9 @@ def isolated_job(action, image, client, run_id):
         "command": ["/bin/bash", "/opt/vox-gpu-fixtures/live-grpc.sh", "check-fixtures"],
         "volumeMounts": [assets, harness],
     }
-    if action == "adaptive":
+    if action in ("adaptive", "latency"):
         fixtures["command"] = ["/bin/bash", "-ec"]
-        fixtures["args"] = [adaptive_fixtures_command()]
+        fixtures["args"] = [adaptive_fixtures_command(latency=action == "latency")]
     return batch_job(
         f"vox-compare-{action}-{run_id}",
         {
@@ -266,7 +280,7 @@ def isolated_job(action, image, client, run_id):
 
 def isolated_harness(action, run_id):
     config = {"name": f"vox-compare-{action}-{run_id}"}
-    if action == "adaptive":
+    if action in ("adaptive", "latency"):
         config["items"] = [
             {"key": "serve.sh", "path": "serve.sh"},
             {"key": "replay.py", "path": "replay.py"},
@@ -301,6 +315,7 @@ def main():
             "bundled",
             "adaptive",
             "adaptive-locked",
+            "latency",
         ),
     )
     parser.add_argument("image")
@@ -311,7 +326,7 @@ def main():
     image_pattern = r"ghcr\.io/eleven-am/speech-cuda-probes@sha256:[a-f0-9]{64}"
     if not re.fullmatch(image_pattern, args.image):
         parser.error("provide the benchmark image by digest")
-    if args.action in ("bundled", "adaptive", "adaptive-locked"):
+    if args.action in ("bundled", "adaptive", "adaptive-locked", "latency"):
         if not re.fullmatch(image_pattern, args.client_image or ""):
             parser.error("provide the existing replay client image by digest")
     elif args.client_image is not None:
@@ -336,6 +351,8 @@ def main():
         manifest = adaptive_job(args.image, args.client_image, args.run_id)
     elif args.action == "adaptive-locked":
         manifest = adaptive_locked_job(args.image, args.client_image, args.run_id)
+    elif args.action == "latency":
+        manifest = isolated_job("latency", args.image, args.client_image, args.run_id)
     else:
         manifest = replay_job(args.action, args.image, args.run_id, args.python_runtime_id)
     print(json.dumps(manifest))

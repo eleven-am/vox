@@ -601,11 +601,134 @@ async def run_adaptive(root):
         raise RuntimeError(f"adaptive semantics failed for {len(failures)} fixture(s)")
 
 
+def latency_trials(root):
+    rows = [json.loads(line) for line in (root / "latency-blind.jsonl").read_text().splitlines()]
+    ids, groups, trials = set(), set(), []
+    for row in rows:
+        trial = Trial(**{key: row[key] for key in Trial.__dataclass_fields__ if key in row})
+        if trial.id in ids or row["group"] in groups or not re.fullmatch(r"[a-zA-Z0-9_-]+", trial.id):
+            raise ValueError(f"{trial.id}: invalid or repeated blind recording")
+        kind = trial.cohort.rsplit("_", 1)[-1]
+        if kind == "hold":
+            if not (2000 <= trial.pause_ms <= 3000 and 0 < (trial.resume_sample or 0) < trial.last_word):
+                raise ValueError(f"{trial.id}: invalid natural pause")
+        elif kind != "normal" or trial.resume_sample is not None or not words(trial.expected):
+            raise ValueError(f"{trial.id}: invalid ordinary turn")
+        ids.add(trial.id)
+        groups.add(row["group"])
+        trials.append(trial)
+    if {t.cohort.rsplit("_", 1)[-1] for t in trials} != {"normal", "hold"}:
+        raise ValueError("paired replay requires ordinary turns and natural long holds")
+    return trials
+
+
+async def run_latency(root):
+    trials = latency_trials(root)
+    warmup = next(trial for trial in load_trials(root) if trial.id == next(iter(ENDPOINT_CONTROLS)))
+    await wait_for_server()
+    async with grpc.aio.insecure_channel("127.0.0.1:9090") as channel:
+        await asyncio.wait_for(channel.channel_ready(), timeout=20)
+        stub = ConversationServiceStub(channel)
+        warm = await replay(stub, "rust", root, warmup, tail=45)
+        if warm["first_reply_pcm_ms"] is None:
+            raise RuntimeError("paired replay could not warm Kokoro")
+        print("VOX_LATENCY " + json.dumps({"fixtures": fixture_digest(root, trials), "previews": True}), flush=True)
+        for trial in trials:
+            report = await replay(stub, "rust", root, trial)
+            if trial.resume_sample is not None:
+                resume_ms = trial.resume_sample * 1000 / RATE
+                report["cutoff_before_resume"] = any(item["end_ms"] <= resume_ms for item in report["finals"])
+            print("VOX_LATENCY " + json.dumps(report), flush=True)
+        print("VOX_LATENCY " + json.dumps({"completed": len(trials)}), flush=True)
+
+
+def latency_report(path):
+    rows = [
+        json.loads(line.removeprefix("VOX_LATENCY "))
+        for line in path.read_text().splitlines()
+        if line.startswith("VOX_LATENCY ")
+    ]
+    if len(rows) < 3 or rows[0].get("previews") is not True or rows[-1] != {"completed": len(rows) - 2}:
+        raise ValueError(f"{path}: incomplete preview-enabled paired replay")
+    trials = {item["id"]: item for item in rows[1:-1]}
+    if len(trials) != len(rows) - 2:
+        raise ValueError(f"{path}: repeated trial")
+    return rows[0]["fixtures"], trials
+
+
+def correct_trial(report):
+    return report["exact"] and not report["rust_boundary_cutoff"]
+
+
+def paired_latency(base, probe, normal, metric):
+    complete = {
+        name: {i for i in normal if correct_trial(arm[i]) and arm[i][metric] is not None}
+        for name, arm in (("baseline", base), ("candidate", probe))
+    }
+    paired = complete["baseline"] & complete["candidate"]
+    return {
+        "paired": len(paired),
+        "lost_baseline_cases": sorted(complete["baseline"] - complete["candidate"]),
+        "coverage": {name: len(cases) for name, cases in complete.items()},
+        **{
+            name: {f"p{int(q * 100)}": percentile([arm[i][metric] for i in paired], q) for q in (0.5, 0.9)}
+            for name, arm in (("baseline", base), ("candidate", probe))
+        },
+    }
+
+
+def compare_latency(baseline, candidate):
+    base_fingerprint, base = latency_report(baseline)
+    candidate_fingerprint, probe = latency_report(candidate)
+    if base_fingerprint != candidate_fingerprint or base.keys() != probe.keys():
+        raise ValueError("paired replays did not use the same frozen recordings")
+    normal = [trial for trial, item in base.items() if item["cohort"].endswith("_normal")]
+    hold = [trial for trial, item in base.items() if item["cohort"].endswith("_hold")]
+    if not normal or not hold or len(normal) + len(hold) != len(base):
+        raise ValueError("paired replays lack an ordinary or long-hold cohort")
+    accepted = True
+    latency = {}
+    for metric in ("first_reply_pcm_ms", "correct_final_ms"):
+        limits = paired_latency(base, probe, normal, metric)
+        latency[metric] = limits
+        accepted &= (
+            bool(limits["paired"])
+            and not limits["lost_baseline_cases"]
+            and all(limits["candidate"][q] <= limits["baseline"][q] for q in ("p50", "p90"))
+        )
+    outcomes = {
+        name: {
+            "long_cutoffs": sum(arm[i]["cutoff_before_resume"] for i in hold),
+            "missing": sum(arm[i]["missing_final"] for i in arm),
+            "duplicates": sum(arm[i]["duplicate_final"] for i in arm),
+            "continuation_previews_revoked": sum(
+                arm[i]["continuation_previews"] - arm[i]["unrevoked_continuation_previews"] for i in hold
+            ),
+            "continuation_previews_unrevoked": sum(arm[i]["unrevoked_continuation_previews"] for i in hold),
+        }
+        for name, arm in (("baseline", base), ("candidate", probe))
+    }
+    accepted &= outcomes["candidate"]["long_cutoffs"] < outcomes["baseline"]["long_cutoffs"]
+    accepted &= all(outcomes["candidate"][key] <= outcomes["baseline"][key] for key in ("missing", "duplicates"))
+    accepted &= outcomes["candidate"]["continuation_previews_revoked"] > 0
+    accepted &= outcomes["candidate"]["continuation_previews_unrevoked"] == 0
+    lost_holds = [i for i in hold if correct_trial(base[i]) and not correct_trial(probe[i])]
+    accepted &= not lost_holds
+    return {
+        "accepted": accepted,
+        "normal": len(normal),
+        "long_holds": len(hold),
+        "lost_correct_long_holds": lost_holds,
+        "latency": latency,
+        "outcomes": outcomes,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "action",
-        choices=("python", "rust", "bundled", "adaptive", "adaptive-locked", "compare"),
+        choices=("python", "rust", "bundled", "adaptive", "adaptive-locked", "compare", "latency", "compare-latency"),
     )
     parser.add_argument("inputs", nargs="+", type=Path)
     args = parser.parse_args()
@@ -629,6 +752,13 @@ def main():
             asyncio.run(run_adaptive(fixtures))
         case "adaptive-locked", [fixtures]:
             asyncio.run(run("rust", fixtures, adaptive=True))
+        case "latency", [fixtures]:
+            asyncio.run(run_latency(fixtures))
+        case "compare-latency", [baseline, candidate]:
+            report = compare_latency(baseline, candidate)
+            print(json.dumps(report, indent=2))
+            if not report["accepted"]:
+                raise SystemExit(1)
         case _:
             parser.error("supply one fixture directory or two replay logs")
 

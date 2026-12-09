@@ -86,7 +86,8 @@ jobs:
             tee native-calibration.json
           "$RUNNER_TEMP/vox-fit/bin/python" -B "$GITHUB_WORKSPACE/experiments/speech-cuda/turn-replay/fit_endpoint.py" \
             --train latency-fit.log --calibration latency-validation.log --locked locked-exclusions.jsonl \
-            --holdout latency-blind.jsonl --baseline native-calibration.json | tee latency-selection.json
+            --holdout latency-blind.jsonl --baseline native-calibration.json \
+            --additional-training fit.log | tee latency-selection.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
