@@ -258,13 +258,22 @@ def isolated_job(action, image, client, run_id):
                     "volumeMounts": [assets, harness],
                 },
             ],
-            "volumes": [
-                scratch_volume(),
-                {"name": "harness", "configMap": {"name": f"vox-compare-{action}-{run_id}"}},
-            ],
+            "volumes": [scratch_volume(), isolated_harness(action, run_id)],
         },
         4200,
     )
+
+
+def isolated_harness(action, run_id):
+    config = {"name": f"vox-compare-{action}-{run_id}"}
+    if action == "adaptive":
+        config["items"] = [
+            {"key": "serve.sh", "path": "serve.sh"},
+            {"key": "replay.py", "path": "replay.py"},
+            {"key": "rust-turn-fixtures.py", "path": "rust-turn-fixtures.py"},
+            {"key": "fixtures.json", "path": "turn-replay/fixtures.json"},
+        ]
+    return {"name": "harness", "configMap": config}
 
 
 def bundled_job(image, client, run_id):

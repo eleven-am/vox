@@ -74,6 +74,10 @@ class CompareJobTest(unittest.TestCase):
             pod["volumes"][-1]["configMap"]["name"],
             f"vox-compare-adaptive-{self.run_id}",
         )
+        self.assertIn(
+            {"key": "fixtures.json", "path": "turn-replay/fixtures.json"},
+            pod["volumes"][-1]["configMap"]["items"],
+        )
 
         locked = adaptive_locked_job(self.build, client, self.run_id)
         locked_pod = locked["spec"]["template"]["spec"]
