@@ -152,7 +152,8 @@ class FitTests(unittest.TestCase):
         self.assertEqual(chosen[0], fitted)
         self.assertEqual(report["candidate_cutoffs"], 0)
         self.assertLessEqual(
-            report["candidate_release_silence_samples"]["p90"], report["baseline_release_silence_samples"]["p90"]
+            report["candidate_last_word_to_eligible_samples"]["p90"],
+            report["baseline_last_word_to_eligible_samples"]["p90"],
         )
 
     def test_joint_likelihood_gradient_matches_finite_differences(self):

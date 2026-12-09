@@ -25,6 +25,7 @@ class Pause:
     horizon: int
     resumed_at: int | None
     labeled_long_hold: bool = False
+    vad_end_from_last_word: int = 0
 
     def features(self):
         return (
@@ -215,6 +216,7 @@ def observed_pauses(case, unmatched):
             horizon,
             event,
             labeled_long_hold,
+            end - last_word,
         )
     if expected_resumes:
         if unmatched is None:
@@ -357,6 +359,10 @@ def long_pause_cutoffs(model, holds, threshold):
     return sum(f32(model.risk(pause, pause.horizon)) <= threshold for pause in holds)
 
 
+def last_word_to_eligible(pause, release):
+    return release + pause.vad_end_from_last_word
+
+
 def select_latency_policy(baseline, baseline_threshold, fitted, calibration, additional_models=()):
     ordinary = [pause for pause in calibration if pause.resumed_at is None]
     holds = [pause for pause in calibration if pause.labeled_long_hold]
@@ -368,7 +374,7 @@ def select_latency_policy(baseline, baseline_threshold, fitted, calibration, add
     ]
     if not baseline_pairs:
         raise ValueError("baseline never released an ordinary turn in calibration")
-    limits = points([release for _, release in baseline_pairs])
+    limits = points([last_word_to_eligible(pause, release) for pause, release in baseline_pairs])
     base_cutoffs = long_pause_cutoffs(baseline, holds, baseline_threshold)
     alternatives = []
     for model in (baseline, fitted, *additional_models):
@@ -377,14 +383,20 @@ def select_latency_policy(baseline, baseline_threshold, fitted, calibration, add
         thresholds.update(
             f32(model.risk(pause, target))
             for pause, _ in baseline_pairs
-            for target in (*limits.values(), pause.horizon)
+            for target in (pause.horizon, *(limit - pause.vad_end_from_last_word for limit in limits.values()))
             if pause.entry <= target <= pause.horizon
         )
         for threshold in sorted(thresholds):
             released = [earliest_release(model, pause, threshold) for pause, _ in baseline_pairs]
             if any(sample is None for sample in released):
                 continue
-            latency = points(released)
+            delays = [
+                last_word_to_eligible(pause, release)
+                for (pause, _), release in zip(baseline_pairs, released, strict=True)
+            ]
+            if any(delay < 0 for delay in delays):
+                continue
+            latency = points(delays)
             cutoffs = long_pause_cutoffs(model, holds, threshold)
             if cutoffs < base_cutoffs:
                 alternatives.append((cutoffs, latency["p50"], latency["p90"], model, threshold, latency))
@@ -394,20 +406,20 @@ def select_latency_policy(baseline, baseline_threshold, fitted, calibration, add
         "long_holds_scored": len(holds),
         "long_hold_groups_scored": len({pause.group for pause in holds}),
         "baseline_cutoffs": base_cutoffs,
-        "baseline_release_silence_samples": limits,
+        "baseline_last_word_to_eligible_samples": limits,
     }
     feasible = [lane for lane in alternatives if all(lane[-1][key] <= limits[key] for key in limits)]
     if not feasible:
         fastest = min(alternatives, key=lambda lane: (lane[1], lane[2], lane[0]), default=None)
         if fastest is not None:
-            summary["fastest_cutoff_reduction"] = {"cutoffs": fastest[0], "release_silence_samples": fastest[-1]}
+            summary["fastest_cutoff_reduction"] = {"cutoffs": fastest[0], "last_word_to_eligible_samples": fastest[-1]}
         return None, {**summary, "accepted": False}
     cutoffs, _, _, model, threshold, latency = min(feasible, key=lambda lane: lane[:3])
     return (model, threshold), {
         **summary,
         "accepted": True,
         "candidate_cutoffs": cutoffs,
-        "candidate_release_silence_samples": latency,
+        "candidate_last_word_to_eligible_samples": latency,
         "max_resume_risk": threshold,
     }
 
