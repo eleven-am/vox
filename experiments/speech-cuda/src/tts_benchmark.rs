@@ -104,7 +104,9 @@ impl Fantine {
         if reference.sample_rate() != SAMPLE_RATE
             || reference.samples().len() != 3 * SAMPLE_RATE as usize
         {
-            return Err(format!("{name} must contain exactly three seconds at 24 kHz"));
+            return Err(format!(
+                "{name} must contain exactly three seconds at 24 kHz"
+            ));
         }
         let mut generation = pocket::generation_with_reference(&reference, 2);
         if matches!(self, Self::LowerTemperature) {
@@ -192,7 +194,13 @@ pub fn run(directory: &Path, name: &str) -> Result<(), String> {
     for (index, case) in cases.into_iter().enumerate() {
         for iteration in 0..=WARM_RUNS {
             let capture = iteration == 0 && model.uses_worker_silence_scale();
-            let result = measure(&engine, model, &generation, case, RunMode::Render { capture })?;
+            let result = measure(
+                &engine,
+                model,
+                &generation,
+                case,
+                RunMode::Render { capture },
+            )?;
             report(name, case, iteration, index == 0 && iteration == 0, &result);
             if iteration == 0 {
                 save_audio(name, case, &result)?;
@@ -249,7 +257,10 @@ fn write_float_pcm(path: &str, samples: &[f32]) -> Result<(), String> {
 }
 
 fn encode_float_pcm(samples: &[f32]) -> Vec<u8> {
-    samples.iter().flat_map(|sample| sample.to_le_bytes()).collect()
+    samples
+        .iter()
+        .flat_map(|sample| sample.to_le_bytes())
+        .collect()
 }
 
 fn report(name: &str, case: Case, iteration: usize, cold: bool, result: &Measurement) {
@@ -507,7 +518,11 @@ mod tests {
     #[test]
     fn quality_arms_render_identical_texts() {
         let cases = Arm::parse("kokoro-quality").unwrap().cases;
-        for name in ["fantine-original", "fantine-pause", "fantine-pause-low-temp"] {
+        for name in [
+            "fantine-original",
+            "fantine-pause",
+            "fantine-pause-low-temp",
+        ] {
             assert_eq!(
                 Arm::parse(name).unwrap().cases.map(|case| case.text),
                 cases.map(|case| case.text)
