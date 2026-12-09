@@ -88,16 +88,12 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
         r#"{"input":"A short example for Rust Vox.","voice":"af_heart","response_format":"wav"}"#,
         &speech_url,
     ]);
-    let (transcript, wav, ()) = tokio::join!(
-        transcribe,
-        synthesize,
-        timeout(
-            Duration::from_secs(60),
-            verify_live(grpc_url, &live_pcm.stdout)
-        )
-        .await
-        .unwrap(),
+    let live_call = timeout(
+        Duration::from_secs(60),
+        verify_live(grpc_url, &live_pcm.stdout),
     );
+    let (transcript, wav, live_result) = tokio::join!(transcribe, synthesize, live_call);
+    live_result.expect("live gRPC did not finish during HTTP audio acceptance");
     let transcript: serde_json::Value = serde_json::from_slice(&transcript).unwrap();
     assert!(
         normalize(transcript["text"].as_str().unwrap())
