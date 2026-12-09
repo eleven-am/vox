@@ -58,7 +58,7 @@ class PreviewEvidence:
     end_ms: int
     received_ms: float
     text: str
-    preceding_final: bool
+    preceding_commit: bool
 
 
 @dataclass
@@ -219,6 +219,7 @@ async def send_reply(call, generation=GENERATION, output=None, text=REPLY):
 
 async def receive(call, trial, last_word, request_reply, result, arm):
     response_id = None
+    committed = False
     clock = asyncio.get_running_loop()
     while (event := await call.read()) is not grpc.aio.EOF:
         received = clock.time()
@@ -234,7 +235,7 @@ async def receive(call, trial, last_word, request_reply, result, arm):
                         preview.end_ms,
                         round(1000 * (received - last_word), 1),
                         preview.transcript,
-                        bool(result.finals),
+                        committed,
                     )
                 )
         elif kind == "turn_preview_revoked":
@@ -245,7 +246,9 @@ async def receive(call, trial, last_word, request_reply, result, arm):
         elif kind == "turn_eou_predicted":
             prediction = event.turn_eou_predicted
             result.endpoint_verdicts.append((prediction.decision, prediction.action))
+            committed |= prediction.action == "commit"
         elif kind == "transcript_done":
+            committed = True
             item = event.transcript_done
             if item.preview_id in result.revocations:
                 raise RuntimeError(f"{trial.id}: a final referenced a revoked preview")

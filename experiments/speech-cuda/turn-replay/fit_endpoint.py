@@ -531,7 +531,7 @@ def attach_preview_scores(evidence, rows, scorer):
             if not previews or not previews[0]["text"].strip():
                 scored.append(pause)
                 continue
-            if previews[0].get("preceding_final") is not False:
+            if previews[0].get("preceding_commit") is not False:
                 scored.append(pause)
                 continue
             arrival = round(previews[0]["received_ms"] * RATE / 1000) - pause.vad_end_from_last_word

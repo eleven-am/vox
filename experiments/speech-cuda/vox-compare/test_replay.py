@@ -188,6 +188,9 @@ class ReplayMeasurements(unittest.TestCase):
 
 
 class FixtureServer(ConversationServiceServicer):
+    def __init__(self, preview_after_commit=False):
+        self.preview_after_commit = preview_after_commit
+
     async def Converse(self, messages, context):
         request = await anext(messages)
         yield wire.ConverseServerMessage(
@@ -200,6 +203,13 @@ class FixtureServer(ConversationServiceServicer):
             kind = message.WhichOneof("msg")
             if kind == "audio_append" and not sent:
                 sent = True
+                if self.preview_after_commit:
+                    yield wire.ConverseServerMessage(
+                        turn_eou_predicted=wire.ConversationTurnEouPredicted(action="commit", end_ms=20)
+                    )
+                    yield wire.ConverseServerMessage(
+                        turn_preview=wire.ConversationTurnPreview(preview_id=1, transcript="Bonjour.", end_ms=20)
+                    )
                 yield wire.ConverseServerMessage(
                     transcript_done=wire.ConversationTranscriptDone(
                         transcript="Bonjour.",
@@ -224,9 +234,9 @@ class FixtureServer(ConversationServiceServicer):
 
 
 class SharedGrpcReplay(unittest.IsolatedAsyncioTestCase):
-    async def test_same_rpc_receives_session_final_and_reply_audio(self):
+    async def replay_recording(self, *, collect_text=False, preview_after_commit=False):
         server = grpc.aio.server()
-        add_ConversationServiceServicer_to_server(FixtureServer(), server)
+        add_ConversationServiceServicer_to_server(FixtureServer(preview_after_commit), server)
         port = server.add_insecure_port("127.0.0.1:0")
         await server.start()
         self.addAsyncCleanup(server.stop, 0)
@@ -237,9 +247,16 @@ class SharedGrpcReplay(unittest.IsolatedAsyncioTestCase):
                 wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
                 wav.writeframes(bytes(640))
             async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
-                measured = await asyncio.wait_for(
-                    replay(ConversationServiceStub(channel), "rust", root, trial, tail=0.1),
+                return await asyncio.wait_for(
+                    replay(ConversationServiceStub(channel), "rust", root, trial, tail=0.1, collect_text=collect_text),
                     timeout=3,
                 )
+
+    async def test_same_rpc_receives_session_final_and_reply_audio(self):
+        measured = await self.replay_recording()
         self.assertTrue(measured["exact"])
         self.assertIsNotNone(measured["first_reply_pcm_ms"])
+
+    async def test_preview_between_commit_and_final_is_not_precommit_evidence(self):
+        measured = await self.replay_recording(collect_text=True, preview_after_commit=True)
+        self.assertTrue(measured["preview_text"][0]["preceding_commit"])

@@ -80,9 +80,9 @@ class EvidenceTests(unittest.TestCase):
         row = {
             "last_word_sample": 39_000,
             "previews": [
-                {"end_ms": 749, "received_ms": -1500, "text": "wrong pause", "preceding_final": False},
-                {"end_ms": 750, "received_ms": -1000, "text": "opening preview", "preceding_final": False},
-                {"end_ms": 2456, "received_ms": 740, "text": "final preview", "preceding_final": False},
+                {"end_ms": 749, "received_ms": -1500, "text": "wrong pause", "preceding_commit": False},
+                {"end_ms": 750, "received_ms": -1000, "text": "opening preview", "preceding_commit": False},
+                {"end_ms": 2456, "received_ms": 740, "text": "final preview", "preceding_commit": False},
             ],
         }
         with patch("fit_endpoint.FlashTurn.score", autospec=True, return_value=0.8) as score:
@@ -99,7 +99,7 @@ class EvidenceTests(unittest.TestCase):
         evidence = Evidence({"trial": "recording"}, "a" * 64, tuple(labeled_pauses(trial)), 0)
         row = {
             "last_word_sample": 39_000,
-            "previews": [{"end_ms": 2456, "received_ms": 740, "text": "suffix", "preceding_final": True}],
+            "previews": [{"end_ms": 2456, "received_ms": 740, "text": "suffix", "preceding_commit": True}],
         }
         with patch("fit_endpoint.FlashTurn.score", autospec=True) as score:
             collected, _ = attach_preview_scores(evidence, {"trial": row}, FlashTurn.__new__(FlashTurn))
