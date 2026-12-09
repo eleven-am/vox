@@ -248,16 +248,22 @@ ConversationService.Converse(stream ConverseClientMessage) returns (stream Conve
 The gRPC fields mirror the conversation event names. For example,
 `response.audio.delta` maps to gRPC `audio_delta`.
 
-#### Rust gRPC: opt-in preparation before the final transcript
+#### Rust: opt-in preparation before the final transcript
 
 An agent can request `session_update.turn_previews` and must verify
 `session_created.turn_previews` before using this feature. Python Vox rejects
 requests for turn previews. Existing sessions do not receive preview events.
+On PondSocket use `session.update.session.turn_previews` and inspect
+`session.created.session.turn_previews`. The control channel carries
+`turn.preview` and `turn.preview.revoked`; the browser data channel does not
+receive draft transcripts.
 
 `turn_preview` carries a transcript snapshot and a session-scoped `preview_id`.
 It is a separate event from caption deltas and is not a completed user turn.
-Rust Vox can emit it when the existing decode finishes during a pause, without
-changing the turn-release policy. It does not preview an unfinished assistant interruption
+Rust Vox can emit it when the existing decode finishes during a pause and
+processed audio still leaves the turn open. A decode ready to commit goes
+straight to final instead. This does not change the turn-release policy.
+It does not preview an unfinished assistant interruption
 or a user turn assembled across long-audio rollover windows. It can omit a
 preview under backpressure; the final transcript still follows the normal path.
 
@@ -268,6 +274,14 @@ invalidates all unfinished work. Ignore any result that arrives after revocation
 Only `transcript_done` authorizes acting on the turn. Reuse a draft only if its
 ID and exact text match that final; otherwise cancel it and prepare from the
 final text. The final's preview ID is absent when there is no eligible draft.
+
+On Rust RTC, the existing browser bootstrap profile `browser_default` (including
+`browser` and `web`) accepts the legacy `livekit` selector and selects Smart Turn.
+`session.created.session.turn_detector` is authoritative. The old browser
+Parakeet and Kokoro ONNX model IDs also map to the bundled Rust engines.
+Python-specific numeric policy overrides and additional Python turn profiles are
+rejected rather than silently ignored. This is a wire migration, not a claim of
+identical endpoint decisions.
 
 ## Internal Transport Boundary
 

@@ -209,6 +209,16 @@
           <option value="noisy_room">noisy_room</option>
         </select>
       </label>
+      <label>
+        Turn detector
+        <select id="turnDetector">
+          <option value="livekit">LiveKit (Python)</option>
+          <option value="smart-turn">Smart Turn (Rust)</option>
+        </select>
+      </label>
+      <label>
+        <input id="turnPreviews" type="checkbox" disabled> Request Rust turn previews
+      </label>
     </section>
 
     <section>
@@ -315,6 +325,8 @@
     const voiceInput = document.querySelector("#voice");
     const icePolicyInput = document.querySelector("#icePolicy");
     const turnProfileInput = document.querySelector("#turnProfile");
+    const turnDetectorInput = document.querySelector("#turnDetector");
+    const turnPreviewsInput = document.querySelector("#turnPreviews");
     const micDeviceInput = document.querySelector("#micDevice");
     const outputDeviceInput = document.querySelector("#outputDevice");
     const audioPresetInput = document.querySelector("#audioPreset");
@@ -923,13 +935,18 @@
     function handleWireEvent(event) {
       const type = event.type || "message";
       timeline(type, event);
-      if (type === "client.event") {
+      if (type === "client.event" || type === "browser.event") {
         appendDataEvent("backend<-browser", {
           event: event.event,
           payload: Object.prototype.hasOwnProperty.call(event, "payload") ? event.payload : null
         });
       }
-      if (type === "session.created") setStatus(turnStateEl, "listening");
+      if (type === "session.created") {
+        setStatus(turnStateEl, "listening");
+        if (turnPreviewsInput.checked && !event.session?.turn_previews) {
+          log("preview.unavailable", { detector: event.session?.turn_detector });
+        }
+      }
       if (type === "response.created") {
         setStatus(playbackStateEl, "starting");
         attachAssistantAudio();
@@ -1042,7 +1059,8 @@
             voice: voiceInput.value,
             turn_profile: turnProfileInput.value,
             vad_backend: "silero",
-            turn_detector: "livekit"
+            turn_detector: turnDetectorInput.value,
+            ...(turnPreviewsInput.checked ? { turn_previews: true } : {})
           }
         });
         flushCandidates();
@@ -1292,6 +1310,12 @@
       restrictOwnAudioInput,
       suppressLocalAudioPlaybackInput
     ].forEach((input) => input.addEventListener("change", markCustomPreset));
+    turnDetectorInput.addEventListener("change", () => {
+      const rust = turnDetectorInput.value === "smart-turn";
+      turnPreviewsInput.disabled = !rust;
+      turnPreviewsInput.checked = rust;
+    });
+
     sendTextBtn.addEventListener("click", () => {
       if (!controlJoined) return;
       clearAssistantAudio();

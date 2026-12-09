@@ -5,7 +5,7 @@ ENV SHERPA_ONNX_LIB_DIR=/opt/sherpa/lib
 ENV LD_LIBRARY_PATH=/opt/sherpa/lib
 ENV ORT_LIB_PATH=/opt/sherpa/lib ORT_PREFER_DYNAMIC_LINK=1 ORT_SKIP_DOWNLOAD=1
 
-RUN apt-get update && apt-get install -y --no-install-recommends bzip2 curl ca-certificates libprotobuf-dev libssl-dev pkg-config protobuf-compiler
+RUN apt-get update && apt-get install -y --no-install-recommends bzip2 cmake curl ca-certificates libprotobuf-dev libssl-dev pkg-config protobuf-compiler
 RUN mkdir -p /opt/sherpa && \
     curl --fail --silent --show-error --location --retry 3 \
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/${SHERPA_ARCHIVE}" \
@@ -25,7 +25,7 @@ FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04 AS test
 ENV SHERPA_ONNX_LIB_DIR=/opt/sherpa/lib
 ENV LD_LIBRARY_PATH=/opt/sherpa/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64
 ENV ORT_LIB_PATH=/opt/sherpa/lib ORT_PREFER_DYNAMIC_LINK=1 ORT_SKIP_DOWNLOAD=1
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential ffmpeg ca-certificates util-linux espeak-ng libprotobuf-dev libssl-dev pkg-config protobuf-compiler
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake ffmpeg ca-certificates util-linux espeak-ng libprotobuf-dev libssl-dev pkg-config protobuf-compiler
 COPY --from=build /opt/sherpa/lib/ /opt/sherpa/lib/
 COPY --from=build /work/rust/target/release/vox-stt-cuda-worker /usr/local/bin/vox-stt-cuda-worker
 COPY --from=build /work/rust/target/release/vox-kokoro-cuda-worker /work/rust/target/release/vox-pocket-cuda-worker /usr/local/bin/

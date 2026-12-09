@@ -558,6 +558,13 @@ message ConversationSessionCreated {
   string turn_profile = 1;
   ConversationTurnPolicy policy = 2;
   bool turn_previews = 3;
+  string turn_detector = 4;
+  string stt_model = 5;
+  string tts_model = 6;
+  string voice = 7;
+  string language = 8;
+  uint32 sample_rate = 9;
+  string vad_backend = 10;
 }
 
 message ConversationSpeechStarted {

@@ -25,6 +25,16 @@ pub(crate) struct SessionVoice {
     language: String,
 }
 
+impl SessionVoice {
+    pub(crate) fn name(&self) -> &str {
+        &self.voice
+    }
+
+    pub(crate) fn language(&self) -> &str {
+        &self.language
+    }
+}
+
 pub(crate) struct OpenedReply {
     pub effective: ConversationResponseOutput,
     pub sample_rate: u32,
@@ -74,6 +84,10 @@ impl SynthesisModels {
             self.pocket_reference(&selected.voice).await?;
         }
         Ok(selected)
+    }
+
+    pub(crate) fn session_model(&self, voice: &SessionVoice) -> vox_tts::Result<String> {
+        self.catalog().model_name(voice.model).map(str::to_owned)
     }
 
     pub(crate) async fn open_reply(

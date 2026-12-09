@@ -1,8 +1,10 @@
 use vox_stt::SAMPLE_RATE;
 
 use crate::grpc::wire::{ConversationSessionUpdate, ConversationTurnPolicy};
+use crate::speech::PARAKEET_MODEL;
 
-const STT: &str = "parakeet-stt:tdt-0.6b-v3";
+pub(super) const VAD: &str = "silero";
+pub(super) const TURN_DETECTOR: &str = "smart-turn";
 pub(super) struct Settings {
     pub sample_rate: u32,
     pub allow_interruptions: bool,
@@ -13,10 +15,13 @@ pub(super) struct Settings {
 
 impl Settings {
     pub fn from_update(update: ConversationSessionUpdate) -> Result<Self, &'static str> {
-        if !allowed(&update.stt_model, STT)
-            || !allowed(&update.vad_backend, "silero")
-            || !allowed(&update.turn_detector, "smart-turn")
-            || !matches!(update.turn_profile.as_str(), "" | "default")
+        if !allowed(&update.stt_model, PARAKEET_MODEL)
+            || !allowed(&update.vad_backend, VAD)
+            || !allowed(&update.turn_detector, TURN_DETECTOR)
+            || !matches!(
+                update.turn_profile.as_str(),
+                "" | "default" | "browser_default"
+            )
         {
             return Err("unsupported recognition model, detector, or profile");
         }

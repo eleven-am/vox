@@ -93,9 +93,11 @@ async fn serve(
     let smart_turn = vox_stt::SmartTurn::load(smart_turn)?;
     smart_turn.warm().await?;
     let vox = Arc::new(start()?);
-    let app = vox::http::router(vox.clone(), key.clone(), upload_limit)?;
+    let rtc = vox::rtc::Rtc::from_env(vox.clone(), smart_turn.clone())?;
+    let app = vox::http::router(vox.clone(), key.clone(), upload_limit)?
+        .merge(rtc.router(key.clone()).await?);
     let grpc = async {
-        vox::grpc::serve_listener(vox.clone(), smart_turn, grpc_listener, key).await?;
+        vox::grpc::serve_with_rtc(vox.clone(), smart_turn, rtc, grpc_listener, key).await?;
         Ok::<(), Box<dyn Error>>(())
     };
     let http = async {

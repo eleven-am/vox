@@ -1121,10 +1121,17 @@ async fn open(client: &mut Client) -> (Commands, Replies) {
 }
 
 pub(super) async fn open_with_previews(client: &mut Client) -> (Commands, Replies) {
+    open_with_preview_mode(client, true).await
+}
+
+pub(super) async fn open_with_preview_mode(
+    client: &mut Client,
+    enabled: bool,
+) -> (Commands, Replies) {
     open_conversation(
         client,
         wire::ConversationSessionUpdate {
-            turn_previews: true,
+            turn_previews: enabled,
             ..Default::default()
         },
     )

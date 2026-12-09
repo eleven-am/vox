@@ -10,6 +10,7 @@ on:
       - rust/**
       - proto/vox.proto
       - examples/*rust_mic_echo.py
+      - examples/rtc-browser-client.html
       - experiments/speech-cuda/fetch-model.sh
       - experiments/speech-cuda/rust-turn-fixtures.py
       - experiments/speech-cuda/vox-compare/**
@@ -19,6 +20,7 @@ on:
       - rust/**
       - proto/vox.proto
       - examples/*rust_mic_echo.py
+      - examples/rtc-browser-client.html
       - experiments/speech-cuda/fetch-model.sh
       - .github/workflows/rust-stt.yml
       - src/vox/streaming/assets/silero_vad.onnx
@@ -61,6 +63,9 @@ jobs:
         run: |
           python -m pip install --only-binary=:all: 'grpcio>=1.80.0' 'protobuf>=6.31.1,<7'
           python -B -m unittest discover -s examples -p test_rust_mic_echo.py -v
+      - name: Check the browser test client script
+        run: |
+          sed -n '/^  <script>$/,/^  <\/script>$/p' examples/rtc-browser-client.html | sed '1d;$d' | node --check
 
   build:
     runs-on: ubuntu-24.04

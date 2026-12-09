@@ -95,6 +95,32 @@ OpenAI's separate consent-recording ID. The registry is shared by clients
 authenticated with this instance's API key; it does not provide tenant
 isolation. Do not mount the SQLite database on a shared multi-writer volume.
 
+## Browser conversation
+
+The Rust server accepts the existing RTC bootstrap at `POST /v1/rtc/sessions`
+and the PondSocket control route `/v1/socket`, channel `/rtc/{session_id}`.
+Backend applications can instead use `RtcService.CreateSession` and
+`RtcService.Control`. Assistant audio and microphone audio use WebRTC Opus;
+native data-channel messages carry events, not audio bytes. See
+[conversation events](conversation-events.md) for signaling and preview
+semantics. Configure `VOX_CORS_ORIGINS` for the cross-origin browser test, and
+`VOX_RTC_UDP_BIND` to choose a server bind address instead of automatic UDP
+addresses and ports. Keep the API key on the application's backend in deployed
+clients.
+
+For an isolated speaker check, use `examples/rtc-browser-client.html` with
+**Smart Turn (Rust)**. Check that speaker playback completes without mic speech,
+short interruptions do not clear a response, and real barge-in does. For a
+latency comparison, keep the same backend model, voice and playback path and
+pair previews on/off on the same recorded inputs. Compare last word to first
+audible reply, not the timestamp of an early draft or the first RTP silence
+packet. Report cutoffs and wrong final transcripts separately.
+
+Rust still reports `playout_unavailable` for cancelled spoken history. Python's
+spoken-prefix reconstruction requires synthesis-span ownership that the
+current Rust TTS stream does not expose. Do not treat generated text as spoken
+history or replace a deployment that requires this capability.
+
 ## OpenAI SDK verification
 
 On an isolated GPU deployment, point an unmodified SDK at the HTTP listener.

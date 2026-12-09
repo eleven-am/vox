@@ -404,9 +404,6 @@ async fn run_live(
                         emit(&transcripts, event).await?;
                     }
                     if let Decoded::Final(window) = decoded {
-                        if let Some(preview) = processor.segmenter.preview(&window) {
-                            turn.offer_preview(preview, &transcripts);
-                        }
                         turn.accept_decode(window);
                     }
                 }
@@ -429,11 +426,13 @@ async fn run_live(
         .await
         .map_err(live_cpu_error)??;
         processor = processed.processor;
+        let backlog_drained = !end && frames.is_empty();
         processor.segmenter.release_after_packet(
-            !end && frames.is_empty(),
+            backlog_drained,
             turn.recognized_pause(),
             &mut processed.events,
         )?;
+        let preview_eligible = backlog_drained && stays_open_for_preview(&processed.events);
         for event in processed.events {
             match event {
                 SegmenterEvent::Candidate(window) => turn.set_candidate(window, &mut decoder),
@@ -445,12 +444,12 @@ async fn run_live(
                     turn.retain_paused(&mut decoder, &transcripts).await?;
                 }
                 SegmenterEvent::Ended => turn.finish(&mut decoder, &transcripts).await?,
-                SegmenterEvent::Committed { preview } => {
-                    turn.commit_ready(&mut decoder, &transcripts, preview)
-                        .await?;
-                }
+                SegmenterEvent::Committed => turn.commit_ready(&mut decoder, &transcripts).await?,
                 SegmenterEvent::Notify(event) => emit(&transcripts, event).await?,
             }
+        }
+        if preview_eligible && frames.is_empty() {
+            turn.preview_open_pause(&processor.segmenter, &transcripts);
         }
         if end {
             return Ok(());
@@ -464,6 +463,19 @@ async fn run_live(
             decoder.start_evidence(scan, samples);
         }
     }
+}
+
+fn stays_open_for_preview(events: &[SegmenterEvent]) -> bool {
+    !events.iter().any(|event| {
+        matches!(
+            event,
+            SegmenterEvent::Committed
+                | SegmenterEvent::Ended
+                | SegmenterEvent::Resumed
+                | SegmenterEvent::Rollover(_)
+                | SegmenterEvent::RetainPaused
+        )
+    })
 }
 
 fn live_cpu_error(error: tokio::task::JoinError) -> Error {
@@ -583,6 +595,15 @@ impl LiveTurn {
         decoder.cancel_final_request();
     }
 
+    fn preview_open_pause(&mut self, segmenter: &Segmenter, transcripts: &mpsc::Sender<LiveEvent>) {
+        let Some(Candidate::Recognized(window)) = &self.candidate else {
+            return;
+        };
+        if let Some(preview) = segmenter.preview(window) {
+            self.offer_preview(preview, transcripts);
+        }
+    }
+
     fn offer_preview(&mut self, preview: PreviewDraft, transcripts: &mpsc::Sender<LiveEvent>) {
         let PreviewDraft { id, segment } = preview;
         if self.stitched.is_none()
@@ -653,14 +674,13 @@ impl LiveTurn {
         transcripts: &mpsc::Sender<LiveEvent>,
     ) -> Result<()> {
         let recognized = self.take_recognized(decoder).await?;
-        self.publish_final(recognized, transcripts, None).await
+        self.publish_final(recognized, transcripts).await
     }
 
     async fn commit_ready(
         &mut self,
         decoder: &mut LiveDecoder,
         transcripts: &mpsc::Sender<LiveEvent>,
-        preview: Option<PauseId>,
     ) -> Result<()> {
         let recognized = match self.candidate.take() {
             Some(Candidate::Recognized(window)) => Some(window),
@@ -672,26 +692,18 @@ impl LiveTurn {
             }
         };
         decoder.cancel_request();
-        self.publish_final(recognized, transcripts, preview).await
+        self.publish_final(recognized, transcripts).await
     }
 
     async fn publish_final(
         &mut self,
         recognized: Option<RecognizedWindow>,
         transcripts: &mpsc::Sender<LiveEvent>,
-        preview: Option<PauseId>,
     ) -> Result<()> {
         if let Some(window) = recognized {
             if self.stitched.is_some() {
                 self.append_window(window, transcripts).await?;
             } else {
-                if preview
-                    .is_some_and(|id| window.pause == Some(id) && self.offered_preview != Some(id))
-                {
-                    if let Some(event) = window.preview() {
-                        self.offer_preview(event, transcripts);
-                    }
-                }
                 self.offered_preview = None;
                 let RecognizedWindow {
                     recognition,
@@ -1128,7 +1140,7 @@ enum SegmenterEvent {
     Rollover(AudioWindow),
     RetainPaused,
     Ended,
-    Committed { preview: Option<PauseId> },
+    Committed,
     Notify(LiveEvent),
 }
 
@@ -1293,8 +1305,7 @@ impl Segmenter {
             #[cfg(feature = "turn-replay")]
             endpoint.observe_commit(cursor);
             endpoint.resume();
-            let preview = self.active_pause.take().filter(|_| self.mode.turn_previews);
-            SegmenterEvent::Committed { preview }
+            SegmenterEvent::Committed
         } else if confirmed_silence(end, cursor) < TURN_SILENCE_SAMPLES {
             return Ok(());
         } else {
@@ -1844,7 +1855,7 @@ mod tests {
         turn.set_candidate(audio_window(8_000), &mut decoder);
         let outcome = timeout(
             Duration::from_secs(2),
-            turn.commit_ready(&mut decoder, &output, None),
+            turn.commit_ready(&mut decoder, &output),
         )
         .await
         .expect("automatic release must not wait for recognition");
@@ -1876,9 +1887,7 @@ mod tests {
             speech_onset: None,
             recognition: recognized_length(&[0.0; 8_000]).unwrap(),
         });
-        turn.commit_ready(&mut decoder, &output, Some(PauseId(2)))
-            .await
-            .unwrap();
+        turn.commit_ready(&mut decoder, &output).await.unwrap();
         for (start_sample, end_sample) in [(0, 8_000), (320_000, 328_000)] {
             assert_eq!(
                 events.recv().await,
@@ -1898,7 +1907,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_ready_commit_keeps_at_most_one_preview_before_the_final() {
+    async fn a_ready_commit_never_invents_a_preview() {
         let scheduler = Scheduler::start(Limits::default(), || Ok(recognized_length)).unwrap();
         let mut decoder = LiveDecoder::new(scheduler.admit(Work::Live).unwrap());
         for already_offered in [false, true] {
@@ -1915,13 +1924,13 @@ mod tests {
                 turn.offer_preview(window.preview().unwrap(), &output);
             }
             turn.accept_decode(window);
-            turn.commit_ready(&mut decoder, &output, Some(PauseId(1)))
-                .await
-                .unwrap();
-            assert!(matches!(
-                events.recv().await,
-                Some(LiveEvent::TurnPreview { id: 1, .. })
-            ));
+            turn.commit_ready(&mut decoder, &output).await.unwrap();
+            if already_offered {
+                assert!(matches!(
+                    events.recv().await,
+                    Some(LiveEvent::TurnPreview { id: 1, .. })
+                ));
+            }
             assert_final(&mut events, 8_000);
         }
     }

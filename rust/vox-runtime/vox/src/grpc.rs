@@ -47,6 +47,20 @@ pub async fn serve_listener(
         .await
 }
 
+pub async fn serve_with_rtc(
+    vox: Arc<Vox>,
+    smart_turn: SmartTurn,
+    rtc: Arc<crate::rtc::Rtc>,
+    listener: TcpListener,
+    key: Option<String>,
+) -> Result<(), tonic::transport::Error> {
+    Server::builder()
+        .add_service(service(vox, smart_turn, key.clone()))
+        .add_service(rtc.grpc(key))
+        .serve_with_incoming(TcpListenerStream::new(listener))
+        .await
+}
+
 fn service(
     vox: Arc<Vox>,
     smart_turn: SmartTurn,
@@ -106,7 +120,8 @@ impl ConversationService for Service {
                 }
                 Ok::<_, Status>(())
             };
-            let call = conversation::run(vox, smart_turn, update, command_input, event_output);
+            let call =
+                conversation::run(vox, smart_turn, update, command_input, event_output, None);
             let handle = async {
                 let drive = async {
                     tokio::pin!(read);
@@ -143,7 +158,7 @@ impl ConversationService for Service {
     }
 }
 
-fn authenticate(
+pub(crate) fn authenticate(
     metadata: &tonic::metadata::MetadataMap,
     configured: Option<&str>,
 ) -> Result<(), Status> {

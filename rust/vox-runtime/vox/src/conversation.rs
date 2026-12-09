@@ -26,6 +26,11 @@ use crate::grpc::wire::{
 use crate::synthesis::SessionVoice;
 
 type Sink = mpsc::Sender<Event>;
+
+#[async_trait::async_trait]
+pub(crate) trait OutputPlayout: Send + Sync {
+    async fn drained(&self, response: &str, through_sequence: u32);
+}
 const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;
 const MAX_GENERATIONS: usize = 4096;
 const OUTPUT_DEADLINE: Duration = Duration::from_secs(2);
@@ -57,6 +62,7 @@ pub(crate) async fn run(
     update: wire::ConversationSessionUpdate,
     commands: mpsc::Receiver<Option<Command>>,
     output: Sink,
+    playout: Option<Arc<dyn OutputPlayout>>,
 ) -> Result<(), Status> {
     let voice = vox
         .tts
@@ -90,6 +96,16 @@ pub(crate) async fn run(
             turn_profile: settings.turn_profile.clone(),
             policy: Some(settings.policy()),
             turn_previews: settings.turn_previews,
+            turn_detector: settings::TURN_DETECTOR.into(),
+            stt_model: crate::speech::PARAKEET_MODEL.into(),
+            tts_model: vox
+                .tts
+                .session_model(&voice)
+                .map_err(|error| Status::unavailable(error.to_string()))?,
+            voice: voice.name().into(),
+            language: voice.language().into(),
+            sample_rate: settings.sample_rate,
+            vad_backend: settings::VAD.into(),
         }),
     )
     .await?;
@@ -97,6 +113,7 @@ pub(crate) async fn run(
         vox,
         settings,
         voice,
+        playout,
         output,
         evidence,
         tts_events,
@@ -115,6 +132,7 @@ struct Session {
     vox: Arc<Vox>,
     settings: Settings,
     voice: SessionVoice,
+    playout: Option<Arc<dyn OutputPlayout>>,
     output: Sink,
     evidence: EvidenceControl,
     tts_events: mpsc::Sender<ResponseEvent>,
@@ -147,10 +165,14 @@ impl Session {
                 .and_then(|response| response.candidate.as_ref())
                 .and_then(response::Candidate::deadline);
             let next_audio = self.response.as_ref().map(Response::next_audio_at);
-            let drain_done = self
+            let draining = self
                 .response
                 .as_ref()
-                .is_some_and(|response| response.synthesis_done);
+                .filter(|response| response.synthesis_done);
+            let drain_done = draining.is_some();
+            let playout = self.playout.clone();
+            let drain_response =
+                draining.map(|response| (response.id.response.clone(), response.last_sequence()));
             let has_pcm = pending_pcm.is_some();
             tokio::select! {
                 biased;
@@ -164,7 +186,7 @@ impl Session {
                     }
                 },
                 _ = wait_deadline(deadline) => self.resume_candidate_audio().await?,
-                _ = wait_deadline(next_audio), if deadline.is_none() && drain_done => self.finish_response().await?,
+                _ = wait_for_response_playout(next_audio, playout.as_deref(), drain_response.as_ref()), if deadline.is_none() && drain_done => self.finish_response().await?,
                 event = receive_audio(next_audio, &mut tts), if deadline.is_none() && !drain_done => if let Some(event) = event { self.audio(event).await?; },
                 result = audio.flush_pending(&mut pending_pcm), if has_pcm => result?,
                 command = commands.recv(), if !eof && !has_pcm => match command {
@@ -485,7 +507,7 @@ impl Session {
                         decision: if complete { "complete" } else { "incomplete" }.into(),
                         action: if complete { "commit" } else { "wait" }.into(),
                         delay_ms: 0,
-                        turn_detector: "smart-turn".into(),
+                        turn_detector: settings::TURN_DETECTOR.into(),
                         start_ms: milliseconds(self.turn.speech_start.unwrap_or(end_sample)),
                         end_ms: milliseconds(end_sample),
                     },
@@ -551,7 +573,7 @@ impl Session {
         self.revoke_preview().await?;
         let event = Event::TurnPreview(wire::ConversationTurnPreview {
             preview_id: id,
-            transcript: segment.text,
+            transcript: segment.text.trim().to_owned(),
             start_ms: milliseconds(segment.start_sample),
             end_ms: milliseconds(segment.end_sample),
         });
@@ -709,17 +731,17 @@ impl Session {
                 Ok(None) => Ok(()),
                 Err(error) => self.fail_response(error).await,
             },
-            Output::Done => match response.flush_audio() {
-                Ok(Some(audio)) => {
-                    self.emit_audio(audio).await?;
-                    if let Some(response) = &mut self.response {
-                        response.synthesis_done = true;
-                    }
-                    Ok(())
+            Output::Done => {
+                let tail = match response.flush_audio() {
+                    Ok(tail) => tail,
+                    Err(error) => return self.fail_response(error).await,
+                };
+                response.synthesis_done = true;
+                if let Some(tail) = tail {
+                    self.emit_audio(tail).await?;
                 }
-                Ok(None) => self.finish_response().await,
-                Err(error) => self.fail_response(error).await,
-            },
+                Ok(())
+            }
             Output::Failed(error) => self.fail_response(&error).await,
         }
     }
@@ -978,6 +1000,17 @@ async fn wait_deadline(deadline: Option<Instant>) {
         sleep_until(deadline).await;
     } else {
         pending::<()>().await;
+    }
+}
+
+async fn wait_for_response_playout(
+    deadline: Option<Instant>,
+    playout: Option<&dyn OutputPlayout>,
+    response: Option<&(String, u32)>,
+) {
+    wait_deadline(deadline).await;
+    if let (Some(playout), Some((response, sequence))) = (playout, response) {
+        playout.drained(response, *sequence).await;
     }
 }
 

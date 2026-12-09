@@ -4,6 +4,7 @@ mod auth;
 mod conversation;
 pub mod grpc;
 pub mod http;
+pub mod rtc;
 mod speech;
 mod synthesis;
 mod voices;

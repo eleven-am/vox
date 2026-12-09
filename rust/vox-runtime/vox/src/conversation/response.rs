@@ -310,6 +310,10 @@ impl Response {
         self.next_audio
     }
 
+    pub fn last_sequence(&self) -> u32 {
+        self.sequence
+    }
+
     pub fn audio_sent(&mut self, samples: usize, sent_at: Instant) {
         let duration = Duration::from_secs_f64(samples as f64 / f64::from(self.audio_rate));
         let lateness = sent_at.saturating_duration_since(self.next_audio);

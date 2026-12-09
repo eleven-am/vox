@@ -5,7 +5,7 @@ use tokio::{sync::mpsc::Sender, task::JoinHandle, time::sleep};
 use tonic::{transport::Channel, Streaming};
 
 use super::{
-    grpc_metrics::{control_pcm, open_with_previews, play},
+    grpc_metrics::{control_pcm, open_with_preview_mode, play},
     next_reply, next_wire_reply, normalize, send_command, start_reply, timeout, to_pcm, wire,
     Command, ConversationServiceClient, Duration, Instant, Reply, SAMPLE_RATE,
 };
@@ -165,9 +165,14 @@ pub(super) async fn check(client: &mut ConversationServiceClient<Channel>, root:
             pcm.resize(pcm.len() + SAMPLE_RATE as usize * silence / 1000, 0);
             pcm.extend_from_slice(&continuation);
         }
-        passed &= timeout(Duration::from_secs(22), check_case(client, &pcm, pause_ms))
+        for previews in [false, true] {
+            passed &= timeout(
+                Duration::from_secs(22),
+                check_case(client, &pcm, pause_ms, previews),
+            )
             .await
             .expect("preview test timed out");
+        }
     }
     passed
 }
@@ -176,14 +181,15 @@ async fn check_case(
     client: &mut ConversationServiceClient<Channel>,
     pcm: &[i16],
     pause_ms: u32,
+    previews: bool,
 ) -> bool {
-    let (commands, replies) = open_with_previews(client).await;
+    let (commands, replies) = open_with_preview_mode(client, previews).await;
     let start = Instant::now();
     let last_word = start + Duration::from_secs_f64(pcm.len() as f64 / f64::from(SAMPLE_RATE));
     let tail = SAMPLE_RATE as usize * 5;
     let feed = play(&commands, start, pcm, tail);
     tokio::pin!(feed);
-    let agent = check_agent(&commands, replies, pause_ms, last_word);
+    let agent = check_agent(&commands, replies, pause_ms, last_word, previews);
     tokio::pin!(agent);
     tokio::select! {
         passed = &mut agent => passed,
@@ -196,6 +202,7 @@ async fn check_agent(
     mut replies: Replies,
     pause_ms: u32,
     last_word: Instant,
+    previews: bool,
 ) -> bool {
     let mut agent = Agent::default();
     let mut early_reply_rejected = false;
@@ -204,6 +211,7 @@ async fn check_agent(
     while final_text.is_none() {
         match next_wire_reply(&mut replies).await {
             Reply::TurnPreview(preview) => {
+                assert!(previews, "preview was emitted without opt-in");
                 agent.preview(preview);
                 if pause_ms != 0 && !early_reply_requested {
                     early_reply_requested = true;
@@ -231,25 +239,30 @@ async fn check_agent(
     if Instant::now() < last_word {
         println!(
             "VOX_LIVE_GRPC {}",
-            json!({"kind": "preview_agent_cutoff", "pause_ms": pause_ms})
+            json!({"kind": "preview_agent_cutoff", "pause_ms": pause_ms, "previews":previews})
         );
         return false;
     }
-    if pause_ms != 0 {
+    if previews && pause_ms != 0 {
         assert!(
             early_reply_rejected,
             "held turn allowed a reply before its final"
         );
     }
-    assert_eq!(agent.revoked, usize::from(pause_ms != 0));
+    assert_eq!(agent.revoked, usize::from(previews && pause_ms != 0));
     let final_text = final_text.unwrap();
     let mut expected = "it seems the king will not consent to it".to_owned();
     if pause_ms != 0 {
         expected.push_str(" unless we make a different offer");
     }
     assert_eq!(normalize(&final_text.transcript), expected);
+    let preview_id = final_text.preview_id;
     let reply = agent.committed(final_text, pause_ms).await;
-    assert!(reply.reused, "matching final did not adopt its preview");
+    assert_eq!(
+        reply.reused,
+        preview_id.is_some(),
+        "final advertised an unusable preview"
+    );
     start_reply(commands, "committed", reply.text).await;
     let mut response_id = None;
     loop {
@@ -264,6 +277,7 @@ async fn check_agent(
                     "VOX_LIVE_GRPC {}",
                     json!({
                         "kind": "preview_agent_first_audio", "pause_ms": pause_ms,
+                        "previews": previews, "reused": reply.reused,
                         "last_word_to_first_pcm_ms": last_word.elapsed().as_millis(),
                     })
                 );
