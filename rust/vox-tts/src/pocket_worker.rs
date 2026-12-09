@@ -24,6 +24,7 @@ const CUDA_ARENA_BYTES: u64 = 768 * 1024 * 1024;
 const MAX_COMMAND_BYTES: u64 = MAX_CHUNK_BYTES as u64 + 2048;
 const FLOW_STEPS: i32 = 2;
 const POCKET_STAGES: usize = 5;
+const TEXT_CONDITIONER_STAGE: usize = 4;
 const HEAVY_STAGES: usize = POCKET_STAGES - 1;
 
 pub fn run_pocket_worker() -> Result<()> {
@@ -168,15 +169,20 @@ fn verify_pocket_placement(directory: &Path) -> io::Result<()> {
             traces.len()
         )));
     }
-    let text_conditioner = traces.pop().unwrap();
+    let text_conditioner = traces.remove(TEXT_CONDITIONER_STAGE);
     let events: Vec<Value> =
         serde_json::from_reader(File::open(&text_conditioner)?).map_err(io::Error::other)?;
-    fs::rename(
-        &text_conditioner,
-        text_conditioner.with_extension("pocket-text-conditioner"),
-    )?;
+    let text_conditioner_profile = text_conditioner.with_extension("pocket-text-conditioner");
+    fs::rename(&text_conditioner, &text_conditioner_profile)?;
     verify_placement(directory, HEAVY_STAGES)?;
-    verify_text_conditioner(events)
+    verify_text_conditioner(events)?;
+    for profile in traces
+        .into_iter()
+        .chain(std::iter::once(text_conditioner_profile))
+    {
+        fs::remove_file(profile)?;
+    }
+    Ok(())
 }
 
 fn verify_text_conditioner(events: Vec<Value>) -> io::Result<()> {
