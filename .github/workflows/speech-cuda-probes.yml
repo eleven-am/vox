@@ -89,7 +89,7 @@ jobs:
             fi
             grep -F 'Speech CUDA probe failed: an NVIDIA GPU is required' "$probe_output"
           done
-          for arm in pocket-1 pocket-2 kokoro; do
+          for arm in pocket-1 pocket-2 kokoro fantine-original fantine-pause fantine-pause-low-temp kokoro-quality; do
             probe_output="${RUNNER_TEMP}/${arm}-tts-no-gpu.log"
             if docker run --rm --runtime=runc --env NVIDIA_VISIBLE_DEVICES=void \
               --entrypoint /usr/local/bin/speech-cuda-probes speech-cuda-probes:ci tts-benchmark /unused "$arm" >"$probe_output" 2>&1; then

@@ -15,8 +15,8 @@ fi
 case "$1" in
     pocket) startup_mib=2600 ;;
     tts-benchmark)
-        if [[ "$#" != 3 || ( "$3" != pocket-1 && "$3" != pocket-2 && "$3" != kokoro ) ]]; then
-            echo 'TTS arm must be pocket-1, pocket-2, or kokoro' >&2
+        if [[ "$#" != 3 ]]; then
+            echo 'Usage: run-speech-probe tts-benchmark <model-directory> <tts-arm>' >&2
             exit 2
         fi
         startup_mib=6144

@@ -40,9 +40,13 @@ pub fn run(directory: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn generation(directory: &Path, num_steps: i32) -> Result<GenerationConfig, String> {
-    let reference = Wave::read(&probe::model_file(directory, "bria.wav")?)
-        .ok_or("could not read Pocket reference WAV")?;
-    Ok(GenerationConfig {
+    let path = probe::model_file(directory, "bria.wav")?;
+    let reference = Wave::read(&path).ok_or("could not read Bria reference WAV")?;
+    Ok(generation_with_reference(&reference, num_steps))
+}
+
+pub(crate) fn generation_with_reference(reference: &Wave, num_steps: i32) -> GenerationConfig {
+    GenerationConfig {
         speed: 1.0,
         num_steps,
         reference_audio: Some(reference.samples().to_vec()),
@@ -52,7 +56,7 @@ pub(crate) fn generation(directory: &Path, num_steps: i32) -> Result<GenerationC
             ("seed".into(), json!(42)),
         ])),
         ..Default::default()
-    })
+    }
 }
 
 pub(crate) fn pocket_config(directory: &Path) -> Result<OfflineTtsConfig, String> {
