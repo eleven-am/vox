@@ -142,13 +142,13 @@ impl PocketRuntime {
             ..Default::default()
         };
         if self.engine.is_none() {
-            let config = config(&self.directory, self.device, &self.startup, true)?;
-            let engine = create(&config)?;
+            let profiled = config(&self.directory, self.device, &self.startup, true)?;
+            let engine = create(&profiled)?;
             generate(&engine, command, &generation)?;
             drop(engine);
             verify_pocket_placement(&self.startup).map_err(model_error)?;
-            let config = config(&self.directory, self.device, &self.startup, false)?;
-            self.engine = Some(create(&config)?);
+            let serving = config(&self.directory, self.device, &self.startup, false)?;
+            self.engine = Some(create(&serving)?);
         }
         generate(self.engine.as_ref().unwrap(), command, &generation)
     }
