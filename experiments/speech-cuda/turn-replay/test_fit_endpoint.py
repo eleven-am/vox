@@ -1,12 +1,17 @@
 import json
 import math
+import os
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from fit_endpoint import (
+    Evidence,
+    FlashTurn,
     Model,
     Pause,
+    TextPolicy,
+    attach_preview_scores,
     calibrate,
     clips_are_disjoint,
     earliest_release,
@@ -15,6 +20,8 @@ from fit_endpoint import (
     labeled_pauses,
     load_evidence,
     load_exclusions,
+    load_preview_evidence,
+    release_with_text,
     rust_source,
     select_latency_policy,
     training_loss,
@@ -66,6 +73,75 @@ def examples():
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_preview_scores_require_the_same_pause_and_arrival_before_resumption(self):
+        trial = example()
+        pauses = tuple(labeled_pauses(trial))
+        evidence = Evidence({"trial": "recording"}, "a" * 64, pauses, 0)
+        row = {
+            "last_word_sample": 39_000,
+            "previews": [
+                {"end_ms": 749, "received_ms": -1500, "text": "wrong pause", "preceding_final": False},
+                {"end_ms": 750, "received_ms": -1000, "text": "opening preview", "preceding_final": False},
+                {"end_ms": 2456, "received_ms": 740, "text": "final preview", "preceding_final": False},
+            ],
+        }
+        with patch("fit_endpoint.FlashTurn.score", autospec=True, return_value=0.8) as score:
+            scorer = FlashTurn.__new__(FlashTurn)
+            collected, _ = attach_preview_scores(evidence, {"trial": row}, scorer)
+        self.assertIsNone(collected[0].text_score)
+        self.assertEqual(collected[1].entry, 1_000)
+        self.assertEqual(collected[1].text_entry, 11_540)
+        self.assertEqual(collected[1].text_score, 0.8)
+        score.assert_called_once_with(scorer, "final preview")
+
+    def test_preview_after_a_committed_turn_cannot_score_the_original_pause(self):
+        trial = example()
+        evidence = Evidence({"trial": "recording"}, "a" * 64, tuple(labeled_pauses(trial)), 0)
+        row = {
+            "last_word_sample": 39_000,
+            "previews": [{"end_ms": 2456, "received_ms": 740, "text": "suffix", "preceding_final": True}],
+        }
+        with patch("fit_endpoint.FlashTurn.score", autospec=True) as score:
+            collected, _ = attach_preview_scores(evidence, {"trial": row}, FlashTurn.__new__(FlashTurn))
+        self.assertEqual(tuple(collected), evidence.pauses)
+        score.assert_not_called()
+
+    def test_preview_with_different_pcm_is_rejected(self):
+        trial = example()
+        evidence = Evidence({"trial": "recording"}, "a" * 64, tuple(labeled_pauses(trial)), 0, {"trial": "b" * 64})
+        row = {"last_word_sample": 39_000, "pcm_sha256": "c" * 64, "previews": []}
+        with self.assertRaisesRegex(ValueError, "text and acoustic PCM differ"):
+            attach_preview_scores(evidence, {"trial": row}, FlashTurn.__new__(FlashTurn))
+
+    def test_late_text_cannot_prevent_a_release_already_allowed_by_audio(self):
+        baseline = Model((0.0, 0.0, 0.0, 0.0, 0.0), 0.0, 0.0)
+        policy = TextPolicy(baseline, 0.0, 2.0)
+        hold = Pause("recording", 0.5, 0, 0, 10_000, 1_000, 20_000, 21_000, text_score=0, text_entry=18_000)
+        baseline_release = earliest_release(baseline, hold, 0.4)
+        self.assertIsNotNone(baseline_release)
+        self.assertLess(baseline_release, hold.text_entry)
+        self.assertEqual(release_with_text(hold, baseline, 0.4, policy, 0), baseline_release)
+
+    @unittest.skipUnless(os.environ.get("VOX_TEXT_ENDPOINT_TEST_MODEL"), "requires pinned model assets")
+    def test_pinned_flash_turn_outputs_calibratable_completion_scores_on_cpu(self):
+        classifier = FlashTurn(Path(os.environ["VOX_TEXT_ENDPOINT_TEST_MODEL"]))
+        unfinished = classifier.score("If I go there tomorrow then")
+        finished = classifier.score("What time are we leaving?")
+        self.assertGreater(finished, unfinished)
+        self.assertTrue(0 < unfinished < finished < 1)
+
+    def test_preview_collection_cannot_consume_the_holdout_or_an_unfinished_partition(self):
+        start = {"split": "fit", "fixtures": "group", "previews": True}
+        complete = {"split": "fit", "completed": 1}
+        rows = [start, {"id": "trial", "previews": []}, complete]
+        rows.extend({"split": "holdout", **{k: v for k, v in row.items() if k != "split"}} for row in rows[:3])
+        payload = "".join(f"VOX_TEXT {json.dumps(row)}\n" for row in rows)
+        with (
+            patch.object(Path, "read_text", return_value=payload),
+            self.assertRaisesRegex(ValueError, "fit and validation splits only"),
+        ):
+            load_preview_evidence(Path("text.log"))
+
     def test_reads_only_complete_observe_only_replay(self):
         trial = example()
         case = f"case={json.dumps(trial)}"

@@ -7,6 +7,15 @@
     "latency_normal_per_split": 18,
     "optimizer": "scipy==1.16.3"
   },
+  "text_endpoint": {
+    "repository": "https://huggingface.co/apptor/flash-turn",
+    "revision": "89370d96c292426427e3b1ea7dba5a0817a66123",
+    "license": "Apache-2.0",
+    "files": {
+      "flash-turn.onnx": "f18beaa59ba0522f1a38001a2fde7c2274e84da35019b3c7c4c877fad2f497d0",
+      "tokenizer.json": "fec1f08b054b589d7bc1003105c0ef94203025cbd690a74fbdd55a86840e13be"
+    }
+  },
   "natural_holds": [
     { "min_pause_ms": 1000, "count": 4 },
     { "min_pause_ms": 1500, "count": 4 },

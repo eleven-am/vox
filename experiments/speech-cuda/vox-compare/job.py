@@ -229,9 +229,9 @@ def isolated_job(action, image, client, run_id):
         "command": ["/bin/bash", "/opt/vox-gpu-fixtures/live-grpc.sh", "check-fixtures"],
         "volumeMounts": [assets, harness],
     }
-    if action in ("adaptive", "latency"):
+    if action in ("adaptive", "latency", "collect-endpoint-text"):
         fixtures["command"] = ["/bin/bash", "-ec"]
-        fixtures["args"] = [adaptive_fixtures_command(latency=action == "latency")]
+        fixtures["args"] = [adaptive_fixtures_command(latency=action != "adaptive")]
     return batch_job(
         f"vox-compare-{action}-{run_id}",
         {
@@ -280,7 +280,7 @@ def isolated_job(action, image, client, run_id):
 
 def isolated_harness(action, run_id):
     config = {"name": f"vox-compare-{action}-{run_id}"}
-    if action in ("adaptive", "latency"):
+    if action in ("adaptive", "latency", "collect-endpoint-text"):
         config["items"] = [
             {"key": "serve.sh", "path": "serve.sh"},
             {"key": "replay.py", "path": "replay.py"},
@@ -316,6 +316,7 @@ def main():
             "adaptive",
             "adaptive-locked",
             "latency",
+            "collect-endpoint-text",
         ),
     )
     parser.add_argument("image")
@@ -326,7 +327,7 @@ def main():
     image_pattern = r"ghcr\.io/eleven-am/speech-cuda-probes@sha256:[a-f0-9]{64}"
     if not re.fullmatch(image_pattern, args.image):
         parser.error("provide the benchmark image by digest")
-    if args.action in ("bundled", "adaptive", "adaptive-locked", "latency"):
+    if args.action in ("bundled", "adaptive", "adaptive-locked", "latency", "collect-endpoint-text"):
         if not re.fullmatch(image_pattern, args.client_image or ""):
             parser.error("provide the existing replay client image by digest")
     elif args.client_image is not None:
@@ -351,8 +352,8 @@ def main():
         manifest = adaptive_job(args.image, args.client_image, args.run_id)
     elif args.action == "adaptive-locked":
         manifest = adaptive_locked_job(args.image, args.client_image, args.run_id)
-    elif args.action == "latency":
-        manifest = isolated_job("latency", args.image, args.client_image, args.run_id)
+    elif args.action in ("latency", "collect-endpoint-text"):
+        manifest = isolated_job(args.action, args.image, args.client_image, args.run_id)
     else:
         manifest = replay_job(args.action, args.image, args.run_id, args.python_runtime_id)
     print(json.dumps(manifest))

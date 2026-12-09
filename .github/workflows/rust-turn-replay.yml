@@ -44,6 +44,20 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/vox-fit"
           "$RUNNER_TEMP/vox-fit/bin/python" -m pip install --only-binary=:all: "$(jq -er .adaptive.optimizer experiments/speech-cuda/turn-replay/fixtures.json)"
           "$RUNNER_TEMP/vox-fit/bin/python" -B -m unittest discover -s experiments/speech-cuda/turn-replay -p test_fit_endpoint.py -v
+      - name: Verify the pinned transcript classifier on CPU
+        run: |
+          plan=experiments/speech-cuda/turn-replay/fixtures.json
+          model_dir="$RUNNER_TEMP/flash-turn"
+          venv="$RUNNER_TEMP/vox-fit"
+          mkdir -p "$model_dir"
+          base=$(jq -er '.text_endpoint | .repository + "/resolve/" + .revision' "$plan")
+          while IFS=$'\t' read -r name digest; do
+            curl -fsSL --retry 2 --max-time 120 "$base/$name" -o "$model_dir/$name"
+            printf '%s  %s\n' "$digest" "$model_dir/$name" | sha256sum --check
+          done < <(jq -er '.text_endpoint.files | to_entries[] | [.key,.value] | @tsv' "$plan")
+          "$venv/bin/python" -m pip install --only-binary=:all: onnxruntime==1.28.0 tokenizers==0.22.1
+          VOX_TEXT_ENDPOINT_TEST_MODEL="$model_dir" "$venv/bin/python" -B -m unittest discover \
+            -s experiments/speech-cuda/turn-replay -p test_fit_endpoint.py -v
       - name: Collect native pause evidence on separate calibration recordings
         run: |
           mkdir -p "$RUNNER_TEMP/endpoint"

@@ -1,10 +1,12 @@
 import argparse
+import hashlib
 import json
 import math
 import re
 import struct
+import time
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from scipy.optimize import minimize
@@ -26,6 +28,10 @@ class Pause:
     resumed_at: int | None
     labeled_long_hold: bool = False
     vad_end_from_last_word: int = 0
+    trial_id: str = ""
+    end_sample: int = 0
+    text_score: float | None = None
+    text_entry: int | None = None
 
     def features(self):
         return (
@@ -43,6 +49,8 @@ class Evidence:
     fingerprint: str
     pauses: tuple[Pause, ...]
     unmatched_annotated_resumptions: int
+    pcm_hashes: dict[str, str] | None = None
+    english_ids: frozenset[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -111,7 +119,7 @@ def excluded_recordings(path):
             yield {"id": recording, "group": group}
 
 
-def load_evidence(path):
+def load_evidence(path, include_internal_pauses=False):
     cases, summary = [], None
     for line in path.read_text().splitlines():
         if line.startswith("case="):
@@ -130,20 +138,29 @@ def load_evidence(path):
     case_ids = identities(cases)
     unmatched = []
     pauses = tuple(
-        pause for case in sorted(cases, key=lambda row: row["id"]) for pause in labeled_pauses(case, unmatched)
+        pause
+        for case in sorted(cases, key=lambda row: row["id"])
+        for pause in labeled_pauses(case, unmatched, include_internal_pauses)
     )
-    return Evidence(case_ids, fingerprint, pauses, sum(unmatched))
+    return Evidence(
+        case_ids,
+        fingerprint,
+        pauses,
+        sum(unmatched),
+        {row["id"]: row["pcm_sha256"] for row in cases if "pcm_sha256" in row},
+        frozenset(row["id"] for row in cases if row.get("language") == "en"),
+    )
 
 
-def labeled_pauses(case, unmatched=None):
+def labeled_pauses(case, unmatched=None, include_internal_pauses=False):
     trial = identifier(case, "id")
     try:
-        yield from observed_pauses(case, unmatched)
+        yield from observed_pauses(case, unmatched, include_internal_pauses)
     except (KeyError, TypeError, ValueError) as error:
         raise ValueError(f"{trial}: {error}") from error
 
 
-def observed_pauses(case, unmatched):
+def observed_pauses(case, unmatched, include_internal_pauses):
     group = identifier(case, "group")
     last_word = samples(case["last_word_sample"], "last word")
     expected_resumes = list(case.get("resume_samples", []))
@@ -174,9 +191,9 @@ def observed_pauses(case, unmatched):
             aligned = {resume for resume in expected_resumes if end <= resume <= cursor}
             expected_resumes -= aligned
             if excerpt:
-                if not aligned:
+                if not aligned and not include_internal_pauses:
                     continue
-                labeled_long_hold = True
+                labeled_long_hold = bool(aligned)
         elif label == "eof":
             if index != len(pauses) - 1 or cursor <= last_word:
                 raise ValueError("final pause is not observed beyond the labeled last word")
@@ -201,7 +218,7 @@ def observed_pauses(case, unmatched):
             raise ValueError("invalid confirmed pause duration")
         if horizon < entry or (event is not None and (score_cursor == cursor or horizon == 0)):
             continue
-        if ordinary and event is not None:
+        if ordinary and event is not None and not include_internal_pauses:
             continue
         prior_resumes = samples(pause["prior_resumes"], "prior resumes")
         if prior_resumes >= 2**32:
@@ -217,6 +234,8 @@ def observed_pauses(case, unmatched):
             event,
             labeled_long_hold,
             end - last_word,
+            case["id"],
+            end,
         )
     if expected_resumes:
         if unmatched is None:
@@ -424,6 +443,242 @@ def select_latency_policy(baseline, baseline_threshold, fitted, calibration, add
     }
 
 
+class FlashTurn:
+    def __init__(self, directory):
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+
+        model = Path(__file__).with_name("fixtures.json")
+        for name, digest in json.loads(model.read_text())["text_endpoint"]["files"].items():
+            if hashlib.sha256((directory / name).read_bytes()).hexdigest() != digest:
+                raise ValueError(f"{name}: text endpoint checksum mismatch")
+        self.tokenizer = Tokenizer.from_file(str(directory / "tokenizer.json"))
+        self.tokenizer.enable_truncation(96, strategy="longest_first")
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 1
+        options.inter_op_num_threads = 1
+        self.session = ort.InferenceSession(
+            str(directory / "flash-turn.onnx"), sess_options=options, providers=["CPUExecutionProvider"]
+        )
+
+    def score(self, text):
+        import numpy as np
+
+        normalized = re.sub(r"[^\w\s]", "", text, flags=re.UNICODE)
+        if text.rstrip().endswith("?"):
+            normalized += "?"
+        encoding = self.tokenizer.encode("turn", normalized)
+        logits = self.session.run(
+            ["logits"],
+            {
+                "input_ids": np.asarray([encoding.ids], dtype=np.int64),
+                "attention_mask": np.asarray([encoding.attention_mask], dtype=np.int64),
+            },
+        )[0]
+        if logits.shape != (1, 5) or not np.isfinite(logits).all():
+            raise ValueError("invalid Flash Turn model result")
+        return f32(sigmoid(float(logits[0, 1]) - float(logits[0, 0])))
+
+
+def load_preview_evidence(path):
+    partitions, active = {}, None
+    for line in path.read_text().splitlines():
+        if not line.startswith("VOX_TEXT "):
+            continue
+        row = json.loads(line.removeprefix("VOX_TEXT "))
+        if "fixtures" in row:
+            split = row["split"]
+            if active is not None or split in partitions or row.get("previews") is not True:
+                raise ValueError("unexpected text collection start")
+            active = split
+            partitions[active] = {}
+        elif "completed" in row:
+            if active != row["split"] or row["completed"] != len(partitions[active]):
+                raise ValueError("incomplete preview collection")
+            active = None
+        else:
+            if active is None or row["id"] in partitions[active]:
+                raise ValueError("unexpected or duplicate preview observation")
+            partitions[active][row["id"]] = row
+    if active is not None or partitions.keys() != {"fit", "validation"}:
+        raise ValueError("text collection must contain complete fit and validation splits only")
+    return partitions
+
+
+def attach_preview_scores(evidence, rows, scorer):
+    scored, inference_ms = [], []
+    pauses_by_trial = defaultdict(list)
+    for pause in evidence.pauses:
+        pauses_by_trial[pause.trial_id].append(pause)
+    if not rows.keys() <= evidence.identities.keys():
+        raise ValueError("preview trials are not in the native acoustic evidence")
+    if evidence.english_ids is not None and rows.keys() != evidence.english_ids:
+        raise ValueError("preview collection is missing planned English trials")
+    for trial_id, row in rows.items():
+        last_word = samples(row["last_word_sample"], "text replay last word")
+        if evidence.pcm_hashes and row.get("pcm_sha256") != evidence.pcm_hashes.get(trial_id):
+            raise ValueError(f"{trial_id}: text and acoustic PCM differ")
+        for pause in pauses_by_trial[trial_id]:
+            if pause.end_sample - last_word != pause.vad_end_from_last_word:
+                raise ValueError(f"{trial_id}: text and acoustic sample clocks differ")
+            previews = [p for p in row["previews"] if p["end_ms"] == pause.end_sample * 1000 // RATE]
+            if len(previews) > 1:
+                raise ValueError(f"{trial_id}: ambiguous text for the same pause")
+            if not previews or not previews[0]["text"].strip():
+                scored.append(pause)
+                continue
+            if previews[0].get("preceding_final") is not False:
+                scored.append(pause)
+                continue
+            arrival = round(previews[0]["received_ms"] * RATE / 1000) - pause.vad_end_from_last_word
+            entry = max(pause.entry, arrival)
+            if entry > pause.horizon:
+                scored.append(pause)
+                continue
+            started = time.perf_counter_ns()
+            score = scorer.score(previews[0]["text"])
+            inference_ms.append((time.perf_counter_ns() - started) / 1e6)
+            adjusted = replace(pause, text_entry=entry, text_score=score)
+            scored.append(adjusted)
+    return scored, inference_ms
+
+
+@dataclass(frozen=True)
+class TextPolicy:
+    incumbent: Model
+    intercept: float
+    weight: float
+
+    def risk(self, pause, silence):
+        if pause.text_score is None:
+            return self.incumbent.risk(pause, silence)
+        prior = dot(self.incumbent.prior, pause.features())
+        survival, _, _ = survival_terms(silence, self.incumbent.log_scale, self.incumbent.log_shape)
+        return sigmoid(prior + survival + self.intercept + self.weight * (1 - 2 * pause.text_score))
+
+
+def fit_text_policy(incumbent, pauses, text_weight=True):
+    observations = [p for p in pauses if p.text_score is not None]
+    if not any(p.labeled_long_hold for p in observations) or not any(p.resumed_at is None for p in observations):
+        raise ValueError("text fit requires observed endings and long holds")
+
+    fitted = minimize(
+        text_training_loss,
+        (0.0, 0.0),
+        args=(incumbent, observations),
+        method="L-BFGS-B",
+        bounds=((None, None), (0, None if text_weight else 0)),
+    )
+    if not fitted.success or not all(map(math.isfinite, fitted.x)):
+        raise ValueError(f"text endpoint fit failed: {fitted.message}")
+    return TextPolicy(incumbent, *map(float, fitted.x))
+
+
+def text_training_loss(weights, incumbent, observations):
+    policy = TextPolicy(incumbent, *weights)
+    total = RIDGE * sum(w * w for w in weights) / 2
+    for pause in observations:
+        probability = policy.risk(pause, pause.text_entry)
+        event_probability = probability if pause.resumed_at is not None else 1 - probability
+        total -= math.log(max(event_probability, 1e-15))
+    return total / len(observations)
+
+
+def text_calibration(incumbent, threshold, training, calibration, preview_rows, scorer):
+    scorer.score("Are we ready?")
+    fitted, training_ms = attach_preview_scores(training, preview_rows["fit"], scorer)
+    observed, calibration_ms = attach_preview_scores(calibration, preview_rows["validation"], scorer)
+    policy = fit_text_policy(incumbent, fitted)
+    control = fit_text_policy(incumbent, fitted, text_weight=False)
+    baseline = [p for p in observed if p.resumed_at is None]
+    holds = [p for p in observed if p.resumed_at is not None]
+    scored_long_holds = sum(p.labeled_long_hold and p.text_score is not None for p in holds)
+    if not baseline or not scored_long_holds:
+        raise ValueError("text calibration requires independent actionable long holds and ordinary endings")
+    times = points(training_ms + calibration_ms)
+    cpu_budget = math.ceil(times["p90"] * RATE / 1000)
+    pairs = paired_text_pauses(baseline, incumbent, policy, threshold, cpu_budget)
+    long_holds = [p for p in holds if p.labeled_long_hold]
+    base_cutoffs = pause_cutoffs(holds, incumbent, threshold)
+    text_cutoffs = pause_cutoffs(holds, incumbent, threshold, policy, cpu_budget)
+    control_cutoffs = pause_cutoffs(holds, incumbent, threshold, control, cpu_budget)
+    _, control_latency = (
+        points(values)
+        for values in zip(*paired_text_pauses(baseline, incumbent, control, threshold, cpu_budget), strict=True)
+    )
+    without, with_text = (points(values) for values in zip(*pairs, strict=True))
+    new_cutoffs = sorted(text_cutoffs - base_cutoffs)
+    beats_control = (
+        not text_cutoffs - control_cutoffs
+        and with_text["p50"] <= control_latency["p50"]
+        and with_text["p90"] <= control_latency["p90"]
+        and (text_cutoffs < control_cutoffs or with_text != control_latency)
+    )
+    return {
+        "accepted": (
+            with_text["p50"] < without["p50"]
+            and with_text["p90"] <= without["p90"]
+            and not new_cutoffs
+            and len(text_cutoffs) < len(base_cutoffs)
+            and policy.weight > 0
+            and beats_control
+            and bool(training.pcm_hashes)
+            and bool(calibration.pcm_hashes)
+        ),
+        "pcm_identity_verified": bool(training.pcm_hashes) and bool(calibration.pcm_hashes),
+        "baseline_last_word_to_eligible_samples": without,
+        "text_last_word_to_eligible_samples": with_text,
+        "ordinary_paired": len(pairs),
+        "ordinary_available": len(baseline),
+        "ordinary_with_text": sum(p.text_score is not None for p in baseline),
+        "long_holds": len(long_holds),
+        "fit_text_long_holds": sum(p.labeled_long_hold and p.text_score is not None for p in fitted),
+        "validation_text_long_holds": scored_long_holds,
+        "baseline_cutoffs": len(base_cutoffs),
+        "text_cutoffs": len(text_cutoffs),
+        "new_cutoffs": new_cutoffs,
+        "intercept_only_cutoffs": len(control_cutoffs),
+        "intercept_only_last_word_to_eligible_samples": control_latency,
+        "beats_intercept_only": beats_control,
+        "cpu_score_ms": times,
+        "intercept": policy.intercept,
+        "weight": policy.weight,
+    }
+
+
+def pause_cutoffs(pauses, incumbent, threshold, text_policy=None, cpu_budget=0):
+    return {
+        (pause.trial_id, pause.end_sample)
+        for pause in pauses
+        if release_with_text(pause, incumbent, threshold, text_policy, cpu_budget) is not None
+    }
+
+
+def release_with_text(pause, incumbent, threshold, text_policy, cpu_budget):
+    baseline = earliest_release(incumbent, pause, threshold)
+    if text_policy is None or pause.text_score is None:
+        return baseline
+    ready = pause.text_entry + cpu_budget
+    if ready > pause.horizon or (baseline is not None and baseline < ready):
+        return baseline
+    return earliest_release(text_policy, replace(pause, entry=ready), threshold)
+
+
+def paired_text_pauses(ordinary, baseline, policy, threshold, cpu_budget):
+    pairs = []
+    for pause in ordinary:
+        original = earliest_release(baseline, pause, threshold)
+        if original is None:
+            continue
+        candidate = release_with_text(pause, baseline, threshold, policy, cpu_budget)
+        if candidate is None:
+            raise ValueError(f"{pause.trial_id}: text policy lost a baseline final")
+        pairs.append((last_word_to_eligible(pause, original), last_word_to_eligible(pause, candidate)))
+    if not pairs:
+        raise ValueError("no paired ordinary turns had usable baseline evidence")
+    return pairs
+
+
 def rust_source(model, threshold):
     prior = "\n".join(f"    {value:.17e}," for value in model.prior)
     return f"""const PRIOR: [f64; 5] = [
@@ -478,10 +733,16 @@ def main():
     parser.add_argument("--holdout", required=True, type=Path)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--additional-training", type=Path)
+    parser.add_argument("--previews", type=Path)
+    parser.add_argument("--text-model", type=Path)
     parser.add_argument("--format", choices=("json", "rust"), default="json")
     args = parser.parse_args()
     try:
-        training, calibration = load_evidence(args.train), load_evidence(args.calibration)
+        text_mode = args.previews is not None or args.text_model is not None
+        if text_mode and (not args.previews or not args.text_model or not args.baseline or args.format != "json"):
+            raise ValueError("text calibration requires --previews, --text-model, --baseline, and JSON output")
+        training = load_evidence(args.train, include_internal_pauses=text_mode)
+        calibration = load_evidence(args.calibration, include_internal_pauses=text_mode)
         if training.fingerprint == calibration.fingerprint:
             raise ValueError("training and calibration have the same fixture fingerprint")
         partitions = {
@@ -497,6 +758,20 @@ def main():
             supplemental = load_evidence(args.additional_training)
             partitions["additional training"] = supplemental.identities
         clips_are_disjoint(partitions)
+        if text_mode:
+            baseline = json.loads(args.baseline.read_text())
+            source = baseline["model"]
+            incumbent = Model(tuple(source["prior"]), source["log_scale"], source["log_shape"])
+            report = text_calibration(
+                incumbent,
+                f32(baseline["calibration"]["max_resume_risk"]),
+                training,
+                calibration,
+                load_preview_evidence(args.previews),
+                FlashTurn(args.text_model),
+            )
+            print(json.dumps(report, indent=2, allow_nan=False))
+            return
         model = fit(training.pauses)
         if args.baseline:
             baseline = json.loads(args.baseline.read_text())

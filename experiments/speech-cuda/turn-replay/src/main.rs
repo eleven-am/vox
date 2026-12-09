@@ -224,6 +224,8 @@ fn collect(root: &Path, manifest: &Path, silero: &Path, detector: SmartTurn) -> 
         digest.update(fs::read(&wav)?);
         let mut pcm = read_pcm(&wav)?;
         validate_audio(trial, &pcm)?;
+        let pcm_bytes: Vec<_> = pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+        let pcm_sha256 = format!("{:x}", Sha256::digest(pcm_bytes));
         pcm.resize(pcm.len() + TAIL, 0);
         let observation = vox_stt::collect_turn_audio(silero, detector.clone(), &pcm)?;
         println!(
@@ -232,6 +234,7 @@ fn collect(root: &Path, manifest: &Path, silero: &Path, detector: SmartTurn) -> 
                 "id": trial.id, "group": group, "language": language, "cohort": trial.cohort,
                 "last_word_sample": trial.last_word, "resume_sample": trial.resume_sample,
                 "resume_samples": trial.resume_samples,
+                "pcm_sha256": pcm_sha256,
                 "pauses": observation.pauses, "last_onset": observation.last_onset,
                 "last_segment": observation.last_segment,
             })
