@@ -36,7 +36,7 @@ COPY experiments/speech-cuda/replay-clips.tsv experiments/speech-cuda/fetch-repl
 COPY experiments/speech-cuda/turn-replay/fixtures.json experiments/speech-cuda/turn-replay/stage.sh experiments/speech-cuda/turn-replay/parity.py experiments/speech-cuda/turn-replay/run.sh /work/fixtures/turn-replay/
 
 FROM replay-base AS verification
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential ffmpeg util-linux espeak-ng libprotobuf-dev libssl-dev protobuf-compiler && \
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake ffmpeg util-linux espeak-ng libprotobuf-dev libssl-dev protobuf-compiler && \
     rm -rf /var/lib/apt/lists/*
 COPY --from=build /usr/local/cargo/ /usr/local/cargo/
 COPY --from=build /usr/local/rustup/ /usr/local/rustup/
