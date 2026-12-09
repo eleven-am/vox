@@ -23,6 +23,10 @@ END_COVERAGE_MS = 300
 LISTEN_TAIL = 7
 REPLY_TIMEOUT = 12
 SERVER_START_TIMEOUT = 1200
+ENDPOINT_CONTROLS = {
+    "original-7127-75947-0034-0": ("complete", "commit"),
+    "eot-en__1115_49__user_turn_008": ("incomplete", "wait"),
+}
 
 
 @dataclass(frozen=True)
@@ -55,6 +59,7 @@ class Result:
     first_pcm_at: float | None = None
     reply_expected: bool = False
     last_word_write_lag_ms: float = 0.0
+    endpoint_verdicts: list[tuple[str, str]] = field(default_factory=list)
 
 
 def words(text):
@@ -136,6 +141,7 @@ def trial_report(trial, last_word, result, arm):
         "first_reply_pcm_ms": round((result.first_pcm_at - last_word) * 1000, 1)
         if result.first_pcm_at is not None else None,
         "missing_reply_audio": result.reply_expected and result.first_pcm_at is None,
+        "endpoint_verdicts": result.endpoint_verdicts,
         "previews": len(result.previews), "preview_revocations": len(result.revocations),
         "continuation_previews": sum(
             trial.resume_sample is not None and end_ms <= trial.resume_sample * 1000 / RATE
@@ -149,19 +155,19 @@ def trial_report(trial, last_word, result, arm):
     }
 
 
-async def send_reply(call):
+async def send_reply(call, generation=GENERATION, output=None, text=REPLY):
     await call.write(wire.ConverseClientMessage(
-        response_start=wire.ConversationResponseStart(generation_id=GENERATION),
+        response_start=wire.ConversationResponseStart(generation_id=generation, output=output),
     ))
     await call.write(wire.ConverseClientMessage(
-        response_delta=wire.ConversationResponseDelta(generation_id=GENERATION, delta=REPLY),
+        response_delta=wire.ConversationResponseDelta(generation_id=generation, delta=text),
     ))
     await call.write(wire.ConverseClientMessage(
-        response_commit=wire.ConversationResponseCommit(generation_id=GENERATION),
+        response_commit=wire.ConversationResponseCommit(generation_id=generation),
     ))
 
 
-async def receive(call, trial, last_word, request_reply, result):
+async def receive(call, trial, last_word, request_reply, result, arm):
     response_id = None
     clock = asyncio.get_running_loop()
     while (event := await call.read()) is not grpc.aio.EOF:
@@ -175,13 +181,20 @@ async def receive(call, trial, last_word, request_reply, result):
             if preview_id not in result.previews or preview_id in result.revocations:
                 raise RuntimeError(f"{trial.id}: invalid preview revocation")
             result.revocations.add(preview_id)
+        elif kind == "turn_eou_predicted":
+            prediction = event.turn_eou_predicted
+            result.endpoint_verdicts.append((prediction.decision, prediction.action))
         elif kind == "transcript_done":
             item = event.transcript_done
             if item.preview_id in result.revocations:
                 raise RuntimeError(f"{trial.id}: a final referenced a revoked preview")
             final = Final(received, item.end_ms, item.transcript)
             result.finals.append(final)
-            if received >= last_word and not continuation_prefix(trial, final) and not result.reply_expected:
+            before_end = (
+                rust_boundary_cutoff(trial, final) if arm == "rust" else continuation_prefix(trial, final)
+            )
+            eligible = not before_end
+            if received >= last_word and eligible and not result.reply_expected:
                 result.reply_expected = True
                 request_reply.set()
         elif kind == "response_created" and event.response_created.generation_id == GENERATION:
@@ -244,7 +257,7 @@ async def replay(stub, arm, root, trial, *, tail=LISTEN_TAIL):
             raise RuntimeError("Vox did not negotiate the requested preview setting")
         origin = asyncio.get_running_loop().time()
         last_word = origin + trial.last_word / RATE
-        reader = asyncio.create_task(receive(call, trial, last_word, request_reply, result))
+        reader = asyncio.create_task(receive(call, trial, last_word, request_reply, result, arm))
         writer = asyncio.create_task(write_replay(call, pcm, origin, request_reply, result, tail))
         try:
             finished, _ = await asyncio.wait((reader, writer), return_when=asyncio.FIRST_COMPLETED)
@@ -299,7 +312,90 @@ def compare(python, rust):
             print(json.dumps(report), flush=True)
 
 
-async def run(arm, root):
+async def check_pocket_lifecycle(stub):
+    pocket = "pocket-tts:1.0"
+    kokoro = "kokoro-tts:v1.0"
+    call = stub.Converse(timeout=120)
+    clock = asyncio.get_running_loop()
+    try:
+        await call.write(wire.ConverseClientMessage(session_update=wire.ConversationSessionUpdate(
+            sample_rate=RATE, turn_previews=True,
+        )))
+        first = await asyncio.wait_for(call.read(), timeout=8)
+        if first is grpc.aio.EOF or first.WhichOneof("msg") != "session_created":
+            raise RuntimeError("bundled Vox did not acknowledge the model-switch session")
+        for generation, model, cancel in (
+            ("kokoro-before", None, False),
+            ("pocket-cancel", pocket, True),
+            ("pocket-after-cancel", pocket, False),
+            ("kokoro-after", kokoro, False),
+        ):
+            start = clock.time()
+            output = wire.ConversationResponseOutput(
+                model=model, voice="configured" if model == pocket else "af_heart",
+            ) if model else None
+            await send_reply(call, generation, output, REPLY * (12 if cancel else 1))
+            response_id = None
+            first_pcm = None
+            clear = False
+            while True:
+                event = await call.read()
+                if event is grpc.aio.EOF:
+                    raise RuntimeError(f"{generation}: isolated Vox closed before the reply completed")
+                kind = event.WhichOneof("msg")
+                if kind == "error":
+                    raise RuntimeError(f"{generation}: {event.error.code}: {event.error.message}")
+                if kind == "response_created":
+                    created = event.response_created
+                    if created.generation_id != generation or created.output.model != (model or kokoro):
+                        raise RuntimeError(f"{generation}: incorrect effective model")
+                    if model == pocket and created.output.voice != "configured":
+                        raise RuntimeError(f"{generation}: incorrect effective Pocket voice")
+                    response_id = created.response_id
+                elif kind == "audio_delta":
+                    if not response_id or event.audio_delta.response_id != response_id or clear:
+                        raise RuntimeError(f"{generation}: stale or unowned reply audio")
+                    if first_pcm is None and non_silent(event.audio_delta):
+                        first_pcm = round((clock.time() - start) * 1000, 1)
+                        if cancel:
+                            await call.write(wire.ConverseClientMessage(
+                                response_cancel=wire.ConversationResponseCancel(generation_id=generation),
+                            ))
+                elif kind == "audio_clear":
+                    if not cancel or first_pcm is None or event.audio_clear.response_id != response_id:
+                        raise RuntimeError(f"{generation}: unexpected audio clear")
+                    clear = True
+                elif kind in ("response_done", "response_cancelled"):
+                    outcome = getattr(event, kind)
+                    expected = "response_cancelled" if cancel else "response_done"
+                    if kind != expected or outcome.response_id != response_id or first_pcm is None or cancel != clear:
+                        raise RuntimeError(f"{generation}: incorrect synthesis or cancellation lifecycle")
+                    print("VOX_BUNDLE_TTS " + json.dumps({
+                        "case": generation, "model": model or kokoro, "first_pcm_ms": first_pcm,
+                        "outcome": kind,
+                    }), flush=True)
+                    break
+    finally:
+        call.cancel()
+
+
+def check_endpoint_controls(reports):
+    observed = {}
+    for trial, verdict in ENDPOINT_CONTROLS.items():
+        report = reports[trial]
+        if not report["endpoint_verdicts"] or tuple(report["endpoint_verdicts"][-1]) != verdict:
+            raise RuntimeError(f"{trial}: expected terminal Smart Turn verdict {verdict}")
+        if verdict[1] == "commit":
+            latency = report["correct_final_ms"]
+            if latency is None or latency >= 2000:
+                raise RuntimeError(f"{trial}: known completed turn did not release promptly")
+        elif not report["missing_final"]:
+            raise RuntimeError(f"{trial}: silence committed a turn declined by Smart Turn")
+        observed[trial] = verdict[1]
+    return observed
+
+
+async def run(arm, root, bundled=False):
     trials = load_trials(root)
     starts = Path("/assets/server-ready")
     for _ in range(SERVER_START_TIMEOUT + 5):
@@ -313,24 +409,31 @@ async def run(arm, root):
     async with grpc.aio.insecure_channel("127.0.0.1:9090") as channel:
         await asyncio.wait_for(channel.channel_ready(), timeout=20)
         stub = ConversationServiceStub(channel)
+        warmup = next(trial for trial in trials if trial.id == next(iter(ENDPOINT_CONTROLS))) if bundled else trials[0]
         for tail in (45, LISTEN_TAIL):
-            warm = await replay(stub, arm, root, trials[0], tail=tail)
+            warm = await replay(stub, arm, root, warmup, tail=tail)
             if warm["first_reply_pcm_ms"] is None:
                 raise RuntimeError("warm-up did not produce reply audio")
         print("VOX_COMPARE " + json.dumps({"arm": arm, "fixtures": fixture_digest(root, trials)}), flush=True)
         revoked_continuations = 0
+        controls = {}
         for trial in trials:
             report = await replay(stub, arm, root, trial)
+            if trial.id in ENDPOINT_CONTROLS:
+                controls[trial.id] = report
             revoked_continuations += report["continuation_previews"] - report["unrevoked_continuation_previews"]
             print("VOX_COMPARE " + json.dumps(report), flush=True)
-        if arm == "rust" and not revoked_continuations:
+        if arm == "rust" and not bundled and not revoked_continuations:
             raise RuntimeError("no Rust preview was revoked on a labeled continuation")
+        if bundled:
+            print("VOX_BUNDLE_ENDPOINT " + json.dumps(check_endpoint_controls(controls)), flush=True)
+            await check_pocket_lifecycle(stub)
         print("VOX_COMPARE " + json.dumps({"completed": len(trials)}), flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("python", "rust", "compare"))
+    parser.add_argument("action", choices=("python", "rust", "bundled", "compare"))
     parser.add_argument("inputs", nargs="+", type=Path)
     args = parser.parse_args()
     match (args.action, args.inputs):
@@ -342,6 +445,8 @@ def main():
             compare(rows(python), rows(rust))
         case ("python" | "rust") as arm, [fixtures]:
             asyncio.run(run(arm, fixtures))
+        case "bundled", [fixtures]:
+            asyncio.run(run("rust", fixtures, bundled=True))
         case _:
             parser.error("supply one fixture directory or two replay logs")
 

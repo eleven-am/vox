@@ -10,6 +10,7 @@ on:
       - rust/**
       - proto/vox.proto
       - examples/*rust_mic_echo.py
+      - experiments/speech-cuda/fetch-model.sh
       - experiments/speech-cuda/rust-turn-fixtures.py
       - experiments/speech-cuda/vox-compare/**
       - .github/workflows/rust-stt.yml
@@ -18,6 +19,7 @@ on:
       - rust/**
       - proto/vox.proto
       - examples/*rust_mic_echo.py
+      - experiments/speech-cuda/fetch-model.sh
       - .github/workflows/rust-stt.yml
       - src/vox/streaming/assets/silero_vad.onnx
   workflow_dispatch:
@@ -28,6 +30,10 @@ on:
         default: false
       publish_vox_comparison:
         description: Publish only the commit-tagged Python vs Rust replay image
+        type: boolean
+        default: false
+      publish_bundled_vox:
+        description: Publish the commit-tagged isolated Rust Vox image with pinned models
         type: boolean
         default: false
 
@@ -61,7 +67,12 @@ jobs:
           persist-credentials: false
       - name: Test and build the combined Rust Vox image for Linux
         run: docker build --platform linux/amd64 --tag vox-rust:ci --file rust/Dockerfile .
-      - name: Verify both workers refuse to start without NVIDIA CUDA
+      - name: Reject conflicting isolated publication requests
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_bundled_vox && (inputs.publish_vox_comparison || inputs.publish_live_grpc_v2)
+        run: |
+          echo 'Select only the bundled Vox publication input for this run' >&2
+          exit 1
+      - name: Verify the workers refuse to start without NVIDIA CUDA
         run: |
           check_worker() {
             local binary="$1"; shift
@@ -75,9 +86,10 @@ jobs:
           }
           check_worker /usr/local/bin/vox-stt-cuda-worker /unused /unused 0 /unused
           check_worker /usr/local/bin/vox-kokoro-cuda-worker /unused 0 /unused
+          check_worker /usr/local/bin/vox-pocket-cuda-worker /unused 0 /unused
 
   live-grpc-test-image:
-    if: github.ref == 'refs/heads/codex/rust-turn-replay'
+    if: github.ref == 'refs/heads/codex/rust-turn-replay' && !inputs.publish_bundled_vox
     needs: [build, mic-client]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -108,7 +120,7 @@ jobs:
           docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE"
 
   vox-comparison:
-    if: github.ref == 'refs/heads/codex/rust-turn-replay' && (github.event_name == 'push' || inputs.publish_vox_comparison)
+    if: github.ref == 'refs/heads/codex/rust-turn-replay' && (github.event_name == 'push' || (inputs.publish_vox_comparison && !inputs.publish_bundled_vox))
     needs: [build, mic-client]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -136,5 +148,54 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE"
+
+  bundled-vox:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/rust-turn-replay' && inputs.publish_bundled_vox && !inputs.publish_vox_comparison && !inputs.publish_live_grpc_v2
+    needs: [build, mic-client]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/eleven-am/speech-cuda-probes:rust-vox-bundled-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the isolated model-bundled image
+        run: docker build --platform linux/amd64 --target bundled --tag "$IMAGE" --file rust/Dockerfile .
+      - name: Verify the complete model bundle and absence of voice references
+        run: |
+          test "$(docker image inspect --format '{{json .Config.Cmd}}' "$IMAGE")" = '["serve-bundled","127.0.0.1:50051"]'
+          docker run --rm --network none --entrypoint /bin/bash "$IMAGE" -euc '
+            cd /opt/vox/models
+            licenses=/usr/local/share/vox/licenses
+            sha256sum --check --strict "$licenses/MODELS.SHA256SUMS"
+            test "$(find . -type f | wc -l)" -eq 16
+            test "$(find . -type f \( -name "*.wav" -o -name "*.mp3" -o -name "*.flac" -o -name "*.ogg" \) -print)" = ./parakeet/source.wav
+            test -s "$licenses/THIRD_PARTY.md"
+            test -s "$licenses/Pocket-CC-BY-4.0.txt"
+            test -s /usr/local/share/vox-stt/silero_vad.onnx
+            test -x /usr/local/bin/vox-pocket-cuda-worker
+          '
+      - name: Confirm the bundled default command requires CUDA offline
+        run: |
+          output="${RUNNER_TEMP}/bundled-no-cuda.log"
+          status=0
+          timeout 60s docker run --rm --network none --runtime=runc --env NVIDIA_VISIBLE_DEVICES=void "$IMAGE" >"$output" 2>&1 || status=$?
+          if [[ "$status" != 1 ]]; then
+            echo "Expected a clean CUDA refusal (exit 1), got $status" >&2
+            sed -n '1,30p' "$output" >&2
+            exit 1
+          fi
+          grep -F 'an NVIDIA GPU is required' "$output"
+      - name: Publish only the isolated model-bundled image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           docker push "$IMAGE"
           docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE"

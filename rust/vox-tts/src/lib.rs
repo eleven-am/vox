@@ -1,12 +1,15 @@
 #![forbid(unsafe_code)]
 
 mod kokoro;
+mod pocket;
 mod service;
 mod text;
+mod worker_support;
 
 use std::{fmt, future::Future, sync::Arc};
 
 pub use kokoro::{run_kokoro_worker, Kokoro, KokoroConfig};
+pub use pocket::{pocket_capabilities, run_pocket_worker, Pocket, PocketConfig, POCKET_MODEL};
 pub use service::{Load, Synthesis, TextInput, Tts};
 
 #[derive(Debug)]

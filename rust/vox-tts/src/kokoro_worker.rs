@@ -14,7 +14,9 @@ use vox_runtime::cuda::{
 
 use crate::{Error, Result};
 
-use super::{model_error, split_ipa, valid_pcm, KokoroPiece, ENGLISH_VOICES, MAX_IPA, SAMPLE_RATE};
+use crate::worker_support::{model_error, valid_pcm};
+
+use super::{split_ipa, KokoroPiece, ENGLISH_VOICES, MAX_IPA, MAX_PCM_SAMPLES, SAMPLE_RATE};
 
 const CUDA_ARENA_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_COMMAND_BYTES: u64 = 8192;
@@ -169,7 +171,7 @@ fn synthesize(engine: &OfflineTts, piece: &KokoroPiece) -> Result<sherpa_onnx::G
     let audio = engine
         .generate_with_config("", &config, None::<fn(&[f32], f32) -> bool>)
         .ok_or_else(|| Error::Model("Kokoro returned no audio".into()))?;
-    if audio.sample_rate() != SAMPLE_RATE as i32 || !valid_pcm(audio.samples()) {
+    if audio.sample_rate() != SAMPLE_RATE as i32 || !valid_pcm(audio.samples(), MAX_PCM_SAMPLES) {
         return Err(Error::Model(
             "Kokoro returned silent or invalid audio".into(),
         ));

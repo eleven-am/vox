@@ -8,6 +8,12 @@ use std::{
     sync::Arc,
 };
 
+use vox::PocketVoice;
+use vox_tts::{Pocket, PocketConfig};
+
+const BUNDLED_MODELS: &str = "/opt/vox/models";
+const SILERO: &str = "/usr/local/share/vox-stt/silero_vad.onnx";
+
 #[tokio::main]
 async fn main() -> ExitCode {
     match run().await {
@@ -23,26 +29,64 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
         [operation, parakeet, warmup, silero, kokoro] if operation == "check-models" => {
-            let vox = start_models(parakeet, warmup, silero, kokoro)?;
-            println!("Parakeet and {} ready", vox.tts.capabilities().model);
+            let vox = start_models(parakeet, warmup, silero, kokoro, None)?;
+            println!("Parakeet and {} ready", vox.kokoro().capabilities().model);
             vox.shutdown();
             Ok(())
         }
         [operation, parakeet, warmup, silero, kokoro, smart_turn, listen] if operation == "serve" => {
-            let listen: SocketAddr = listen.to_str().ok_or("invalid listen address")?.parse()?;
-            let key = env::var("VOX_API_KEY").unwrap_or_default();
-            let key = (!key.trim().is_empty()).then(|| key.trim().to_owned());
-            if !listen.ip().is_loopback() && key.is_none() {
-                return Err("VOX_API_KEY is required for a non-loopback listen address".into());
-            }
-            let smart_turn = vox_stt::SmartTurn::load(Path::new(smart_turn))?;
-            smart_turn.warm().await?;
-            let vox = Arc::new(start_models(parakeet, warmup, silero, kokoro)?);
-            vox::grpc::serve(vox, smart_turn, listen, key).await?;
-            Ok(())
+            serve(listen, Path::new(smart_turn), || {
+                start_models(parakeet, warmup, silero, kokoro, None)
+            }).await
         }
-        _ => Err("Usage: vox check-models <parakeet-dir> <warmup-wav> <silero-onnx> <kokoro-dir>\n       vox serve <parakeet-dir> <warmup-wav> <silero-onnx> <kokoro-dir> <smart-turn-onnx> <listen-address>".into()),
+        [operation, listen] if operation == "serve-bundled" => {
+            let models = Path::new(BUNDLED_MODELS);
+            let parakeet = models.join("parakeet");
+            serve(listen, &models.join("smart-turn.onnx"), || {
+                let pocket = configured_pocket(models)?;
+                start_models(
+                    parakeet.as_os_str(),
+                    parakeet.join("source.wav").as_os_str(),
+                    OsStr::new(SILERO),
+                    models.join("kokoro").as_os_str(),
+                    pocket,
+                )
+            }).await
+        }
+        _ => Err("Usage: vox check-models <parakeet-dir> <warmup-wav> <silero-onnx> <kokoro-dir>\n       vox serve <parakeet-dir> <warmup-wav> <silero-onnx> <kokoro-dir> <smart-turn-onnx> <listen-address>\n       vox serve-bundled <listen-address>".into()),
     }
+}
+
+async fn serve(
+    listen: &OsStr,
+    smart_turn: &Path,
+    start: impl FnOnce() -> Result<vox::Vox, Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    let listen: SocketAddr = listen.to_str().ok_or("invalid listen address")?.parse()?;
+    let key = env::var("VOX_API_KEY").unwrap_or_default();
+    let key = (!key.trim().is_empty()).then(|| key.trim().to_owned());
+    if !listen.ip().is_loopback() && key.is_none() {
+        return Err("VOX_API_KEY is required for a non-loopback listen address".into());
+    }
+    let smart_turn = vox_stt::SmartTurn::load(smart_turn)?;
+    smart_turn.warm().await?;
+    let vox = Arc::new(start()?);
+    vox::grpc::serve(vox, smart_turn, listen, key).await?;
+    Ok(())
+}
+
+fn configured_pocket(models: &Path) -> Result<Option<PocketVoice>, vox_tts::Error> {
+    let Some(path) = env::var_os("VOX_POCKET_REFERENCE_WAV") else {
+        return Ok(None);
+    };
+    Ok(Some(PocketVoice {
+        config: PocketConfig {
+            cuda_worker: PathBuf::from("/usr/local/bin/vox-pocket-cuda-worker"),
+            model_directory: models.join("pocket"),
+            cuda_device: 0,
+        },
+        reference: Pocket::read_reference(Path::new(&path))?,
+    }))
 }
 
 fn start_models(
@@ -50,6 +94,7 @@ fn start_models(
     warmup: &OsStr,
     silero: &OsStr,
     kokoro: &OsStr,
+    pocket: Option<PocketVoice>,
 ) -> Result<vox::Vox, Box<dyn Error>> {
     let stt = vox_stt::Config {
         cuda_worker: PathBuf::from("/usr/local/bin/vox-stt-cuda-worker"),
@@ -64,5 +109,5 @@ fn start_models(
         cuda_device: 0,
         model_directory: PathBuf::from(kokoro),
     };
-    Ok(vox::Vox::start(stt, tts)?)
+    Ok(vox::Vox::start(stt, tts, pocket)?)
 }

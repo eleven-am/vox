@@ -1168,7 +1168,7 @@ async fn disconnect(commands: Commands, replies: Replies, vox: &Vox) {
     drop(replies);
     drop(commands);
     timeout(Duration::from_secs(5), async {
-        while vox.stt.load().live_sessions != 0 || vox.tts.load().replies != 0 {
+        while vox.stt.load().live_sessions != 0 || vox.kokoro().load().replies != 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })

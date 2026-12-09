@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-arm=${1:?expected python or rust}
+arm=${1:?expected python, rust, or bundled}
 marker=/assets/server-ready
 pid=
 pull_pid=
@@ -45,6 +45,23 @@ require_headroom() {
 
 [[ ! -e "$marker" ]] || exit 75
 require_headroom 6144
+min_free=$(gpu_free)
+peak_ram=unavailable
+peak_vox_vram=unavailable
+memory_peak=/sys/fs/cgroup/memory.peak
+
+sample_bundle_resources() {
+    local free vox_vram
+    [[ "$arm" == bundled ]] || return 0
+    free=$(gpu_free)
+    if (( free < min_free )); then min_free=$free; fi
+    vox_vram=$(nvidia-smi --query-compute-apps=process_name,used_gpu_memory --format=csv,noheader,nounits |
+        awk -F ', *' '$1 ~ /vox-(stt|kokoro|pocket)-cuda-worker$/ && $2 ~ /^[0-9]+$/ { total += $2; found=1 } END { if (found) print total }')
+    if [[ -n "$vox_vram" ]] && { [[ "$peak_vox_vram" == unavailable ]] || (( vox_vram > peak_vox_vram )); }; then
+        peak_vox_vram=$vox_vram
+    fi
+    if [[ -r "$memory_peak" ]]; then read -r peak_ram < "$memory_peak"; fi
+}
 case "$arm" in
     python)
         export VOX_HOME=/assets/python-home
@@ -58,6 +75,10 @@ case "$arm" in
         setsid /usr/local/bin/vox serve /assets/parakeet /assets/parakeet/source.wav \
             /usr/local/share/vox-stt/silero_vad.onnx /assets/kokoro /assets/smart-turn.onnx 127.0.0.1:9090 &
         ;;
+    bundled)
+        export VOX_POCKET_REFERENCE_WAV=/assets/pocket-smoke.wav
+        setsid /usr/local/bin/vox serve-bundled 127.0.0.1:9090 &
+        ;;
     *) exit 2 ;;
 esac
 pid=$!
@@ -65,6 +86,7 @@ pid=$!
 while (( SECONDS < startup_deadline )); do
     kill -0 "$pid"
     require_headroom 2048
+    sample_bundle_resources
     if (printf '' > /dev/tcp/127.0.0.1/9090) 2>/dev/null &&
         { [[ "$arm" != python ]] || curl -fsS --max-time 1 http://127.0.0.1:11435/v1/health >/dev/null 2>&1; }; then
         break
@@ -89,6 +111,11 @@ if [[ "$arm" == python ]]; then
 fi
 mark ready
 while kill -0 "$pid" 2>/dev/null; do
+    sample_bundle_resources
+    if [[ "$arm" == bundled && -e /assets/client-done ]]; then
+        printf 'VOX_BUNDLE_RESOURCES min_gpu_free_mib=%s sampled_vox_gpu_mib=%s container_peak_ram_bytes=%s\n' \
+            "$min_free" "$peak_vox_vram" "$peak_ram"
+    fi
     [[ ! -e /assets/client-done ]] || exit 0
     require_headroom 2048
     sleep 1

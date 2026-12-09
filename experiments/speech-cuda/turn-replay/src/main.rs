@@ -42,6 +42,13 @@ impl Arm {
             Self::SmartTurn => "smart-turn",
         }
     }
+
+    fn endpoint_policy(self) -> &'static str {
+        match self {
+            Self::Baseline => "silence",
+            Self::SmartTurn => "model-verdict",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -284,7 +291,8 @@ async fn run(
     println!(
         "summary={}",
         serde_json::json!({
-            "arm": arm.name(), "fingerprint": cases.digest, "count": cases.trials.len(),
+            "arm": arm.name(), "endpoint_policy": arm.endpoint_policy(),
+            "fingerprint": cases.digest, "count": cases.trials.len(),
             "cpu_seconds": (cpu_usec()? - cpu_start) as f64 / 1e6,
             "wall_seconds": started.elapsed().as_secs_f64(),
             "peak_ram_bytes": cgroup_value("memory.peak")?, "predictions": observation.predictions,
@@ -456,6 +464,8 @@ struct ReportRow {
 #[derive(Deserialize, Serialize)]
 struct Summary {
     arm: String,
+    #[serde(default)]
+    endpoint_policy: Option<String>,
     fingerprint: String,
     count: usize,
     cpu_seconds: f64,
@@ -602,7 +612,13 @@ struct EarlyLane {
 }
 
 impl EarlyLane {
-    fn observe(&mut self, case: &ReportRow, last_word: u64, pauses: &[PauseEvidence], threshold: f32) {
+    fn observe(
+        &mut self,
+        case: &ReportRow,
+        last_word: u64,
+        pauses: &[PauseEvidence],
+        threshold: f32,
+    ) {
         let mut saved = 0;
         let mut cutoff = false;
         for pause in pauses {
@@ -652,6 +668,11 @@ fn sweep(report: &Path) -> Result<()> {
     if summary.arm != "smart-turn" || !matches!(cases.len(), 58 | 64) {
         return Err("expected a finished Smart Turn development replay".into());
     }
+    if summary.endpoint_policy.is_some() {
+        return Err(
+            "historical sweep requires a trace from before Smart Turn controlled commit".into(),
+        );
+    }
     let mut lanes: [EarlyLane; EARLY_SCORE_THRESHOLDS.len()] = Default::default();
     let mut scored_pauses = 0;
     let mut resumed_pauses = 0;
@@ -659,8 +680,13 @@ fn sweep(report: &Path) -> Result<()> {
     let mut scores_seen_before_resume = 0;
     let mut highest_seen_resumed_score: Option<f32> = None;
     for case in cases.values() {
-        let last_word = case.last_word_sample.ok_or("replay lacks last-word evidence")?;
-        let pauses = case.pauses.as_deref().ok_or("replay lacks pause evidence")?;
+        let last_word = case
+            .last_word_sample
+            .ok_or("replay lacks last-word evidence")?;
+        let pauses = case
+            .pauses
+            .as_deref()
+            .ok_or("replay lacks pause evidence")?;
         for pause in pauses {
             scored_pauses += usize::from(pause.score.is_some());
             unresolved_pauses += usize::from(pause.outcome.is_none());
@@ -668,10 +694,10 @@ fn sweep(report: &Path) -> Result<()> {
                 resumed_pauses += 1;
                 if let (Some(score), Some(_)) = (pause.score, pause.score_seen) {
                     scores_seen_before_resume += 1;
-                    highest_seen_resumed_score = Some(highest_seen_resumed_score.map_or(
-                        score.probability,
-                        |highest| highest.max(score.probability),
-                    ));
+                    highest_seen_resumed_score = Some(
+                        highest_seen_resumed_score
+                            .map_or(score.probability, |highest| highest.max(score.probability)),
+                    );
                 }
             }
         }

@@ -2,14 +2,28 @@ use std::time::Duration;
 
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 
-use crate::{Error, Result, SmartTurn, SAMPLE_RATE};
+use crate::{smart_turn::COMPLETE_THRESHOLD, Error, Result, SmartTurn, SAMPLE_RATE};
 
 #[cfg(feature = "turn-replay")]
 use crate::turn_replay::{PauseOutcome, PauseTrace};
 
-pub(crate) const CONTINUATION_GUARD: u64 = SAMPLE_RATE as u64 * 42 / 10;
 const MAX_SCORE_TAIL: u64 = SAMPLE_RATE as u64 / 5;
 const SCORE_DEADLINE: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy)]
+pub(crate) struct EndpointVerdict {
+    pub probability: f32,
+    pub complete: bool,
+}
+
+impl EndpointVerdict {
+    fn new(probability: f32) -> Self {
+        Self {
+            probability,
+            complete: probability > COMPLETE_THRESHOLD,
+        }
+    }
+}
 
 pub(crate) fn score_audio_span(
     speech_start: u64,
@@ -29,7 +43,7 @@ pub(crate) struct TurnEndpoint {
 struct Score {
     worker: JoinHandle<()>,
     receiver: oneshot::Receiver<Result<f32>>,
-    probability: Option<f32>,
+    reported: bool,
     #[cfg(feature = "turn-replay")]
     trace: Option<PauseTrace>,
 }
@@ -38,11 +52,28 @@ impl Drop for Score {
     fn drop(&mut self) {
         self.worker.abort();
         #[cfg(feature = "turn-replay")]
-        if self.probability.is_none() {
+        if !self.reported {
             if let Some(trace) = &self.trace {
                 trace.detector_cancelled();
             }
         }
+    }
+}
+
+impl Score {
+    fn poll(&mut self) -> Result<Option<EndpointVerdict>> {
+        if self.reported {
+            return Ok(None);
+        }
+        let probability = match self.receiver.try_recv() {
+            Ok(result) => result?,
+            Err(oneshot::error::TryRecvError::Empty) => return Ok(None),
+            Err(oneshot::error::TryRecvError::Closed) => {
+                return Err(Error::Model("Smart Turn scoring stopped".into()))
+            }
+        };
+        self.reported = true;
+        Ok(Some(EndpointVerdict::new(probability)))
     }
 }
 
@@ -84,7 +115,7 @@ impl TurnEndpoint {
         self.score = Some(Score {
             worker,
             receiver,
-            probability: None,
+            reported: false,
             #[cfg(feature = "turn-replay")]
             trace,
         });
@@ -101,43 +132,30 @@ impl TurnEndpoint {
         }
     }
 
-    pub(crate) fn release(
+    #[cfg(feature = "turn-replay")]
+    pub(crate) fn observe_commit(&self, cursor: u64) {
+        if let Some(trace) = self.score.as_ref().and_then(|score| score.trace.as_ref()) {
+            trace.close(PauseOutcome::Committed { cursor });
+        }
+    }
+
+    pub(crate) fn poll(
         &mut self,
-        silence: u64,
+        #[cfg(feature = "turn-replay")] confirmed_silence: u64,
         #[cfg(feature = "turn-replay")] cursor: u64,
-    ) -> Result<Option<f32>> {
+    ) -> Result<Option<EndpointVerdict>> {
         let Some(score) = &mut self.score else {
             return Err(Error::Model("missing Smart Turn score for pause".into()));
         };
-        if score.probability.is_none() {
-            match score.receiver.try_recv() {
-                Ok(result) => {
-                    score.probability = Some(result?);
-                    #[cfg(feature = "turn-replay")]
-                    if let Some(trace) = &score.trace {
-                        trace.score_seen(cursor, silence);
-                    }
-                }
-                Err(oneshot::error::TryRecvError::Empty) => (),
-                Err(oneshot::error::TryRecvError::Closed) => {
-                    return Err(Error::Model("Smart Turn scoring stopped".into()))
-                }
-            }
+        let Some(verdict) = score.poll()? else {
+            return Ok(None);
+        };
+        #[cfg(feature = "turn-replay")]
+        if let Some(trace) = &score.trace {
+            trace.score_seen(cursor, confirmed_silence);
         }
-        let release = release(score.probability, silence);
-        if release.is_some() {
-            #[cfg(feature = "turn-replay")]
-            if let Some(trace) = &score.trace {
-                trace.close(PauseOutcome::Committed { cursor });
-            }
-            self.resume();
-        }
-        Ok(release)
+        Ok(Some(verdict))
     }
-}
-
-fn release(probability: Option<f32>, silence: u64) -> Option<f32> {
-    probability.filter(|_| silence >= CONTINUATION_GUARD)
 }
 
 #[cfg(test)]
@@ -165,17 +183,30 @@ mod tests {
     }
 
     #[test]
-    fn a_confident_false_endpoint_cannot_commit_before_speech_resumes() {
-        let resumed_after = u64::from(SAMPLE_RATE) * 4_136 / 1_000;
-        assert_eq!(release(Some(0.98846483), resumed_after), None);
+    fn only_a_probability_above_the_model_threshold_commits() {
+        assert!(EndpointVerdict::new(0.51).complete);
+        assert!(EndpointVerdict::new(1.0).complete);
+        assert!(!EndpointVerdict::new(0.5).complete);
+        assert!(!EndpointVerdict::new(0.0).complete);
     }
 
-    #[test]
-    fn every_score_uses_the_same_confirmed_silence_boundary() {
-        for score in [0.0, 0.5, 0.845, 0.98846483, 1.0] {
-            assert_eq!(release(Some(score), CONTINUATION_GUARD - 1), None);
-            assert_eq!(release(Some(score), CONTINUATION_GUARD), Some(score));
+    #[tokio::test]
+    async fn a_ready_model_verdict_is_reported_once_and_never_reclassified_by_time() {
+        for (probability, complete) in [(0.8, true), (0.5, false), (0.2, false)] {
+            let (sender, receiver) = oneshot::channel();
+            let mut score = Score {
+                worker: tokio::spawn(std::future::pending()),
+                receiver,
+                reported: false,
+                #[cfg(feature = "turn-replay")]
+                trace: None,
+            };
+            assert!(score.poll().unwrap().is_none());
+            sender.send(Ok(probability)).unwrap();
+            let verdict = score.poll().unwrap().unwrap();
+            assert_eq!(verdict.probability, probability);
+            assert_eq!(verdict.complete, complete);
+            assert!(score.poll().unwrap().is_none());
         }
-        assert_eq!(release(None, CONTINUATION_GUARD), None);
     }
 }

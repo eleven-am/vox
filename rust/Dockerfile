@@ -28,7 +28,7 @@ ENV ORT_LIB_PATH=/opt/sherpa/lib ORT_PREFER_DYNAMIC_LINK=1 ORT_SKIP_DOWNLOAD=1
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential ffmpeg ca-certificates util-linux espeak-ng libprotobuf-dev libssl-dev pkg-config protobuf-compiler
 COPY --from=build /opt/sherpa/lib/ /opt/sherpa/lib/
 COPY --from=build /work/rust/target/release/vox-stt-cuda-worker /usr/local/bin/vox-stt-cuda-worker
-COPY --from=build /work/rust/target/release/vox-kokoro-cuda-worker /usr/local/bin/vox-kokoro-cuda-worker
+COPY --from=build /work/rust/target/release/vox-kokoro-cuda-worker /work/rust/target/release/vox-pocket-cuda-worker /usr/local/bin/
 COPY --from=build /work/rust/target/release/vox /usr/local/bin/vox
 COPY --from=build /work/src/vox/streaming/assets/silero_vad.onnx /usr/local/share/vox-stt/silero_vad.onnx
 COPY --from=build /usr/local/cargo/ /usr/local/cargo/
@@ -45,7 +45,7 @@ ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates espeak-ng ffmpeg util-linux && \
     rm -rf /var/lib/apt/lists/*
 COPY --from=test /opt/sherpa/lib/ /opt/sherpa/lib/
-COPY --from=test /usr/local/bin/vox /usr/local/bin/vox-stt-cuda-worker /usr/local/bin/vox-kokoro-cuda-worker /usr/local/bin/
+COPY --from=test /usr/local/bin/vox /usr/local/bin/vox-stt-cuda-worker /usr/local/bin/vox-kokoro-cuda-worker /usr/local/bin/vox-pocket-cuda-worker /usr/local/bin/
 COPY --from=test /usr/local/share/vox-stt/ /usr/local/share/vox-stt/
 ENTRYPOINT ["/usr/local/bin/vox"]
 
@@ -65,5 +65,20 @@ COPY --from=live-grpc-binary /usr/local/bin/vox-live-grpc-test /usr/local/bin/
 COPY experiments/speech-cuda/live-grpc.sh experiments/speech-cuda/fetch-model.sh experiments/speech-cuda/fetch-replay.sh experiments/speech-cuda/replay-clips.tsv experiments/speech-cuda/replay_fixtures.py experiments/speech-cuda/rust-turn-fixtures.py /opt/vox-gpu-fixtures/
 COPY experiments/speech-cuda/turn-replay/fixtures.json experiments/speech-cuda/turn-replay/stage.sh /opt/vox-gpu-fixtures/turn-replay/
 ENTRYPOINT ["/bin/bash", "/opt/vox-gpu-fixtures/live-grpc.sh"]
+
+FROM debian:bookworm-slim AS bundled-models
+RUN apt-get update && apt-get install -y --no-install-recommends bzip2 ca-certificates curl jq && \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /work
+COPY experiments/speech-cuda/fetch-model.sh ./
+COPY experiments/speech-cuda/turn-replay/fixtures.json ./
+COPY rust/bundle/fetch.sh rust/bundle/THIRD_PARTY.md ./
+RUN bash fetch.sh
+
+FROM vox AS bundled
+LABEL org.opencontainers.image.source="https://github.com/eleven-am/vox"
+COPY --from=bundled-models /opt/vox/models/ /opt/vox/models/
+COPY --from=bundled-models /usr/local/share/vox/licenses/ /usr/local/share/vox/licenses/
+CMD ["serve-bundled", "127.0.0.1:50051"]
 
 FROM vox AS release

@@ -8,17 +8,37 @@ download() {
     printf '%s  %s\n' "$checksum" "$target" | sha256sum --check --status
 }
 
-fetch_pocket() {
-    local source='https://huggingface.co/csukuangfj2/sherpa-onnx-pocket-tts-2026-01-26/resolve/5a22659f9d846e970383c8efdb80d9b705a191ee'
-    download "$source/lm_flow.onnx" 79c013a554a54e63319c33c0cc8830cbbedc9b7e448ae7e26f7923ae11f9873e "$1/lm_flow.onnx"
-    download "$source/lm_main.onnx" 255d1a9263c5abdf36034abfc19c11d21cc5f40f0f87d8361288e972cbd5c578 "$1/lm_main.onnx"
-    download "$source/encoder.onnx" e8f2f6d301ffb96e398b138a7dc6d3038622d236044636b73d920bab85890260 "$1/encoder.onnx"
-    download "$source/decoder.onnx" f267880fde6c58b17b0a8f3647eaf8dcfad321f833f32d583ebc2fb2d1a15f10 "$1/decoder.onnx"
-    download "$source/text_conditioner.onnx" 0b84e837d7bfaf2c896627b03e3f080320309f37f4fc7df7698c644f7ba5e6b1 "$1/text_conditioner.onnx"
-    download "$source/vocab.json" 6fb646346cf931016f70c4921aab0900ce7a304b893cb02135c74e294abfea01 "$1/vocab.json"
-    download "$source/token_scores.json" 5be2f278caf9b9800741f0fd82bff677f4943ec764c356f907213434b622d958 "$1/token_scores.json"
-    download "$source/test_wavs/bria.wav" 4ff24b228cd0e44e9174689ce5c4aa8c00a570554aed39044cb76d9640e6896d "$1/bria.wav"
-}
+fetch_pocket() (
+    local directory=$1 include_probe_voice=$2
+    local artifact=sherpa-onnx-pocket-tts-2026-01-26
+    local temporary
+    temporary=$(mktemp -d)
+    trap 'rm -f -- "$temporary/pocket.tar.bz2"; rmdir -- "$temporary"' EXIT
+    download "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/$artifact.tar.bz2" \
+        cb2eab02aa70db813129d6d601cd5134ab0fcf55b557d0ee12460f2332200321 "$temporary/pocket.tar.bz2"
+    cd -- "$directory"
+    local name
+    local -a members=()
+    while read -r _ name; do
+        members+=("$artifact/$name")
+    done <<< "$POCKET_BUNDLE_FILES"
+    tar -xjf "$temporary/pocket.tar.bz2" --strip-components=1 -- "${members[@]}"
+    printf '%s\n' "$POCKET_BUNDLE_FILES" | sha256sum --check --strict --status
+    if [[ "$include_probe_voice" == true ]]; then
+        tar -xOjf "$temporary/pocket.tar.bz2" -- "$artifact/test_wavs/bria.wav" > bria.wav
+        printf '%s\n' '4ff24b228cd0e44e9174689ce5c4aa8c00a570554aed39044cb76d9640e6896d  bria.wav' |
+            sha256sum --check --strict --status
+    fi
+)
+
+POCKET_BUNDLE_FILES='79c013a554a54e63319c33c0cc8830cbbedc9b7e448ae7e26f7923ae11f9873e  lm_flow.onnx
+255d1a9263c5abdf36034abfc19c11d21cc5f40f0f87d8361288e972cbd5c578  lm_main.onnx
+e8f2f6d301ffb96e398b138a7dc6d3038622d236044636b73d920bab85890260  encoder.onnx
+f267880fde6c58b17b0a8f3647eaf8dcfad321f833f32d583ebc2fb2d1a15f10  decoder.onnx
+0b84e837d7bfaf2c896627b03e3f080320309f37f4fc7df7698c644f7ba5e6b1  text_conditioner.onnx
+6fb646346cf931016f70c4921aab0900ce7a304b893cb02135c74e294abfea01  vocab.json
+5be2f278caf9b9800741f0fd82bff677f4943ec764c356f907213434b622d958  token_scores.json
+fe7b4ce83b8381cc5b216bbb4af73c570688d1b819c73bbaed8ca401f4677cd6  LICENSE'
 
 fetch_parakeet() {
     local source='https://huggingface.co/Yiivgeny/parakeet-tdt-0.6b-v3-sherpa-onnx-fp16/resolve/936b807b9cd28d5811710c3e0c7b1b1c172e80ec/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-fp16'
@@ -28,7 +48,6 @@ fetch_parakeet() {
     download "$source/tokens.txt" d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d "$1/tokens.txt"
     download 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/en.wav' \
         148b936b43ce7c546a866e64da059f0458aee2d65e617f16e9d94f06e8d99ed6 "$1/source.wav"
-    sox "$1/source.wav" -r 16000 "$1/speech.wav"
 }
 
 fetch_kokoro() {
@@ -47,16 +66,24 @@ fetch_nemotron_source() {
     download "$source/tokens.txt" 729cc103155bafa785f9cd45746cd41cabe97eab7182fc04d594129587958f8a "$1/tokens.txt"
 }
 
-if [[ "$#" != 2 ]]; then
-    echo 'Usage: fetch-speech-model <pocket|kokoro|parakeet|nemotron-source> <model-directory>' >&2
-    exit 2
-fi
+fetch_model() {
+    if [[ "$#" != 2 ]]; then
+        echo 'Usage: fetch-speech-model <pocket|kokoro|parakeet|nemotron-source> <model-directory>' >&2
+        return 2
+    fi
+    mkdir -p "$2"
+    case "$1" in
+        pocket) fetch_pocket "$2" true ;;
+        kokoro) fetch_kokoro "$2" ;;
+        parakeet)
+            fetch_parakeet "$2"
+            sox "$2/source.wav" -r 16000 "$2/speech.wav"
+            ;;
+        nemotron-source) fetch_nemotron_source "$2" ;;
+        *) echo "Unsupported probe model: $1" >&2; return 2 ;;
+    esac
+}
 
-mkdir -p "$2"
-case "$1" in
-    pocket) fetch_pocket "$2" ;;
-    kokoro) fetch_kokoro "$2" ;;
-    parakeet) fetch_parakeet "$2" ;;
-    nemotron-source) fetch_nemotron_source "$2" ;;
-    *) echo "Unsupported probe model: $1" >&2; exit 2 ;;
-esac
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    fetch_model "$@"
+fi

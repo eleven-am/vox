@@ -23,6 +23,7 @@ use self::{
 use crate::grpc::wire::{
     self, converse_client_message::Msg as Command, converse_server_message::Msg as Event,
 };
+use crate::synthesis::SessionVoice;
 
 type Sink = mpsc::Sender<Event>;
 const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;
@@ -57,8 +58,11 @@ pub(crate) async fn run(
     commands: mpsc::Receiver<Option<Command>>,
     output: Sink,
 ) -> Result<(), Status> {
-    let settings =
-        Settings::from_update(update, vox.tts.capabilities()).map_err(Status::invalid_argument)?;
+    let voice = vox
+        .tts
+        .session_voice(&update.tts_model, &update.voice, &update.language)
+        .map_err(|error| Status::invalid_argument(error.to_string()))?;
+    let settings = Settings::from_update(update).map_err(Status::invalid_argument)?;
     let LiveSession { input, output: stt } = vox
         .stt
         .open_conversation(
@@ -88,6 +92,7 @@ pub(crate) async fn run(
     let mut session = Session {
         vox,
         settings,
+        voice,
         output,
         evidence,
         tts_events,
@@ -105,6 +110,7 @@ pub(crate) async fn run(
 struct Session {
     vox: Arc<Vox>,
     settings: Settings,
+    voice: SessionVoice,
     output: Sink,
     evidence: EvidenceControl,
     tts_events: mpsc::Sender<ResponseEvent>,
@@ -257,14 +263,16 @@ impl Session {
                 )
                 .await;
         }
-        let response = match Response::start(
-            &self.vox.tts,
-            &self.settings,
-            generation.clone(),
-            command.output,
-            self.settings.allow_interruptions && command.allow_interruptions.unwrap_or(true),
-            self.tts_events.clone(),
-        ) {
+        let reply = self.vox.tts.open_reply(&self.voice, command.output);
+        let response = match reply.and_then(|reply| {
+            Response::start(
+                reply,
+                self.settings.sample_rate,
+                generation.clone(),
+                self.settings.allow_interruptions && command.allow_interruptions.unwrap_or(true),
+                self.tts_events.clone(),
+            )
+        }) {
             Ok(response) => response,
             Err(error) => {
                 let code = match &error {
@@ -461,20 +469,17 @@ impl Session {
             LiveEvent::EndpointScored {
                 probability,
                 end_sample,
+                complete,
             } => {
-                self.turn.probability = Some(probability);
-                let threshold = vox_stt::SMART_TURN_THRESHOLD;
+                if complete {
+                    self.turn.probability = Some(probability);
+                }
                 self.emit(Event::TurnEouPredicted(
                     wire::ConversationTurnEouPredicted {
                         probability,
-                        threshold,
-                        decision: if probability > threshold {
-                            "complete"
-                        } else {
-                            "incomplete"
-                        }
-                        .into(),
-                        action: "commit".into(),
+                        threshold: vox_stt::SMART_TURN_THRESHOLD,
+                        decision: if complete { "complete" } else { "incomplete" }.into(),
+                        action: if complete { "commit" } else { "wait" }.into(),
                         delay_ms: 0,
                         turn_detector: "smart-turn".into(),
                         start_ms: milliseconds(self.turn.speech_start.unwrap_or(end_sample)),

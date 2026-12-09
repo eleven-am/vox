@@ -4,6 +4,7 @@ pub(crate) const MAX_CHUNK_CHARS: usize = 180;
 pub(crate) const MAX_INPUT_BYTES: usize = 4096;
 const MIN_OPENING_CLAUSE_CHARS: usize = 60;
 const MAX_GRAPHEME_BYTES: usize = 64;
+pub(crate) const MAX_CHUNK_BYTES: usize = MAX_CHUNK_CHARS * MAX_GRAPHEME_BYTES;
 
 #[derive(Default)]
 pub(crate) struct TextBuffer(String);
@@ -28,6 +29,16 @@ impl TextBuffer {
 pub(crate) fn valid_input(text: &str) -> bool {
     text.len() <= MAX_INPUT_BYTES
         && !text.contains('\0')
+        && text
+            .graphemes(true)
+            .all(|symbol| symbol.len() <= MAX_GRAPHEME_BYTES)
+}
+
+pub(crate) fn valid_chunk(text: &str) -> bool {
+    !text.trim().is_empty()
+        && text.len() <= MAX_CHUNK_BYTES
+        && !text.contains('\0')
+        && text.graphemes(true).count() <= MAX_CHUNK_CHARS
         && text
             .graphemes(true)
             .all(|symbol| symbol.len() <= MAX_GRAPHEME_BYTES)
@@ -155,5 +166,12 @@ mod tests {
             word_boundary("note the number 1\u{202f}234", 0),
             Some("note the number ".len())
         );
+    }
+
+    #[test]
+    fn synthesis_chunk_limit_counts_graphemes() {
+        let grapheme = "e\u{301}";
+        assert!(valid_chunk(&grapheme.repeat(MAX_CHUNK_CHARS)));
+        assert!(!valid_chunk(&grapheme.repeat(MAX_CHUNK_CHARS + 1)));
     }
 }

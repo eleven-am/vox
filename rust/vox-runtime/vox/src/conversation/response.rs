@@ -3,10 +3,10 @@ use std::time::Duration;
 use sherpa_onnx::LinearResampler;
 use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 use vox_stt::{EvidenceRequest, EvidenceSource};
-use vox_tts::{Event, Kokoro, Pcm, Synthesis, TextInput, Tts};
+use vox_tts::{Event, Pcm, Synthesis, TextInput};
 
-use super::settings::Settings;
 use crate::grpc::wire::{ConversationAudioDelta, ConversationResponseOutput};
+use crate::synthesis::OpenedReply;
 
 const EVIDENCE_DEADLINE: Duration = Duration::from_millis(1000);
 const OPENING_RETRY_DEADLINE: Duration = Duration::from_millis(1200);
@@ -183,29 +183,22 @@ pub(super) struct ResponseEvent {
 
 impl Response {
     pub fn start(
-        tts: &Tts<Kokoro>,
-        settings: &Settings,
+        reply: OpenedReply,
+        audio_rate: u32,
         generation: String,
-        output: Option<ConversationResponseOutput>,
         interruptible: bool,
         sink: mpsc::Sender<ResponseEvent>,
     ) -> vox_tts::Result<Self> {
-        let capabilities = tts.capabilities();
-        let output = settings
-            .output(output, capabilities)
-            .map_err(vox_tts::Error::Invalid)?;
-        let synthesis_rate = capabilities.sample_rate;
-        let resampler = if synthesis_rate == settings.sample_rate {
+        let synthesis_rate = reply.sample_rate;
+        let resampler = if synthesis_rate == audio_rate {
             None
         } else {
             Some(
-                LinearResampler::create(synthesis_rate as i32, settings.sample_rate as i32)
-                    .ok_or_else(|| {
-                        vox_tts::Error::Model("could not initialize reply resampler".into())
-                    })?,
+                LinearResampler::create(synthesis_rate as i32, audio_rate as i32).ok_or_else(
+                    || vox_tts::Error::Model("could not initialize reply resampler".into()),
+                )?,
             )
         };
-        let (text_input, synthesis) = tts.open(output.request)?;
         let id = Identity {
             response: uuid::Uuid::new_v4().to_string(),
             generation,
@@ -213,21 +206,21 @@ impl Response {
         let (text, commands) = mpsc::channel(16);
         let worker = tokio::spawn(pump_response(
             id.clone(),
-            text_input,
-            synthesis,
+            reply.input,
+            reply.audio,
             commands,
             sink,
         ));
         Ok(Self {
             id,
-            output: output.effective,
+            output: reply.effective,
             interruptible,
             candidate: None,
             text: Some(text),
             worker,
             generated: String::new(),
             sequence: 0,
-            audio_rate: settings.sample_rate,
+            audio_rate,
             synthesis_rate,
             resampler,
             next_audio: Instant::now(),

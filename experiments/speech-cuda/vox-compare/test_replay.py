@@ -6,7 +6,7 @@ from pathlib import Path
 
 import grpc
 
-from replay import Final, Result, Trial, compare, non_silent, replay, trial_report, words
+from replay import ENDPOINT_CONTROLS, Final, Result, Trial, check_endpoint_controls, compare, non_silent, replay, trial_report, words
 from vox.grpc import vox_pb2 as wire
 from vox.grpc.vox_pb2_grpc import (
     ConversationServiceServicer,
@@ -70,6 +70,20 @@ class ReplayMeasurements(unittest.TestCase):
         completed = [{"arm": "python", "fixtures": "same"}, *incomplete[1:], {"completed": 118}]
         with self.assertRaisesRegex(ValueError, "did not complete"):
             compare(completed, incomplete)
+
+    def test_control_rejects_the_old_guard_even_if_both_transcripts_were_correct(self):
+        complete, incomplete = ENDPOINT_CONTROLS
+        observed = {
+            complete: {"endpoint_verdicts": [("complete", "commit")], "correct_final_ms": 4471.0},
+            incomplete: {"endpoint_verdicts": [("incomplete", "commit")], "missing_final": False},
+        }
+        with self.assertRaisesRegex(RuntimeError, "did not release promptly"):
+            check_endpoint_controls(observed)
+        observed[complete]["correct_final_ms"] = 600
+        with self.assertRaisesRegex(RuntimeError, "terminal Smart Turn verdict"):
+            check_endpoint_controls(observed)
+        observed[incomplete].update(endpoint_verdicts=[("incomplete", "wait")], missing_final=True)
+        self.assertEqual(check_endpoint_controls(observed), {complete: "commit", incomplete: "wait"})
 
 
 class FixtureServer(ConversationServiceServicer):

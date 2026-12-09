@@ -9,6 +9,7 @@ use tokio::{
 };
 use vox_runtime::{cuda::Worker, Engine, Gpu};
 
+use crate::worker_support::{model_error, valid_pcm, TransportRecovery};
 use crate::{Capabilities, Error, Pcm, Request, Result, Synthesizer, Tts, Voice, VoiceInfo};
 
 pub(crate) const SAMPLE_RATE: u32 = 24_000;
@@ -148,26 +149,8 @@ pub struct Kokoro {
 struct KokoroWorker {
     config: KokoroConfig,
     process: Option<Worker>,
-    recovery: WorkerRecovery,
+    recovery: TransportRecovery,
     restart: Option<tokio::task::JoinHandle<Result<Worker>>>,
-}
-
-#[derive(Default)]
-enum WorkerRecovery {
-    #[default]
-    Available,
-    Spent,
-}
-
-impl WorkerRecovery {
-    fn allow_restart(&mut self, ended: bool) -> bool {
-        if ended && matches!(self, Self::Available) {
-            *self = Self::Spent;
-            true
-        } else {
-            false
-        }
-    }
 }
 
 impl Drop for KokoroWorker {
@@ -194,7 +177,7 @@ impl Kokoro {
             worker: Mutex::new(KokoroWorker {
                 config,
                 process: Some(process),
-                recovery: WorkerRecovery::Available,
+                recovery: TransportRecovery::default(),
                 restart: None,
             }),
         })
@@ -297,7 +280,7 @@ impl Synthesizer for Kokoro {
         )
         .await;
         let (error, transport_closed) = match output {
-            Ok(Ok(samples)) if valid_pcm(&samples) => {
+            Ok(Ok(samples)) if valid_pcm(&samples, MAX_PCM_SAMPLES) => {
                 return Ok(Pcm {
                     samples: samples
                         .into_iter()
@@ -468,17 +451,6 @@ async fn phonemize(text: &str, language: &str) -> Result<String> {
     Ok(output)
 }
 
-fn valid_pcm(samples: &[f32]) -> bool {
-    !samples.is_empty()
-        && samples.len() <= MAX_PCM_SAMPLES
-        && samples.iter().all(|sample| sample.is_finite())
-        && samples.iter().any(|sample| sample.abs() > 0.0001)
-}
-
-fn model_error(error: io::Error) -> Error {
-    Error::Model(error.to_string())
-}
-
 #[path = "kokoro_worker.rs"]
 mod worker;
 
@@ -500,7 +472,7 @@ mod tests {
 
     #[test]
     fn recovery_is_reserved_for_one_transport_failure() {
-        let mut recovery = WorkerRecovery::default();
+        let mut recovery = TransportRecovery::default();
         assert!(!recovery.allow_restart(false));
         assert!(recovery.allow_restart(true));
         assert!(!recovery.allow_restart(true));

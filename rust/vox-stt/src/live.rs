@@ -12,7 +12,7 @@ use tokio::{
 use crate::stitch::{Stitcher, Window, OVERLAP_SAMPLES};
 use crate::{parakeet::Recognition, scheduler::Admission, Error, Result, TranscriptSegment};
 use crate::{
-    turn_endpoint::{score_audio_span, TurnEndpoint, CONTINUATION_GUARD},
+    turn_endpoint::{score_audio_span, TurnEndpoint},
     SmartTurn, MAX_WINDOW_SAMPLES, SAMPLE_RATE,
 };
 use vox_runtime::cuda::checked_asset;
@@ -27,13 +27,14 @@ const VAD_CONTEXT_SAMPLES: usize = 64;
 const INPUT_FRAMES: usize = 4;
 const OUTPUT_SEGMENTS: usize = 4;
 const MAX_PACKET_MS: usize = 200;
-const DECODE_SILENCE_SECONDS: f32 = 0.4;
+const VAD_PAUSE_MS: u64 = 400;
+const VAD_PAUSE_SAMPLES: u64 = SAMPLE_RATE as u64 * VAD_PAUSE_MS / 1_000;
 const TURN_SILENCE_SAMPLES: u64 = SAMPLE_RATE as u64 * crate::DEFAULT_LIVE_SILENCE_MS as u64 / 1000;
 const MIN_SPEECH_SECONDS: f32 = 0.096;
 const EVIDENCE_SPEECH_SAMPLES: u64 = SAMPLE_RATE as u64 / 2;
 const EVIDENCE_RETRY_SAMPLES: u64 = SAMPLE_RATE as u64 * 85 / 100;
 const ONSET_LOOKAHEAD_SAMPLES: u64 = 5 * VAD_FRAME as u64;
-const MAX_SMART_PAUSE_SPAN: u64 = CONTINUATION_GUARD + ONSET_LOOKAHEAD_SAMPLES;
+const MAX_SMART_PAUSE_SPAN: u64 = VAD_PAUSE_SAMPLES + ONSET_LOOKAHEAD_SAMPLES;
 const VAD_LOOKBACK: usize = 4 * VAD_FRAME + (SAMPLE_RATE as f32 * MIN_SPEECH_SECONDS) as usize;
 const MAX_ACTIVE_SAMPLES: usize = MAX_WINDOW_SAMPLES - VAD_LOOKBACK - OVERLAP_SAMPLES;
 const MAX_TURN_TAIL: u64 =
@@ -91,6 +92,7 @@ pub enum LiveEvent {
     EndpointScored {
         probability: f32,
         end_sample: u64,
+        complete: bool,
     },
     InterruptionEvidence {
         request: EvidenceRequest,
@@ -341,11 +343,10 @@ async fn run_live(
                         emit(&transcripts, event).await?;
                     }
                     if let Decoded::Final(window) = decoded {
-                        let preview = processor.segmenter.preview(&window);
-                        turn.accept_decode(window);
-                        if let Some(preview) = preview.filter(|_| turn.stitched.is_none()) {
-                            let _ = transcripts.try_send(preview);
+                        if let Some(preview) = processor.segmenter.preview(&window) {
+                            turn.offer_preview(preview, &transcripts);
                         }
+                        turn.accept_decode(window);
                     }
                 }
                 turn.start_candidate(&mut decoder);
@@ -374,7 +375,13 @@ async fn run_live(
                 SegmenterEvent::Rollover(window) => {
                     turn.rollover(window, &mut decoder, &transcripts).await?;
                 }
+                SegmenterEvent::RetainPaused => {
+                    turn.retain_paused(&mut decoder, &transcripts).await?;
+                }
                 SegmenterEvent::Ended => turn.finish(&mut decoder, &transcripts).await?,
+                SegmenterEvent::Committed { preview } => {
+                    turn.commit(&mut decoder, &transcripts, preview).await?;
+                }
                 SegmenterEvent::Notify(event) => emit(&transcripts, event).await?,
             }
         }
@@ -427,6 +434,7 @@ impl LiveProcessor {
 struct LiveTurn {
     candidate: Option<Candidate>,
     stitched: Option<StitchedTurn>,
+    offered_preview: Option<PauseId>,
 }
 
 enum Candidate {
@@ -489,7 +497,20 @@ impl LiveTurn {
 
     fn resume(&mut self, decoder: &mut LiveDecoder) {
         self.candidate = None;
+        self.offered_preview = None;
         decoder.cancel_final_request();
+    }
+
+    fn offer_preview(&mut self, preview: PreviewDraft, transcripts: &mpsc::Sender<LiveEvent>) {
+        let PreviewDraft { id, segment } = preview;
+        if self.stitched.is_none()
+            && self.offered_preview != Some(id)
+            && transcripts
+                .try_send(LiveEvent::TurnPreview { id: id.0, segment })
+                .is_ok()
+        {
+            self.offered_preview = Some(id);
+        }
     }
 
     async fn rollover(
@@ -499,6 +520,14 @@ impl LiveTurn {
         transcripts: &mpsc::Sender<LiveEvent>,
     ) -> Result<()> {
         self.set_candidate(window, decoder);
+        self.retain_paused(decoder, transcripts).await
+    }
+
+    async fn retain_paused(
+        &mut self,
+        decoder: &mut LiveDecoder,
+        transcripts: &mpsc::Sender<LiveEvent>,
+    ) -> Result<()> {
         let recognized = self.take_recognized(decoder).await?.ok_or(Error::Closed)?;
         self.append_window(recognized, transcripts).await
     }
@@ -508,6 +537,15 @@ impl LiveTurn {
         window: RecognizedWindow,
         transcripts: &mpsc::Sender<LiveEvent>,
     ) -> Result<()> {
+        if self
+            .stitched
+            .as_ref()
+            .is_some_and(|stitched| window.start_sample >= stitched.end_sample)
+        {
+            if let Some(segment) = self.stitched.take().and_then(|part| part.stitcher.finish()) {
+                emit(transcripts, LiveEvent::Transcript(segment)).await?;
+            }
+        }
         let stitched = self.stitched.get_or_insert_with(|| StitchedTurn {
             stitcher: Stitcher::starting_at(window.start_sample),
             end_sample: window.end_sample,
@@ -528,10 +566,27 @@ impl LiveTurn {
         decoder: &mut LiveDecoder,
         transcripts: &mpsc::Sender<LiveEvent>,
     ) -> Result<()> {
+        self.commit(decoder, transcripts, None).await
+    }
+
+    async fn commit(
+        &mut self,
+        decoder: &mut LiveDecoder,
+        transcripts: &mpsc::Sender<LiveEvent>,
+        preview: Option<PauseId>,
+    ) -> Result<()> {
         if let Some(window) = self.take_recognized(decoder).await? {
             if self.stitched.is_some() {
                 self.append_window(window, transcripts).await?;
             } else {
+                if preview
+                    .is_some_and(|id| window.pause == Some(id) && self.offered_preview != Some(id))
+                {
+                    if let Some(event) = window.preview() {
+                        self.offer_preview(event, transcripts);
+                    }
+                }
+                self.offered_preview = None;
                 let RecognizedWindow {
                     recognition,
                     start_sample,
@@ -552,6 +607,7 @@ impl LiveTurn {
                 return emit(transcripts, LiveEvent::UtteranceCompleted { end_sample }).await;
             }
         }
+        self.offered_preview = None;
         if let Some(stitched) = self.stitched.take() {
             if let Some(segment) = stitched.stitcher.finish() {
                 emit(transcripts, LiveEvent::Transcript(segment)).await?;
@@ -623,6 +679,21 @@ struct RecognizedWindow {
 }
 
 impl RecognizedWindow {
+    fn preview(&self) -> Option<PreviewDraft> {
+        let pause = self.pause?;
+        if self.recognition.text.trim().is_empty() {
+            return None;
+        }
+        Some(PreviewDraft {
+            id: pause,
+            segment: TranscriptSegment {
+                text: self.recognition.text.clone(),
+                start_sample: self.start_sample,
+                end_sample: self.end_sample,
+            },
+        })
+    }
+
     fn matches_interruption(&self, request: EvidenceRequest) -> bool {
         self.speech_onset == Some(request.speech_start)
             && request.speech_start < self.end_sample
@@ -804,7 +875,7 @@ impl Silero {
             silero_vad: SileroVadModelConfig {
                 model: Some(model),
                 threshold: 0.5,
-                min_silence_duration: DECODE_SILENCE_SECONDS,
+                min_silence_duration: VAD_PAUSE_MS as f32 / 1_000.0,
                 min_speech_duration: MIN_SPEECH_SECONDS,
                 window_size: VAD_FRAME as i32,
                 max_speech_duration: MAX_WINDOW_SAMPLES as f32 / SAMPLE_RATE as f32 + 1.0,
@@ -832,6 +903,7 @@ impl Silero {
             speech_gaps: SpeechGaps::default(),
             pause_from: None,
             rollover_end: None,
+            rollover_pause_pending: false,
             speech_start: None,
             active_pause: None,
             last_pause: 0,
@@ -851,6 +923,7 @@ struct Segmenter {
     speech_gaps: SpeechGaps,
     pause_from: Option<u64>,
     rollover_end: Option<u64>,
+    rollover_pause_pending: bool,
     speech_start: Option<u64>,
     active_pause: Option<PauseId>,
     last_pause: u64,
@@ -924,11 +997,18 @@ struct AudioWindow {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PauseId(u64);
 
+struct PreviewDraft {
+    id: PauseId,
+    segment: TranscriptSegment,
+}
+
 enum SegmenterEvent {
     Candidate(AudioWindow),
     Resumed,
     Rollover(AudioWindow),
+    RetainPaused,
     Ended,
+    Committed { preview: Option<PauseId> },
     Notify(LiveEvent),
 }
 
@@ -971,73 +1051,69 @@ impl Segmenter {
     ) -> Result<()> {
         self.retain_audio(frame);
         self.detector.accept_waveform(frame);
-        let boundary = if self.detector.detected() {
-            if self.mode.conversation_events && self.speech_start.is_none() {
-                self.speech_start = Some(cursor);
-                events.push(SegmenterEvent::Notify(LiveEvent::SpeechStarted {
-                    sample: cursor,
-                }));
-            }
-            if self.pause_from.take().is_some() {
-                self.active_pause = None;
-                if let Some(endpoint) = &mut self.mode.endpoint {
-                    #[cfg(feature = "turn-replay")]
-                    endpoint.observe_resumption(cursor);
-                    endpoint.resume();
-                }
-                events.push(SegmenterEvent::Resumed);
-            }
-            self.active_samples += VAD_FRAME;
-            let smart_endpoint = self.mode.endpoint.is_some();
-            let tail_full = self
-                .tail_start
-                .is_some_and(|start| tail_needs_rollover_for(start, cursor, smart_endpoint));
-            let active_limit = if smart_endpoint {
-                MAX_ACTIVE_SAMPLES - MAX_SMART_PAUSE_SPAN as usize
-            } else {
-                MAX_ACTIVE_SAMPLES
-            };
-            if tail_full || self.active_samples >= active_limit {
-                self.detector.flush();
-                self.active_samples = 0;
-                Boundary::Window
-            } else {
-                Boundary::Silence
-            }
-        } else {
-            self.active_samples = 0;
-            if self.pause_from.is_none() {
-                self.pause_from = self.rollover_end;
-            }
-            Boundary::Silence
-        };
+        self.retain_paused_window(cursor, events);
+        let boundary = self.vad_boundary(self.detector.detected(), cursor, events);
         self.drain(events, boundary, cursor, false)?;
+        self.score_rollover_pause(cursor, events);
         self.finish_silent_turn(cursor, events)?;
         Ok(())
+    }
+
+    fn vad_boundary(
+        &mut self,
+        detected: bool,
+        cursor: u64,
+        events: &mut Vec<SegmenterEvent>,
+    ) -> Boundary {
+        if !detected {
+            self.active_samples = 0;
+            return Boundary::Silence;
+        }
+        if self.mode.conversation_events && self.speech_start.is_none() {
+            self.speech_start = Some(cursor);
+            events.push(SegmenterEvent::Notify(LiveEvent::SpeechStarted {
+                sample: cursor,
+            }));
+        }
+        if self.pause_from.take().is_some() {
+            self.active_pause = None;
+            if let Some(endpoint) = &mut self.mode.endpoint {
+                #[cfg(feature = "turn-replay")]
+                endpoint.observe_resumption(cursor);
+                endpoint.resume();
+            }
+            events.push(SegmenterEvent::Resumed);
+        }
+        self.active_samples += VAD_FRAME;
+        let smart_endpoint = self.mode.endpoint.is_some();
+        let tail_full = self
+            .tail_start
+            .is_some_and(|start| tail_needs_rollover_for(start, cursor, smart_endpoint));
+        let active_limit = if smart_endpoint {
+            MAX_ACTIVE_SAMPLES - MAX_SMART_PAUSE_SPAN as usize
+        } else {
+            MAX_ACTIVE_SAMPLES
+        };
+        if tail_full || self.active_samples >= active_limit {
+            self.detector.flush();
+            self.active_samples = 0;
+            Boundary::Window
+        } else {
+            Boundary::Silence
+        }
     }
 
     fn finish_silent_turn(&mut self, cursor: u64, events: &mut Vec<SegmenterEvent>) -> Result<()> {
         let Some(end) = self.pause_from else {
             return Ok(());
         };
-        let silence = confirmed_silence(end, cursor);
-        if silence < TURN_SILENCE_SAMPLES {
-            return Ok(());
-        }
-        if self.mode.endpoint.is_some()
-            && self.rollover_end == Some(end)
-            && silence < CONTINUATION_GUARD
-        {
-            return Ok(());
-        }
-        if let Some(endpoint) = self
-            .mode
-            .endpoint
-            .as_mut()
-            .filter(|_| self.rollover_end != Some(end))
-        {
-            let Some(probability) = endpoint.release(
-                silence,
+        let terminal = if let Some(endpoint) = &mut self.mode.endpoint {
+            if cursor.saturating_sub(end) < ONSET_LOOKAHEAD_SAMPLES {
+                return Ok(());
+            }
+            let Some(verdict) = endpoint.poll(
+                #[cfg(feature = "turn-replay")]
+                confirmed_silence(end, cursor),
                 #[cfg(feature = "turn-replay")]
                 cursor,
             )?
@@ -1046,19 +1122,74 @@ impl Segmenter {
             };
             if self.mode.conversation_events {
                 events.push(SegmenterEvent::Notify(LiveEvent::EndpointScored {
-                    probability,
+                    probability: verdict.probability,
                     end_sample: end,
+                    complete: verdict.complete,
                 }));
             }
-        }
+            if !verdict.complete {
+                return Ok(());
+            }
+            #[cfg(feature = "turn-replay")]
+            endpoint.observe_commit(cursor);
+            endpoint.resume();
+            let preview = self.active_pause.take().filter(|_| self.mode.turn_previews);
+            SegmenterEvent::Committed { preview }
+        } else if confirmed_silence(end, cursor) < TURN_SILENCE_SAMPLES {
+            return Ok(());
+        } else {
+            SegmenterEvent::Ended
+        };
         self.tail_start = None;
         self.speech_gaps.reset();
         self.pause_from = None;
         self.active_pause = None;
         self.rollover_end = None;
+        self.rollover_pause_pending = false;
         self.stop_speech(end, events);
-        events.push(SegmenterEvent::Ended);
+        events.push(terminal);
         Ok(())
+    }
+
+    fn retain_paused_window(&mut self, cursor: u64, events: &mut Vec<SegmenterEvent>) {
+        if self.mode.endpoint.is_some()
+            && self.pause_from.is_some()
+            && self
+                .tail_start
+                .is_some_and(|start| tail_needs_rollover_for(start, cursor, true))
+        {
+            self.tail_start = None;
+            if self.pause_from != self.rollover_end {
+                events.push(SegmenterEvent::RetainPaused);
+            }
+        }
+    }
+
+    fn score_rollover_pause(&mut self, cursor: u64, events: &mut Vec<SegmenterEvent>) {
+        let Some(end) = self.rollover_end.filter(|_| self.rollover_pause_pending) else {
+            return;
+        };
+        if self.detector.detected() {
+            return;
+        }
+        if self.mode.endpoint.is_none() {
+            self.rollover_pause_pending = false;
+            self.pause_from = Some(end);
+        } else if cursor.saturating_sub(end) >= VAD_PAUSE_SAMPLES {
+            let start = end.saturating_sub(crate::smart_turn::AUDIO_LIMIT as u64);
+            #[cfg(feature = "turn-replay")]
+            let trace = self.mode.trace.as_ref().map(|trace| trace.begin_pause(end));
+            self.start_pause_score(
+                start,
+                end,
+                cursor,
+                #[cfg(feature = "turn-replay")]
+                trace,
+            );
+            self.rollover_pause_pending = false;
+            self.pause_from = Some(end);
+            self.stop_speech(end, events);
+        }
     }
 
     fn retain_audio(&mut self, audio: &[f32]) {
@@ -1099,13 +1230,14 @@ impl Segmenter {
                     }
                     self.stop_speech(end, events);
                     self.rollover_end = None;
+                    self.rollover_pause_pending = false;
                     self.pause_from = Some(end);
                     events.push(SegmenterEvent::Candidate(window));
                 }
                 Boundary::Window => {
                     self.tail_start = Some(end.saturating_sub(OVERLAP_SAMPLES as u64));
                     self.rollover_end = Some(end);
-                    self.pause_from = Some(end);
+                    self.rollover_pause_pending = true;
                     events.push(SegmenterEvent::Rollover(window));
                 }
             }
@@ -1113,38 +1245,20 @@ impl Segmenter {
         Ok(())
     }
 
-    fn preview(&self, window: &RecognizedWindow) -> Option<LiveEvent> {
-        let pause = self.active_pause?;
-        if !self.mode.turn_previews
-            || window.pause != Some(pause)
-            || window.recognition.text.trim().is_empty()
-        {
+    fn preview(&self, window: &RecognizedWindow) -> Option<PreviewDraft> {
+        if !self.mode.turn_previews || window.pause != self.active_pause {
             return None;
         }
-        Some(LiveEvent::TurnPreview {
-            id: pause.0,
-            segment: TranscriptSegment {
-                text: window.recognition.text.clone(),
-                start_sample: window.start_sample,
-                end_sample: window.end_sample,
-            },
-        })
+        window.preview()
     }
 
     fn score_pause(&mut self, window: AudioWindow, eof: bool, cursor: u64) -> AudioWindow {
         let mut window = window;
-        let Some(endpoint) = &mut self.mode.endpoint else {
-            return window;
-        };
-        if !eof {
+        if !eof && self.mode.endpoint.is_some() {
             self.last_pause += 1;
             let id = PauseId(self.last_pause);
             self.active_pause = Some(id);
             window.pause = Some(id);
-            let span = score_audio_span(window.start_sample, window.end_sample, cursor);
-            let head = cursor - self.audio.len() as u64;
-            let indices = (span.start - head) as usize..(span.end - head) as usize;
-            let snapshot = self.audio.range(indices).copied().collect();
             #[cfg(feature = "turn-replay")]
             {
                 window.trace = self
@@ -1153,13 +1267,36 @@ impl Segmenter {
                     .as_ref()
                     .map(|trace| trace.begin_pause(window.end_sample));
             }
-            endpoint.start(
-                snapshot,
+            self.start_pause_score(
+                window.start_sample,
+                window.end_sample,
+                cursor,
                 #[cfg(feature = "turn-replay")]
                 window.trace.clone(),
             );
         }
         window
+    }
+
+    fn start_pause_score(
+        &mut self,
+        start: u64,
+        end: u64,
+        cursor: u64,
+        #[cfg(feature = "turn-replay")] trace: Option<PauseTrace>,
+    ) {
+        let Some(endpoint) = &mut self.mode.endpoint else {
+            return;
+        };
+        let head = cursor - self.audio.len() as u64;
+        let span = score_audio_span(start.max(head), end, cursor);
+        let indices = (span.start - head) as usize..(span.end - head) as usize;
+        let snapshot = self.audio.range(indices).copied().collect();
+        endpoint.start(
+            snapshot,
+            #[cfg(feature = "turn-replay")]
+            trace,
+        );
     }
 
     fn evidence_audio(&self, request: EvidenceRequest) -> Option<(EvidenceScan, Vec<f32>)> {
@@ -1279,7 +1416,7 @@ mod tests {
     #[test]
     fn pause_uses_audio_clock_and_leaves_room_to_detect_resumption_at_each_boundary() {
         let end = SAMPLE_RATE as u64;
-        for boundary in [TURN_SILENCE_SAMPLES, CONTINUATION_GUARD] {
+        for boundary in [TURN_SILENCE_SAMPLES, VAD_PAUSE_SAMPLES] {
             assert!(confirmed_silence(end, end + boundary) < boundary);
             assert_eq!(
                 confirmed_silence(end, end + boundary + ONSET_LOOKAHEAD_SAMPLES),
@@ -1418,13 +1555,13 @@ mod tests {
         assert!(!tail_needs_rollover_for(start, smart_cursor - 1, true));
         assert!(tail_needs_rollover_for(start, smart_cursor, true));
         assert!(
-            smart_cursor + CONTINUATION_GUARD + ONSET_LOOKAHEAD_SAMPLES + VAD_FRAME as u64
+            smart_cursor + MAX_SMART_PAUSE_SPAN + VAD_FRAME as u64
                 <= start + MAX_WINDOW_SAMPLES as u64
         );
     }
 
     #[test]
-    fn silence_after_a_forced_rollover_completes_the_turn_without_new_audio() {
+    fn a_rollover_close_to_the_last_word_survives_the_vad_hangover() {
         let silero_model = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../src/vox/streaming/assets/silero_vad.onnx");
         let mut segmenter = Silero::load(&silero_model).unwrap().segmenter().unwrap();
@@ -1432,6 +1569,16 @@ mod tests {
         segmenter.real_samples = end;
         segmenter.tail_start = Some(0);
         segmenter.rollover_end = Some(end);
+        segmenter.rollover_pause_pending = true;
+        let mut events = Vec::new();
+        for frame in 1..=4 {
+            let cursor = end + frame * VAD_FRAME as u64;
+            assert!(matches!(
+                segmenter.vad_boundary(true, cursor, &mut events),
+                Boundary::Silence
+            ));
+            assert!(events.is_empty());
+        }
         let silence = (TURN_SILENCE_SAMPLES + ONSET_LOOKAHEAD_SAMPLES) as usize;
         let events = segmenter.accept(vec![0.0; silence], false).unwrap();
         assert!(matches!(events.as_slice(), [SegmenterEvent::Ended]));
@@ -1456,6 +1603,79 @@ mod tests {
 
         turn.finish(&mut decoder, &output).await.unwrap();
         assert_final(&mut events, 8_000);
+    }
+
+    #[tokio::test]
+    async fn a_long_pause_retains_its_words_without_committing_until_later_speech() {
+        let scheduler = Scheduler::start(Limits::default(), || Ok(recognized_length)).unwrap();
+        let mut decoder = LiveDecoder::new(scheduler.admit(Work::Live).unwrap());
+        let mut turn = LiveTurn::default();
+        let (output, mut events) = mpsc::channel(4);
+        turn.accept_decode(RecognizedWindow {
+            start_sample: 0,
+            end_sample: 8_000,
+            pause: Some(PauseId(1)),
+            speech_onset: None,
+            recognition: recognized_length(&[0.0; 8_000]).unwrap(),
+        });
+        turn.retain_paused(&mut decoder, &output).await.unwrap();
+        assert!(events.try_recv().is_err());
+        turn.resume(&mut decoder);
+        turn.accept_decode(RecognizedWindow {
+            start_sample: 320_000,
+            end_sample: 328_000,
+            pause: Some(PauseId(2)),
+            speech_onset: None,
+            recognition: recognized_length(&[0.0; 8_000]).unwrap(),
+        });
+        turn.commit(&mut decoder, &output, Some(PauseId(2)))
+            .await
+            .unwrap();
+        for (start_sample, end_sample) in [(0, 8_000), (320_000, 328_000)] {
+            assert_eq!(
+                events.recv().await,
+                Some(LiveEvent::Transcript(TranscriptSegment {
+                    text: "8000".into(),
+                    start_sample,
+                    end_sample,
+                }))
+            );
+        }
+        assert_eq!(
+            events.recv().await,
+            Some(LiveEvent::UtteranceCompleted {
+                end_sample: 328_000
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ready_commit_keeps_at_most_one_preview_before_the_final() {
+        let scheduler = Scheduler::start(Limits::default(), || Ok(recognized_length)).unwrap();
+        let mut decoder = LiveDecoder::new(scheduler.admit(Work::Live).unwrap());
+        for already_offered in [false, true] {
+            let mut turn = LiveTurn::default();
+            let (output, mut events) = mpsc::channel(4);
+            let window = RecognizedWindow {
+                start_sample: 200,
+                end_sample: 8_200,
+                pause: Some(PauseId(1)),
+                speech_onset: None,
+                recognition: recognized_length(&[0.0; 8_000]).unwrap(),
+            };
+            if already_offered {
+                turn.offer_preview(window.preview().unwrap(), &output);
+            }
+            turn.accept_decode(window);
+            turn.commit(&mut decoder, &output, Some(PauseId(1)))
+                .await
+                .unwrap();
+            assert!(matches!(
+                events.recv().await,
+                Some(LiveEvent::TurnPreview { id: 1, .. })
+            ));
+            assert_final(&mut events, 8_000);
+        }
     }
 
     #[tokio::test]

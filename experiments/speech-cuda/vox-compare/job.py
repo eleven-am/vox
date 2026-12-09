@@ -154,15 +154,69 @@ def replay_job(arm, build, run_id, runtime_id=None):
     }, 4200)
 
 
+def bundled_job(image, client, run_id):
+    assets = {"name": "assets", "mountPath": "/assets"}
+    harness = {"name": "harness", "mountPath": "/harness", "readOnly": True}
+    return batch_job(f"vox-compare-bundled-{run_id}", {
+        "runtimeClassName": RUNTIME_CLASS,
+        "initContainers": [
+            {
+                "name": "fixtures", "image": client,
+                "command": ["/bin/bash", "/opt/vox-gpu-fixtures/live-grpc.sh", "check-fixtures"],
+                "volumeMounts": [assets],
+            },
+            {
+                "name": "reference", "image": image,
+                "command": ["espeak-ng", "-w", "/assets/pocket-smoke.wav",
+                            "This is a synthetic test voice."],
+                "volumeMounts": [assets],
+            },
+        ],
+        "containers": [
+            {
+                "name": "vox", "image": image,
+                "command": ["/bin/bash", "/harness/serve.sh", "bundled"],
+                "resources": {
+                    "requests": {"cpu": "500m", "memory": "1Gi"},
+                    "limits": {"cpu": "4", "memory": "6Gi", GPU: 1},
+                },
+                "volumeMounts": [assets, harness],
+            },
+            {
+                "name": "replay", "image": client,
+                "command": ["/bin/bash", "-ec",
+                            "trap 'touch /assets/client-done' EXIT; "
+                            "PYTHONPATH=/opt/vox-compare python -B /harness/replay.py bundled /assets/replay"],
+                "resources": {
+                    "requests": {"cpu": "250m", "memory": "128Mi"},
+                    "limits": {"memory": "512Mi"},
+                },
+                "volumeMounts": [assets, harness],
+            },
+        ],
+        "volumes": [
+            scratch_volume(),
+            {"name": "harness", "configMap": {"name": f"vox-compare-bundled-{run_id}"}},
+        ],
+    }, 4200)
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("assets", "preflight", "python-runtime", "python", "rust"))
+    parser.add_argument("action", choices=("assets", "preflight", "python-runtime", "python", "rust", "bundled"))
     parser.add_argument("image")
     parser.add_argument("run_id")
     parser.add_argument("--python-runtime-id")
+    parser.add_argument("--client-image")
     args = parser.parse_args()
-    if not re.fullmatch(r"ghcr\.io/eleven-am/speech-cuda-probes@sha256:[a-f0-9]{64}", args.image):
+    image_pattern = r"ghcr\.io/eleven-am/speech-cuda-probes@sha256:[a-f0-9]{64}"
+    if not re.fullmatch(image_pattern, args.image):
         parser.error("provide the benchmark image by digest")
+    if args.action == "bundled":
+        if not re.fullmatch(image_pattern, args.client_image or ""):
+            parser.error("provide the existing replay client image by digest")
+    elif args.client_image is not None:
+        parser.error("--client-image is only for the bundled arm")
     if not re.fullmatch(r"[a-z0-9]{6,12}", args.run_id):
         parser.error("run_id must be 6–12 lowercase ASCII letters or digits")
     if args.python_runtime_id is not None and (
@@ -177,6 +231,8 @@ def main():
         manifest = preflight_job(args.image, args.run_id)
     elif args.action == "python-runtime":
         manifest = python_runtime_job(args.run_id)
+    elif args.action == "bundled":
+        manifest = bundled_job(args.image, args.client_image, args.run_id)
     else:
         manifest = replay_job(args.action, args.image, args.run_id, args.python_runtime_id)
     print(json.dumps(manifest))

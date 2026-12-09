@@ -2,6 +2,9 @@
 !rust/
 !rust/Cargo.toml
 !rust/Cargo.lock
+!rust/bundle/
+!rust/bundle/fetch.sh
+!rust/bundle/THIRD_PARTY.md
 !rust/vox-runtime/
 !rust/vox-runtime/Cargo.toml
 !rust/vox-runtime/src/

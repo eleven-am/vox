@@ -35,7 +35,7 @@ async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
         PathBuf::from(env::var_os("VOX_SMART_TURN_TEST_ONNX").expect("missing Smart Turn ONNX"));
     let model = vox_stt::SmartTurn::load(&model).unwrap();
     model.warm().await.unwrap();
-    let vox = Arc::new(Vox::start(stt, tts).unwrap());
+    let vox = Arc::new(Vox::start(stt, tts, None).unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(serve_listener(vox.clone(), model.clone(), listener, None));
@@ -251,7 +251,7 @@ async fn check_conversation_lifecycle(
     drop(replies);
     drop(commands);
     timeout(Duration::from_secs(3), async {
-        while vox.stt.load().live_sessions != 0 || vox.tts.load().replies != 0 {
+        while vox.stt.load().live_sessions != 0 || vox.kokoro().load().replies != 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -483,7 +483,7 @@ async fn speak(live: LiveSession, pcm: &[i16]) -> (String, Duration) {
 async fn synthesize(vox: &Vox, usage: Usage, text: String) -> Duration {
     let start = Instant::now();
     let mut stream = vox
-        .tts
+        .kokoro()
         .from_text(
             Request {
                 usage,
@@ -521,7 +521,7 @@ async fn synthesize(vox: &Vox, usage: Usage, text: String) -> Duration {
 async fn both_engines_share_cuda_under_recording_and_article_load() {
     let (stt, tts, speech) = settings();
     let pcm = to_pcm(&speech);
-    let vox = Vox::start(stt, tts).unwrap();
+    let vox = Vox::start(stt, tts, None).unwrap();
     let live = LiveFormat {
         sample_rate: SAMPLE_RATE,
         channels: 1,
