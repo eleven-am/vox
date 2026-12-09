@@ -283,6 +283,7 @@ impl Session {
         }
         self.media_tasks.abort_all();
         while self.media_tasks.join_next().await.is_some() {}
+        self.playout.sender_aborted();
         self.callbacks = callbacks;
         self.data = None;
         self.data_open = false;
@@ -407,10 +408,8 @@ impl Session {
             return self.publish(ControlEvent::Conversation(event)).await;
         }
         match &event {
-            Event::ResponseCreated(response) => self.playout.begin(&response.response_id),
             Event::AudioSuspend(hold) => self.playout.suspend(&hold.response_id, hold.candidate_id),
             Event::AudioResume(hold) => self.playout.resume(&hold.response_id, hold.candidate_id),
-            Event::AudioClear(clear) => self.playout.clear(&clear.response_id),
             _ => (),
         }
         match event {

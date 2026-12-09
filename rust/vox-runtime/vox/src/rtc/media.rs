@@ -18,7 +18,10 @@ use webrtc::media_stream::{
 
 use super::echo::EchoCancellerSession;
 use crate::{
-    conversation::OutputPlayout,
+    conversation::{
+        spoken_history::{History, Snapshot},
+        OutputPlayout,
+    },
     grpc::wire::{self, converse_client_message::Msg as Command},
 };
 
@@ -34,14 +37,33 @@ pub(super) struct Playout {
 
 #[derive(Default)]
 struct Queue {
-    response: Option<String>,
+    response: Option<Arc<str>>,
+    history: Option<History>,
     suspended: Option<u64>,
     frames: VecDeque<i16>,
     sequence: u32,
     awaiting_send: bool,
 }
 
+struct Frame {
+    pcm: [i16; FRAME],
+    from_response: Option<Arc<str>>,
+    response_samples: usize,
+}
+
 impl Playout {
+    pub(super) fn sender_aborted(&self) {
+        if let Ok(mut queue) = self.state.lock() {
+            if queue.awaiting_send {
+                queue.awaiting_send = false;
+                if let Some(history) = &mut queue.history {
+                    history.stop_tracking_tail();
+                }
+                self.changed.notify_one();
+            }
+        }
+    }
+
     pub(super) fn enqueue(&self, audio: wire::ConversationAudioDelta) -> Result<(), Status> {
         if audio.sample_rate != RATE || audio.audio.len() % 2 != 0 {
             return Err(Status::invalid_argument(
@@ -67,17 +89,6 @@ impl Playout {
         Ok(())
     }
 
-    pub(super) fn begin(&self, response: &str) {
-        if let Ok(mut queue) = self.state.lock() {
-            queue.response = Some(response.to_owned());
-            queue.frames.clear();
-            queue.suspended = None;
-            queue.sequence = 0;
-            queue.awaiting_send = false;
-            self.changed.notify_one();
-        }
-    }
-
     pub(super) fn suspend(&self, response: &str, owner: u64) {
         if let Ok(mut queue) = self.state.lock() {
             if queue.response.as_deref() == Some(response) {
@@ -95,47 +106,94 @@ impl Playout {
         }
     }
 
-    pub(super) fn clear(&self, response: &str) {
-        if let Ok(mut queue) = self.state.lock() {
-            if queue.response.as_deref() == Some(response) {
-                queue.response = None;
-                queue.frames.clear();
-                queue.suspended = None;
-            }
-        }
-    }
-
-    fn frame(&self) -> Result<[i16; FRAME], Status> {
-        let mut frame = [0; FRAME];
+    fn frame(&self) -> Result<Frame, Status> {
+        let mut frame = Frame {
+            pcm: [0; FRAME],
+            from_response: None,
+            response_samples: 0,
+        };
         let mut queue = self
             .state
             .lock()
             .map_err(|_| Status::internal("RTC playout unavailable"))?;
-        if queue.suspended.is_none() {
-            queue.awaiting_send = !queue.frames.is_empty() || queue.awaiting_send;
-            for sample in &mut frame {
+        if queue.suspended.is_none() && !queue.frames.is_empty() {
+            frame.from_response = queue.response.clone();
+            queue.awaiting_send = true;
+            for sample in &mut frame.pcm {
                 let Some(next) = queue.frames.pop_front() else {
                     break;
                 };
                 *sample = next;
+                frame.response_samples += 1;
             }
         }
         Ok(frame)
     }
 
-    fn sent(&self) -> Result<(), Status> {
+    fn sent(&self, frame: &Frame) -> Result<(), Status> {
         let mut queue = self
             .state
             .lock()
             .map_err(|_| Status::internal("RTC playout unavailable"))?;
-        queue.awaiting_send = false;
-        self.changed.notify_one();
+        if let (Some(response), Some(sent)) = (&queue.response, &frame.from_response) {
+            if Arc::ptr_eq(response, sent) {
+                if let Some(history) = &mut queue.history {
+                    history.observe_sent(&frame.pcm[..frame.response_samples]);
+                }
+                queue.awaiting_send = false;
+                self.changed.notify_one();
+            }
+        }
         Ok(())
     }
 }
 
 #[async_trait::async_trait]
 impl OutputPlayout for Playout {
+    fn begin(&self, response: &str) {
+        if let Ok(mut queue) = self.state.lock() {
+            *queue = Queue {
+                response: Some(Arc::from(response)),
+                history: Some(History::new(RATE)),
+                ..Queue::default()
+            };
+            self.changed.notify_one();
+        }
+    }
+
+    fn start_span(&self, response: &str, text: String) {
+        if let Ok(mut queue) = self.state.lock() {
+            if queue.response.as_deref() == Some(response) {
+                if let Some(history) = &mut queue.history {
+                    history.start_span(text);
+                }
+            }
+        }
+    }
+
+    fn size_span(&self, response: &str, through_sample: u64) {
+        if let Ok(mut queue) = self.state.lock() {
+            if queue.response.as_deref() == Some(response) {
+                if let Some(history) = &mut queue.history {
+                    history.size_span(through_sample);
+                }
+            }
+        }
+    }
+
+    fn clear_and_snapshot(&self, response: &str) -> Option<Snapshot> {
+        let history = {
+            let mut queue = self.state.lock().ok()?;
+            if queue.response.as_deref() != Some(response) {
+                return None;
+            }
+            let previous = std::mem::take(&mut *queue);
+            self.changed.notify_one();
+            previous.history
+        }?;
+        Some(history.snapshot())
+    }
+
     async fn drained(&self, response: &str, through_sequence: u32) {
         if through_sequence == 0 {
             return;
@@ -170,7 +228,7 @@ pub(super) async fn send_audio(
     loop {
         tick.tick().await;
         let frame = playout.frame()?;
-        let payload = encoder.encode_vec(&frame, 1275).map_err(codec_error)?;
+        let payload = encoder.encode_vec(&frame.pcm, 1275).map_err(codec_error)?;
         let packet = Packet {
             header: Header {
                 version: 2,
@@ -186,8 +244,8 @@ pub(super) async fn send_audio(
             .await
             .map_err(|_| Status::deadline_exceeded("RTC audio sender stalled"))?
             .map_err(|_| Status::unavailable("RTC audio sender closed"))?;
-        echo.remember_playout(&frame)?;
-        playout.sent()?;
+        playout.sent(&frame)?;
+        echo.remember_playout(&frame.pcm)?;
         sequence = sequence.wrapping_add(1);
         timestamp = timestamp.wrapping_add(FRAME as u32);
     }
@@ -264,11 +322,11 @@ mod tests {
         .unwrap();
         out.suspend("next", 2);
         out.resume("next", 1);
-        out.clear("old");
-        assert_eq!(out.frame().unwrap()[0], 0);
+        out.clear_and_snapshot("old");
+        assert_eq!(out.frame().unwrap().pcm[0], 0);
         out.resume("next", 2);
-        assert_eq!(out.frame().unwrap()[0], 7);
-        assert_eq!(out.frame().unwrap()[0], 0);
+        assert_eq!(out.frame().unwrap().pcm[0], 7);
+        assert_eq!(out.frame().unwrap().pcm[0], 0);
     }
 
     #[test]
@@ -282,9 +340,9 @@ mod tests {
         };
         out.begin("cancelled");
         out.enqueue(audio.clone()).unwrap();
-        out.clear("cancelled");
+        out.clear_and_snapshot("cancelled");
         out.enqueue(audio).unwrap();
-        assert_eq!(out.frame().unwrap()[0], 0);
+        assert_eq!(out.frame().unwrap().pcm[0], 0);
     }
 
     #[tokio::test]
@@ -305,13 +363,85 @@ mod tests {
         assert!(tokio::time::timeout(Duration::ZERO, drained.as_mut())
             .await
             .is_err());
-        assert_eq!(out.frame().unwrap()[0], 7);
+        let frame = out.frame().unwrap();
+        assert_eq!(frame.pcm[0], 7);
         assert!(tokio::time::timeout(Duration::ZERO, drained.as_mut())
             .await
             .is_err());
-        out.sent().unwrap();
+        out.sent(&frame).unwrap();
         tokio::time::timeout(Duration::from_secs(1), drained)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn a_late_send_never_credits_the_replacement_and_padding_is_not_playout() {
+        let out = Playout::default();
+        let packet = |response: &str| wire::ConversationAudioDelta {
+            audio: vec![7, 0],
+            sample_rate: RATE,
+            response_id: response.into(),
+            sequence: 1,
+        };
+        out.begin("old");
+        out.start_span("old", "Old.".into());
+        out.size_span("old", 1);
+        out.enqueue(packet("old")).unwrap();
+        let late = out.frame().unwrap();
+        assert_eq!(late.response_samples, 1);
+        assert_eq!(out.clear_and_snapshot("old").unwrap().completed_text(), "");
+
+        out.begin("next");
+        out.start_span("next", "Next.".into());
+        out.size_span("next", 2);
+        out.enqueue(packet("next")).unwrap();
+        let frame = out.frame().unwrap();
+        out.sent(&late).unwrap();
+        out.sent(&frame).unwrap();
+        assert_eq!(
+            out.clear_and_snapshot("next").unwrap().completed_text(),
+            ""
+        );
+    }
+
+    #[test]
+    fn clearing_after_the_final_sent_sample_keeps_the_complete_span() {
+        let out = Playout::default();
+        out.begin("finished");
+        out.start_span("finished", "Already sent.".into());
+        out.size_span("finished", 1);
+        out.enqueue(wire::ConversationAudioDelta {
+            audio: vec![7, 0],
+            sample_rate: RATE,
+            response_id: "finished".into(),
+            sequence: 1,
+        })
+        .unwrap();
+        out.sent(&out.frame().unwrap()).unwrap();
+        assert_eq!(
+            out.clear_and_snapshot("finished").unwrap().completed_text(),
+            "Already sent."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_peer_restart_releases_drain_without_crediting_an_abandoned_frame() {
+        let out = Playout::default();
+        out.begin("reply");
+        out.start_span("reply", "Not sent.".into());
+        out.size_span("reply", 1);
+        out.enqueue(wire::ConversationAudioDelta {
+            audio: vec![7, 0],
+            sample_rate: RATE,
+            response_id: "reply".into(),
+            sequence: 1,
+        })
+        .unwrap();
+        let _lost = out.frame().unwrap();
+        out.sender_aborted();
+        tokio::time::timeout(Duration::from_secs(1), out.drained("reply", 1))
+            .await
+            .unwrap();
+        assert_eq!(out.clear_and_snapshot("reply").unwrap().completed_text(), "");
     }
 }

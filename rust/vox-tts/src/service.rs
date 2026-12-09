@@ -306,14 +306,32 @@ async fn synthesize<A: Synthesizer>(
         };
         while let Some(text) = buffer.next(boundary, reply && produced == 0) {
             let units = text.len();
-            let pieces = prepare_chunk(&state, &slot, &request, text).await?;
-            for piece in pieces {
+            let pieces = prepare_chunk(&state, &slot, &request, text.clone()).await?;
+            if pieces.is_empty() {
+                continue;
+            }
+            if reply {
+                output
+                    .send(Event::SpanStarted { text })
+                    .await
+                    .map_err(|_| Error::Cancelled)?;
+            }
+            let mut pieces = pieces.into_iter().peekable();
+            while let Some(piece) = pieces.next() {
                 let class = if reply && produced == 0 {
                     Class::ReplyOpening
                 } else {
                     Class::Background
                 };
                 let pcm = synthesize_chunk(&state, &slot, class, units, piece).await?;
+                if reply && pieces.peek().is_none() {
+                    output
+                        .send(Event::SpanSized {
+                            through_sample: produced + pcm.samples.len() as u64,
+                        })
+                        .await
+                        .map_err(|_| Error::Cancelled)?;
+                }
                 produced += publish_audio(&output, pcm, state.capabilities.sample_rate).await?;
             }
         }

@@ -4,7 +4,7 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
 
 use tokio::time::{sleep, timeout};
 use vox_runtime::{Class, Engine, Gpu};
-use vox_tts::{Error, Kokoro, KokoroConfig, Request, Tts, Usage, Voice};
+use vox_tts::{Error, Event, Kokoro, KokoroConfig, Request, Tts, Usage, Voice};
 
 #[tokio::test]
 async fn worker_exit_fails_the_reply_without_blocking_recognition_during_recovery() {
@@ -86,10 +86,17 @@ exit 23
 
 async fn failed_reply(tts: &Tts<Kokoro>, request: Request) -> Error {
     let mut reply = tts.from_text(request, "Hello.".into()).unwrap();
-    timeout(Duration::from_secs(5), reply.next_event())
-        .await
-        .unwrap()
-        .unwrap_err()
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match reply.next_event().await {
+                Ok(Some(Event::SpanStarted { .. })) => (),
+                Err(error) => return error,
+                other => panic!("worker exit produced unexpected synthesis output: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap()
 }
 
 async fn wait_for_starts(directory: &Path, expected: &str) {

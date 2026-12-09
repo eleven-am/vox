@@ -79,6 +79,7 @@ fn pcm_packets(mut synthesis: Synthesis) -> impl Stream<Item = Result<Bytes, Err
                     }).collect::<Vec<_>>();
                     yield Bytes::from(pcm);
                 }
+                Some(Event::SpanStarted { .. } | Event::SpanSized { .. }) => (),
                 Some(Event::Completed { samples }) if samples > 0 && samples == sample_count => break,
                 _ => Err(Error::Internal)?,
             }

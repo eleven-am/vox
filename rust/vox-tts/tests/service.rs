@@ -64,6 +64,18 @@ fn request() -> Request {
     }
 }
 
+async fn next_audio(output: &mut vox_tts::Synthesis) -> Option<Event> {
+    loop {
+        let event = output.next_event().await.unwrap();
+        if !matches!(
+            event,
+            Some(Event::SpanStarted { .. } | Event::SpanSized { .. })
+        ) {
+            return event;
+        }
+    }
+}
+
 #[tokio::test]
 async fn opening_audio_arrives_before_finish_then_all_blocks_are_ordered() {
     let tts = Tts::new(
@@ -76,22 +88,58 @@ async fn opening_audio_arrives_before_finish_then_all_blocks_are_ordered() {
     .unwrap();
     let (mut text, mut output) = tts.open(request()).unwrap();
     text.send("First sentence. Second").await.unwrap();
-    let first = timeout(Duration::from_secs(3), output.next_event())
+    let first = timeout(Duration::from_secs(3), next_audio(&mut output))
         .await
-        .unwrap()
         .unwrap();
     assert!(matches!(first, Some(Event::Audio(audio)) if audio.samples == vec![0.1; 2048]));
     text.send(" sentence.").await.unwrap();
     text.finish().await.unwrap();
     for expected in [0.1; 5].into_iter().chain([0.2; 6]) {
-        let next = output.next_event().await.unwrap();
+        let next = next_audio(&mut output).await;
         assert!(matches!(next, Some(Event::Audio(audio)) if audio.samples == vec![expected; 2048]));
     }
     assert!(matches!(
-        output.next_event().await.unwrap(),
+        next_audio(&mut output).await,
         Some(Event::Completed { samples: 24_576 })
     ));
     assert!(output.next_event().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn reply_spans_carry_source_text_and_exact_pcm_boundaries() {
+    let tts = Tts::new(
+        Gpu::start().unwrap(),
+        TestVoice {
+            calls: Arc::default(),
+            fail: false,
+        },
+    )
+    .unwrap();
+    let mut stream = tts
+        .from_text(request(), "First sentence. Second sentence.".into())
+        .unwrap();
+    let mut samples = 0;
+    for (source, end) in [("First sentence. ", 12_288), ("Second sentence.", 24_576)] {
+        assert!(matches!(
+            stream.next_event().await.unwrap(),
+            Some(Event::SpanStarted { text }) if text == source
+        ));
+        assert!(matches!(
+            stream.next_event().await.unwrap(),
+            Some(Event::SpanSized { through_sample }) if through_sample == end
+        ));
+        while samples < end {
+            let Some(Event::Audio(audio)) = stream.next_event().await.unwrap() else {
+                panic!("missing span audio");
+            };
+            samples += audio.samples.len() as u64;
+        }
+        assert_eq!(samples, end);
+    }
+    assert!(matches!(
+        stream.next_event().await.unwrap(),
+        Some(Event::Completed { samples: 24_576 })
+    ));
 }
 
 #[tokio::test]
@@ -108,10 +156,9 @@ async fn opening_clause_starts_audio_before_the_reply_is_committed() {
     text.send("Before I send the report to everyone who worked on the project, ")
         .await
         .unwrap();
-    let first = timeout(Duration::from_secs(3), output.next_event())
+    let first = timeout(Duration::from_secs(3), next_audio(&mut output))
         .await
-        .expect("a complete opening clause did not start audio before commit")
-        .unwrap();
+        .expect("a complete opening clause did not start audio before commit");
     assert!(matches!(first, Some(Event::Audio(audio)) if !audio.samples.is_empty()));
     text.send("I will check the numbers once more.")
         .await
@@ -142,9 +189,8 @@ async fn an_explicit_sentence_boundary_starts_audio_without_another_text_packet(
     let (mut text, mut output) = tts.open(request()).unwrap();
     text.send("First sentence.").await.unwrap();
     text.flush_boundary().await.unwrap();
-    let first = timeout(Duration::from_secs(3), output.next_event())
+    let first = timeout(Duration::from_secs(3), next_audio(&mut output))
         .await
-        .unwrap()
         .unwrap();
     assert!(matches!(first, Some(Event::Audio(audio)) if !audio.samples.is_empty()));
 }
@@ -206,6 +252,9 @@ async fn preset_errors_and_worker_failure_do_not_fabricate_audio() {
     invalid.voice = Voice::Preset("missing".into());
     assert!(matches!(tts.open(invalid), Err(Error::Unsupported(_))));
     let mut output = tts.from_text(request(), "Hello.".into()).unwrap();
+    assert!(
+        matches!(output.next_event().await, Ok(Some(Event::SpanStarted { .. })))
+    );
     assert!(
         matches!(output.next_event().await, Err(Error::Model(reason)) if reason == "worker exited")
     );

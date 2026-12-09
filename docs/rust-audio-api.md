@@ -116,10 +116,18 @@ pair previews on/off on the same recorded inputs. Compare last word to first
 audible reply, not the timestamp of an early draft or the first RTP silence
 packet. Report cutoffs and wrong final transcripts separately.
 
-Rust still reports `playout_unavailable` for cancelled spoken history. Python's
-spoken-prefix reconstruction requires synthesis-span ownership that the
-current Rust TTS stream does not expose. Do not treat generated text as spoken
-history or replace a deployment that requires this capability.
+On cancellation, Rust WebRTC reports a conservative assistant prefix through
+`response.spoken_text.resolved`. It counts PCM accepted by the paced RTC
+sender before clear, not audio queued for synthesis or confirmed playback at
+the listener's speakers. It can reuse the loaded Parakeet for one bounded
+partial-span decode on otherwise available GPU capacity. It never waits for
+that decode to clear audio or release the next user final. Plain gRPC without
+server-observed playout reports `playout_unavailable`.
+
+The worker considers at most three seconds of captured PCM from the
+unfinished span; captures that exceed this limit are discarded. The optional
+decode shares the existing non-preemptible CUDA worker, so work that arrives
+after a decode starts can still contend for the GPU.
 
 ## OpenAI SDK verification
 

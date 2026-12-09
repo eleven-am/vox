@@ -12,13 +12,14 @@ use crate::turn_replay::PauseTrace;
 pub(crate) enum Work {
     Live,
     Recording,
+    SpokenPrefix,
 }
 
 impl Work {
     fn class(self) -> Class {
         match self {
             Self::Live => Class::LiveFinal,
-            Self::Recording => Class::Background,
+            Self::Recording | Self::SpokenPrefix => Class::Background,
         }
     }
 }
@@ -42,6 +43,7 @@ pub(crate) struct Scheduler {
     decode: std::sync::Mutex<Option<Arc<Decode>>>,
     live: Arc<Semaphore>,
     recordings: Arc<Semaphore>,
+    spoken_prefix: Arc<Semaphore>,
     limits: Limits,
 }
 
@@ -58,6 +60,7 @@ impl Scheduler {
             decode: std::sync::Mutex::new(Some(decode)),
             live: Arc::new(Semaphore::new(limits.live_sessions)),
             recordings: Arc::new(Semaphore::new(limits.recordings)),
+            spoken_prefix: Arc::new(Semaphore::new(1)),
             limits,
         })
     }
@@ -81,7 +84,11 @@ impl Scheduler {
         let semaphore = match work {
             Work::Live => &self.live,
             Work::Recording => &self.recordings,
+            Work::SpokenPrefix => &self.spoken_prefix,
         };
+        if matches!(work, Work::SpokenPrefix) && !self.decoder_idle() {
+            return Err(Error::Busy);
+        }
         let slot = Arc::clone(semaphore)
             .try_acquire_owned()
             .map_err(|error| match error {
@@ -98,6 +105,22 @@ impl Scheduler {
     pub fn close(&self) {
         self.closed.send_replace(true);
         self.decode.lock().unwrap().take();
+    }
+
+    fn decoder_idle(&self) -> bool {
+        [Engine::Recognition, Engine::Synthesis]
+            .into_iter()
+            .all(|engine| {
+                let load = self.gpu.load(engine);
+                load.available && load.running_units == 0
+            })
+            && !self.decoder_work_waiting()
+    }
+
+    fn decoder_work_waiting(&self) -> bool {
+        [Engine::Recognition, Engine::Synthesis]
+            .into_iter()
+            .any(|engine| self.gpu.load(engine).pending_jobs > 0)
     }
 
     #[cfg(test)]
@@ -169,6 +192,7 @@ impl Admission {
             return Err(Error::InvalidAudio("invalid inference window length"));
         }
         let units = audio.len();
+        let optional = matches!(self.work, Work::SpokenPrefix);
         let slot = Arc::clone(&self.slot);
         let scheduler = Arc::downgrade(&self.scheduler);
         self.scheduler
@@ -178,6 +202,9 @@ impl Admission {
                 let Some(scheduler) = scheduler.upgrade() else {
                     return Outcome::success(Err(Error::Closed));
                 };
+                if optional && scheduler.decoder_work_waiting() {
+                    return Outcome::success(Err(Error::Busy));
+                }
                 let decode = scheduler.decode.lock().unwrap().clone();
                 let Some(decode) = decode else {
                     return Outcome::success(Err(Error::Closed));
@@ -228,6 +255,32 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn spoken_prefix_skips_a_busy_gpu_and_has_only_one_admission() {
+        let gpu = Gpu::start().unwrap();
+        let scheduler = Scheduler::start_on(gpu.clone(), Limits::default(), |audio| async move {
+            recognized(&audio)
+        });
+        let mut prefix = scheduler.admit(Work::SpokenPrefix).unwrap();
+        assert!(matches!(scheduler.admit(Work::SpokenPrefix), Err(Error::Busy)));
+        assert_eq!(prefix.decode(vec![0.25]).await.unwrap().text, "0.25");
+        drop(prefix);
+        let (ready, running) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        let reply = task::spawn(async move {
+            gpu.run(Engine::Synthesis, Class::ReplyOpening, 1, async {
+                ready.send(()).unwrap();
+                wait.await.unwrap();
+            })
+            .await
+            .unwrap();
+        });
+        running.await.unwrap();
+        assert!(matches!(scheduler.admit(Work::SpokenPrefix), Err(Error::Busy)));
+        release.send(()).unwrap();
+        reply.await.unwrap();
     }
 
     #[tokio::test]

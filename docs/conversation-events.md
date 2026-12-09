@@ -578,9 +578,9 @@ generation reports `reason: "superseded"`.
 `response.spoken_text.resolved` for the old response runs outside the immediate
 clear path. Persist its conservative spoken prefix before the replacement
 attempt in history. The replacement may begin streaming before that resolver
-finishes. Vox permits at most two concurrent background spoken-prefix
-resolutions per session and falls back to the deterministic completed-span
-prefix when that bound is occupied.
+finishes. Python permits at most two concurrent background spoken-prefix
+resolutions per session. Rust permits one decode across the shared recognizer
+and falls back to the completed-span prefix when the decoder is busy.
 
 SDKs expose this through `supersedeResponseAndWait`,
 `supersede_response_and_wait`, or `SupersedeResponseAndWait`, depending on the
@@ -634,6 +634,9 @@ When `response.spoken_text.resolved` / `response_spoken_text` arrives, persist
 `spoken_text` as the canonical assistant history for the cancelled response.
 It is emitted after cancellation bookkeeping and before Vox releases the
 interrupting user's final transcript. It never delays `response.audio.clear`.
+Rust does not wait for partial-span recognition at the final-transcript
+boundary: if it is not already ready, it emits the completed-span prefix
+and does not revise it later.
 
 `response.audio.clear` is the immediate playback instruction. `response.cancelled` is the response lifecycle instruction. Handle both.
 
@@ -996,7 +999,8 @@ Client behavior:
 ### `response.spoken_text.resolved`
 
 The conservative prefix of generated assistant text that Vox can prove reached
-RTC playout before cancellation.
+server-observed RTC playout before cancellation. It does not attest to
+sound physically played on the user's device.
 
 Payload:
 
@@ -1008,8 +1012,9 @@ Payload:
 - `played_audio_ms`: captured duration of the partially played synthesis span
 
 Completed synthesis spans are accepted only after all their PCM was observed at
-RTC playout. Vox transcribes only the partially played final span and fuzzy
-matches that result against the known generated source. Raw ASR text is never
+RTC playout. Vox transcribes only the partially played final span and
+matches that result against the known generated source. Rust conservatively
+omits the last matching word and stops at the first mismatch. Raw ASR text is never
 inserted into `spoken_text`. If matching is uncertain or resolution fails, Vox
 omits the uncertain partial span and returns only earlier proven spans.
 

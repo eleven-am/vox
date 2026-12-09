@@ -171,7 +171,9 @@ pub(super) struct Response {
 }
 
 pub(super) enum Output {
+    SpanStarted(String),
     Audio(Pcm),
+    SpanSized(u64),
     Done,
     Failed(String),
 }
@@ -347,6 +349,10 @@ impl Response {
         self.encode_samples(samples)
     }
 
+    pub fn playout_boundary(&self, source_sample: u64) -> u64 {
+        (source_sample * u64::from(self.audio_rate)).div_ceil(u64::from(self.synthesis_rate))
+    }
+
     fn encode_samples(
         &mut self,
         samples: Vec<f32>,
@@ -483,6 +489,14 @@ async fn pump_response(
     let drain = async {
         while let Some(event) = synthesis.next_event().await? {
             match event {
+                Event::SpanStarted { text } => {
+                    sink.send(ResponseEvent {
+                        id: id.clone(),
+                        output: Output::SpanStarted(text),
+                    })
+                    .await
+                    .map_err(|_| vox_tts::Error::Cancelled)?;
+                }
                 Event::Audio(pcm) => {
                     if pcm.sample_rate == 0 {
                         return Err(vox_tts::Error::Model(
@@ -501,6 +515,14 @@ async fn pump_response(
                         .await
                         .map_err(|_| vox_tts::Error::Cancelled)?;
                     }
+                }
+                Event::SpanSized { through_sample } => {
+                    sink.send(ResponseEvent {
+                        id: id.clone(),
+                        output: Output::SpanSized(through_sample),
+                    })
+                    .await
+                    .map_err(|_| vox_tts::Error::Cancelled)?;
                 }
                 Event::Completed { .. } => return Ok(()),
             }
@@ -552,6 +574,31 @@ mod tests {
             .unwrap()
             .unwrap();
         response.audio_sent(frame.audio.len() / 2, sent_at);
+    }
+
+    #[tokio::test]
+    async fn rtc_span_boundary_counts_resampled_audio_including_the_final_tail() {
+        let mut response = response_with_text("First. Second.");
+        response.audio_rate = 48_000;
+        response.resampler = LinearResampler::create(24_000, 48_000);
+        assert!(response.resampler.is_some());
+        let mut sent = 0;
+        for size in [480, 211, 480, 473] {
+            if let Some(packet) = response
+                .encode_audio(Pcm {
+                    samples: vec![0.1; size],
+                    sample_rate: 24_000,
+                })
+                .unwrap()
+            {
+                sent += packet.audio.len() / 2;
+            }
+        }
+        if let Some(tail) = response.flush_audio().unwrap() {
+            sent += tail.audio.len() / 2;
+        }
+        assert_eq!(sent as u64, response.playout_boundary(480 + 211 + 480 + 473));
+        assert_eq!(response.playout_boundary(480 + 211), 1_382);
     }
 
     #[tokio::test]

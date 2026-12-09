@@ -505,6 +505,7 @@ async fn synthesize(vox: &Vox, usage: Usage, text: String) -> Duration {
                 first.get_or_insert_with(|| start.elapsed());
                 total += pcm.samples.len() as u64;
             }
+            Event::SpanStarted { .. } | Event::SpanSized { .. } => (),
             Event::Completed { samples } => {
                 assert!(!complete);
                 assert_eq!(samples, total);

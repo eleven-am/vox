@@ -109,7 +109,9 @@ pub struct Pcm {
 
 #[derive(Debug)]
 pub enum Event {
+    SpanStarted { text: String },
     Audio(Pcm),
+    SpanSized { through_sample: u64 },
     Completed { samples: u64 },
 }
 

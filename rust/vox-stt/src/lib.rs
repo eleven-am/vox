@@ -32,6 +32,7 @@ use vox_runtime::{Gpu, GpuError};
 
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const DEFAULT_LIVE_SILENCE_MS: u32 = 800;
+pub const MAX_SPOKEN_PREFIX_SECONDS: u32 = 3;
 const MAX_WINDOW_SAMPLES: usize = SAMPLE_RATE as usize * 15;
 
 #[derive(Debug)]
@@ -170,6 +171,14 @@ impl Stt {
     ) -> Result<LiveSession> {
         let admission = self.scheduler.admit(scheduler::Work::Live)?;
         LiveSession::conversation(admission, &self.live, format, model, turn_previews)
+    }
+
+    pub async fn transcribe_spoken_prefix(&self, audio: Vec<f32>) -> Result<String> {
+        if audio.len() > (SAMPLE_RATE * MAX_SPOKEN_PREFIX_SECONDS) as usize {
+            return Err(Error::InvalidAudio("spoken-prefix window exceeds its limit"));
+        }
+        let mut admission = self.scheduler.admit(scheduler::Work::SpokenPrefix)?;
+        Ok(admission.decode(audio).await?.text)
     }
 
     pub async fn transcribe_recording(

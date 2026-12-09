@@ -1,5 +1,6 @@
 mod response;
 mod settings;
+pub(crate) mod spoken_history;
 
 use std::{collections::HashSet, future::pending, sync::Arc, time::Duration};
 
@@ -19,6 +20,7 @@ use crate::Vox;
 use self::{
     response::{EarlyEvidence, Identity, Output, Response, ResponseEvent},
     settings::Settings,
+    spoken_history::{PendingResolution, Resolution, Snapshot},
 };
 use crate::grpc::wire::{
     self, converse_client_message::Msg as Command, converse_server_message::Msg as Event,
@@ -29,7 +31,11 @@ type Sink = mpsc::Sender<Event>;
 
 #[async_trait::async_trait]
 pub(crate) trait OutputPlayout: Send + Sync {
+    fn begin(&self, response: &str);
     async fn drained(&self, response: &str, through_sequence: u32);
+    fn start_span(&self, response: &str, text: String);
+    fn size_span(&self, response: &str, through_sample: u64);
+    fn clear_and_snapshot(&self, response: &str) -> Option<Snapshot>;
 }
 const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;
 const MAX_GENERATIONS: usize = 4096;
@@ -119,6 +125,7 @@ pub(crate) async fn run(
         tts_events,
         state: State::Idle,
         response: None,
+        spoken: None,
         generations: HashSet::new(),
         next_candidate: 0,
         turn: TurnText::default(),
@@ -138,6 +145,7 @@ struct Session {
     tts_events: mpsc::Sender<ResponseEvent>,
     state: State,
     response: Option<Response>,
+    spoken: Option<PendingResolution>,
     generations: HashSet<String>,
     next_candidate: u64,
     turn: TurnText,
@@ -157,6 +165,7 @@ impl Session {
         let mut pending_pcm = None;
         loop {
             if eof && stt_done && self.response.is_none() {
+                self.flush_spoken_history().await?;
                 return Ok(());
             }
             let deadline = self
@@ -181,11 +190,16 @@ impl Session {
                     Ok(None) => stt_done = true,
                     Err(error) => {
                         self.terminate("session_failed", "").await?;
+                        self.flush_spoken_history().await?;
                         self.emit(command_error("session_failed", &error.to_string(), "")).await?;
                         return Ok(());
                     }
                 },
                 _ = wait_deadline(deadline) => self.resume_candidate_audio().await?,
+                Some(spoken) = PendingResolution::ready(self.spoken.as_mut()) => {
+                    self.spoken.take();
+                    self.emit(Event::ResponseSpokenText(spoken)).await?;
+                }
                 _ = wait_for_response_playout(next_audio, playout.as_deref(), drain_response.as_ref()), if deadline.is_none() && drain_done => self.finish_response().await?,
                 event = receive_audio(next_audio, &mut tts), if deadline.is_none() && !drain_done => if let Some(event) = event { self.audio(event).await?; },
                 result = audio.flush_pending(&mut pending_pcm), if has_pcm => result?,
@@ -315,6 +329,9 @@ impl Session {
         };
         if !supersedes.is_empty() {
             self.terminate("superseded", generation).await?;
+        }
+        if let Some(playout) = &self.playout {
+            playout.begin(&response.id.response);
         }
         self.emit(Event::ResponseCreated(wire::ConversationResponseCreated {
             response_id: response.id.response.clone(),
@@ -639,6 +656,7 @@ impl Session {
         if turn.text.is_empty() {
             return self.transition(State::Idle).await;
         }
+        self.flush_spoken_history().await?;
         self.emit(Event::TranscriptDone(wire::ConversationTranscriptDone {
             transcript: turn.text,
             start_ms: milliseconds(turn.first_sample.unwrap_or(end_sample)),
@@ -726,11 +744,26 @@ impl Session {
             return Ok(());
         };
         match event.output {
+            Output::SpanStarted(text) => {
+                if let Some(playout) = &self.playout {
+                    playout.start_span(&response.id.response, text);
+                }
+                Ok(())
+            }
             Output::Audio(pcm) => match response.encode_audio(pcm) {
                 Ok(Some(audio)) => self.emit_audio(audio).await,
                 Ok(None) => Ok(()),
                 Err(error) => self.fail_response(error).await,
             },
+            Output::SpanSized(through_sample) => {
+                if let Some(playout) = &self.playout {
+                    playout.size_span(
+                        &response.id.response,
+                        response.playout_boundary(through_sample),
+                    );
+                }
+                Ok(())
+            }
             Output::Done => {
                 let tail = match response.flush_audio() {
                     Ok(tail) => tail,
@@ -767,6 +800,9 @@ impl Session {
             }
         }
         let id = response.id.clone();
+        if let Some(playout) = &self.playout {
+            playout.clear_and_snapshot(&id.response);
+        }
         self.transition(self.turn.idle_state()).await?;
         self.emit(Event::ResponseDone(wire::ConversationResponseDone {
             response_id: id.response,
@@ -791,10 +827,27 @@ impl Session {
             return Ok(());
         };
         let id = response.id.clone();
+        let snapshot = self
+            .playout
+            .as_ref()
+            .and_then(|playout| playout.clear_and_snapshot(&id.response));
         drop(response);
         self.evidence.request(None);
-        for event in cancellation_events(id, reason, replacement) {
+        for event in cancellation_events(&id, reason, replacement) {
             self.emit(event).await?;
+        }
+        self.flush_spoken_history().await?;
+        match Resolution::start(id, snapshot, self.vox.stt.clone()) {
+            Resolution::Ready(spoken) => self.emit(Event::ResponseSpokenText(spoken)).await?,
+            Resolution::Pending(pending) => self.spoken = Some(pending),
+        }
+        Ok(())
+    }
+
+    async fn flush_spoken_history(&mut self) -> Result<(), Status> {
+        if let Some(pending) = self.spoken.take() {
+            self.emit(Event::ResponseSpokenText(pending.without_waiting()))
+                .await?;
         }
         Ok(())
     }
@@ -956,7 +1009,7 @@ impl TurnText {
     }
 }
 
-fn cancellation_events(id: Identity, reason: &str, replacement: &str) -> [Event; 3] {
+fn cancellation_events(id: &Identity, reason: &str, replacement: &str) -> [Event; 2] {
     [
         Event::AudioClear(wire::ConversationAudioClear {
             response_id: id.response.clone(),
@@ -969,12 +1022,6 @@ fn cancellation_events(id: Identity, reason: &str, replacement: &str) -> [Event;
             generation_id: id.generation.clone(),
             reason: reason.into(),
             superseded_by_generation_id: replacement.into(),
-        }),
-        Event::ResponseSpokenText(wire::ConversationResponseSpokenText {
-            response_id: id.response,
-            generation_id: id.generation,
-            partial_status: "playout_unavailable".into(),
-            ..Default::default()
         }),
     ]
 }
@@ -1036,8 +1083,8 @@ mod tests {
             response: "r1".into(),
             generation: "g1".into(),
         };
-        let [Event::AudioClear(clear), Event::ResponseCancelled(cancelled), Event::ResponseSpokenText(spoken)] =
-            cancellation_events(old, "superseded", "g2")
+        let [Event::AudioClear(clear), Event::ResponseCancelled(cancelled)] =
+            cancellation_events(&old, "superseded", "g2")
         else {
             panic!("wrong cancellation sequence");
         };
@@ -1045,6 +1092,7 @@ mod tests {
         assert_eq!(clear.superseded_by_generation_id, "g2");
         assert_eq!(cancelled.response_id, clear.response_id);
         assert_eq!(cancelled.reason, "superseded");
+        let spoken = spoken_history::unavailable(old);
         assert_eq!(spoken.response_id, clear.response_id);
         assert_eq!(spoken.partial_status, "playout_unavailable");
         assert!(spoken.spoken_text.is_empty());
