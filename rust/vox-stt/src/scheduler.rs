@@ -264,7 +264,10 @@ mod tests {
             recognized(&audio)
         });
         let mut prefix = scheduler.admit(Work::SpokenPrefix).unwrap();
-        assert!(matches!(scheduler.admit(Work::SpokenPrefix), Err(Error::Busy)));
+        assert!(matches!(
+            scheduler.admit(Work::SpokenPrefix),
+            Err(Error::Busy)
+        ));
         assert_eq!(prefix.decode(vec![0.25]).await.unwrap().text, "0.25");
         drop(prefix);
         let (ready, running) = oneshot::channel();
@@ -278,7 +281,10 @@ mod tests {
             .unwrap();
         });
         running.await.unwrap();
-        assert!(matches!(scheduler.admit(Work::SpokenPrefix), Err(Error::Busy)));
+        assert!(matches!(
+            scheduler.admit(Work::SpokenPrefix),
+            Err(Error::Busy)
+        ));
         release.send(()).unwrap();
         reply.await.unwrap();
     }

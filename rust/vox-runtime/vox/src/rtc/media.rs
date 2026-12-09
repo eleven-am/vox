@@ -398,10 +398,7 @@ mod tests {
         let frame = out.frame().unwrap();
         out.sent(&late).unwrap();
         out.sent(&frame).unwrap();
-        assert_eq!(
-            out.clear_and_snapshot("next").unwrap().completed_text(),
-            ""
-        );
+        assert_eq!(out.clear_and_snapshot("next").unwrap().completed_text(), "");
     }
 
     #[test]
@@ -442,6 +439,9 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), out.drained("reply", 1))
             .await
             .unwrap();
-        assert_eq!(out.clear_and_snapshot("reply").unwrap().completed_text(), "");
+        assert_eq!(
+            out.clear_and_snapshot("reply").unwrap().completed_text(),
+            ""
+        );
     }
 }

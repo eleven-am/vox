@@ -252,9 +252,10 @@ async fn preset_errors_and_worker_failure_do_not_fabricate_audio() {
     invalid.voice = Voice::Preset("missing".into());
     assert!(matches!(tts.open(invalid), Err(Error::Unsupported(_))));
     let mut output = tts.from_text(request(), "Hello.".into()).unwrap();
-    assert!(
-        matches!(output.next_event().await, Ok(Some(Event::SpanStarted { .. })))
-    );
+    assert!(matches!(
+        output.next_event().await,
+        Ok(Some(Event::SpanStarted { .. }))
+    ));
     assert!(
         matches!(output.next_event().await, Err(Error::Model(reason)) if reason == "worker exited")
     );

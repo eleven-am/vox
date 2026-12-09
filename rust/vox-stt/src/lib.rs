@@ -175,7 +175,9 @@ impl Stt {
 
     pub async fn transcribe_spoken_prefix(&self, audio: Vec<f32>) -> Result<String> {
         if audio.len() > (SAMPLE_RATE * MAX_SPOKEN_PREFIX_SECONDS) as usize {
-            return Err(Error::InvalidAudio("spoken-prefix window exceeds its limit"));
+            return Err(Error::InvalidAudio(
+                "spoken-prefix window exceeds its limit",
+            ));
         }
         let mut admission = self.scheduler.admit(scheduler::Work::SpokenPrefix)?;
         Ok(admission.decode(audio).await?.text)

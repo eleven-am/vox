@@ -597,7 +597,10 @@ mod tests {
         if let Some(tail) = response.flush_audio().unwrap() {
             sent += tail.audio.len() / 2;
         }
-        assert_eq!(sent as u64, response.playout_boundary(480 + 211 + 480 + 473));
+        assert_eq!(
+            sent as u64,
+            response.playout_boundary(480 + 211 + 480 + 473)
+        );
         assert_eq!(response.playout_boundary(480 + 211), 1_382);
     }
 

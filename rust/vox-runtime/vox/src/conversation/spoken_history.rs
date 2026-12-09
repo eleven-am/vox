@@ -69,7 +69,9 @@ impl History {
                 break;
             };
             let count = span.end.map_or(samples.len(), |end| {
-                samples.len().min(end.saturating_sub(self.sent_samples) as usize)
+                samples
+                    .len()
+                    .min(end.saturating_sub(self.sent_samples) as usize)
             });
             let (played, remaining) = samples.split_at(count);
             self.sent_samples += count as u64;
@@ -145,7 +147,9 @@ pub(crate) struct Snapshot {
 
 enum Tail {
     None,
-    Omitted { played_ms: u32 },
+    Omitted {
+        played_ms: u32,
+    },
     Captured {
         text: String,
         samples: Vec<i16>,
@@ -229,7 +233,9 @@ impl Partial {
             samples
         } else {
             let mut resampler = LinearResampler::create(self.rate as i32, SAMPLE_RATE as i32)
-                .ok_or(vox_stt::Error::Configuration("could not resample spoken audio"))?;
+                .ok_or(vox_stt::Error::Configuration(
+                    "could not resample spoken audio",
+                ))?;
             resampler.resample(&samples, true)
         };
         stt.transcribe_spoken_prefix(audio).await
@@ -296,7 +302,9 @@ impl PendingResolution {
     }
 
     pub(super) fn without_waiting(mut self) -> ConversationResponseSpokenText {
-        self.ready.try_recv().unwrap_or_else(|_| self.fallback.clone())
+        self.ready
+            .try_recv()
+            .unwrap_or_else(|_| self.fallback.clone())
     }
 }
 
@@ -321,21 +329,22 @@ fn confirmed_prefix<'a>(source: &'a str, transcript: &str) -> &'a str {
 
 fn words(text: &str) -> impl Iterator<Item = (usize, String)> + '_ {
     let mut offset = 0;
-    text.split_inclusive(char::is_whitespace).filter_map(move |part| {
-        offset += part.len();
-        let token = part.trim_end_matches(|c: char| {
-            c.is_whitespace() || c.is_ascii_punctuation() || matches!(c, '”' | '’' | '»' | '。')
-        });
-        let word: String = token
-            .trim_start_matches(|c: char| !c.is_alphanumeric())
-            .chars()
-            .flat_map(|symbol| match symbol {
-                '’' => '\''.to_lowercase(),
-                _ => symbol.to_lowercase(),
-            })
-            .collect();
-        (!word.is_empty()).then_some((offset - part.len() + token.len(), word))
-    })
+    text.split_inclusive(char::is_whitespace)
+        .filter_map(move |part| {
+            offset += part.len();
+            let token = part.trim_end_matches(|c: char| {
+                c.is_whitespace() || c.is_ascii_punctuation() || matches!(c, '”' | '’' | '»' | '。')
+            });
+            let word: String = token
+                .trim_start_matches(|c: char| !c.is_alphanumeric())
+                .chars()
+                .flat_map(|symbol| match symbol {
+                    '’' => '\''.to_lowercase(),
+                    _ => symbol.to_lowercase(),
+                })
+                .collect();
+            (!word.is_empty()).then_some((offset - part.len() + token.len(), word))
+        })
 }
 
 #[cfg(test)]
