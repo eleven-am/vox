@@ -84,7 +84,7 @@ impl Arm {
     fn arena_mib(self) -> u64 {
         match self {
             Self::Pocket(_) => 768,
-            Self::Kokoro => 512,
+            Self::Kokoro => 1024,
         }
     }
 
