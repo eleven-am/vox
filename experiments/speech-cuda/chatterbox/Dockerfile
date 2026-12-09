@@ -14,14 +14,16 @@ RUN cargo build --release --locked --manifest-path /work/rust/Cargo.toml --packa
 FROM debian:bookworm-slim AS ort
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
 RUN curl --fail --silent --show-error --location --retry 3 https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-linux-x64-gpu_cuda12-1.31.0.tgz --output /tmp/ort.tgz && printf '%s  %s\n' 62d3af5269af2143b5d37494337573f1ffb8885f3ad7477ae0cb1cc79c8dedfd /tmp/ort.tgz | sha256sum --check && mkdir -p /opt/ort && tar -xzf /tmp/ort.tgz -C /opt/ort --strip-components=1
+RUN curl --fail --silent --show-error --location --retry 3 https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/libcudnn9-cuda-12_9.28.1.4-1_amd64.deb --output /tmp/cudnn.deb && printf '%s  %s\n' 01308565dc6985ec0f8e522141c25eeed15e8f9b6bbdccb6169522f9f964dbfc /tmp/cudnn.deb | sha256sum --check && dpkg-deb --extract /tmp/cudnn.deb /tmp/cudnn && mkdir -p /opt/cudnn && cp -P /tmp/cudnn/usr/lib/x86_64-linux-gnu/libcudnn*.so.9* /opt/cudnn/
 
 FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04
 LABEL org.opencontainers.image.source="https://github.com/eleven-am/vox"
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
 ENV ORT_DYLIB_PATH=/opt/ort/lib/libonnxruntime.so.1.31.0
-ENV LD_LIBRARY_PATH=/opt/ort/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64
+ENV LD_LIBRARY_PATH=/opt/cudnn:/opt/ort/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl espeak-ng python3 && rm -rf /var/lib/apt/lists/*
 COPY --from=ort /opt/ort/ /opt/ort/
+COPY --from=ort /opt/cudnn/ /opt/cudnn/
 COPY --from=build /work/experiments/speech-cuda/chatterbox/target/release/chatterbox /usr/local/bin/
 COPY --from=build /work/experiments/speech-cuda/chatterbox/target/release/baseline /usr/local/bin/
 COPY --from=build /work/rust/target/release/vox-kokoro-cuda-worker /work/rust/target/release/vox-pocket-cuda-worker /usr/local/bin/
