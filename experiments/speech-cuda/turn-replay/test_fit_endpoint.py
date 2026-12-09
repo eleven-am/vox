@@ -97,6 +97,17 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "labeled mid-turn resumption was not observed"):
             list(labeled_pauses(trial))
 
+    def test_collection_counts_unseen_labels_without_inventing_resumption_events(self):
+        trial = example()
+        trial.pop("resume_sample")
+        trial["resume_samples"] = [5_000, 22_000]
+        summary = {"arm": "collect", "count": 1, "fingerprint": "2" * 64}
+        log = f"case={json.dumps(trial)}\nsummary={json.dumps(summary)}\n"
+        with patch.object(Path, "read_text", return_value=log):
+            evidence = load_evidence(Path("fixture.log"))
+        self.assertEqual(evidence.unmatched_annotated_resumptions, 1)
+        self.assertEqual([pause.resumed_at for pause in evidence.pauses], [10_000, None])
+
     def test_resumption_before_the_score_is_visible_is_not_a_calibration_opportunity(self):
         trial = example()
         trial["pauses"][0]["score_seen"] = None

@@ -487,37 +487,68 @@ async def wait_for_server():
     raise RuntimeError("isolated Vox startup exceeded 20 minutes")
 
 
-async def run(arm, root, bundled=False):
+async def run(arm, root, bundled=False, adaptive=False):
     trials = load_trials(root)
     await wait_for_server()
     async with grpc.aio.insecure_channel("127.0.0.1:9090") as channel:
         await asyncio.wait_for(channel.channel_ready(), timeout=20)
         stub = ConversationServiceStub(channel)
-        warmup = next(trial for trial in trials if trial.id == next(iter(ENDPOINT_CONTROLS))) if bundled else trials[0]
+        warmup = (
+            next(trial for trial in trials if trial.id == next(iter(ENDPOINT_CONTROLS)))
+            if bundled or adaptive
+            else trials[0]
+        )
         for tail in (45, LISTEN_TAIL):
             warm = await replay(stub, arm, root, warmup, tail=tail)
-            if warm["first_reply_pcm_ms"] is None:
+            if not adaptive and warm["first_reply_pcm_ms"] is None:
                 raise RuntimeError("warm-up did not produce reply audio")
+            if adaptive and not warm["endpoint_verdicts"]:
+                raise RuntimeError("warm-up did not exercise the adaptive endpoint")
         print("VOX_COMPARE " + json.dumps({"arm": arm, "fixtures": fixture_digest(root, trials)}), flush=True)
         revoked_continuations = 0
         controls = {}
+        errors = []
         for trial in trials:
-            report = await replay(stub, arm, root, trial)
+            try:
+                report = await replay(stub, arm, root, trial)
+            except Exception as error:
+                if not adaptive:
+                    raise
+                errors.append(trial.id)
+                print(
+                    "VOX_REPLAY_ERROR " + json.dumps({"id": trial.id, "error": f"{type(error).__name__}: {error}"}),
+                    flush=True,
+                )
+                continue
             if trial.id in ENDPOINT_CONTROLS:
                 controls[trial.id] = report
             revoked_continuations += report["continuation_previews"] - report["unrevoked_continuation_previews"]
             print("VOX_COMPARE " + json.dumps(report), flush=True)
-        if arm == "rust" and not bundled and not revoked_continuations:
+        if arm == "rust" and not bundled and not adaptive and not revoked_continuations:
             raise RuntimeError("no Rust preview was revoked on a labeled continuation")
         if bundled:
             print("VOX_BUNDLE_ENDPOINT " + json.dumps(check_endpoint_controls(controls)), flush=True)
             await check_pocket_lifecycle(stub)
-        print("VOX_COMPARE " + json.dumps({"completed": len(trials)}), flush=True)
+        print("VOX_COMPARE " + json.dumps({"completed": len(trials) - len(errors)}), flush=True)
+        if adaptive:
+            print("VOX_PREVIEW " + json.dumps({"revoked_continuations": revoked_continuations}), flush=True)
+            if errors or not revoked_continuations:
+                raise RuntimeError(
+                    f"replay errors: {len(errors)}; revoked continuation previews: {revoked_continuations}"
+                )
 
 
 def adaptive_semantics(report):
     return report["exact"] and not any(
-        report[key] for key in ("cutoff", "suspected_cutoff", "missing_final", "duplicate_final")
+        report[key]
+        for key in (
+            "cutoff",
+            "suspected_cutoff",
+            "rust_boundary_cutoff",
+            "missing_final",
+            "duplicate_final",
+            "unrevoked_continuation_previews",
+        )
     )
 
 
@@ -597,7 +628,7 @@ def main():
         case "adaptive", [fixtures]:
             asyncio.run(run_adaptive(fixtures))
         case "adaptive-locked", [fixtures]:
-            asyncio.run(run("rust", fixtures))
+            asyncio.run(run("rust", fixtures, adaptive=True))
         case _:
             parser.error("supply one fixture directory or two replay logs")
 

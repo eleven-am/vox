@@ -114,6 +114,14 @@ class ReplayMeasurements(unittest.TestCase):
             "rust",
         )
         self.assertFalse(adaptive_semantics(partial))
+        delayed_fragment = trial_report(
+            self.trial,
+            100,
+            Result(finals=[Final(101, 1900, "Sí, mañana.")]),
+            "rust",
+        )
+        self.assertTrue(delayed_fragment["exact"])
+        self.assertFalse(adaptive_semantics(delayed_fragment))
 
     def test_adaptive_split_requires_ack_and_multilingual_sentence_sources(self):
         trials = [
