@@ -90,7 +90,23 @@ def clips_are_disjoint(partitions):
 
 
 def load_exclusions(path):
-    return identities(json.loads(line) for line in path.read_text().splitlines() if line.strip())
+    return identities(excluded_recordings(path))
+
+
+def excluded_recordings(path):
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if "id" in row:
+            yield row
+            continue
+        group = identifier(row, "group")
+        recordings = row.get("recordings")
+        if not isinstance(recordings, list) or not recordings:
+            raise ValueError(f"{group}: missing excluded recordings")
+        for recording in recordings:
+            yield {"id": recording, "group": group}
 
 
 def load_evidence(path):

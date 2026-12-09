@@ -14,6 +14,7 @@ from fit_endpoint import (
     fit,
     labeled_pauses,
     load_evidence,
+    load_exclusions,
     rust_source,
     training_loss,
 )
@@ -119,6 +120,14 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "group recording crosses training and holdout"):
             clips_are_disjoint({"training": {"clip-a": "recording"}, "holdout": {"clip-b": "recording"}})
         clips_are_disjoint({"training": {"a": "group", "b": "group"}, "holdout": {"c": "other"}})
+
+    def test_locked_manifest_expands_grouped_recording_identities(self):
+        manifest = {"group": "conversation", "recordings": ["opening", "continuation"]}
+        with patch.object(Path, "read_text", return_value=json.dumps(manifest)):
+            self.assertEqual(
+                load_exclusions(Path("locked.jsonl")),
+                {"opening": "conversation", "continuation": "conversation"},
+            )
 
 
 class FitTests(unittest.TestCase):
