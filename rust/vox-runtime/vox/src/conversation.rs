@@ -61,7 +61,11 @@ pub(crate) async fn run(
     let voice = vox
         .tts
         .session_voice(&update.tts_model, &update.voice, &update.language)
-        .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        .await
+        .map_err(|error| match error {
+            vox_tts::Error::Model(_) => Status::unavailable(error.to_string()),
+            _ => Status::invalid_argument(error.to_string()),
+        })?;
     let settings = Settings::from_update(update).map_err(Status::invalid_argument)?;
     let LiveSession { input, output: stt } = vox
         .stt
@@ -263,7 +267,7 @@ impl Session {
                 )
                 .await;
         }
-        let reply = self.vox.tts.open_reply(&self.voice, command.output);
+        let reply = self.vox.tts.open_reply(&self.voice, command.output).await;
         let response = match reply.and_then(|reply| {
             Response::start(
                 reply,

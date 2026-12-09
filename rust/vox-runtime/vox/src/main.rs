@@ -13,6 +13,7 @@ use vox_tts::{Pocket, PocketConfig};
 
 const BUNDLED_MODELS: &str = "/opt/vox/models";
 const SILERO: &str = "/usr/local/share/vox-stt/silero_vad.onnx";
+const DEFAULT_HTTP_LISTEN: &str = "127.0.0.1:11435";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -29,27 +30,29 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
         [operation, parakeet, warmup, silero, kokoro] if operation == "check-models" => {
-            let vox = start_models(parakeet, warmup, silero, kokoro, None)?;
+            let vox = start_models(parakeet, warmup, silero, kokoro, None, None)?;
             println!("Parakeet and {} ready", vox.kokoro().capabilities().model);
             vox.shutdown();
             Ok(())
         }
         [operation, parakeet, warmup, silero, kokoro, smart_turn, listen] if operation == "serve" => {
             serve(listen, Path::new(smart_turn), || {
-                start_models(parakeet, warmup, silero, kokoro, None)
+                start_models(parakeet, warmup, silero, kokoro, None, None)
             }).await
         }
         [operation, listen] if operation == "serve-bundled" => {
             let models = Path::new(BUNDLED_MODELS);
             let parakeet = models.join("parakeet");
             serve(listen, &models.join("smart-turn.onnx"), || {
-                let pocket = configured_pocket(models)?;
+                let directory = env::var_os("VOX_VOICE_DIRECTORY").map(PathBuf::from);
+                let pocket = configured_pocket(models, directory.is_some())?;
                 start_models(
                     parakeet.as_os_str(),
                     parakeet.join("source.wav").as_os_str(),
                     OsStr::new(SILERO),
                     models.join("kokoro").as_os_str(),
                     pocket,
+                    directory.as_deref(),
                 )
             }).await
         }
@@ -63,29 +66,64 @@ async fn serve(
     start: impl FnOnce() -> Result<vox::Vox, Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
     let listen: SocketAddr = listen.to_str().ok_or("invalid listen address")?.parse()?;
-    let key = env::var("VOX_API_KEY").unwrap_or_default();
+    let http_listen: SocketAddr = match env::var("VOX_HTTP_LISTEN") {
+        Ok(value) => value.parse()?,
+        Err(env::VarError::NotPresent) => DEFAULT_HTTP_LISTEN.parse()?,
+        Err(error) => return Err(error.into()),
+    };
+    let upload_limit = match env::var("VOX_MAX_UPLOAD_BYTES") {
+        Ok(value) => value.parse()?,
+        Err(env::VarError::NotPresent) => vox::http::DEFAULT_UPLOAD_BYTES,
+        Err(error) => return Err(error.into()),
+    };
+    let key = match env::var("VOX_API_KEY") {
+        Ok(value) => value,
+        Err(env::VarError::NotPresent) => String::new(),
+        Err(error) => return Err(error.into()),
+    };
     let key = (!key.trim().is_empty()).then(|| key.trim().to_owned());
-    if !listen.ip().is_loopback() && key.is_none() {
+    if env::var_os("VOX_VOICE_DIRECTORY").is_some() && key.is_none() {
+        return Err("VOX_API_KEY is required for voice storage".into());
+    }
+    if (!listen.ip().is_loopback() || !http_listen.ip().is_loopback()) && key.is_none() {
         return Err("VOX_API_KEY is required for a non-loopback listen address".into());
     }
+    let http_listener = tokio::net::TcpListener::bind(http_listen).await?;
+    let grpc_listener = tokio::net::TcpListener::bind(listen).await?;
     let smart_turn = vox_stt::SmartTurn::load(smart_turn)?;
     smart_turn.warm().await?;
     let vox = Arc::new(start()?);
-    vox::grpc::serve(vox, smart_turn, listen, key).await?;
-    Ok(())
+    let app = vox::http::router(vox.clone(), key.clone(), upload_limit)?;
+    let grpc = async {
+        vox::grpc::serve_listener(vox.clone(), smart_turn, grpc_listener, key).await?;
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let http = async {
+        axum::serve(http_listener, app).await?;
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let result = tokio::try_join!(grpc, http).map(|_| ());
+    vox.shutdown();
+    result
 }
 
-fn configured_pocket(models: &Path) -> Result<Option<PocketVoice>, vox_tts::Error> {
-    let Some(path) = env::var_os("VOX_POCKET_REFERENCE_WAV") else {
+fn configured_pocket(
+    models: &Path,
+    voice_storage: bool,
+) -> Result<Option<PocketVoice>, vox_tts::Error> {
+    let reference = env::var_os("VOX_POCKET_REFERENCE_WAV")
+        .map(|path| Pocket::read_reference(Path::new(&path)))
+        .transpose()?;
+    if reference.is_none() && !voice_storage {
         return Ok(None);
-    };
+    }
     Ok(Some(PocketVoice {
         config: PocketConfig {
             cuda_worker: PathBuf::from("/usr/local/bin/vox-pocket-cuda-worker"),
             model_directory: models.join("pocket"),
             cuda_device: 0,
         },
-        reference: Pocket::read_reference(Path::new(&path))?,
+        reference,
     }))
 }
 
@@ -95,6 +133,7 @@ fn start_models(
     silero: &OsStr,
     kokoro: &OsStr,
     pocket: Option<PocketVoice>,
+    voices: Option<&Path>,
 ) -> Result<vox::Vox, Box<dyn Error>> {
     let stt = vox_stt::Config {
         cuda_worker: PathBuf::from("/usr/local/bin/vox-stt-cuda-worker"),
@@ -109,5 +148,7 @@ fn start_models(
         cuda_device: 0,
         model_directory: PathBuf::from(kokoro),
     };
-    Ok(vox::Vox::start(stt, tts, pocket)?)
+    Ok(vox::Vox::start_with_voice_storage(
+        stt, tts, pocket, voices,
+    )?)
 }

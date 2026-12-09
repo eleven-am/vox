@@ -1,6 +1,5 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use subtle::ConstantTimeEq;
 use tokio::{
     net::TcpListener,
     sync::{mpsc, Semaphore},
@@ -10,7 +9,7 @@ use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{transport::Server, Request, Response, Status, Streaming};
 use vox_stt::SmartTurn;
 
-use crate::{conversation, Vox};
+use crate::{auth, conversation, Vox};
 
 pub mod wire {
     tonic::include_proto!("vox");
@@ -148,37 +147,16 @@ fn authenticate(
     metadata: &tonic::metadata::MetadataMap,
     configured: Option<&str>,
 ) -> Result<(), Status> {
-    let Some(key) = configured else {
-        return Ok(());
-    };
-    let supplied = metadata
+    let authorization = metadata
         .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(bearer_token)
-        .or_else(|| {
-            metadata
-                .get("x-api-key")
-                .and_then(|value| value.to_str().ok())
-                .and_then(nonempty)
-        });
-    if supplied.is_some_and(|value| bool::from(value.as_bytes().ct_eq(key.as_bytes()))) {
+        .and_then(|value| value.to_str().ok());
+    let api_key = metadata
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok());
+    if auth::allowed(configured, authorization, api_key) {
         return Ok(());
     }
     Err(Status::unauthenticated("missing or invalid API key"))
-}
-
-fn bearer_token(raw: &str) -> Option<&str> {
-    let raw = raw.trim();
-    let prefix = raw.get(..7)?;
-    if !prefix.eq_ignore_ascii_case("bearer ") {
-        return None;
-    }
-    nonempty(&raw[7..])
-}
-
-fn nonempty(value: &str) -> Option<&str> {
-    let trim = value.trim();
-    (!trim.is_empty()).then_some(trim)
 }
 
 #[cfg(test)]

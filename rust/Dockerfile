@@ -81,4 +81,18 @@ COPY --from=bundled-models /opt/vox/models/ /opt/vox/models/
 COPY --from=bundled-models /usr/local/share/vox/licenses/ /usr/local/share/vox/licenses/
 CMD ["serve-bundled", "127.0.0.1:50051"]
 
+FROM test AS voice-test-binary
+RUN apt-get update && apt-get install -y --no-install-recommends jq && \
+    cargo test -p vox --test voices --release --no-run --locked --message-format=json > /tmp/vox-voice-test.json && \
+    install -m 755 "$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "voices" and .executable != null) | .executable' /tmp/vox-voice-test.json)" /usr/local/bin/vox-voice-test
+
+FROM bundled AS voice-test
+RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
+COPY --from=voice-test-binary /usr/local/bin/vox-voice-test /usr/local/bin/
+ENV VOX_HTTP_TEST_ASSETS=/opt/vox/models
+ENV VOX_HTTP_TEST_SILERO=/usr/local/share/vox-stt/silero_vad.onnx
+ENV VOX_CUDA_TEST_BIN_DIR=/usr/local/bin
+ENTRYPOINT ["/usr/local/bin/vox-voice-test"]
+CMD ["--ignored", "--exact", "pocket_voices_persist_and_resolve_across_http_and_live_grpc"]
+
 FROM vox AS release

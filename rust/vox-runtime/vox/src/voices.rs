@@ -1,0 +1,330 @@
+use std::{
+    fs,
+    io::{self, Cursor},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use serde::Serialize;
+use uuid::Uuid;
+use vox_tts::{Pocket, ReferenceVoice, POCKET_MODEL};
+
+const MAX_VOICES: i64 = 128;
+const MAX_NAME_CHARS: usize = 100;
+
+#[derive(Debug)]
+pub(crate) enum Error {
+    Invalid(&'static str),
+    Missing,
+    Full,
+    Unavailable,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Metadata {
+    id: String,
+    name: String,
+    created_at: i64,
+    model: &'static str,
+    language: &'static str,
+    is_cloned: bool,
+}
+
+impl Metadata {
+    fn new(id: String, name: String, created_at: i64) -> Self {
+        Self {
+            id,
+            name,
+            created_at,
+            model: POCKET_MODEL,
+            language: "en",
+            is_cloned: true,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Store(Arc<Mutex<Connection>>);
+
+impl Store {
+    pub(crate) fn open(directory: &Path) -> io::Result<Self> {
+        match fs::DirBuilder::new().mode(0o700).create(directory) {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error),
+        }
+        let metadata = fs::symlink_metadata(directory)?;
+        if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Voice storage directory must be private (mode 0700) and not a symlink",
+            ));
+        }
+        let database = directory.join("voices.sqlite3");
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&database)
+        {
+            Ok(_) => (),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error),
+        }
+        let metadata = fs::symlink_metadata(&database)?;
+        if !metadata.is_file()
+            || metadata.nlink() != 1
+            || metadata.permissions().mode() & 0o077 != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Voice database must be a private regular file",
+            ));
+        }
+        let connection = Connection::open_with_flags(
+            database,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(io::Error::other)?;
+        connection
+            .busy_timeout(Duration::from_millis(250))
+            .map_err(io::Error::other)?;
+        connection
+            .execute_batch(
+                "PRAGMA secure_delete = ON;
+                 CREATE TABLE IF NOT EXISTS voices (
+                     id TEXT PRIMARY KEY NOT NULL,
+                     name TEXT NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     wav BLOB NOT NULL
+                 );",
+            )
+            .map_err(io::Error::other)?;
+        Ok(Self(Arc::new(Mutex::new(connection))))
+    }
+
+    pub(crate) async fn register(&self, name: String, wav: Vec<u8>) -> Result<Metadata, Error> {
+        if name.trim().is_empty()
+            || name.chars().count() > MAX_NAME_CHARS
+            || name.chars().any(char::is_control)
+        {
+            return Err(Error::Invalid(
+                "Voice name must be 1–100 printable characters",
+            ));
+        }
+        self.run(move |connection| {
+            decode(&wav)?;
+            let created_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| Error::Unavailable)?
+                .as_secs() as i64;
+            let id = format!("voice_{}", Uuid::new_v4().simple());
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let count = transaction.query_row("SELECT COUNT(*) FROM voices", [], |row| {
+                row.get::<_, i64>(0)
+            })?;
+            if count >= MAX_VOICES {
+                return Err(Error::Full);
+            }
+            transaction.execute(
+                "INSERT INTO voices (id, name, created_at, wav) VALUES (?1, ?2, ?3, ?4)",
+                params![id, name, created_at, wav],
+            )?;
+            transaction.commit()?;
+            Ok(Metadata::new(id, name, created_at))
+        })
+        .await
+    }
+
+    pub(crate) async fn list(&self) -> Result<Vec<Metadata>, Error> {
+        self.run(|connection| {
+            let mut query = connection
+                .prepare("SELECT id, name, created_at FROM voices ORDER BY created_at, id")?;
+            let rows = query.query_map([], |row| {
+                Ok(Metadata::new(row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    pub(crate) async fn reference(&self, id: &str) -> Result<ReferenceVoice, Error> {
+        let id = voice_id(id)?;
+        self.run(move |connection| {
+            let wav: Vec<u8> = connection
+                .query_row("SELECT wav FROM voices WHERE id = ?1", [id], |row| {
+                    row.get(0)
+                })
+                .optional()?
+                .ok_or(Error::Missing)?;
+            decode(&wav).map_err(|_| Error::Unavailable)
+        })
+        .await
+    }
+
+    pub(crate) async fn delete(&self, id: &str) -> Result<(), Error> {
+        let id = voice_id(id)?;
+        self.run(move |connection| {
+            match connection.execute("DELETE FROM voices WHERE id = ?1", [id])? {
+                1 => Ok(()),
+                _ => Err(Error::Missing),
+            }
+        })
+        .await
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut Connection) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let connection = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut connection = connection.lock().map_err(|_| Error::Unavailable)?;
+            operation(&mut connection)
+        })
+        .await
+        .map_err(|_| Error::Unavailable)?
+    }
+}
+
+fn voice_id(id: &str) -> Result<String, Error> {
+    valid_id(id).then(|| id.to_owned()).ok_or(Error::Missing)
+}
+
+pub(crate) fn valid_id(id: &str) -> bool {
+    id.strip_prefix("voice_").is_some_and(|suffix| {
+        suffix.len() == 32
+            && suffix
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn decode(wav: &[u8]) -> Result<ReferenceVoice, Error> {
+    let invalid = Error::Invalid("Expected a mono PCM WAV with 1–3 seconds of audible audio");
+    if wav.len() > Pocket::MAX_REFERENCE_BYTES {
+        return Err(Error::Invalid("Voice reference WAV exceeds 512 KiB"));
+    }
+    let mut reader = hound::WavReader::new(Cursor::new(wav)).map_err(|_| invalid)?;
+    let spec = reader.spec();
+    if spec.channels != 1
+        || spec.sample_format != hound::SampleFormat::Int
+        || spec.bits_per_sample != 16
+        || reader.duration() as usize > Pocket::MAX_REFERENCE_SAMPLES
+    {
+        return Err(Error::Invalid(
+            "Expected a mono PCM16 WAV with 1–3 seconds of audible audio",
+        ));
+    }
+    let samples = reader
+        .samples::<i16>()
+        .map(|sample| sample.map(|sample| f32::from(sample) / 32768.0))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| Error::Invalid("Voice reference contains truncated PCM"))?;
+    let reference = ReferenceVoice {
+        samples: Arc::from(samples),
+        sample_rate: spec.sample_rate,
+        transcript: None,
+    };
+    Pocket::validate_reference(&reference).map_err(|_| {
+        Error::Invalid("Pocket requires 1–3 seconds of audible reference audio at 8–48 kHz")
+    })?;
+    Ok(reference)
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(_: rusqlite::Error) -> Self {
+        Self::Unavailable
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wav(sample: i16, frames: usize) -> Vec<u8> {
+        let mut bytes = Cursor::new(Vec::new());
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::new(&mut bytes, spec).unwrap();
+        for _ in 0..frames {
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+        bytes.into_inner()
+    }
+
+    #[tokio::test]
+    async fn references_persist_independently_and_delete_revokes_future_lookups() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("store");
+        let store = Store::open(&storage).unwrap();
+        let a = store
+            .register("First".into(), wav(300, 16_000))
+            .await
+            .unwrap();
+        let b = store
+            .register("Second".into(), wav(600, 16_000))
+            .await
+            .unwrap();
+        assert_ne!(a.id, b.id);
+        drop(store);
+
+        let store = Store::open(&storage).unwrap();
+        assert_eq!(store.list().await.unwrap().len(), 2);
+        let reference = store.reference(&a.id).await.unwrap();
+        assert_eq!(reference.samples[0], 300.0 / 32768.0);
+        assert_eq!(
+            store.reference(&b.id).await.unwrap().samples[0],
+            600.0 / 32768.0
+        );
+        store.delete(&a.id).await.unwrap();
+        assert!(matches!(store.reference(&a.id).await, Err(Error::Missing)));
+        assert!(matches!(store.delete(&a.id).await, Err(Error::Missing)));
+        assert_eq!(store.list().await.unwrap()[0].id, b.id);
+        assert_eq!(reference.samples[0], 300.0 / 32768.0);
+    }
+
+    #[tokio::test]
+    async fn invalid_wavs_are_never_committed() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store")).unwrap();
+        for sample in [
+            vec![0; Pocket::MAX_REFERENCE_BYTES + 1],
+            wav(0, 16_000),
+            wav(300, 8_000),
+            wav(300, 48_001),
+            b"bad wav".to_vec(),
+        ] {
+            assert!(matches!(
+                store.register("Rejected".into(), sample).await,
+                Err(Error::Invalid(_))
+            ));
+        }
+        assert!(store.list().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn refuses_database_symlinks_and_hard_links() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = tempfile::NamedTempFile::new().unwrap();
+        let symlink_directory = directory.path().join("symlink");
+        let hardlink_directory = directory.path().join("hardlink");
+        for path in [&symlink_directory, &hardlink_directory] {
+            fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        std::os::unix::fs::symlink(target.path(), symlink_directory.join("voices.sqlite3"))
+            .unwrap();
+        fs::hard_link(target.path(), hardlink_directory.join("voices.sqlite3")).unwrap();
+        assert!(Store::open(&symlink_directory).is_err());
+        assert!(Store::open(&hardlink_directory).is_err());
+    }
+}

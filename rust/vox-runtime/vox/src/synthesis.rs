@@ -3,13 +3,14 @@ use vox_tts::{
     Voice,
 };
 
-use crate::grpc::wire::ConversationResponseOutput;
+use crate::{grpc::wire::ConversationResponseOutput, voices};
 
 const POCKET_VOICE: &str = "configured";
 
 pub(crate) struct SynthesisModels {
     kokoro: Tts<Kokoro>,
-    pocket: Option<(Tts<Pocket>, ReferenceVoice)>,
+    pocket: Option<(Tts<Pocket>, Option<ReferenceVoice>)>,
+    voices: Option<voices::Store>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,8 +33,21 @@ pub(crate) struct OpenedReply {
 }
 
 impl SynthesisModels {
-    pub(crate) fn new(kokoro: Tts<Kokoro>, pocket: Option<(Tts<Pocket>, ReferenceVoice)>) -> Self {
-        Self { kokoro, pocket }
+    pub(crate) fn new(
+        kokoro: Tts<Kokoro>,
+        pocket: Option<(Tts<Pocket>, Option<ReferenceVoice>)>,
+        voices: Option<voices::Store>,
+    ) -> Self {
+        Self {
+            kokoro,
+            pocket,
+            voices,
+        }
+    }
+
+    pub(crate) fn voice_store(&self) -> Option<&voices::Store> {
+        self.pocket.as_ref()?;
+        self.voices.as_ref()
     }
 
     pub(crate) fn kokoro(&self) -> &Tts<Kokoro> {
@@ -47,48 +61,34 @@ impl SynthesisModels {
         }
     }
 
-    pub(crate) fn session_voice(
+    pub(crate) async fn session_voice(
         &self,
         model: &str,
         voice: &str,
         language: &str,
     ) -> vox_tts::Result<SessionVoice> {
-        self.catalog().select(Model::Kokoro, model, voice, language)
+        let selected = self
+            .catalog()
+            .select(Model::Kokoro, model, voice, language)?;
+        if selected.model == Model::Pocket {
+            self.pocket_reference(&selected.voice).await?;
+        }
+        Ok(selected)
     }
 
-    pub(crate) fn open_reply(
+    pub(crate) async fn open_reply(
         &self,
         default: &SessionVoice,
         output: Option<ConversationResponseOutput>,
     ) -> vox_tts::Result<OpenedReply> {
         let (selected, effective) = self.catalog().reply(default, output.unwrap_or_default())?;
         let speed = effective.speed.unwrap_or(1.0);
-        let language = Some(selected.language);
-        let (sample_rate, (input, audio)) = match selected.model {
-            Model::Kokoro => (
-                self.kokoro.capabilities().sample_rate,
-                self.kokoro.open(Request {
-                    usage: Usage::Reply,
-                    voice: Voice::Preset(selected.voice),
-                    speed,
-                    language,
-                })?,
-            ),
-            Model::Pocket => {
-                let (tts, reference) = self.pocket.as_ref().ok_or(Error::Unsupported(
-                    "Pocket needs a server-configured reference voice",
-                ))?;
-                (
-                    tts.capabilities().sample_rate,
-                    tts.open(Request {
-                        usage: Usage::Reply,
-                        voice: Voice::Reference(reference.clone()),
-                        speed,
-                        language,
-                    })?,
-                )
-            }
-        };
+        let sample_rate = self.catalog().capabilities(selected.model)?.sample_rate;
+        let (input, audio) = self
+            .with_voice(selected, Usage::Reply, speed, |tts, request| {
+                tts.open(request)
+            })
+            .await?;
         Ok(OpenedReply {
             effective,
             sample_rate,
@@ -97,10 +97,101 @@ impl SynthesisModels {
         })
     }
 
+    pub(crate) async fn from_article(
+        &self,
+        model: &str,
+        voice: &str,
+        language: &str,
+        speed: f32,
+        text: String,
+    ) -> vox_tts::Result<Synthesis> {
+        let selected = self
+            .catalog()
+            .select(Model::Kokoro, model, voice, language)?;
+        self.with_voice(selected, Usage::Article, speed, |tts, request| {
+            tts.from_text(request, text)
+        })
+        .await
+    }
+
+    async fn with_voice<T>(
+        &self,
+        selected: SessionVoice,
+        usage: Usage,
+        speed: f32,
+        open: impl FnOnce(SynthesisEngine<'_>, Request) -> vox_tts::Result<T>,
+    ) -> vox_tts::Result<T> {
+        let (engine, voice) = match selected.model {
+            Model::Kokoro => (
+                SynthesisEngine::Kokoro(&self.kokoro),
+                Voice::Preset(selected.voice),
+            ),
+            Model::Pocket => {
+                let (tts, _) = self
+                    .pocket
+                    .as_ref()
+                    .ok_or(Error::Unsupported("Pocket is not configured"))?;
+                (
+                    SynthesisEngine::Pocket(tts),
+                    Voice::Reference(self.pocket_reference(&selected.voice).await?),
+                )
+            }
+        };
+        open(
+            engine,
+            Request {
+                usage,
+                voice,
+                speed,
+                language: Some(selected.language),
+            },
+        )
+    }
+
+    async fn pocket_reference(&self, voice: &str) -> vox_tts::Result<ReferenceVoice> {
+        if voice == POCKET_VOICE {
+            return self
+                .pocket
+                .as_ref()
+                .and_then(|(_, reference)| reference.clone())
+                .ok_or(Error::Invalid(
+                    "Pocket needs a voice ID or a configured default",
+                ));
+        }
+        let store = self
+            .voice_store()
+            .ok_or(Error::Unsupported("Voice storage is not configured"))?;
+        store.reference(voice).await.map_err(|error| match error {
+            voices::Error::Missing => Error::Invalid("Unknown Pocket voice ID"),
+            _ => Error::Model("Pocket voice storage is unavailable".into()),
+        })
+    }
+
     fn catalog(&self) -> VoiceCatalog<'_> {
         VoiceCatalog {
             kokoro: self.kokoro.capabilities(),
             pocket: self.pocket.as_ref().map(|(tts, _)| tts.capabilities()),
+        }
+    }
+}
+
+enum SynthesisEngine<'a> {
+    Kokoro(&'a Tts<Kokoro>),
+    Pocket(&'a Tts<Pocket>),
+}
+
+impl SynthesisEngine<'_> {
+    fn open(self, request: Request) -> vox_tts::Result<(TextInput, Synthesis)> {
+        match self {
+            Self::Kokoro(tts) => tts.open(request),
+            Self::Pocket(tts) => tts.open(request),
+        }
+    }
+
+    fn from_text(self, request: Request, text: String) -> vox_tts::Result<Synthesis> {
+        match self {
+            Self::Kokoro(tts) => tts.from_text(request, text),
+            Self::Pocket(tts) => tts.from_text(request, text),
         }
     }
 }
@@ -172,14 +263,20 @@ impl VoiceCatalog<'_> {
                 }
                 (voice, language)
             }
-            Model::Pocket => match (voice, language) {
-                ("" | POCKET_VOICE, "en" | "en-us" | "en-gb") => (POCKET_VOICE, "en"),
-                _ => {
-                    return Err(Error::Unsupported(
-                        "Pocket accepts the configured English voice only",
-                    ))
+            Model::Pocket => {
+                if !matches!(language, "en" | "en-us" | "en-gb") {
+                    return Err(Error::Unsupported("Pocket supports English text only"));
                 }
-            },
+                let voice = if voice.is_empty() {
+                    POCKET_VOICE
+                } else {
+                    voice
+                };
+                if voice != POCKET_VOICE && !voices::valid_id(voice) {
+                    return Err(Error::Invalid("Unknown Pocket voice ID"));
+                }
+                (voice, "en")
+            }
         };
         Ok(SessionVoice {
             model,
@@ -191,9 +288,9 @@ impl VoiceCatalog<'_> {
     fn capabilities(&self, model: Model) -> vox_tts::Result<&Capabilities> {
         match model {
             Model::Kokoro => Ok(self.kokoro),
-            Model::Pocket => self.pocket.ok_or(Error::Unsupported(
-                "Pocket needs a server-configured reference voice",
-            )),
+            Model::Pocket => self
+                .pocket
+                .ok_or(Error::Unsupported("Pocket is not configured")),
         }
     }
 

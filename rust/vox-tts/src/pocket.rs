@@ -21,6 +21,7 @@ pub(crate) const SAMPLE_RATE: u32 = 24_000;
 pub(crate) const MAX_PCM_SAMPLES: usize = 30 * SAMPLE_RATE as usize;
 pub(crate) const MAX_REFERENCE_SECONDS: usize = 3;
 const MIN_REFERENCE_SECONDS: usize = 1;
+const MAX_REFERENCE_RATE: u32 = 48_000;
 const MAX_REFERENCE_WAV_BYTES: u64 = 512 * 1024;
 const INITIALIZATION_DEADLINE: Duration = Duration::from_secs(180);
 const SYNTHESIS_DEADLINE: Duration = Duration::from_secs(30);
@@ -44,6 +45,13 @@ struct PocketWorker {
 }
 
 impl Pocket {
+    pub const MAX_REFERENCE_BYTES: usize = MAX_REFERENCE_WAV_BYTES as usize;
+    pub const MAX_REFERENCE_SAMPLES: usize = MAX_REFERENCE_SECONDS * MAX_REFERENCE_RATE as usize;
+
+    pub fn validate_reference(reference: &ReferenceVoice) -> Result<()> {
+        validate_reference(reference)
+    }
+
     pub fn new(config: PocketConfig) -> Result<Self> {
         if config.cuda_worker.as_os_str().is_empty()
             || config.model_directory.as_os_str().is_empty()
@@ -157,7 +165,7 @@ fn pocket_reference(request: &Request) -> Result<&ReferenceVoice> {
 }
 
 fn validate_reference(reference: &ReferenceVoice) -> Result<()> {
-    if !(8_000..=48_000).contains(&reference.sample_rate) {
+    if !(8_000..=MAX_REFERENCE_RATE).contains(&reference.sample_rate) {
         return Err(Error::Invalid(
             "Pocket requires one to three seconds of finite, audible reference audio without a transcript",
         ));

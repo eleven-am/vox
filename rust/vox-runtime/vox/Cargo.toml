@@ -6,11 +6,17 @@ rust-version = "1.99"
 publish = false
 
 [dependencies]
+async-stream = "0.3"
+axum = { version = "=0.8.9", features = ["multipart"] }
+hound = "=3.5.1"
 prost = "0.14"
 prost-types = "0.14"
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
 sherpa-onnx = { version = "=2.0.3", default-features = false, features = ["shared"] }
 subtle = "2.6"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tonic = "=0.14.9"
 tonic-prost = "=0.14.9"
@@ -20,9 +26,8 @@ vox-stt = { path = "../../vox-stt" }
 vox-tts = { path = "../../vox-tts" }
 
 [dev-dependencies]
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tempfile = "3"
+tower = "0.5"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
 [build-dependencies]

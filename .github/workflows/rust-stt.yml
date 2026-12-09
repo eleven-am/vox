@@ -36,6 +36,10 @@ on:
         description: Publish the commit-tagged isolated Rust Vox image with pinned models
         type: boolean
         default: false
+      publish_voice_test:
+        description: Publish only the commit-tagged Pocket voice acceptance image
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -67,10 +71,19 @@ jobs:
           persist-credentials: false
       - name: Test and build the combined Rust Vox image for Linux
         run: docker build --platform linux/amd64 --tag vox-rust:ci --file rust/Dockerfile .
-      - name: Reject conflicting isolated publication requests
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_bundled_vox && (inputs.publish_vox_comparison || inputs.publish_live_grpc_v2)
+      - name: Verify the speech encoding tools in the serving image
         run: |
-          echo 'Select only the bundled Vox publication input for this run' >&2
+          docker run --rm --entrypoint ffmpeg vox-rust:ci -hide_banner -loglevel error -f lavfi -i anullsrc=r=24000:cl=mono -t 0.1 -c:a libmp3lame -b:a 96k -f mp3 pipe:1 >/dev/null
+          docker run --rm --entrypoint prlimit vox-rust:ci --version
+      - name: Check that the isolated voice acceptance test is built
+        run: |
+          docker build --platform linux/amd64 --target voice-test-binary --tag vox-rust-voice-test:ci --file rust/Dockerfile .
+          docker run --rm --entrypoint vox-voice-test vox-rust-voice-test:ci --ignored --list |
+            grep -Fx 'pocket_voices_persist_and_resolve_across_http_and_live_grpc: test'
+      - name: Reject conflicting isolated publication requests
+        if: github.event_name == 'workflow_dispatch' && ((inputs.publish_bundled_vox && (inputs.publish_vox_comparison || inputs.publish_live_grpc_v2)) || (inputs.publish_voice_test && (inputs.publish_bundled_vox || inputs.publish_vox_comparison || inputs.publish_live_grpc_v2)))
+        run: |
+          echo 'Select only one isolated Vox publication input for this run' >&2
           exit 1
       - name: Verify the workers refuse to start without NVIDIA CUDA
         run: |
@@ -147,6 +160,33 @@ jobs:
             'cd /opt/vox-compare; python3 -B -m unittest discover -p test_replay.py -v'
       - name: Publish only the isolated comparison tag
         if: github.event_name == 'workflow_dispatch' && inputs.publish_vox_comparison
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE"
+
+  voice-test:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/rust-turn-replay' && inputs.publish_voice_test && !inputs.publish_bundled_vox && !inputs.publish_vox_comparison && !inputs.publish_live_grpc_v2
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/eleven-am/speech-cuda-probes:rust-vox-voice-test-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and verify the isolated test entrypoint
+        run: |
+          docker build --platform linux/amd64 --target voice-test --tag "$IMAGE" --file rust/Dockerfile .
+          docker run --rm "$IMAGE" --ignored --list |
+            grep -Fx 'pocket_voices_persist_and_resolve_across_http_and_live_grpc: test'
+      - name: Publish only the isolated voice acceptance image
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
