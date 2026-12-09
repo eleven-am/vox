@@ -23,7 +23,7 @@ FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04
 LABEL org.opencontainers.image.source="https://github.com/eleven-am/vox"
 ENV LD_LIBRARY_PATH=/opt/sherpa/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl jq libarchive-tools sox && \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl espeak-ng jq libarchive-tools sox && \
     apt-get clean
 COPY --from=build /opt/sherpa/lib/ /opt/sherpa/lib/
 COPY --from=build /work/target/release/speech-cuda-probes /usr/local/bin/speech-cuda-probes

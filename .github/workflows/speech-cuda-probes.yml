@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - codex/speech-cuda-probes
+      - codex/rust-turn-replay
     tags:
       - speech-cuda-probes-v*
       - parakeet-replay-v*
@@ -11,6 +12,11 @@ on:
       - experiments/speech-cuda/**
       - .github/workflows/speech-cuda-probes.yml
   workflow_dispatch:
+    inputs:
+      publish_pocket_comparison:
+        description: Publish only this commit's isolated Pocket vs Kokoro comparison image
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -49,6 +55,25 @@ jobs:
             fi
             grep -F 'Speech CUDA probe failed: an NVIDIA GPU is required' "$probe_output"
           done
+          for arm in pocket-1 pocket-2 kokoro; do
+            probe_output="${RUNNER_TEMP}/${arm}-tts-no-gpu.log"
+            if docker run --rm --runtime=runc --env NVIDIA_VISIBLE_DEVICES=void \
+              --entrypoint /usr/local/bin/speech-cuda-probes speech-cuda-probes:ci tts-benchmark /unused "$arm" >"$probe_output" 2>&1; then
+              echo "$arm unexpectedly succeeded without a GPU" >&2
+              exit 1
+            fi
+            grep -F 'Speech CUDA probe failed: an NVIDIA GPU is required' "$probe_output"
+          done
+      - name: Publish only the commit-tagged Pocket comparison image
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/rust-turn-replay' && inputs.publish_pocket_comparison
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE: ghcr.io/eleven-am/speech-cuda-probes:pocket-compare-${{ github.sha }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker tag speech-cuda-probes:ci "$IMAGE"
+          docker push "$IMAGE"
+          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE"
       - name: Verify reproducible replay fixtures on tagged builds
         if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/speech-cuda-probes-v') || startsWith(github.ref, 'refs/tags/parakeet-replay-v'))
         run: |

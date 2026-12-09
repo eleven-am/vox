@@ -31,6 +31,13 @@ fetch_parakeet() {
     sox "$1/source.wav" -r 16000 "$1/speech.wav"
 }
 
+fetch_kokoro() {
+    local source='https://huggingface.co/csukuangfj/kokoro-multi-lang-v1_0/resolve/f7b96bb6bef5c5da4d3aa4f4e0498fbbf62dc78b'
+    download "$source/model.onnx" b40f62b166ac8164b0627ef48a0b358eda0985e272fb03ef5252e7206305da11 "$1/model.onnx"
+    download "$source/voices.bin" 1c5a5b983d3d50d8586d437a51f3faa2da7919ce76a013c081e65671a3447c29 "$1/voices.bin"
+    download "$source/tokens.txt" 6ebb6bb288f20f3ae8d004d3c2ca27697da27c037d75e81a60e2a6a663f95425 "$1/tokens.txt"
+}
+
 fetch_nemotron_source() {
     local source='https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-160ms-2026-06-11/resolve/44d1e59cb0f8d6f91dc32cb2af4a76b6130393f6'
     download "$source/encoder.onnx" e714a7cdd4a804dba85aea4cb0cffa5c0daef46752050d2738d1b502d4b4ab58 "$1/encoder.onnx"
@@ -41,13 +48,14 @@ fetch_nemotron_source() {
 }
 
 if [[ "$#" != 2 ]]; then
-    echo 'Usage: fetch-speech-model <pocket|parakeet|nemotron-source> <model-directory>' >&2
+    echo 'Usage: fetch-speech-model <pocket|kokoro|parakeet|nemotron-source> <model-directory>' >&2
     exit 2
 fi
 
 mkdir -p "$2"
 case "$1" in
     pocket) fetch_pocket "$2" ;;
+    kokoro) fetch_kokoro "$2" ;;
     parakeet) fetch_parakeet "$2" ;;
     nemotron-source) fetch_nemotron_source "$2" ;;
     *) echo "Unsupported probe model: $1" >&2; exit 2 ;;

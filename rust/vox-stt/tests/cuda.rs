@@ -10,6 +10,9 @@ use sherpa_onnx::{LinearResampler, Wave};
 use tokio::time::{sleep_until, timeout, Instant};
 use vox_stt::{Config, Error, Limits, LiveEvent, LiveFormat, LiveSession, Stt, SAMPLE_RATE};
 
+const EXPECTED: &str =
+    "ask not what your country can do for you ask what you can do for your country";
+
 fn settings() -> (Config, PathBuf) {
     let assets =
         PathBuf::from(env::var_os("VOX_STT_CUDA_TEST_ASSETS").expect("Parakeet fixture directory"));
@@ -56,10 +59,9 @@ fn pcm16(speech: &Path) -> Vec<i16> {
         .collect()
 }
 
-fn long_recording(pcm: &[i16]) -> File {
-    let block = pcm.len() + SAMPLE_RATE as usize;
-    let repeats = 16;
-    let length = (block * repeats * 2) as u32;
+fn speech_recording(pcm: &[i16], trailing_silence_samples: usize, repeats: usize) -> File {
+    let block = pcm.len() + trailing_silence_samples;
+    let length = u32::try_from(block * repeats * 2).unwrap();
     let mut file = tempfile::tempfile().unwrap();
     file.write_all(b"RIFF").unwrap();
     file.write_all(&(36 + length).to_le_bytes()).unwrap();
@@ -70,7 +72,7 @@ fn long_recording(pcm: &[i16]) -> File {
     file.write_all(&[2, 0, 16, 0]).unwrap();
     file.write_all(b"data").unwrap();
     file.write_all(&length.to_le_bytes()).unwrap();
-    let silence = vec![0; SAMPLE_RATE as usize * 2];
+    let silence = vec![0; trailing_silence_samples * 2];
     let utterance: Vec<u8> = pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
     for _ in 0..repeats {
         file.write_all(&utterance).unwrap();
@@ -191,10 +193,7 @@ async fn resumed_speech_keeps_one_final_without_finishing_input() {
     })
     .await
     .unwrap();
-    assert_eq!(
-        transcript,
-        "ask not what your country can do for you ask what you can do for your country"
-    );
+    assert_eq!(transcript, EXPECTED);
     stt.shutdown();
 }
 
@@ -215,7 +214,7 @@ async fn two_live_sessions_and_long_recording_share_cuda_without_losing_final_te
     let left = stt.open_live(audio_format).unwrap();
     let right = stt.open_live(audio_format).unwrap();
     assert!(matches!(stt.open_live(audio_format), Err(Error::Busy)));
-    let file = long_recording(&pcm);
+    let file = speech_recording(&pcm, SAMPLE_RATE as usize, 16);
     let mut segments = Vec::new();
     let file_request = stt.transcribe_recording(file, |segment| {
         segments.push(segment);
@@ -227,9 +226,8 @@ async fn two_live_sessions_and_long_recording_share_cuda_without_losing_final_te
     .await
     .unwrap();
     let summary = recording.unwrap();
-    let expected = "ask not what your country can do for you ask what you can do for your country";
     for (text, end_sample) in [first, second] {
-        assert_eq!(normalized_words(&text), expected);
+        assert_eq!(normalized_words(&text), EXPECTED);
         assert!(end_sample <= pcm.len() as u64);
     }
     assert_eq!(
@@ -240,7 +238,7 @@ async fn two_live_sessions_and_long_recording_share_cuda_without_losing_final_te
                 .collect::<Vec<_>>()
                 .join(" ")
         ),
-        [expected; 16].join(" ")
+        [EXPECTED; 16].join(" ")
     );
     assert_eq!(summary.segments, segments.len() as u64);
     assert_eq!(stt.load().pending_samples, 0);
@@ -249,4 +247,47 @@ async fn two_live_sessions_and_long_recording_share_cuda_without_losing_final_te
     let mut idle = stt.open_live(audio_format).unwrap();
     stt.shutdown();
     assert!(matches!(idle.output.next_event().await, Err(Error::Closed)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated NVIDIA CUDA and pinned public model/fixture"]
+async fn reused_worker_transcribes_varied_lengths_up_to_the_recording_window_limit() {
+    let (config, speech) = settings();
+    let stt = Stt::start(config).unwrap();
+    let pcm = pcm16(&speech);
+    let lengths =
+        [5, 11, 6, 14, 8, 12, 9, 15, 7, 13, 10].map(|seconds| seconds * SAMPLE_RATE as usize);
+    for (request, length) in lengths
+        .into_iter()
+        .cycle()
+        .take(lengths.len() * 2)
+        .chain(std::iter::once(pcm.len()))
+        .enumerate()
+    {
+        let file = speech_recording(&pcm, length.checked_sub(pcm.len()).unwrap(), 1);
+        let mut segments = Vec::new();
+        let summary = stt
+            .transcribe_recording(file, |segment| {
+                segments.push(segment);
+                Ok(())
+            })
+            .await
+            .unwrap_or_else(|error| panic!("request {request}, {length} samples: {error}"));
+        assert_eq!(summary.duration_samples, length as u64);
+        assert_eq!(summary.segments, 1);
+        let [segment] = segments.as_slice() else {
+            panic!("request {request}, {length} samples did not produce one segment");
+        };
+        assert_eq!(
+            normalized_words(&segment.text),
+            EXPECTED,
+            "request {request}, {length} samples"
+        );
+        assert_eq!(segment.start_sample, 0);
+        assert_eq!(segment.end_sample, length as u64);
+        let load = stt.load();
+        assert_eq!(load.recordings, 0);
+        assert!(load.available);
+    }
+    stt.shutdown();
 }

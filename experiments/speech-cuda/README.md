@@ -19,6 +19,20 @@ Parakeet's baseline uses the default 1,500 ms opening window and a 700 ms stride
 
 The wrapper samples per-process GPU memory via NVML and peak RSS via procfs and records the container cgroup memory high-water mark. It covers warmup, replay, and the separate CUDA placement check. Per-process VRAM is sampled rather than an exact hardware high-water counter.
 
+## Pocket vs Kokoro reply benchmark
+
+The `publish_pocket_comparison` workflow-dispatch input on `codex/rust-turn-replay` publishes only the isolated `pocket-compare-<commit>` tag. Use its verified image digest. Before running any arm, stage the assets with `fetch-speech-model pocket /assets/pocket` and `fetch-speech-model kokoro /assets/kokoro`; the files and public Pocket reference are pinned and checksummed. Run these invocations in separate containers on the same isolated GPU, one at a time:
+
+```sh
+run-speech-probe tts-benchmark /assets/pocket pocket-2
+run-speech-probe tts-benchmark /assets/pocket pocket-1
+run-speech-probe tts-benchmark /assets/kokoro kokoro
+```
+
+The three arms use identical opening, names/numbers, and sustained reply texts, 24 kHz output and speed 1.0. Pocket uses Bria and a fixed seed; Kokoro uses `af_heart` and eSpeak NG. Each arm records cold model load, first native callback, first non-silent callback, completion, speech duration, and real-time factor. Kokoro timing includes phonemization. Exclude iteration 0 from warm summaries. Pocket's native decoder callback is not browser playout or live Vox first-audio latency. Separate processes provide per-arm RSS and VRAM attribution; require 6 GiB free before launch and abort only the benchmark if less than 2 GiB remains.
+
+A pass requires correct CUDA placement, finite/non-silent 24 kHz audio, duration bounds, agreement between callback and returned sample counts, no callback PCM after cancellation, and a valid next reply on the same engine. The cut is requested at the first audible callback; it does not prove pre-audio cancellation or live barge-in. Matched WAVs from iteration 0 can be listened to for missing words and pronunciation; timing, level and duration checks are not a transcript or listening-quality gate. Do not select one flow step on speed alone. Retain the logs and WAVs only for the comparison, not in GHCR or the application.
+
 ## Parakeet opening policy
 
 The `parakeet-replay-vX.Y.Z` tag publishes the isolated `parakeet-replay-X.Y.Z` image and does not prepare a Nemotron model. One run replays all three Parakeet schedules with the same recognizer and clips. The 500/850 ms schedule counts from the RMS-marked onset, includes up to 300 ms of original pre-roll in the partial window, and uses the next 20 ms frame after 850 ms for its only possible retry. Zero or one word at the first scan stands in for an unresolved interruption candidate; a recent RMS speech check stands in for more detected speech. The 700 ms stride runs from the most recent decode, so the first steady scan is at 1,200 ms without the retry and 1,560 ms with it. Both baselines retain their historical trimmed-audio input, so this compares the combined opening policy rather than isolating pre-roll. Final decoding uses the same speech samples across all schedules. The report counts partial decodes, total audio reprocessed, and elapsed time spent in partial decoding; the last metric includes runtime overhead and is not GPU kernel time.

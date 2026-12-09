@@ -3,6 +3,7 @@ mod parakeet;
 mod pocket;
 mod probe;
 mod replay;
+mod tts_benchmark;
 
 use std::{env, path::Path, process::ExitCode};
 
@@ -27,6 +28,10 @@ fn run() -> Result<(), String> {
             probe::require_gpu()?;
             parakeet::run(Path::new(directory))
         }
+        [model, directory, arm] if model == "tts-benchmark" => {
+            probe::require_gpu()?;
+            tts_benchmark::run(Path::new(directory), arm)
+        }
         [model, directory, fixtures] if model == "nemotron-replay" => {
             probe::require_gpu()?;
             nemotron::run(Path::new(directory), Path::new(fixtures))
@@ -36,7 +41,7 @@ fn run() -> Result<(), String> {
             parakeet::run_replay(Path::new(directory), Path::new(fixtures))
         }
         _ => Err(
-            "usage: speech-cuda-probes <pocket|parakeet|nemotron-replay|parakeet-replay> <model-directory> [fixture-directory]"
+            "usage: speech-cuda-probes <pocket|parakeet|nemotron-replay|parakeet-replay|tts-benchmark> <model-directory> [fixture-directory|tts-arm]"
                 .into(),
         ),
     }
