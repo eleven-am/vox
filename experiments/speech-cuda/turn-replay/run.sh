@@ -9,6 +9,24 @@ gpu_free() {
     (( free >= "$1" ))
 }
 
+run_guarded() {
+    local pid
+    gpu_free 6144 || { echo 'Less than 6 GiB free GPU memory' >&2; return 75; }
+    "$@" &
+    pid=$!
+    trap 'kill -TERM "$pid" 2>/dev/null || true' TERM INT
+    while kill -0 "$pid" 2>/dev/null; do
+        if ! gpu_free 2048 && kill -0 "$pid" 2>/dev/null; then
+            echo 'Benchmark stopped: less than 2 GiB GPU headroom or telemetry unavailable' >&2
+            kill -TERM "$pid" 2>/dev/null || true
+            wait "$pid" || true
+            return 75
+        fi
+        sleep 1
+    done
+    wait "$pid"
+}
+
 case "${1:-}" in
     stage)
         [[ "$#" == 2 ]]
@@ -19,21 +37,8 @@ case "${1:-}" in
         ;;
     baseline|smart-turn)
         [[ "$#" == 2 ]]
-        gpu_free 6144 || { echo 'Less than 6 GiB free GPU memory' >&2; exit 75; }
-        vox-turn-replay "$1" "$2/replay" "$2/parakeet" "$2/parakeet/source.wav" \
-            "$assets/silero.onnx" /usr/local/bin/vox-stt-cuda-worker "$2/smart-turn.onnx" &
-        replay_pid=$!
-        trap 'kill -TERM "$replay_pid" 2>/dev/null || true' TERM INT
-        while kill -0 "$replay_pid" 2>/dev/null; do
-            if ! gpu_free 2048 && kill -0 "$replay_pid" 2>/dev/null; then
-                echo 'Benchmark stopped: less than 2 GiB GPU headroom or telemetry unavailable' >&2
-                kill -TERM "$replay_pid" 2>/dev/null || true
-                wait "$replay_pid" || true
-                exit 75
-            fi
-            sleep 1
-        done
-        wait "$replay_pid"
+        run_guarded vox-turn-replay "$1" "$2/replay" "$2/parakeet" "$2/parakeet/source.wav" \
+            "$assets/silero.onnx" /usr/local/bin/vox-stt-cuda-worker "$2/smart-turn.onnx"
         ;;
     compare)
         [[ "$#" == 3 ]]
@@ -43,8 +48,14 @@ case "${1:-}" in
         [[ "$#" == 2 ]]
         exec vox-turn-replay sweep "$2"
         ;;
+    recording-regression)
+        [[ "$#" == 2 ]]
+        export VOX_STT_CUDA_TEST_ASSETS="$2/parakeet"
+        export VOX_STT_CUDA_TEST_WORKER=/usr/local/bin/vox-stt-cuda-worker
+        run_guarded vox-stt-cuda-test --ignored --exact reused_worker_transcribes_varied_lengths_up_to_the_recording_window_limit --nocapture
+        ;;
     *)
-        echo 'Usage: stage|baseline|smart-turn <asset-directory>; compare <baseline.log> <smart-turn.log>; or sweep <smart-turn.log>' >&2
+        echo 'Usage: stage|baseline|smart-turn|recording-regression <asset-directory>; compare <baseline.log> <smart-turn.log>; or sweep <smart-turn.log>' >&2
         exit 2
         ;;
 esac

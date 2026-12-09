@@ -19,7 +19,9 @@ fn settings() -> (Config, PathBuf) {
     let speech = assets.join("source.wav");
     (
         Config {
-            cuda_worker: PathBuf::from(env!("CARGO_BIN_EXE_vox-stt-cuda-worker")),
+            cuda_worker: env::var_os("VOX_STT_CUDA_TEST_WORKER")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_vox-stt-cuda-worker"))),
             cuda_device: 0,
             parakeet_directory: assets,
             silero_model: Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -49,12 +49,17 @@ ENV ORT_LIB_PATH=/opt/sherpa/lib
 ENV ORT_PREFER_DYNAMIC_LINK=1
 ENV ORT_SKIP_DOWNLOAD=1
 RUN cargo test --manifest-path rust/Cargo.toml --workspace --release --locked --features vox-stt/turn-replay && \
-    cargo test --manifest-path experiments/speech-cuda/turn-replay/Cargo.toml --release --locked
+    cargo test --manifest-path experiments/speech-cuda/turn-replay/Cargo.toml --release --locked && \
+    cargo test --manifest-path rust/Cargo.toml -p vox-stt --release --locked --test cuda --no-run --message-format=json > /tmp/vox-stt-cuda-build.json && \
+    install -m 755 "$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "cuda" and .executable != null) | .executable' /tmp/vox-stt-cuda-build.json)" /usr/local/bin/vox-stt-cuda-test
 
 FROM replay-base AS replay
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PATH=/opt/replay/bin:$PATH
-RUN python3 -m venv /opt/replay && \
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg util-linux && \
+    rm -rf /var/lib/apt/lists/* && python3 -m venv /opt/replay && \
     /opt/replay/bin/pip install --no-cache-dir 'numpy==2.3.5' 'pyarrow==22.0.0' 'soundfile==0.13.1' 'onnxruntime==1.28.0'
 COPY --from=verification /usr/local/bin/vox-turn-replay /usr/local/bin/vox-turn-replay
+COPY --from=verification /usr/local/bin/vox-stt-cuda-test /usr/local/bin/vox-stt-cuda-test
+COPY --from=verification /work/src/vox/streaming/assets/silero_vad.onnx /work/src/vox/streaming/assets/silero_vad.onnx
 ENTRYPOINT ["/bin/bash", "/work/fixtures/turn-replay/run.sh"]
