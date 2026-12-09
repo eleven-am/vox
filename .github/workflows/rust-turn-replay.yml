@@ -35,7 +35,10 @@ jobs:
       - name: Build and verify the isolated replay image
         run: docker build --platform linux/amd64 --tag vox-turn-replay:ci --file experiments/speech-cuda/turn-replay/Dockerfile .
       - name: Verify the fixture set and reference-model parity without a GPU
-        run: docker run --rm --env NVIDIA_VISIBLE_DEVICES=void vox-turn-replay:ci stage /tmp/replay-assets
+        run: |
+          mkdir -p "$RUNNER_TEMP/replay-assets"
+          docker run --rm --env NVIDIA_VISIBLE_DEVICES=void \
+            --volume "$RUNNER_TEMP/replay-assets:/assets" vox-turn-replay:ci stage /assets
       - name: Verify endpoint calibration fitting and labeled observation rules
         run: |
           python3 -m venv "$RUNNER_TEMP/vox-fit"
@@ -45,12 +48,19 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/endpoint"
           docker run --rm --env NVIDIA_VISIBLE_DEVICES=void --entrypoint /bin/bash \
-            --volume "$RUNNER_TEMP/endpoint:/evidence" vox-turn-replay:ci -euc '
-              bash /work/fixtures/turn-replay/stage.sh /tmp/calibration-assets --adaptive
-              root=/tmp/calibration-assets/replay
+            --volume "$RUNNER_TEMP/endpoint:/evidence" \
+            --volume "$RUNNER_TEMP/replay-assets:/assets" vox-turn-replay:ci -euc '
+              fixture=/work/fixtures/rust-turn-fixtures.py
+              root=/assets/replay
+              python3 -B "$fixture" /assets/original "$root" \
+                /assets/validation-00000-of-00002.parquet /assets/validation-00001-of-00002.parquet \
+                --language es /assets/es-validation-00000-of-00001.parquet \
+                --language fr /assets/fr-validation-00000-of-00001.parquet \
+                --holdout --fresh --calibration-per-language \
+                "$(jq -er .adaptive.calibration_per_language /work/fixtures/turn-replay/fixtures.json)"
               for split in fit validation; do
                 vox-turn-replay collect "$root/calibration" "$root/calibration/calibration-$split.jsonl" \
-                  /usr/local/share/vox-turn-replay/silero.onnx /tmp/calibration-assets/smart-turn.onnx \
+                  /usr/local/share/vox-turn-replay/silero.onnx /assets/smart-turn.onnx \
                   > "/evidence/$split.log"
               done
               cp "$root/locked-exclusions.jsonl" "$root/adaptive-exclusions.jsonl" /evidence/
