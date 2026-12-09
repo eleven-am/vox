@@ -64,11 +64,29 @@ jobs:
                   > "/evidence/$split.log"
               done
               cp "$root/locked-exclusions.jsonl" "$root/adaptive-exclusions.jsonl" /evidence/
+              mkdir -p "$root/latency"
+              python3 -B "$fixture" /assets/original "$root/latency" \
+                /assets/validation-00000-of-00002.parquet /assets/validation-00001-of-00002.parquet \
+                --language es /assets/es-validation-00000-of-00001.parquet \
+                --language fr /assets/fr-validation-00000-of-00001.parquet \
+                --latency-exclude "$root/locked-exclusions.jsonl" \
+                --latency-exclude "$root/adaptive-exclusions.jsonl" \
+                --latency-exclude "$root/calibration/calibration-fit.jsonl" \
+                --latency-exclude "$root/calibration/calibration-validation.jsonl"
+              for split in fit validation; do
+                vox-turn-replay collect "$root/latency" "$root/latency/latency-$split.jsonl" \
+                  /usr/local/share/vox-turn-replay/silero.onnx /assets/smart-turn.onnx \
+                  > "/evidence/latency-$split.log"
+              done
+              cp "$root/latency/latency-blind.jsonl" /evidence/
             '
           cd "$RUNNER_TEMP/endpoint"
           "$RUNNER_TEMP/vox-fit/bin/python" -B "$GITHUB_WORKSPACE/experiments/speech-cuda/turn-replay/fit_endpoint.py" \
             --train fit.log --calibration validation.log --locked locked-exclusions.jsonl --holdout adaptive-exclusions.jsonl |
             tee native-calibration.json
+          "$RUNNER_TEMP/vox-fit/bin/python" -B "$GITHUB_WORKSPACE/experiments/speech-cuda/turn-replay/fit_endpoint.py" \
+            --train latency-fit.log --calibration latency-validation.log --locked locked-exclusions.jsonl \
+            --holdout latency-blind.jsonl --baseline native-calibration.json | tee latency-selection.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

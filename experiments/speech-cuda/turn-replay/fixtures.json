@@ -4,6 +4,7 @@
   "license": "CC-BY-4.0",
   "adaptive": {
     "calibration_per_language": 32,
+    "latency_normal_per_split": 18,
     "optimizer": "scipy==1.16.3"
   },
   "natural_holds": [

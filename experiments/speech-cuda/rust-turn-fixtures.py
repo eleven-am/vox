@@ -510,6 +510,124 @@ def write_wave(target, scenario_id, pcm, last_word):
     return len(audio)
 
 
+def latency_rows(paths_by_language, excluded, normal_per_split):
+    ranked = {"normal": {}, "hold": {}}
+    for language, paths in paths_by_language:
+        for path in paths:
+            for batch in pq.ParquetFile(path).iter_batches(
+                batch_size=64, columns=["id", "words", "silence_spans", "cohort"]
+            ):
+                for row in batch.to_pylist():
+                    group = source_group(row["id"])
+                    if group in excluded or not row["words"] or not row["silence_spans"]:
+                        continue
+                    spans = row["silence_spans"]
+                    if spans[-1]["label"] != "eot":
+                        continue
+                    holds = [span for span in spans if span["label"] == "hold"]
+                    target = latency_hold(row["words"], holds)
+                    if target is not None:
+                        ranked["hold"].setdefault(group, []).append((language, row, target))
+                    elif not holds and 0 < spans[-1]["start"] <= MAX_TRIAL_SAMPLES / RATE:
+                        ranked["normal"].setdefault(group, []).append((language, row, None))
+    splits = ("blind", "validation", "fit")
+    selected = {split: [] for split in splits}
+    used = set(excluded)
+    for kind in ("hold", "normal"):
+        groups = ranked[kind]
+        ordered = sorted(groups, key=latency_order)
+        if kind == "hold":
+            ordered.sort(key=lambda group: groups[group][0][0] != "en")
+        else:
+            ordered = [group for group in ordered if group not in used]
+            ordered = ordered[: normal_per_split * len(splits)]
+            if len(ordered) != normal_per_split * len(splits):
+                raise ValueError("insufficient independent ordinary turns")
+        for index, group in enumerate(ordered):
+            entry = min(groups[group], key=lambda item: latency_order(item[1]["id"]))
+            selected[splits[index % len(splits)]].append(entry)
+            used.add(group)
+    if any(not any(hold for _, _, hold in entries) for entries in selected.values()):
+        raise ValueError("independent fit, calibration and blind sets each require a natural long pause")
+    return selected
+
+
+def latency_order(identity):
+    return hashlib.sha256(f"latency-turn:{identity}".encode()).digest()
+
+
+def latency_hold(words, holds):
+    for hold in sorted(holds, key=lambda span: abs(hold_duration_ms(span) - 2500)):
+        if not 2000 <= hold_duration_ms(hold) <= 3000:
+            continue
+        before = [word for word in words if word["end"] <= hold["start"] + 0.15]
+        after = [word for word in words if word["start"] >= hold["end"] - 0.15]
+        if not before or not after or before[-1] is after[0]:
+            continue
+        opening = before[-4:]
+        continuation = after[:4]
+        start = max(0, opening[0]["start"] - 0.12)
+        end = continuation[-1]["end"] + 0.12
+        if 0 < end - start <= MAX_TRIAL_SAMPLES / RATE:
+            return hold, start, end, opening + continuation
+    return None
+
+
+def save_latency(target, paths_by_language, exclusions, normal_per_split):
+    excluded = read_excluded_groups(exclusions)
+    if not excluded or normal_per_split <= 0:
+        raise ValueError("latency fixtures require prior recording exclusions and ordinary turns")
+    subsets = latency_rows(paths_by_language, excluded, normal_per_split)
+    for split, cases in subsets.items():
+        audio = {}
+        for language, paths in paths_by_language:
+            recordings = {row["id"] for lang, row, _ in cases if lang == language}
+            if recordings:
+                audio.update(rows_by_id(paths, recordings))
+        with (target / f"latency-{split}.jsonl").open("w") as manifest:
+            for language, row, hold in cases:
+                write_latency_trial(target, manifest, split, language, audio[row["id"]], hold)
+
+
+def write_latency_trial(target, manifest, split, language, row, excerpt):
+    recording = row["id"]
+    pcm = natural_pcm(row)
+    clip = pcm[: last_word_sample(row, pcm)]
+    expected = reference_words(row)
+    pause = {}
+    if excerpt is not None:
+        hold, start, end, spoken_words = excerpt
+        begin = round(start * RATE)
+        clip = clip[begin : round(end * RATE)]
+        expected = reference_words({"words": spoken_words})
+        pause = {
+            "pause_ms": hold_duration_ms(hold),
+            "resume_sample": round(hold["end"] * RATE) - begin + LEADING_SAMPLES,
+        }
+    kind = "hold" if excerpt is not None else "normal"
+    trial_id = f"latency-{split}-{kind}-{recording}"
+    length = write_wave(target, trial_id, clip, len(clip))
+    if pause and not 0 < pause["resume_sample"] < length:
+        raise ValueError(f"{trial_id}: excerpt has no continuation")
+    manifest.write(
+        json.dumps(
+            {
+                "id": trial_id,
+                "group": source_group(recording),
+                "recording": recording,
+                "language": language,
+                "cohort": f"{language}_latency_{kind}",
+                "expected": expected,
+                "last_word": length,
+                "dataset": SOURCE_DATASET,
+                "revision": SOURCE_REVISION,
+                **pause,
+            }
+        )
+        + "\n"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("original", type=Path)
@@ -520,6 +638,7 @@ def main():
     parser.add_argument("--fresh", action="store_true")
     parser.add_argument("--calibration-per-language", type=int, default=0)
     parser.add_argument("--calibration-only", action="store_true")
+    parser.add_argument("--latency-exclude", action="append", type=Path, default=[])
     args = parser.parse_args()
     if args.calibration_per_language < 0:
         parser.error("--calibration-per-language must be nonnegative")
@@ -530,6 +649,16 @@ def main():
         ("en", args.parquet),
         *((language, [Path(path)]) for language, path in args.language),
     ]
+    if args.latency_exclude:
+        if not all(path.is_file() for path in args.latency_exclude):
+            parser.error("all latency exclusion manifests must exist")
+        save_latency(
+            args.target,
+            paths_by_language,
+            args.latency_exclude,
+            json.loads(FIXTURE_PLAN.read_text())["adaptive"]["latency_normal_per_split"],
+        )
+        return
     if args.calibration_only:
         excluded_groups = read_excluded_groups(
             [

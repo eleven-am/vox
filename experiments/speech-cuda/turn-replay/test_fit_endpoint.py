@@ -16,6 +16,7 @@ from fit_endpoint import (
     load_evidence,
     load_exclusions,
     rust_source,
+    select_latency_policy,
     training_loss,
 )
 
@@ -131,6 +132,29 @@ class EvidenceTests(unittest.TestCase):
 
 
 class FitTests(unittest.TestCase):
+    def test_latency_gate_rejects_protection_that_slows_normal_replies(self):
+        baseline = Model((0.3, 0.0, 0.0, 0.0, 0.0), 0.3, 0.4)
+        normal = Pause("end", 0.98, 0, 0, 24_000, 6_400, 80_000, None)
+        hold = Pause("hold", 0.01, 0, 0, 24_000, 6_400, 36_000, 37_000, 35_800)
+        threshold = f32(baseline.risk(normal, 24_000))
+        chosen, report = select_latency_policy(baseline, threshold, baseline, [normal, hold])
+        self.assertIsNone(chosen)
+        self.assertFalse(report["accepted"])
+        self.assertEqual(report["baseline_cutoffs"], 1)
+
+    def test_latency_gate_selects_separation_without_waiting_longer(self):
+        baseline = Model((0.3, 0.0, 0.0, 0.0, 0.0), 0.3, 0.4)
+        fitted = Model((0.3, -4.0, 0.0, 0.0, 0.0), 0.3, 0.4)
+        normal = Pause("end", 0.98, 0, 0, 24_000, 6_400, 80_000, None)
+        hold = Pause("hold", 0.01, 0, 0, 24_000, 6_400, 36_000, 37_000, 35_800)
+        threshold = f32(baseline.risk(normal, 24_000))
+        chosen, report = select_latency_policy(baseline, threshold, fitted, [normal, hold])
+        self.assertEqual(chosen[0], fitted)
+        self.assertEqual(report["candidate_cutoffs"], 0)
+        self.assertLessEqual(
+            report["candidate_release_silence_samples"]["p90"], report["baseline_release_silence_samples"]["p90"]
+        )
+
     def test_joint_likelihood_gradient_matches_finite_differences(self):
         pauses = examples()
         weights = [0.2, -0.3, 0.1, 0.4, -0.1, 0.3, 0.1]

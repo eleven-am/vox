@@ -24,6 +24,7 @@ class Pause:
     entry: int
     horizon: int
     resumed_at: int | None
+    deadline: int | None = None
 
     def features(self):
         return (
@@ -148,6 +149,9 @@ def observed_pauses(case, unmatched):
     if case.get("resume_sample") is not None:
         expected_resumes.append(case["resume_sample"])
     expected_resumes = {samples(resume, "labeled resumption") for resume in expected_resumes}
+    cohort = case.get("cohort", "")
+    excerpt = cohort.endswith("_latency_hold")
+    ordinary = cohort.endswith("_latency_normal")
     if any(not 0 < resume < last_word for resume in expected_resumes):
         raise ValueError("labeled resumption is not inside the turn")
     previous_cursor = 0
@@ -162,13 +166,21 @@ def observed_pauses(case, unmatched):
         if not previous_cursor <= end < cursor:
             raise ValueError("pause boundaries are out of order")
         previous_cursor = cursor
+        deadline = None
         if label == "resumed":
             if end >= last_word:
                 raise ValueError("detected resumption follows the labeled last word")
-            expected_resumes = {resume for resume in expected_resumes if not end <= resume <= cursor}
+            aligned = {resume for resume in expected_resumes if end <= resume <= cursor}
+            expected_resumes -= aligned
+            if excerpt:
+                if not aligned:
+                    continue
+                deadline = min(aligned) - end
         elif label == "eof":
             if index != len(pauses) - 1 or cursor <= last_word:
                 raise ValueError("final pause is not observed beyond the labeled last word")
+            if excerpt:
+                continue
         else:
             raise ValueError(f"{label} is a decision, not an observed pause outcome")
         score_seen = pause["score_seen"]
@@ -188,6 +200,10 @@ def observed_pauses(case, unmatched):
             raise ValueError("invalid confirmed pause duration")
         if horizon < entry or (event is not None and (score_cursor == cursor or horizon == 0)):
             continue
+        if ordinary and event is not None:
+            continue
+        if deadline is not None and deadline <= entry:
+            continue
         prior_resumes = samples(pause["prior_resumes"], "prior resumes")
         if prior_resumes >= 2**32:
             raise ValueError("prior resumes exceeds runtime representation")
@@ -200,6 +216,7 @@ def observed_pauses(case, unmatched):
             entry,
             horizon,
             event,
+            deadline,
         )
     if expected_resumes:
         if unmatched is None:
@@ -330,6 +347,69 @@ def calibrate(model, pauses):
     }
 
 
+def nearest_rank(values, percentile):
+    return sorted(values)[math.ceil(len(values) * percentile) - 1]
+
+
+def points(values):
+    return {f"p{int(q * 100)}": nearest_rank(values, q) for q in (0.5, 0.9)}
+
+
+def long_pause_cutoffs(model, holds, threshold):
+    return sum(f32(model.risk(pause, min(pause.horizon, pause.deadline - 1))) <= threshold for pause in holds)
+
+
+def select_latency_policy(baseline, baseline_threshold, fitted, calibration):
+    ordinary = [pause for pause in calibration if pause.resumed_at is None]
+    holds = [pause for pause in calibration if pause.deadline is not None]
+    if not ordinary or not holds:
+        raise ValueError("latency selection requires observable ordinary endings and labeled long holds")
+    base_releases = [earliest_release(baseline, pause, baseline_threshold) for pause in ordinary]
+    baseline_pairs = [
+        (pause, release) for pause, release in zip(ordinary, base_releases, strict=True) if release is not None
+    ]
+    if not baseline_pairs:
+        raise ValueError("baseline never released an ordinary turn in calibration")
+    limits = points([release for _, release in baseline_pairs])
+    base_cutoffs = long_pause_cutoffs(baseline, holds, baseline_threshold)
+    feasible = []
+    for model in (baseline, fitted):
+        release_risks = [f32(model.risk(pause, min(pause.horizon, pause.deadline - 1))) for pause in holds]
+        thresholds = {baseline_threshold, *(previous_f32(risk) for risk in release_risks if risk > 0)}
+        thresholds.update(
+            f32(model.risk(pause, target))
+            for pause, _ in baseline_pairs
+            for target in (*limits.values(), pause.horizon)
+            if pause.entry <= target <= pause.horizon
+        )
+        for threshold in sorted(thresholds):
+            released = [earliest_release(model, pause, threshold) for pause, _ in baseline_pairs]
+            if any(sample is None for sample in released):
+                continue
+            latency = points(released)
+            cutoffs = long_pause_cutoffs(model, holds, threshold)
+            if cutoffs < base_cutoffs and all(latency[key] <= limits[key] for key in limits):
+                feasible.append((cutoffs, latency["p50"], latency["p90"], model, threshold, latency))
+    summary = {
+        "ordinary_scored": len(ordinary),
+        "ordinary_paired": len(baseline_pairs),
+        "long_holds_scored": len(holds),
+        "long_hold_groups_scored": len({pause.group for pause in holds}),
+        "baseline_cutoffs": base_cutoffs,
+        "baseline_release_silence_samples": limits,
+    }
+    if not feasible:
+        return None, {**summary, "accepted": False}
+    cutoffs, _, _, model, threshold, latency = min(feasible, key=lambda lane: lane[:3])
+    return (model, threshold), {
+        **summary,
+        "accepted": True,
+        "candidate_cutoffs": cutoffs,
+        "candidate_release_silence_samples": latency,
+        "max_resume_risk": threshold,
+    }
+
+
 def rust_source(model, threshold):
     prior = "\n".join(f"    {value:.17e}," for value in model.prior)
     return f"""const PRIOR: [f64; 5] = [
@@ -382,6 +462,7 @@ def main():
     parser.add_argument("--calibration", required=True, type=Path)
     parser.add_argument("--locked", required=True, type=Path)
     parser.add_argument("--holdout", required=True, type=Path)
+    parser.add_argument("--baseline", type=Path)
     parser.add_argument("--format", choices=("json", "rust"), default="json")
     args = parser.parse_args()
     try:
@@ -397,7 +478,19 @@ def main():
             }
         )
         model = fit(training.pauses)
-        report = calibrate(model, calibration.pauses)
+        if args.baseline:
+            baseline = json.loads(args.baseline.read_text())
+            source = baseline["model"]
+            incumbent = Model(tuple(source["prior"]), source["log_scale"], source["log_shape"])
+            chosen, report = select_latency_policy(
+                incumbent, f32(baseline["calibration"]["max_resume_risk"]), model, calibration.pauses
+            )
+            if chosen is not None:
+                model, _ = chosen
+            elif args.format == "rust":
+                raise ValueError("no candidate improved long-hold cutoffs without slowing ordinary turns")
+        else:
+            report = calibrate(model, calibration.pauses)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     if args.format == "rust":

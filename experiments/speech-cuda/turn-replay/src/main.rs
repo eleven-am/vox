@@ -229,7 +229,7 @@ fn collect(root: &Path, manifest: &Path, silero: &Path, detector: SmartTurn) -> 
         println!(
             "case={}",
             serde_json::json!({
-                "id": trial.id, "group": group, "language": language,
+                "id": trial.id, "group": group, "language": language, "cohort": trial.cohort,
                 "last_word_sample": trial.last_word, "resume_sample": trial.resume_sample,
                 "resume_samples": trial.resume_samples,
                 "pauses": observation.pauses, "last_onset": observation.last_onset,
