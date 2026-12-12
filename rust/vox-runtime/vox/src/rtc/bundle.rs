@@ -8,7 +8,7 @@ const ICE_PASSWORD: &str = "ice-pwd";
 pub(super) struct BundleTransport {
     tag: String,
     ufrag: String,
-    media: Vec<String>,
+    media: Vec<Option<String>>,
 }
 
 impl BundleTransport {
@@ -21,6 +21,7 @@ impl BundleTransport {
             return Ok((offer, None));
         };
         let members: Vec<_> = members.collect();
+        drop(groups);
         let Some(tag) = members.first().copied() else {
             return Ok((offer, None));
         };
@@ -29,21 +30,35 @@ impl BundleTransport {
             .iter()
             .filter(|section| member(section, &members) && has_transport(section))
             .collect();
-        let Some(tagged) = transport_sections
-            .first()
-            .copied()
-            .filter(|section| media_attribute(section, "mid") == Some(tag))
-        else {
-            return Ok((offer, None));
-        };
+        let tagged = description
+            .media_descriptions
+            .iter()
+            .find(|section| {
+                media_attribute(section, "mid") == Some(tag)
+                    && has_transport(section)
+                    && section.attribute("bundle-only").is_none()
+            })
+            .ok_or_else(|| Status::invalid_argument("Invalid initial BUNDLE transport tag"))?;
         let (Some(ufrag), Some(password)) = credentials(&description, tagged) else {
-            return Ok((offer, None));
+            return Err(Status::invalid_argument(
+                "Missing ICE credentials on BUNDLE transport",
+            ));
         };
         if transport_sections
             .iter()
             .all(|section| credentials(&description, section) == (Some(ufrag), Some(password)))
         {
             return Ok((offer, None));
+        }
+        if !description
+            .media_descriptions
+            .first()
+            .is_some_and(|first| std::ptr::eq(first, tagged))
+            || tagged.attribute("inactive").is_some()
+        {
+            return Err(Status::invalid_argument(
+                "Independent ICE credentials require the first active media section as the BUNDLE tag",
+            ));
         }
         if description
             .media_descriptions
@@ -73,7 +88,14 @@ impl BundleTransport {
             media: description
                 .media_descriptions
                 .iter()
-                .map(|section| media_attribute(section, "mid").unwrap_or_default().into())
+                .map(|section| {
+                    if !member(section, &members)
+                        || (!has_transport(section) && section.attribute("bundle-only").is_none())
+                    {
+                        return None;
+                    }
+                    media_attribute(section, "mid").map(str::to_owned)
+                })
                 .collect(),
         };
         if description
@@ -130,7 +152,8 @@ impl BundleTransport {
         };
         let indexed_mid = match candidate.sdp_mline_index {
             Some(index) => match self.media.get(usize::from(index)) {
-                Some(mid) => Some(mid.as_str()),
+                Some(Some(mid)) => Some(mid.as_str()),
+                Some(None) => return false,
                 None => return false,
             },
             None => None,
@@ -143,7 +166,7 @@ impl BundleTransport {
         let mid = candidate.sdp_mid.as_deref().or(indexed_mid);
         mid.is_none_or(|mid| {
             mid == self.tag
-                || (has_selected_credentials && self.media.iter().any(|item| item == mid))
+                || (has_selected_credentials && self.media.iter().flatten().any(|item| item == mid))
         })
     }
 }
@@ -164,7 +187,7 @@ fn bundle_groups(
 }
 
 fn has_transport(media: &MediaDescription) -> bool {
-    media.media_name.port.value != 0 && media.attribute("inactive").is_none()
+    media.media_name.port.value != 0
 }
 
 fn member(media: &MediaDescription, members: &[&str]) -> bool {
@@ -256,5 +279,17 @@ mod tests {
             BundleTransport::remote_offer(offer("mic", "datapassword12345678901", "data",))
                 .is_err()
         );
+        assert!(BundleTransport::remote_offer(offer(
+            "events mic",
+            "datapassword12345678901",
+            "data",
+        ))
+        .is_err());
+        assert!(BundleTransport::remote_offer(offer(
+            "missing events",
+            "datapassword12345678901",
+            "data",
+        ))
+        .is_err());
     }
 }
