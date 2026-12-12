@@ -240,7 +240,7 @@ impl ServerInstance {
             handle.abort();
             let _ = handle.await;
         }
-        self.vox.shutdown();
+        self.vox.shutdown().await;
     }
 }
 

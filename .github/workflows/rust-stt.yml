@@ -163,6 +163,7 @@ jobs:
               assert ready == {"ready": True}, ready
               assert result["status"] == "complete", result
               assert result["schema_version"] == 2, result
+              assert any(result[key] for key in ("emotions", "vocal", "sounds")), result
               for key in ("emotions", "vocal", "sounds"):
                   assert isinstance(result[key], list), result
                   assert all(1000 <= span["start_ms"] < span["end_ms"] <= end_ms for span in result[key]), result

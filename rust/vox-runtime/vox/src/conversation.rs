@@ -261,14 +261,8 @@ impl Session {
                 )
                 .await;
         }
-        if self.turn.is_in_progress() {
-            return self
-                .error(
-                    "response_rejected_user_speech",
-                    "user turn is still open",
-                    generation,
-                )
-                .await;
+        if self.reject_response_before_final(generation).await? {
+            return Ok(());
         }
         let supersedes = &command.supersedes_generation_id;
         if !supersedes.is_empty() {
@@ -431,14 +425,8 @@ impl Session {
                 )
                 .await;
         }
-        if self.turn.is_in_progress() {
-            return self
-                .error(
-                    "response_rejected_user_speech",
-                    "user turn is still open",
-                    "",
-                )
-                .await;
+        if self.reject_response_before_final("").await? {
+            return Ok(());
         }
         let supersedes_generation_id = self
             .response
@@ -470,6 +458,19 @@ impl Session {
         })
         .await?;
         self.commit(&generation_id).await
+    }
+
+    async fn reject_response_before_final(&self, generation: &str) -> Result<bool, Status> {
+        if !self.turn.blocks_response(self.pending_transcript.as_ref()) {
+            return Ok(false);
+        }
+        self.error(
+            "response_rejected_user_speech",
+            "user turn is still open",
+            generation,
+        )
+        .await?;
+        Ok(true)
     }
 
     async fn speech(&mut self, event: LiveEvent) -> Result<(), Status> {
@@ -1050,6 +1051,10 @@ struct TurnPreview {
 }
 
 impl TurnText {
+    fn blocks_response(&self, unpublished: Option<&ContextualTranscript>) -> bool {
+        self.is_in_progress() || unpublished.is_some()
+    }
+
     fn is_in_progress(&self) -> bool {
         self.speech_start.is_some()
     }
@@ -1194,5 +1199,19 @@ mod tests {
         let _completed = std::mem::take(&mut turn);
         assert!(!turn.is_in_progress());
         assert!(matches!(turn.idle_state(), State::Idle));
+    }
+
+    #[test]
+    fn a_committed_turn_still_blocks_responses_until_its_final_is_published() {
+        let turn = TurnText::default();
+        let pending = ContextualTranscript {
+            final_text: wire::ConversationTranscriptDone {
+                transcript: "A finished sentence.".into(),
+                ..Default::default()
+            },
+            analysis: speech_context::Pending::unavailable(),
+        };
+        assert!(turn.blocks_response(Some(&pending)));
+        assert!(!turn.blocks_response(None));
     }
 }

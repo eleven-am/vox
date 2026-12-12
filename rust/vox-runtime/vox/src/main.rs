@@ -32,7 +32,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         [operation, parakeet, warmup, silero, kokoro] if operation == "check-models" => {
             let vox = start_models(parakeet, warmup, silero, kokoro, None, None)?;
             println!("Parakeet and {} ready", vox.kokoro().capabilities().model);
-            vox.shutdown();
+            vox.shutdown().await;
             Ok(())
         }
         [operation, parakeet, warmup, silero, kokoro, smart_turn, listen] if operation == "serve" => {
@@ -112,7 +112,7 @@ async fn serve(
         Ok::<(), Box<dyn Error>>(())
     };
     let result = tokio::try_join!(grpc, http).map(|_| ());
-    vox.shutdown();
+    vox.shutdown().await;
     result
 }
 

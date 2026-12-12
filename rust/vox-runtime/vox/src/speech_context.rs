@@ -10,7 +10,7 @@ use serde::{de::DeserializeOwned, Deserialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::{oneshot, Mutex, Semaphore},
+    sync::{oneshot, watch, Mutex, Semaphore},
     time::{timeout, Instant},
 };
 use vox_stt::{ContextAudio, SAMPLE_RATE};
@@ -26,6 +26,7 @@ pub(crate) struct Analyzer {
     script: PathBuf,
     process: Mutex<Option<Bridge>>,
     slot: Arc<Semaphore>,
+    closed: watch::Sender<bool>,
 }
 
 impl Analyzer {
@@ -36,7 +37,16 @@ impl Analyzer {
             script,
             process: Mutex::new(Some(process)),
             slot: Arc::new(Semaphore::new(1)),
+            closed: watch::channel(false).0,
         }))
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        self.slot.close();
+        self.closed.send_replace(true);
+        if let Some(mut bridge) = self.process.lock().await.take() {
+            bridge.stop().await;
+        }
     }
 
     pub(crate) fn submit_live(self: &Arc<Self>, audio: Option<ContextAudio>) -> Pending {
@@ -56,10 +66,7 @@ impl Analyzer {
         if let (Some(audio), Ok(slot)) = (audio, self.slot.clone().try_acquire_owned()) {
             let analyzer = Arc::clone(self);
             tokio::spawn(async move {
-                let context = analyzer
-                    .analyze(audio)
-                    .await
-                    .unwrap_or_else(|_| Context::failed());
+                let context = analyzer.analyze(audio).await;
                 drop(slot);
                 let _ = sender.send(context);
             });
@@ -70,7 +77,17 @@ impl Analyzer {
         }
     }
 
-    async fn analyze(&self, audio: ContextAudio) -> io::Result<Context> {
+    async fn analyze(&self, audio: ContextAudio) -> Context {
+        let mut closed = self.closed.subscribe();
+        let result = tokio::select! {
+            biased;
+            _ = closed.wait_for(|closed| *closed) => return Context::failed(),
+            result = self.request(audio) => result,
+        };
+        result.unwrap_or_else(|_| Context::failed())
+    }
+
+    async fn request(&self, audio: ContextAudio) -> io::Result<Context> {
         let offset_ms = audio.start_sample.saturating_mul(1000) / u64::from(SAMPLE_RATE);
         let end_ms = (audio.start_sample + audio.pcm.len() as u64)
             .saturating_mul(1000)
@@ -79,18 +96,24 @@ impl Analyzer {
             .await
             .map_err(io::Error::other)??;
         let mut process = self.process.lock().await;
-        let mut active = match process.take() {
-            Some(active) => active,
-            None => Bridge::start(&self.python, &self.script).await?,
-        };
-        let result = timeout(REQUEST_DEADLINE, active.analyze(file.path(), offset_ms)).await;
+        if *self.closed.borrow() {
+            return Err(io::Error::other("speech context analyzer is closed"));
+        }
+        if process.is_none() {
+            *process = Some(Bridge::start(&self.python, &self.script).await?);
+        }
+        let result = timeout(
+            REQUEST_DEADLINE,
+            process.as_mut().unwrap().analyze(file.path(), offset_ms),
+        )
+        .await;
         match result {
-            Ok(Ok(context)) if context.valid(offset_ms, end_ms) => {
-                *process = Some(active);
-                Ok(context)
-            }
+            Ok(Ok(context)) if context.valid(offset_ms, end_ms) => Ok(context),
             _ => {
-                active.stop().await;
+                if let Some(bridge) = process.as_mut() {
+                    bridge.stop().await;
+                }
+                *process = None;
                 Err(io::Error::other(
                     "speech context worker did not return valid results",
                 ))
@@ -202,6 +225,15 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
+    #[cfg(test)]
+    pub(crate) fn unavailable() -> Self {
+        let (_, receiver) = oneshot::channel();
+        Self {
+            receiver,
+            deadline: Instant::now(),
+        }
+    }
+
     pub(crate) async fn ready(pending: Option<&mut Self>) -> Context {
         let Some(pending) = pending else {
             return std::future::pending().await;
@@ -489,6 +521,52 @@ done
         assert!(matches!(
             Pending::ready(Some(&mut next)).await.status,
             Status::Complete
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_reaps_the_bridge_while_waiting_for_a_reply() {
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("bridge");
+        std::fs::write(
+            &script,
+            r#"
+printf '{"ready":true}\n'
+IFS= read -r line
+IFS= read -r line
+"#,
+        )
+        .unwrap();
+        let analyzer = Analyzer::start("/bin/sh".into(), script).await.unwrap();
+        let audio = || {
+            Some(ContextAudio {
+                start_sample: 0,
+                pcm: vec![0; 320],
+            })
+        };
+        let mut pending = analyzer.submit(audio(), Duration::ZERO);
+        assert!(matches!(
+            Pending::ready(Some(&mut pending)).await.status,
+            Status::Failed
+        ));
+        assert_eq!(analyzer.slot.available_permits(), 0);
+        let mut skipped = analyzer.submit_live(audio());
+        assert!(matches!(
+            Pending::ready(Some(&mut skipped)).await.status,
+            Status::Failed
+        ));
+        timeout(Duration::from_secs(3), analyzer.shutdown())
+            .await
+            .unwrap();
+        assert!(analyzer.process.lock().await.is_none());
+        assert!(matches!(
+            Pending::ready(Some(&mut pending)).await.status,
+            Status::Failed
+        ));
+        assert!(matches!(
+            analyzer.analyze_recording(audio()).await.status,
+            Status::Failed
         ));
     }
 }

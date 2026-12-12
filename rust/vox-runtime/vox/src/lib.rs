@@ -121,8 +121,11 @@ impl Vox {
         Ok(())
     }
 
-    pub fn shutdown(&self) {
+    pub async fn shutdown(&self) {
         self.tts.shutdown();
         self.stt.shutdown();
+        if let Some(analyzer) = &self.speech_context {
+            analyzer.shutdown().await;
+        }
     }
 }

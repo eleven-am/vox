@@ -240,7 +240,7 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
     );
     http_server.abort();
     grpc_server.abort();
-    engine.shutdown();
+    engine.shutdown().await;
 }
 
 async fn verify_audio_rpcs(address: &str, fixture: &std::path::Path, with_context: bool) {

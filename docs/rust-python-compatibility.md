@@ -45,13 +45,18 @@ against the configuration used by the consumers before interpreting differences.
   the agent. Its recording upload expects JSON `text`.
 
 The isolated `compatibility` image pins and reuses the original SenseVoice
-and YAMNet workers and reducer. Rust captures up to 30 seconds of original
-normalized audio for enabled calls, preserving pauses and timeline offsets.
+and YAMNet workers and reducer. Rust captures up to 30 seconds of normalized,
+uncompressed VAD windows for enabled calls. Uncovered gaps between those
+windows are zero-filled, as in Python's chunk assembler, so the timeline is
+preserved but ambient sound during an uncovered gap is not classified.
 No call audio leaves the process boundary except into a private temporary WAV
 read by these local workers. Vox admits one context analysis at a time; it does
 not wait for analysis before barge-in. The final transcript can wait at most
 750 ms for the v2 payload, then reports failed tracks rather than inventing
-classification or blocking further turns. This is a delivery cap, not an
+classification or blocking further turns. A timed-out live request still
+holds the one analysis slot until the worker replies or is stopped by its
+12-second request deadline; subsequent requests report unavailable context
+during that interval instead of queueing. This is a delivery cap, not an
 endpointing rule. None of the unchanged applications has been run against
 this candidate; measure analysis success rate and first-reply latency on
 their actual calls before enabling the image for them. Recording uploads

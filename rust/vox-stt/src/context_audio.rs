@@ -61,7 +61,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capture_preserves_the_original_timeline_across_rollovers() {
+    fn capture_preserves_timeline_positions_when_vad_windows_have_gaps() {
         let mut capture = Capture::default();
         capture.append(100, [0.25, 0.25, 0.25].into_iter());
         capture.append(102, [0.25, 0.5].into_iter());

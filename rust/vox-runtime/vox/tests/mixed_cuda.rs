@@ -86,7 +86,7 @@ async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
     .await
     .expect("gRPC live acceptance exceeded its replay deadline");
     server.abort();
-    vox.shutdown();
+    vox.shutdown().await;
 }
 
 async fn check_conversation_lifecycle(
@@ -553,5 +553,5 @@ async fn both_engines_share_cuda_under_recording_and_article_load() {
             article.as_secs_f64() * 1000.0,
         );
     }
-    vox.shutdown();
+    vox.shutdown().await;
 }
