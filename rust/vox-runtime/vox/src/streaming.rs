@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use opus::{Channels, Decoder};
 use serde::Serialize;
 use vox_stt::{LiveEvent, LiveFormat, LiveInput, LiveOutput, LiveSession};
 
@@ -19,7 +20,10 @@ pub(crate) struct Config {
 
 impl Config {
     pub fn open(self, vox: &Vox) -> Result<(Input, Output), speech::Error> {
-        if !matches!(self.model.as_str(), "" | speech::PARAKEET_MODEL) {
+        if !matches!(
+            crate::models::canonical_name(&self.model),
+            "" | speech::PARAKEET_MODEL
+        ) {
             return Err(speech::Error::Invalid("Unsupported transcription model"));
         }
         if self.temperature != 0.0 {
@@ -47,7 +51,11 @@ impl Config {
             channels: 1,
         })?;
         Ok((
-            Input { input, rate },
+            Input {
+                input,
+                rate,
+                opus: None,
+            },
             Output {
                 output,
                 speech_stopped_at: None,
@@ -59,12 +67,12 @@ impl Config {
 pub(crate) struct Input {
     input: LiveInput,
     rate: u32,
+    opus: Option<OpusInput>,
 }
 
 impl Input {
     pub async fn pcm(&mut self, data: &[u8], rate: u32) -> Result<(), speech::Error> {
         if (rate != 0 && rate != self.rate)
-            || data.is_empty()
             || data.len() % 2 != 0
             || data.len() > self.rate as usize * 4
         {
@@ -83,8 +91,93 @@ impl Input {
         Ok(())
     }
 
+    pub async fn opus(
+        &mut self,
+        data: &[u8],
+        source_rate: u32,
+        channels: u32,
+    ) -> Result<(), speech::Error> {
+        let source_rate = if source_rate == 0 {
+            48_000
+        } else {
+            source_rate
+        };
+        let channels = if channels == 0 { 1 } else { channels };
+        if data.is_empty()
+            || data.len() > 1275
+            || !matches!(source_rate, 8_000 | 12_000 | 16_000 | 24_000 | 48_000)
+            || !matches!(channels, 1 | 2)
+        {
+            return Err(speech::Error::Invalid(
+                "Invalid Opus packet or configuration",
+            ));
+        }
+        if self.opus.is_none() {
+            self.opus = Some(OpusInput::new(self.rate, source_rate, channels)?);
+        }
+        let opus = self.opus.as_mut().unwrap();
+        if (opus.source_rate, opus.channels) != (source_rate, channels) {
+            return Err(speech::Error::Invalid("Opus stream format changed"));
+        }
+        let samples = opus.decode(data)?;
+        self.input.send_pcm16(&samples).await?;
+        Ok(())
+    }
+
     pub async fn finish(self) -> Result<(), speech::Error> {
         self.input.finish().await.map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opus::{Application, Encoder};
+
+    #[test]
+    fn opus_packets_decode_at_the_configured_pcm_rate() {
+        let mut encoder = Encoder::new(48_000, Channels::Stereo, Application::Voip).unwrap();
+        let stereo: Vec<_> = (0..960)
+            .flat_map(|sample| {
+                let value = (6000.0 * (sample as f32 * 0.1).sin()) as i16;
+                [value, value]
+            })
+            .collect();
+        let frame = encoder.encode_vec(&stereo, 1275).unwrap();
+        let mut decoder = OpusInput::new(16_000, 48_000, 2).unwrap();
+        let decoded = decoder.decode(&frame).unwrap();
+        assert_eq!(decoded.len(), 320);
+        assert!(decoded.iter().any(|sample| *sample != 0));
+    }
+}
+
+struct OpusInput {
+    decoder: Decoder,
+    source_rate: u32,
+    channels: u32,
+    samples: Vec<i16>,
+}
+
+impl OpusInput {
+    fn new(rate: u32, source_rate: u32, channels: u32) -> Result<Self, speech::Error> {
+        let decoder = Decoder::new(rate, Channels::Mono).map_err(|_| {
+            speech::Error::Invalid("Configure an Opus-compatible stream sample rate")
+        })?;
+        let samples = vec![0; rate as usize * 120 / 1000];
+        Ok(Self {
+            decoder,
+            source_rate,
+            channels,
+            samples,
+        })
+    }
+
+    fn decode(&mut self, data: &[u8]) -> Result<&[i16], speech::Error> {
+        let count = self
+            .decoder
+            .decode(data, &mut self.samples, false)
+            .map_err(|_| speech::Error::Invalid("Invalid Opus audio"))?;
+        Ok(&self.samples[..count])
     }
 }
 

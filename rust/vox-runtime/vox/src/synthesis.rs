@@ -76,6 +76,7 @@ impl SynthesisModels {
         &self,
         requested: Option<&str>,
     ) -> Result<Vec<voices::Metadata>, voices::Error> {
+        let requested = requested.map(crate::models::canonical_name);
         let mut matched = requested.is_none();
         let mut voices = Vec::new();
         for model in self
@@ -291,7 +292,7 @@ impl VoiceCatalog<'_> {
         {
             return Err(Error::Unsupported("synthesis parameters are not supported"));
         }
-        let model = output.model.as_deref().unwrap_or_default();
+        let model = crate::models::canonical_name(output.model.as_deref().unwrap_or_default());
         let same_model = model.is_empty() || model == self.model_name(default.model)?;
         let voice = output
             .voice
@@ -320,7 +321,7 @@ impl VoiceCatalog<'_> {
         voice: &str,
         language: &str,
     ) -> vox_tts::Result<SessionVoice> {
-        let model = match model {
+        let model = match crate::models::canonical_name(model) {
             "" => default,
             name if name == self.kokoro.model => Model::Kokoro,
             vox_tts::CHATTERBOX_MODEL => Model::Chatterbox,

@@ -71,7 +71,11 @@ impl ModelService for Service {
         request: Request<wire::ShowRequest>,
     ) -> Result<Response<wire::ShowResponse>, Status> {
         let request = self.authorized(request)?;
-        if !self.vox.models().any(|model| model.name == request.name) {
+        if !self
+            .vox
+            .models()
+            .any(|model| model.name == crate::models::canonical_name(&request.name))
+        {
             return Err(Status::not_found("Model is not installed"));
         }
         Err(Status::unimplemented(
@@ -84,7 +88,11 @@ impl ModelService for Service {
         request: Request<wire::DeleteRequest>,
     ) -> Result<Response<wire::DeleteResponse>, Status> {
         let request = self.authorized(request)?;
-        if !self.vox.models().any(|model| model.name == request.name) {
+        if !self
+            .vox
+            .models()
+            .any(|model| model.name == crate::models::canonical_name(&request.name))
+        {
             return Err(Status::not_found("Model is not installed"));
         }
         Err(Status::failed_precondition(

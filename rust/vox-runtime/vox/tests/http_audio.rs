@@ -63,7 +63,8 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
         Some(KEY.into()),
     ));
     for route in ["health", "healthz", "v1/health", "readyz"] {
-        let health = curl([&format!("{base_url}/{route}")]).await;
+        let url = format!("{base_url}/{route}");
+        let health = curl([url.as_str()]).await;
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&health).unwrap(),
             serde_json::json!({"status":"ok"}),

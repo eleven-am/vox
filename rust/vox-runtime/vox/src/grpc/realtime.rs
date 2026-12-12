@@ -84,9 +84,14 @@ async fn drive(
                 Some(Input::Config(_)) => {
                     return Err(speech::Error::Invalid("Stream is already configured"))
                 }
-                Some(Input::EncodedAudio(_) | Input::OpusFrame(_)) => {
+                Some(Input::OpusFrame(frame)) => {
+                    input
+                        .opus(&frame.data, frame.sample_rate, frame.channels)
+                        .await?
+                }
+                Some(Input::EncodedAudio(_)) => {
                     return Err(speech::Error::Invalid(
-                        "This stream currently accepts PCM16 only",
+                        "This stream accepts PCM16 and Opus packets, not encoded containers",
                     ));
                 }
                 None => continue,

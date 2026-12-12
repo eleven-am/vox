@@ -74,7 +74,10 @@ impl Vox {
         request: RecordingRequest,
         include_segments: bool,
     ) -> Result<DetailedTranscript, Error> {
-        if !matches!(request.model.as_str(), "" | PARAKEET_MODEL) {
+        if !matches!(
+            crate::models::canonical_name(&request.model),
+            "" | PARAKEET_MODEL
+        ) {
             return Err(Error::Invalid("Unsupported transcription model"));
         }
         let mut text = String::new();

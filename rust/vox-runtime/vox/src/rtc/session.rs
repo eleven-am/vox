@@ -485,12 +485,8 @@ fn browser_settings(
     if update.turn_profile == "browser_default" && update.turn_detector == "livekit" {
         update.turn_detector = "smart-turn".into();
     }
-    if update.stt_model == "parakeet-stt-onnx:tdt-0.6b-v3" {
-        update.stt_model = crate::speech::PARAKEET_MODEL.into();
-    }
-    if update.tts_model == "kokoro-tts-onnx:v1.0" {
-        update.tts_model = "kokoro-tts:v1.0".into();
-    }
+    update.stt_model = crate::models::canonical_name(&update.stt_model).into();
+    update.tts_model = crate::models::canonical_name(&update.tts_model).into();
     update
 }
 

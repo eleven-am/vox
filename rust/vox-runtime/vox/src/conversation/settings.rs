@@ -15,8 +15,10 @@ pub(super) struct Settings {
 
 impl Settings {
     pub fn from_update(update: ConversationSessionUpdate) -> Result<Self, &'static str> {
-        if !allowed(&update.stt_model, PARAKEET_MODEL)
-            || !allowed(&update.vad_backend, VAD)
+        if !allowed(
+            crate::models::canonical_name(&update.stt_model),
+            PARAKEET_MODEL,
+        ) || !allowed(&update.vad_backend, VAD)
             || !allowed(&update.turn_detector, TURN_DETECTOR)
             || !matches!(
                 update.turn_profile.as_str(),
