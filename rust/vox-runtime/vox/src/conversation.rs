@@ -15,7 +15,7 @@ use vox_stt::{
     SmartTurn, TranscriptSegment, SAMPLE_RATE,
 };
 
-use crate::Vox;
+use crate::{speech_context, Vox};
 
 use self::{
     response::{EarlyEvidence, Identity, Output, Response, ResponseEvent},
@@ -80,6 +80,11 @@ pub(crate) async fn run(
             _ => Status::invalid_argument(error.to_string()),
         })?;
     let settings = Settings::from_update(update).map_err(Status::invalid_argument)?;
+    if settings.speech_context && vox.speech_context.is_none() {
+        return Err(Status::failed_precondition(
+            "Speech context analyzers are not configured",
+        ));
+    }
     let LiveSession { input, output: stt } = vox
         .stt
         .open_conversation(
@@ -89,6 +94,7 @@ pub(crate) async fn run(
             },
             model,
             settings.turn_previews,
+            settings.speech_context,
         )
         .map_err(|error| match error {
             vox_stt::Error::Busy => Status::resource_exhausted(error.to_string()),
@@ -127,6 +133,7 @@ pub(crate) async fn run(
         state: State::Idle,
         response: None,
         spoken: None,
+        pending_transcript: None,
         generations: HashSet::new(),
         next_candidate: 0,
         turn: TurnText::default(),
@@ -147,6 +154,7 @@ struct Session {
     state: State,
     response: Option<Response>,
     spoken: Option<PendingResolution>,
+    pending_transcript: Option<ContextualTranscript>,
     generations: HashSet<String>,
     next_candidate: u64,
     turn: TurnText,
@@ -165,7 +173,7 @@ impl Session {
         let mut stt_done = false;
         let mut pending_pcm = None;
         loop {
-            if eof && stt_done && self.response.is_none() {
+            if eof && stt_done && self.response.is_none() && self.pending_transcript.is_none() {
                 self.flush_spoken_history().await?;
                 return Ok(());
             }
@@ -200,6 +208,9 @@ impl Session {
                 Some(spoken) = PendingResolution::ready(self.spoken.as_mut()) => {
                     self.spoken.take();
                     self.emit(Event::ResponseSpokenText(spoken)).await?;
+                }
+                context = speech_context::Pending::ready(self.pending_transcript.as_mut().map(|turn| &mut turn.analysis)) => {
+                    self.publish_contextual_transcript(context).await?;
                 }
                 _ = wait_for_response_playout(next_audio, playout.as_deref(), drain_response.as_ref()), if deadline.is_none() && drain_done => self.finish_response().await?,
                 event = receive_audio(next_audio, &mut tts), if deadline.is_none() && !drain_done => if let Some(event) = event { self.audio(event).await?; },
@@ -534,6 +545,10 @@ impl Session {
             }
             LiveEvent::TurnPreview { id, segment } => self.offer_preview(id, segment).await,
             LiveEvent::Transcript(segment) => self.turn.append(segment),
+            LiveEvent::ContextAudio(audio) => {
+                self.turn.context_audio = Some(audio);
+                Ok(())
+            }
             LiveEvent::UtteranceCompleted { end_sample } => self.finish_turn(end_sample).await,
             LiveEvent::UtteranceInterrupted => self.discard_unrecognized_turn().await,
         }
@@ -675,16 +690,48 @@ impl Session {
             return self.transition(State::Idle).await;
         }
         self.flush_spoken_history().await?;
-        self.emit(Event::TranscriptDone(wire::ConversationTranscriptDone {
+        let final_text = wire::ConversationTranscriptDone {
             transcript: turn.text,
             start_ms: milliseconds(turn.first_sample.unwrap_or(end_sample)),
             end_ms: milliseconds(end_sample),
             eou_probability: turn.probability,
             preview_id: turn.preview.map(|preview| preview.id),
             ..Default::default()
-        }))
-        .await?;
-        self.transition(State::Thinking).await
+        };
+        if self.settings.speech_context {
+            if self.pending_transcript.is_some() {
+                self.publish_contextual_transcript(speech_context::Context::failed())
+                    .await?;
+            }
+            let analyzer = self.vox.speech_context.as_ref().ok_or_else(|| {
+                Status::failed_precondition("Speech context analyzers are not configured")
+            })?;
+            let analysis = analyzer.submit(turn.context_audio);
+            self.pending_transcript = Some(ContextualTranscript {
+                final_text,
+                analysis,
+            });
+            Ok(())
+        } else {
+            self.emit(Event::TranscriptDone(final_text)).await?;
+            self.transition(State::Thinking).await
+        }
+    }
+
+    async fn publish_contextual_transcript(
+        &mut self,
+        context: speech_context::Context,
+    ) -> Result<(), Status> {
+        let Some(ContextualTranscript { mut final_text, .. }) = self.pending_transcript.take()
+        else {
+            return Ok(());
+        };
+        final_text.speech_context = Some(context.into_wire());
+        self.emit(Event::TranscriptDone(final_text)).await?;
+        if !self.turn.is_in_progress() && self.response.is_none() {
+            self.transition(State::Thinking).await?;
+        }
+        Ok(())
     }
 
     async fn confirm_interruption(&mut self, transcript: &str) -> Result<(), Status> {
@@ -989,8 +1036,13 @@ struct TurnText {
     probability: Option<f32>,
     retired_reply: Option<String>,
     preview: Option<TurnPreview>,
+    context_audio: Option<vox_stt::TurnAudio>,
 }
 
+struct ContextualTranscript {
+    final_text: wire::ConversationTranscriptDone,
+    analysis: speech_context::Pending,
+}
 #[derive(Clone, Copy)]
 struct TurnPreview {
     id: u64,

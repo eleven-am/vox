@@ -130,6 +130,45 @@ jobs:
           check_worker /usr/local/bin/vox-stt-cuda-worker /unused /unused 0 /unused
           check_worker /usr/local/bin/vox-kokoro-cuda-worker /unused 0 /unused
 
+  speech-context:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the pinned CPU analyzer assets
+        run: docker build --platform linux/amd64 --target context-smoke --tag vox-context:ci --file rust/Dockerfile .
+      - name: Verify that both analyzers run and emit the v2 contract
+        run: |
+          docker run --rm --network none --entrypoint /bin/bash vox-context:ci -euc '
+            /opt/vox/context/bridge/bin/python - <<\PY
+          import json, os, subprocess, tempfile, wave
+
+          with tempfile.TemporaryDirectory() as work:
+              audio = os.path.join(work, "speech.wav")
+              recorded = os.path.join(work, "espeak.wav")
+              subprocess.run(["espeak-ng", "-w", recorded, "This recording checks the Vox speech context pipeline."], check=True)
+              subprocess.run(["ffmpeg", "-v", "error", "-i", recorded, "-ac", "1", "-ar", "16000", audio], check=True)
+              with wave.open(audio) as stream:
+                  end_ms = 1000 + (stream.getnframes() * 1000 + 15999) // 16000
+              env = dict(os.environ, LD_LIBRARY_PATH="")
+              replies = subprocess.run(
+                  ["/opt/vox/context/bridge/bin/python", "/opt/vox/context/bridge.py"],
+                  input=json.dumps({"path": audio, "offset_ms": 1000}) + "\n",
+                  encoding="utf-8", capture_output=True, timeout=60, env=env,
+              )
+              assert replies.returncode == 0, replies.stderr
+              ready, result = map(json.loads, replies.stdout.splitlines())
+              assert ready == {"ready": True}, ready
+              assert result["status"] == "complete", result
+              assert result["schema_version"] == 2, result
+              for key in ("emotions", "vocal", "sounds"):
+                  assert isinstance(result[key], list), result
+                  assert all(1000 <= span["start_ms"] < span["end_ms"] <= end_ms for span in result[key]), result
+          PY
+          '
+
   live-grpc-test-image:
     if: github.ref == 'refs/heads/codex/rust-turn-replay' && !inputs.publish_bundled_vox
     needs: [build, mic-client]

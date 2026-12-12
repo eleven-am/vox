@@ -111,6 +111,32 @@ COPY --from=bundled-models /opt/vox/models/ /opt/vox/models/
 COPY --from=bundled-models /usr/local/share/vox/licenses/ /usr/local/share/vox/licenses/
 CMD ["serve-bundled", "127.0.0.1:50051"]
 
+FROM ghcr.io/astral-sh/uv:0.10.0 AS context-uv
+
+FROM ubuntu:24.04 AS context-assets
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates python3 python3-venv
+COPY --from=context-uv /uv /usr/local/bin/uv
+WORKDIR /opt/vox/context
+COPY src/vox/__init__.py ./src/vox/
+COPY src/vox/core/adapter_runtime.py src/vox/core/atomic_install.py src/vox/core/errors.py src/vox/core/worker_host.py ./src/vox/core/
+COPY src/vox/audio/codecs.py src/vox/audio/resampler.py src/vox/audio/pipeline.py ./src/vox/audio/
+COPY src/vox/streaming/codecs.py ./src/vox/streaming/
+COPY src/vox/speech_context/ ./src/vox/speech_context/
+COPY rust/vox-runtime/vox/src/speech_context/bridge.py ./
+ENV PYTHONPATH=/opt/vox/context/src VOX_HOME=/opt/vox/context PYTHONDONTWRITEBYTECODE=1
+RUN uv venv --python /usr/bin/python3 /opt/vox/context/bridge && \
+    uv pip install --python /opt/vox/context/bridge/bin/python numpy==2.3.5 soundfile==0.13.1 soxr==1.0.0 cffi==2.0.0 pycparser==3.0 && \
+    /usr/bin/python3 -c 'from vox.speech_context.runtime import install_speech_context_runtimes; install_speech_context_runtimes()'
+
+FROM bundled AS compatibility
+RUN apt-get update && apt-get install -y --no-install-recommends python3 libsndfile1 && rm -rf /var/lib/apt/lists/*
+COPY --from=context-assets /opt/vox/context/ /opt/vox/context/
+ENV VOX_SPEECH_CONTEXT_PYTHON=/opt/vox/context/bridge/bin/python \
+    VOX_SPEECH_CONTEXT_BRIDGE=/opt/vox/context/bridge.py
+
+FROM context-assets AS context-smoke
+RUN apt-get update && apt-get install -y --no-install-recommends espeak-ng ffmpeg && rm -rf /var/lib/apt/lists/*
+
 FROM test AS voice-test-binary
 RUN apt-get update && apt-get install -y --no-install-recommends jq && \
     cargo test -p vox --test voices --release --no-run --locked --message-format=json > /tmp/vox-voice-test.json && \
@@ -129,12 +155,15 @@ FROM voice-test-binary AS compatibility-test-binary
 RUN cargo test -p vox --test http_audio --release --no-run --locked --message-format=json > /tmp/vox-http-audio-test.json && \
     install -m 755 "$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "http_audio" and .executable != null) | .executable' /tmp/vox-http-audio-test.json)" /usr/local/bin/vox-http-audio-test
 
-FROM voice-test AS compatibility-test
-RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv && \
+FROM compatibility AS compatibility-test
+RUN apt-get update && apt-get install -y --no-install-recommends curl python3-venv && \
     python3 -m venv /opt/vox-contract-python && \
     /opt/vox-contract-python/bin/pip install --no-cache-dir 'openai==2.15.0' && \
     rm -rf /var/lib/apt/lists/*
 ENV PATH=/opt/vox-contract-python/bin:$PATH
+ENV VOX_HTTP_TEST_ASSETS=/opt/vox/models \
+    VOX_HTTP_TEST_SILERO=/usr/local/share/vox-stt/silero_vad.onnx \
+    VOX_CUDA_TEST_BIN_DIR=/usr/local/bin
 COPY --from=compatibility-test-binary /usr/local/bin/vox-http-audio-test /usr/local/bin/
 ENTRYPOINT ["/usr/local/bin/vox-http-audio-test", "--ignored", "--nocapture"]
 

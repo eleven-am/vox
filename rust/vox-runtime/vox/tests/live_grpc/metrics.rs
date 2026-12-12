@@ -852,6 +852,7 @@ async fn isolated_opening_evidence(
         },
         model.clone(),
         false,
+        false,
     )?;
     let control = input.evidence_control();
     let start = Instant::now();

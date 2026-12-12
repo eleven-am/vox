@@ -7,6 +7,7 @@ pub mod http;
 mod models;
 pub mod rtc;
 mod speech;
+mod speech_context;
 mod streaming;
 mod synthesis;
 mod system;
@@ -23,6 +24,7 @@ use synthesis::SynthesisModels;
 pub struct Vox {
     pub stt: Stt,
     tts: SynthesisModels,
+    speech_context: Option<std::sync::Arc<speech_context::Analyzer>>,
 }
 
 pub struct ChatterboxVoice {
@@ -102,11 +104,21 @@ impl Vox {
         Ok(Self {
             stt,
             tts: SynthesisModels::new(kokoro, chatterbox, voices),
+            speech_context: None,
         })
     }
 
     pub fn kokoro(&self) -> &Tts<Kokoro> {
         self.tts.kokoro()
+    }
+
+    pub async fn configure_speech_context(
+        &mut self,
+        python: std::path::PathBuf,
+        bridge: std::path::PathBuf,
+    ) -> std::io::Result<()> {
+        self.speech_context = Some(speech_context::Analyzer::start(python, bridge).await?);
+        Ok(())
     }
 
     pub fn shutdown(&self) {

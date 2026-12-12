@@ -92,7 +92,14 @@ async fn serve(
     let grpc_listener = tokio::net::TcpListener::bind(listen).await?;
     let smart_turn = vox_stt::SmartTurn::load(smart_turn)?;
     smart_turn.warm().await?;
-    let vox = Arc::new(start()?);
+    let mut vox = start()?;
+    if let Some(python) = env::var_os("VOX_SPEECH_CONTEXT_PYTHON") {
+        let bridge = env::var_os("VOX_SPEECH_CONTEXT_BRIDGE")
+            .ok_or("VOX_SPEECH_CONTEXT_BRIDGE is required when speech context is configured")?;
+        vox.configure_speech_context(python.into(), bridge.into())
+            .await?;
+    }
+    let vox = Arc::new(vox);
     let rtc = vox::rtc::Rtc::from_env(vox.clone(), smart_turn.clone())?;
     let app = vox::http::router(vox.clone(), key.clone(), upload_limit)?
         .merge(rtc.router(key.clone()).await?);

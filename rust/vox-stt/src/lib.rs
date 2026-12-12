@@ -17,7 +17,7 @@ use std::{fmt, fs::File, io, path::PathBuf, sync::Arc};
 pub use live::collect_turn_audio;
 pub use live::{
     EvidenceControl, EvidenceRequest, EvidenceSource, LiveEvent, LiveFormat, LiveInput, LiveOutput,
-    LiveSession,
+    LiveSession, TurnAudio,
 };
 pub use parakeet::run_cuda_worker;
 pub use recording::RecordingSummary;
@@ -190,9 +190,17 @@ impl Stt {
         format: LiveFormat,
         model: SmartTurn,
         turn_previews: bool,
+        capture_context: bool,
     ) -> Result<LiveSession> {
         let admission = self.scheduler.admit(scheduler::Work::Live)?;
-        LiveSession::conversation(admission, &self.live, format, model, turn_previews)
+        LiveSession::conversation(
+            admission,
+            &self.live,
+            format,
+            model,
+            turn_previews,
+            capture_context,
+        )
     }
 
     pub async fn transcribe_spoken_prefix(&self, audio: Vec<f32>) -> Result<String> {

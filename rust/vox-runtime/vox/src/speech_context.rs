@@ -1,0 +1,482 @@
+use std::{
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+
+use serde::{de::DeserializeOwned, Deserialize};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    sync::{oneshot, Mutex, Semaphore},
+    time::{timeout, Instant},
+};
+use vox_stt::{TurnAudio, SAMPLE_RATE};
+
+const STARTUP_DEADLINE: Duration = Duration::from_secs(30);
+const REQUEST_DEADLINE: Duration = Duration::from_secs(12);
+const LIVE_CONTEXT_BUDGET: Duration = Duration::from_millis(750);
+const MAX_REPLY_BYTES: u64 = 128 * 1024;
+const MAX_LABEL_BYTES: usize = 96;
+
+pub(crate) struct Analyzer {
+    python: PathBuf,
+    script: PathBuf,
+    process: Mutex<Option<Bridge>>,
+    slot: Arc<Semaphore>,
+}
+
+impl Analyzer {
+    pub(crate) async fn start(python: PathBuf, script: PathBuf) -> io::Result<Arc<Self>> {
+        let process = Bridge::start(&python, &script).await?;
+        Ok(Arc::new(Self {
+            python,
+            script,
+            process: Mutex::new(Some(process)),
+            slot: Arc::new(Semaphore::new(1)),
+        }))
+    }
+
+    pub(crate) fn submit(self: &Arc<Self>, audio: Option<TurnAudio>) -> Pending {
+        let (sender, receiver) = oneshot::channel();
+        if let (Some(audio), Ok(slot)) = (audio, self.slot.clone().try_acquire_owned()) {
+            let analyzer = Arc::clone(self);
+            tokio::spawn(async move {
+                let context = analyzer
+                    .analyze(audio)
+                    .await
+                    .unwrap_or_else(|_| Context::failed());
+                drop(slot);
+                let _ = sender.send(context);
+            });
+        }
+        Pending {
+            receiver,
+            deadline: Instant::now() + LIVE_CONTEXT_BUDGET,
+        }
+    }
+
+    async fn analyze(&self, audio: TurnAudio) -> io::Result<Context> {
+        let offset_ms = audio.start_sample.saturating_mul(1000) / u64::from(SAMPLE_RATE);
+        let end_ms = (audio.start_sample + audio.pcm.len() as u64)
+            .saturating_mul(1000)
+            .div_ceil(u64::from(SAMPLE_RATE));
+        let file = tokio::task::spawn_blocking(move || write_audio(&audio.pcm))
+            .await
+            .map_err(io::Error::other)??;
+        let mut process = self.process.lock().await;
+        let mut active = match process.take() {
+            Some(active) => active,
+            None => Bridge::start(&self.python, &self.script).await?,
+        };
+        let result = timeout(REQUEST_DEADLINE, active.analyze(file.path(), offset_ms)).await;
+        match result {
+            Ok(Ok(context)) if context.valid(offset_ms, end_ms) => {
+                *process = Some(active);
+                Ok(context)
+            }
+            _ => {
+                active.stop().await;
+                Err(io::Error::other(
+                    "speech context worker did not return valid results",
+                ))
+            }
+        }
+    }
+}
+
+fn write_audio(pcm: &[i16]) -> io::Result<tempfile::NamedTempFile> {
+    let mut file = tempfile::Builder::new().suffix(".wav").tempfile()?;
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: SAMPLE_RATE,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::new(file.as_file_mut(), spec).map_err(io::Error::other)?;
+    for &sample in pcm {
+        writer.write_sample(sample).map_err(io::Error::other)?;
+    }
+    writer.finalize().map_err(io::Error::other)?;
+    file.as_file_mut().flush()?;
+    Ok(file)
+}
+
+struct Bridge {
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+}
+
+impl Bridge {
+    async fn start(python: &Path, script: &Path) -> io::Result<Self> {
+        let root = script
+            .parent()
+            .ok_or_else(|| io::Error::other("invalid speech context worker path"))?;
+        let mut child = Command::new(python)
+            .arg(script)
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("PYTHONPATH", root.join("src"))
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("VOX_HOME", root)
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .env("VOX_WORKER_PARENT_PID", std::process::id().to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut bridge = Self {
+            input: child
+                .stdin
+                .take()
+                .ok_or_else(|| io::Error::other("missing worker stdin"))?,
+            output: BufReader::new(
+                child
+                    .stdout
+                    .take()
+                    .ok_or_else(|| io::Error::other("missing worker stdout"))?,
+            ),
+            child,
+        };
+        #[derive(Deserialize)]
+        struct Ready {
+            ready: bool,
+        }
+        match timeout(STARTUP_DEADLINE, bridge.receive::<Ready>()).await {
+            Ok(Ok(Ready { ready: true })) => Ok(bridge),
+            _ => {
+                bridge.stop().await;
+                Err(io::Error::other("speech context analyzers did not prewarm"))
+            }
+        }
+    }
+
+    async fn analyze(&mut self, path: &Path, offset_ms: u64) -> io::Result<Context> {
+        let mut request =
+            serde_json::to_vec(&serde_json::json!({"path": path, "offset_ms": offset_ms}))
+                .map_err(io::Error::other)?;
+        request.push(b'\n');
+        self.input.write_all(&request).await?;
+        self.receive().await
+    }
+
+    async fn receive<T: DeserializeOwned>(&mut self) -> io::Result<T> {
+        let mut line = Vec::new();
+        (&mut self.output)
+            .take(MAX_REPLY_BYTES + 1)
+            .read_until(b'\n', &mut line)
+            .await?;
+        if line.len() as u64 > MAX_REPLY_BYTES || line.last() != Some(&b'\n') {
+            return Err(io::Error::other(
+                "speech context reply is incomplete or too large",
+            ));
+        }
+        serde_json::from_slice(&line).map_err(io::Error::other)
+    }
+
+    async fn stop(&mut self) {
+        let _ = self.child.start_kill();
+        let _ = timeout(Duration::from_secs(2), self.child.wait()).await;
+    }
+}
+
+pub(crate) struct Pending {
+    receiver: oneshot::Receiver<Context>,
+    deadline: Instant,
+}
+
+impl Pending {
+    pub(crate) async fn ready(pending: Option<&mut Self>) -> Context {
+        let Some(pending) = pending else {
+            return std::future::pending().await;
+        };
+        match tokio::time::timeout_at(pending.deadline, &mut pending.receiver).await {
+            Ok(Ok(context)) => context,
+            _ => Context::failed(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Context {
+    schema_version: u32,
+    status: Status,
+    emotions: Option<Vec<Span>>,
+    vocal: Option<Vec<Span>>,
+    sounds: Option<Vec<Span>>,
+    #[serde(default)]
+    unavailable: Vec<Track>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Complete,
+    Partial,
+    Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Track {
+    Speaker,
+    Sounds,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Span {
+    label: String,
+    start_ms: u64,
+    end_ms: u64,
+    score: Option<f32>,
+}
+
+impl Context {
+    pub(crate) fn failed() -> Self {
+        Self {
+            schema_version: 2,
+            status: Status::Failed,
+            emotions: None,
+            vocal: None,
+            sounds: None,
+            unavailable: vec![Track::Speaker, Track::Sounds],
+        }
+    }
+
+    fn valid(&self, start_ms: u64, end_ms: u64) -> bool {
+        let speaker = !self.unavailable.contains(&Track::Speaker);
+        let sounds = !self.unavailable.contains(&Track::Sounds);
+        let expected = match (speaker, sounds) {
+            (true, true) => Status::Complete,
+            (false, false) => Status::Failed,
+            _ => Status::Partial,
+        };
+        self.schema_version == 2
+            && self.status == expected
+            && self.unavailable.len() == usize::from(!speaker) + usize::from(!sounds)
+            && self.emotions.is_some() == speaker
+            && self.vocal.is_some() == speaker
+            && self.sounds.is_some() == sounds
+            && [
+                (&self.emotions, false),
+                (&self.vocal, false),
+                (&self.sounds, true),
+            ]
+            .into_iter()
+            .all(|(track, scores)| {
+                track
+                    .iter()
+                    .flatten()
+                    .all(|span| span.valid(start_ms, end_ms, scores))
+            })
+    }
+
+    pub(crate) fn into_wire(self) -> prost_types::Struct {
+        let mut fields = prost_types::Struct::default();
+        fields
+            .fields
+            .insert("schema_version".into(), number(self.schema_version as f64));
+        fields.fields.insert(
+            "status".into(),
+            string(match self.status {
+                Status::Complete => "complete",
+                Status::Partial => "partial",
+                Status::Failed => "failed",
+            }),
+        );
+        for (name, spans) in [
+            ("emotions", self.emotions),
+            ("vocal", self.vocal),
+            ("sounds", self.sounds),
+        ] {
+            if let Some(spans) = spans {
+                fields
+                    .fields
+                    .insert(name.into(), list(spans.into_iter().map(Span::into_wire)));
+            }
+        }
+        if !self.unavailable.is_empty() {
+            fields.fields.insert(
+                "unavailable".into(),
+                list(self.unavailable.into_iter().map(|track| {
+                    string(match track {
+                        Track::Speaker => "speaker",
+                        Track::Sounds => "sounds",
+                    })
+                })),
+            );
+        }
+        fields
+    }
+}
+
+impl Span {
+    fn valid(&self, start_ms: u64, end_ms: u64, scores: bool) -> bool {
+        !self.label.trim().is_empty()
+            && self.label.len() <= MAX_LABEL_BYTES
+            && self.start_ms >= start_ms
+            && self.end_ms > self.start_ms
+            && self.end_ms <= end_ms
+            && if scores {
+                self.score.is_some_and(|score| (0.0..=1.0).contains(&score))
+            } else {
+                self.score.is_none()
+            }
+    }
+
+    fn into_wire(self) -> prost_types::Value {
+        let mut fields = prost_types::Struct::default();
+        fields.fields.insert("label".into(), string(self.label));
+        fields
+            .fields
+            .insert("start_ms".into(), number(self.start_ms as f64));
+        fields
+            .fields
+            .insert("end_ms".into(), number(self.end_ms as f64));
+        if let Some(score) = self.score {
+            fields
+                .fields
+                .insert("score".into(), number(f64::from(score)));
+        }
+        value(prost_types::value::Kind::StructValue(fields))
+    }
+}
+
+fn value(kind: prost_types::value::Kind) -> prost_types::Value {
+    prost_types::Value { kind: Some(kind) }
+}
+
+fn string(s: impl Into<String>) -> prost_types::Value {
+    value(prost_types::value::Kind::StringValue(s.into()))
+}
+
+fn number(n: f64) -> prost_types::Value {
+    value(prost_types::value::Kind::NumberValue(n))
+}
+
+fn list(values: impl Iterator<Item = prost_types::Value>) -> prost_types::Value {
+    value(prost_types::value::Kind::ListValue(
+        prost_types::ListValue {
+            values: values.collect(),
+        },
+    ))
+}
+
+pub(crate) fn wire_json(context: prost_types::Struct) -> serde_json::Value {
+    serde_json::Value::Object(
+        context
+            .fields
+            .into_iter()
+            .map(|(key, value)| (key, json_value(value)))
+            .collect(),
+    )
+}
+
+fn json_value(value: prost_types::Value) -> serde_json::Value {
+    use prost_types::value::Kind;
+    match value.kind {
+        Some(Kind::StringValue(value)) => serde_json::Value::String(value),
+        Some(Kind::NumberValue(value))
+            if value.fract() == 0.0 && value >= 0.0 && value <= u32::MAX as f64 =>
+        {
+            serde_json::Value::Number((value as u32).into())
+        }
+        Some(Kind::NumberValue(value)) => serde_json::json!(value),
+        Some(Kind::BoolValue(value)) => serde_json::Value::Bool(value),
+        Some(Kind::StructValue(value)) => wire_json(value),
+        Some(Kind::ListValue(value)) => {
+            serde_json::Value::Array(value.values.into_iter().map(json_value).collect())
+        }
+        _ => serde_json::Value::Null,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn preserves_real_partial_context_and_rejects_mismatched_metadata() {
+        let payload = json!({
+            "schema_version": 2, "status": "partial", "unavailable": ["sounds"],
+            "emotions": [{"label": "happy", "start_ms": 1050, "end_ms": 1400}],
+            "vocal": []
+        });
+        let context: Context = serde_json::from_value(payload.clone()).unwrap();
+        assert!(context.valid(1000, 1500));
+        assert!(!context.valid(1100, 1500));
+        assert_eq!(wire_json(context.into_wire()), payload);
+        let mut malformed = payload;
+        malformed["status"] = json!("complete");
+        let context: Context = serde_json::from_value(malformed).unwrap();
+        assert!(!context.valid(1000, 1500));
+    }
+
+    #[tokio::test]
+    async fn an_expired_analysis_delivers_failure_without_waiting_for_the_worker() {
+        let (sender, receiver) = oneshot::channel();
+        let mut pending = Pending {
+            receiver,
+            deadline: Instant::now(),
+        };
+        let delivered = tokio::time::timeout(
+            Duration::from_millis(100),
+            Pending::ready(Some(&mut pending)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wire_json(delivered.into_wire()),
+            json!({
+                "schema_version": 2, "status": "failed", "unavailable": ["speaker", "sounds"]
+            })
+        );
+        drop(sender);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn context_bridge_has_one_in_flight_job_and_reuses_the_worker() {
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("bridge");
+        std::fs::write(
+            &script,
+            r#"
+printf '{"ready":true}\n'
+while IFS= read -r line; do
+    printf '{"schema_version":2,"status":"complete","emotions":[],"vocal":[],"sounds":[]}\n'
+done
+"#,
+        )
+        .unwrap();
+        let analyzer = Analyzer::start("/bin/sh".into(), script).await.unwrap();
+        let audio = || {
+            Some(TurnAudio {
+                start_sample: 16_000,
+                pcm: vec![0; 320],
+            })
+        };
+        let mut first = analyzer.submit(audio());
+        let mut second = analyzer.submit(audio());
+        assert!(matches!(
+            Pending::ready(Some(&mut second)).await.status,
+            Status::Failed
+        ));
+        assert!(matches!(
+            Pending::ready(Some(&mut first)).await.status,
+            Status::Complete
+        ));
+        let mut next = analyzer.submit(audio());
+        assert!(matches!(
+            Pending::ready(Some(&mut next)).await.status,
+            Status::Complete
+        ));
+    }
+}

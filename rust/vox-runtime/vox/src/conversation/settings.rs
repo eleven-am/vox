@@ -11,6 +11,7 @@ pub(super) struct Settings {
     pub partial_interrupts: bool,
     pub turn_profile: String,
     pub turn_previews: bool,
+    pub speech_context: bool,
 }
 
 impl Settings {
@@ -27,10 +28,8 @@ impl Settings {
         {
             return Err("unsupported recognition model, detector, or profile");
         }
-        if update.include_word_timestamps || update.speech_context {
-            return Err(
-                "word timestamps and speech context are unavailable for this conversation service",
-            );
+        if update.include_word_timestamps {
+            return Err("word timestamps are unavailable for this conversation service");
         }
         let sample_rate = if update.sample_rate == 0 {
             SAMPLE_RATE
@@ -62,6 +61,7 @@ impl Settings {
             allow_interruptions: policy.allow_interrupt_while_speaking.unwrap_or(true),
             partial_interrupts: policy.partial_interrupts.unwrap_or(true),
             turn_previews: update.turn_previews,
+            speech_context: update.speech_context,
             turn_profile: if update.turn_profile.is_empty() {
                 "default".into()
             } else {

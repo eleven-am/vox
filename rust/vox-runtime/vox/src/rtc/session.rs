@@ -67,6 +67,7 @@ struct Session {
     id: String,
     output: mpsc::Sender<ControlEvent>,
     browser_events: bool,
+    speech_context: bool,
     media: bool,
     peer: Option<Peer>,
     connected: bool,
@@ -106,6 +107,7 @@ impl Session {
             id,
             output,
             browser_events,
+            speech_context: false,
             media,
             peer: None,
             connected: false,
@@ -228,6 +230,7 @@ impl Session {
     }
 
     fn open_conversation(&mut self, mut update: wire::ConversationSessionUpdate) {
+        self.speech_context = update.speech_context;
         let playout = self.media.then(|| {
             let playout: Arc<dyn conversation::OutputPlayout> = self.playout.clone();
             playout
@@ -404,6 +407,14 @@ impl Session {
     }
 
     async fn conversation_event(&mut self, event: Event) -> Result<(), Status> {
+        if let Event::SessionCreated(session) = event {
+            return self
+                .publish(ControlEvent::SessionConfigured(
+                    session,
+                    self.speech_context,
+                ))
+                .await;
+        }
         if !self.media {
             return self.publish(ControlEvent::Conversation(event)).await;
         }

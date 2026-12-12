@@ -29,25 +29,34 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
     let silero = PathBuf::from(required_env("VOX_HTTP_TEST_SILERO"));
     let binaries = PathBuf::from(required_env("VOX_CUDA_TEST_BIN_DIR"));
     let fixture = parakeet.join("source.wav");
-    let engine = std::sync::Arc::new(
-        vox::Vox::start(
-            vox_stt::Config {
-                cuda_worker: binaries.join("vox-stt-cuda-worker"),
-                cuda_device: 0,
-                parakeet_directory: parakeet,
-                silero_model: silero,
-                cuda_warmup_wav: fixture.clone(),
-                limits: Default::default(),
-            },
-            vox_tts::KokoroConfig {
-                cuda_worker: binaries.join("vox-kokoro-cuda-worker"),
-                cuda_device: 0,
-                model_directory: assets.join("kokoro"),
-            },
-            None,
-        )
-        .unwrap(),
-    );
+    let mut engine = vox::Vox::start(
+        vox_stt::Config {
+            cuda_worker: binaries.join("vox-stt-cuda-worker"),
+            cuda_device: 0,
+            parakeet_directory: parakeet,
+            silero_model: silero,
+            cuda_warmup_wav: fixture.clone(),
+            limits: Default::default(),
+        },
+        vox_tts::KokoroConfig {
+            cuda_worker: binaries.join("vox-kokoro-cuda-worker"),
+            cuda_device: 0,
+            model_directory: assets.join("kokoro"),
+        },
+        None,
+    )
+    .unwrap();
+    let with_context = env::var_os("VOX_SPEECH_CONTEXT_BRIDGE").is_some();
+    if with_context {
+        engine
+            .configure_speech_context(
+                PathBuf::from(required_env("VOX_SPEECH_CONTEXT_PYTHON")),
+                PathBuf::from(required_env("VOX_SPEECH_CONTEXT_BRIDGE")),
+            )
+            .await
+            .unwrap();
+    }
+    let engine = std::sync::Arc::new(engine);
     let smart_turn = SmartTurn::load(&assets.join("smart-turn.onnx")).unwrap();
     smart_turn.warm().await.unwrap();
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -150,7 +159,7 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
     ]);
     let live_call = timeout(
         Duration::from_secs(60),
-        verify_live(grpc_url, &live_pcm.stdout),
+        verify_live(grpc_url, &live_pcm.stdout, with_context),
     );
     let (transcript, wav, live_result) = tokio::join!(transcribe, synthesize, live_call);
     live_result.expect("live gRPC did not finish during HTTP audio acceptance");
@@ -331,7 +340,7 @@ async fn verify_realtime_stt(address: &str, pcm: &[u8]) {
     tokio::join!(feed, receive);
 }
 
-async fn verify_live(address: String, pcm: &[u8]) {
+async fn verify_live(address: String, pcm: &[u8], with_context: bool) {
     let mut client = ConversationServiceClient::connect(address).await.unwrap();
     let (sender, receiver) = tokio::sync::mpsc::channel(2);
     sender
@@ -339,6 +348,7 @@ async fn verify_live(address: String, pcm: &[u8]) {
             msg: Some(Client::SessionUpdate(wire::ConversationSessionUpdate {
                 sample_rate: 16_000,
                 turn_previews: true,
+                speech_context: with_context,
                 ..Default::default()
             })),
         })
@@ -373,7 +383,24 @@ async fn verify_live(address: String, pcm: &[u8]) {
     let final_text = async {
         loop {
             match reply.message().await.unwrap().unwrap().msg.unwrap() {
-                Server::TranscriptDone(event) => break event.transcript,
+                Server::TranscriptDone(event) => {
+                    if with_context {
+                        let context = event.speech_context.expect("missing speech context");
+                        assert_eq!(
+                            context.fields["status"].kind,
+                            Some(prost_types::value::Kind::StringValue("complete".into()))
+                        );
+                        for field in ["emotions", "vocal", "sounds"] {
+                            assert!(matches!(
+                                context.fields[field].kind,
+                                Some(prost_types::value::Kind::ListValue(_))
+                            ));
+                        }
+                    } else {
+                        assert!(event.speech_context.is_none());
+                    }
+                    break event.transcript;
+                }
                 Server::Error(error) => panic!("{}: {}", error.code, error.message),
                 _ => (),
             }

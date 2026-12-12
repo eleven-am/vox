@@ -59,6 +59,7 @@ enum ControlEvent {
     Closed(String),
     FromBrowser(ApplicationEvent),
     Conversation(wire::converse_server_message::Msg),
+    SessionConfigured(wire::ConversationSessionCreated, bool),
 }
 
 impl ControlEvent {

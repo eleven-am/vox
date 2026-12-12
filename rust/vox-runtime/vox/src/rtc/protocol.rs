@@ -375,6 +375,9 @@ pub(super) fn outgoing(event: ControlEvent, id: &str) -> (&'static str, Value) {
             json!({"event":event.event,"payload":event.payload}),
         ),
         ControlEvent::Conversation(event) => conversation_event(event),
+        ControlEvent::SessionConfigured(session, context) => {
+            ("session.created", session_created(session, context))
+        }
     };
     scope_payload(&mut payload, id);
     (name, payload)
@@ -416,7 +419,7 @@ pub(super) fn native_event(event: &Event, id: &str) -> Option<ApplicationEvent> 
 
 fn conversation_event(event: Event) -> (&'static str, Value) {
     match event {
-        Event::SessionCreated(session) => ("session.created", session_created(session)),
+        Event::SessionCreated(session) => ("session.created", session_created(session, false)),
         Event::SpeechStarted(e) => (
             "input_audio_buffer.speech_started",
             json!({"timestamp_ms":e.timestamp_ms}),
@@ -429,10 +432,16 @@ fn conversation_event(event: Event) -> (&'static str, Value) {
             "conversation.item.input_audio_transcription.delta",
             json!({"delta":e.delta,"start_ms":e.start_ms,"end_ms":e.end_ms}),
         ),
-        Event::TranscriptDone(e) => (
-            "conversation.item.input_audio_transcription.completed",
-            json!({"transcript":e.transcript,"language":e.language,"start_ms":e.start_ms,"end_ms":e.end_ms,"eou_probability":e.eou_probability,"preview_id":e.preview_id}),
-        ),
+        Event::TranscriptDone(e) => {
+            let mut payload = json!({"transcript":e.transcript,"language":e.language,"start_ms":e.start_ms,"end_ms":e.end_ms,"eou_probability":e.eou_probability,"preview_id":e.preview_id});
+            if let Some(context) = e.speech_context {
+                payload["speech_context"] = crate::speech_context::wire_json(context);
+            }
+            (
+                "conversation.item.input_audio_transcription.completed",
+                payload,
+            )
+        }
         Event::TurnPreview(e) => (
             "turn.preview",
             json!({"preview_id":e.preview_id,"transcript":e.transcript,"start_ms":e.start_ms,"end_ms":e.end_ms}),
@@ -499,7 +508,7 @@ fn conversation_event(event: Event) -> (&'static str, Value) {
     }
 }
 
-fn session_created(session: wire::ConversationSessionCreated) -> Value {
+fn session_created(session: wire::ConversationSessionCreated, speech_context: bool) -> Value {
     let policy = session.policy.map(|policy| {
         json!({
             "allow_interrupt_while_speaking": policy.allow_interrupt_while_speaking,
@@ -521,7 +530,7 @@ fn session_created(session: wire::ConversationSessionCreated) -> Value {
             "turn_previews": session.turn_previews,
             "turn_policy": policy,
             "include_word_timestamps": false,
-            "speech_context": false
+            "speech_context": speech_context
         }
     })
 }
@@ -574,6 +583,27 @@ mod tests {
         assert_eq!(native.payload, control);
         assert_eq!(control["session_id"], "rtc_test");
         assert!(control.get("preview_id").is_none());
+    }
+
+    #[test]
+    fn configured_context_is_exposed_to_the_sdk_without_changing_protobuf() {
+        let (_, payload) = outgoing(
+            ControlEvent::SessionConfigured(wire::ConversationSessionCreated::default(), true),
+            "rtc_test",
+        );
+        assert_eq!(payload["session"]["speech_context"], true);
+        let event = Event::TranscriptDone(wire::ConversationTranscriptDone {
+            transcript: "Ready.".into(),
+            speech_context: Some(crate::speech_context::Context::failed().into_wire()),
+            ..Default::default()
+        });
+        let (_, payload) = outgoing(ControlEvent::Conversation(event), "rtc_test");
+        assert_eq!(
+            payload["speech_context"],
+            json!({
+                "schema_version": 2, "status": "failed", "unavailable": ["speaker", "sounds"]
+            })
+        );
     }
 
     #[test]

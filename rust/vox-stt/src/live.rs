@@ -1,3 +1,4 @@
+mod context_audio;
 mod silence;
 
 use std::{collections::VecDeque, future::Future, path::Path, pin::Pin};
@@ -18,6 +19,7 @@ use crate::{
 use vox_runtime::cuda::checked_asset;
 
 use self::silence::{DecodeAudio, SpeechGaps};
+pub use context_audio::TurnAudio;
 
 #[cfg(feature = "turn-replay")]
 use crate::turn_replay::{Observation, PauseTrace, Trace};
@@ -83,6 +85,7 @@ pub enum LiveEvent {
     UtteranceCompleted {
         end_sample: u64,
     },
+    ContextAudio(TurnAudio),
     UtteranceInterrupted,
     SpeechStarted {
         sample: u64,
@@ -114,6 +117,7 @@ struct LiveMode {
     endpoint: Option<TurnEndpoint>,
     conversation_events: bool,
     turn_previews: bool,
+    capture_context: bool,
     #[cfg(feature = "turn-replay")]
     collect: bool,
     #[cfg(feature = "turn-replay")]
@@ -199,6 +203,7 @@ impl LiveSession {
         format: LiveFormat,
         model: SmartTurn,
         turn_previews: bool,
+        capture_context: bool,
     ) -> Result<Self> {
         Self::start(
             admission,
@@ -208,6 +213,7 @@ impl LiveSession {
                 endpoint: Some(TurnEndpoint::new(model)),
                 conversation_events: true,
                 turn_previews,
+                capture_context,
                 ..LiveMode::default()
             },
         )
@@ -1081,6 +1087,7 @@ impl Silero {
             active_pause: None,
             last_pause: 0,
             evidence: EvidenceCadence::default(),
+            context: context_audio::Capture::default(),
             mode: LiveMode::default(),
         })
     }
@@ -1103,6 +1110,7 @@ struct Segmenter {
     active_pause: Option<PauseId>,
     last_pause: u64,
     evidence: EvidenceCadence,
+    context: context_audio::Capture,
     mode: LiveMode,
 }
 
@@ -1233,6 +1241,7 @@ impl Segmenter {
         self.speech_start = None;
         self.active_pause = None;
         self.evidence = EvidenceCadence::default();
+        self.context.finish();
         if let Some(endpoint) = &mut self.mode.endpoint {
             endpoint.resume();
         }
@@ -1266,6 +1275,7 @@ impl Segmenter {
             self.drain(&mut events, Boundary::Silence, self.real_samples, true)?;
             self.stop_speech(self.real_samples, &mut events);
             pending.clear();
+            self.emit_context_audio(&mut events);
             events.push(SegmenterEvent::Ended);
         }
         self.pending = pending;
@@ -1394,6 +1404,7 @@ impl Segmenter {
         self.rollover_pause_pending = false;
         self.pause_history = PauseHistory::default();
         self.stop_speech(end, events);
+        self.emit_context_audio(events);
         events.push(terminal);
         Ok(())
     }
@@ -1496,6 +1507,12 @@ impl Segmenter {
                 }
             }
             let window = self.window(start_sample, end, cursor)?;
+            if self.mode.capture_context {
+                let head = cursor - self.audio.len() as u64;
+                let range = (start_sample - head) as usize..(end - head) as usize;
+                self.context
+                    .append(start_sample, self.audio.range(range).copied());
+            }
             match boundary {
                 Boundary::Silence => {
                     let mut window = self.score_pause(window, eof, cursor)?;
@@ -1605,6 +1622,12 @@ impl Segmenter {
     fn stop_speech(&mut self, sample: u64, events: &mut Vec<SegmenterEvent>) {
         if self.speech_start.take().is_some() && self.mode.conversation_events {
             events.push(SegmenterEvent::Notify(LiveEvent::SpeechStopped { sample }));
+        }
+    }
+
+    fn emit_context_audio(&mut self, events: &mut Vec<SegmenterEvent>) {
+        if let Some(audio) = self.context.finish() {
+            events.push(SegmenterEvent::Notify(LiveEvent::ContextAudio(audio)));
         }
     }
 
