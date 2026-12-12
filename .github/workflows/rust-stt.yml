@@ -16,6 +16,16 @@ on:
       - experiments/speech-cuda/fetch-model.sh
       - experiments/speech-cuda/rust-turn-fixtures.py
       - experiments/speech-cuda/vox-compare/**
+      - src/vox/__init__.py
+      - src/vox/core/adapter_runtime.py
+      - src/vox/core/atomic_install.py
+      - src/vox/core/errors.py
+      - src/vox/core/worker_host.py
+      - src/vox/audio/codecs.py
+      - src/vox/audio/resampler.py
+      - src/vox/audio/pipeline.py
+      - src/vox/streaming/codecs.py
+      - src/vox/speech_context/**
       - .github/workflows/rust-stt.yml
   pull_request:
     paths:
@@ -27,6 +37,16 @@ on:
       - experiments/speech-cuda/chatterbox/**
       - experiments/speech-cuda/fetch-model.sh
       - .github/workflows/rust-stt.yml
+      - src/vox/__init__.py
+      - src/vox/core/adapter_runtime.py
+      - src/vox/core/atomic_install.py
+      - src/vox/core/errors.py
+      - src/vox/core/worker_host.py
+      - src/vox/audio/codecs.py
+      - src/vox/audio/resampler.py
+      - src/vox/audio/pipeline.py
+      - src/vox/streaming/codecs.py
+      - src/vox/speech_context/**
       - src/vox/streaming/assets/silero_vad.onnx
   workflow_dispatch:
     inputs:
