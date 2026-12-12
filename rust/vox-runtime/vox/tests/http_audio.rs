@@ -54,7 +54,10 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
     let grpc = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", http.local_addr().unwrap());
     let grpc_url = format!("http://{}", grpc.local_addr().unwrap());
-    let app = vox::http::router(engine.clone(), Some(KEY.into()), 4 * 1024 * 1024).unwrap();
+    let rtc = vox::rtc::Rtc::from_env(engine.clone(), smart_turn.clone()).unwrap();
+    let app = vox::http::router(engine.clone(), Some(KEY.into()), 4 * 1024 * 1024)
+        .unwrap()
+        .merge(rtc.router(Some(KEY.into())).await.unwrap());
     let http_server = tokio::spawn(async move { axum::serve(http, app).await.unwrap() });
     let grpc_server = tokio::spawn(vox::grpc::serve_listener(
         engine.clone(),
@@ -71,6 +74,15 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
             "{route}"
         );
     }
+    let rtc_url = format!("{base_url}/v1/rtc/sessions?api_key={KEY}");
+    let bootstrap = curl(["-X", "POST", rtc_url.as_str()]).await;
+    let bootstrap: serde_json::Value = serde_json::from_slice(&bootstrap).unwrap();
+    assert!(bootstrap["session_id"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty()));
+    assert!(bootstrap["attach_ttl_seconds"]
+        .as_u64()
+        .is_some_and(|ttl| ttl > 0));
     let mut health = HealthServiceClient::connect(grpc_url.clone())
         .await
         .unwrap();

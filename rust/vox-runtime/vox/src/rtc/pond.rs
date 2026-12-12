@@ -1,8 +1,8 @@
 use std::{collections::HashMap, io, sync::Arc, time::Duration};
 
 use axum::{
-    extract::{DefaultBodyLimit, Query, State, WebSocketUpgrade},
-    http::{header, HeaderMap, StatusCode},
+    extract::{DefaultBodyLimit, State, WebSocketUpgrade},
+    http::{header, HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -126,10 +126,11 @@ struct BootstrapRequest {
 async fn create(
     State(app): State<App>,
     headers: HeaderMap,
+    uri: Uri,
     body: Option<Json<BootstrapRequest>>,
 ) -> Response {
-    if !authorized(&app, &headers, None) {
-        return api_error(Status::unauthenticated("Missing or invalid API key"));
+    if !auth::allowed_http(app.key.as_deref(), &headers, &uri) {
+        return api_error(Status::unauthenticated("missing or invalid API key"));
     }
     let session = match app.rtc.registry.create(
         Control::PondSocket,
@@ -159,11 +160,11 @@ async fn create(
 async fn upgrade(
     State(app): State<App>,
     headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
+    uri: Uri,
     websocket: WebSocketUpgrade,
 ) -> Response {
-    if !authorized(&app, &headers, query.get("api_key").map(String::as_str)) {
-        return api_error(Status::unauthenticated("Missing or invalid API key"));
+    if !auth::allowed_http(app.key.as_deref(), &headers, &uri) {
+        return api_error(Status::unauthenticated("missing or invalid API key"));
     }
     let (websocket, permit) = match configure_websocket_upgrade(websocket, &app.endpoint) {
         Ok(configured) => configured,
@@ -180,17 +181,6 @@ async fn upgrade(
             permit,
         )
     })
-}
-
-fn authorized(app: &App, headers: &HeaderMap, query_key: Option<&str>) -> bool {
-    let authorization = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok());
-    let key = headers
-        .get("x-api-key")
-        .and_then(|value| value.to_str().ok())
-        .or(query_key);
-    auth::allowed(app.key.as_deref(), authorization, key)
 }
 
 fn status(code: Code) -> StatusCode {
