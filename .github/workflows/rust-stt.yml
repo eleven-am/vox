@@ -101,6 +101,10 @@ jobs:
           docker build --platform linux/amd64 --target compatibility-test-binary --tag vox-rust-compatibility:ci --file rust/Dockerfile .
           docker run --rm --entrypoint vox-http-audio-test vox-rust-compatibility:ci --ignored --list |
             grep -Fx 'http_audio_and_live_grpc_share_one_running_vox: test'
+      - name: Verify the Rust bridge with locally staged speech-context models
+        run: |
+          docker build --platform linux/amd64 --target compatibility-context-test --tag vox-rust-context-test:ci --file rust/Dockerfile .
+          docker run --rm --network none vox-rust-context-test:ci
       - name: Build and verify the isolated Chatterbox worker without CUDA
         run: |
           docker build --platform linux/amd64 --target chatterbox-build --tag vox-chatterbox-worker:ci --file rust/Dockerfile .

@@ -134,6 +134,13 @@ COPY --from=context-assets /opt/vox/context/ /opt/vox/context/
 ENV VOX_SPEECH_CONTEXT_PYTHON=/opt/vox/context/bridge/bin/python \
     VOX_SPEECH_CONTEXT_BRIDGE=/opt/vox/context/bridge.py
 
+FROM test AS compatibility-context-test
+RUN apt-get update && apt-get install -y --no-install-recommends python3 libsndfile1 && rm -rf /var/lib/apt/lists/*
+COPY --from=context-assets /opt/vox/context/ /opt/vox/context/
+ENV VOX_SPEECH_CONTEXT_PYTHON=/opt/vox/context/bridge/bin/python \
+    VOX_SPEECH_CONTEXT_BRIDGE=/opt/vox/context/bridge.py
+ENTRYPOINT ["cargo", "test", "--offline", "--release", "--locked", "-p", "vox", "--lib", "speech_context::tests::staged_analyzers_return_a_context_through_the_rust_bridge", "--", "--ignored", "--exact", "--nocapture"]
+
 FROM context-assets AS context-smoke
 RUN apt-get update && apt-get install -y --no-install-recommends espeak-ng ffmpeg && rm -rf /var/lib/apt/lists/*
 

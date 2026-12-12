@@ -446,6 +446,59 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires locally staged SenseVoice and YAMNet assets"]
+    async fn staged_analyzers_return_a_context_through_the_rust_bridge() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("speech.wav");
+        assert!(Command::new("espeak-ng")
+            .arg("-w")
+            .arg(&source)
+            .arg("This recording checks the Vox speech context pipeline.")
+            .status()
+            .await
+            .unwrap()
+            .success());
+        let audio = Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-i"])
+            .arg(&source)
+            .args(["-ar", "16000", "-ac", "1", "-f", "s16le", "pipe:1"])
+            .output()
+            .await
+            .unwrap();
+        assert!(audio.status.success());
+        let pcm: Vec<_> = audio
+            .stdout
+            .chunks_exact(2)
+            .map(|pair| i16::from_le_bytes(pair.try_into().unwrap()))
+            .collect();
+        assert!(pcm.len() > SAMPLE_RATE as usize);
+        let analyzer = Analyzer::start(
+            std::env::var_os("VOX_SPEECH_CONTEXT_PYTHON")
+                .unwrap()
+                .into(),
+            std::env::var_os("VOX_SPEECH_CONTEXT_BRIDGE")
+                .unwrap()
+                .into(),
+        )
+        .await
+        .unwrap();
+        let context = analyzer
+            .analyze_recording(Some(ContextAudio {
+                start_sample: u64::from(SAMPLE_RATE),
+                pcm,
+            }))
+            .await;
+        let payload = wire_json(context.into_wire());
+        assert_eq!(payload["status"], "complete", "{payload}");
+        assert_eq!(payload["schema_version"], 2);
+        for field in ["emotions", "vocal", "sounds"] {
+            assert!(payload[field].is_array(), "{payload}");
+        }
+        analyzer.shutdown().await;
+    }
+
     #[test]
     fn preserves_real_partial_context_and_rejects_mismatched_metadata() {
         let payload = json!({
