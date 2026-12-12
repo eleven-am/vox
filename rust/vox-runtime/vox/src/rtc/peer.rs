@@ -371,6 +371,15 @@ mod tests {
 
     #[tokio::test]
     async fn offer_answer_trickle_ice_and_data_channel_round_trip_over_udp() {
+        negotiate_audio_and_data_channel(false).await;
+    }
+
+    #[tokio::test]
+    async fn bundled_offer_with_independent_initial_ice_connects_audio_and_data() {
+        negotiate_audio_and_data_channel(true).await;
+    }
+
+    async fn negotiate_audio_and_data_channel(independent_ice: bool) {
         timeout(Duration::from_secs(10), async {
             let udp = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
             let (client_events, mut client_ice) = mpsc::channel(64);
@@ -393,11 +402,23 @@ mod tests {
             client.add_track(client_track).await.unwrap();
             let offer = client.create_offer(None).await.unwrap();
             client.set_local_description(offer.clone()).await.unwrap();
+            let mut description = offer.unmarshal().unwrap();
+            if independent_ice {
+                let application = description.media_descriptions.iter_mut()
+                    .find(|media| media.media_name.media == "application").unwrap();
+                for attribute in &mut application.attributes {
+                    if attribute.key == "ice-ufrag" {
+                        attribute.value = Some("appOnlyUfrag".into());
+                    } else if attribute.key == "ice-pwd" {
+                        attribute.value = Some("independentDataIcePassword".into());
+                    }
+                }
+            }
             let (server_events, mut callbacks) = mpsc::channel(64);
             let (server, answer) = Peer::answer(wire::RtcSessionDescription {
                 r#type: "offer".into(),
-                sdp: offer.sdp,
-            }, Some(1), Vec::new(), udp, server_events).await.unwrap();
+                sdp: description.marshal(),
+            }, Some(1), Vec::new(), udp, server_events).await.expect("initial BUNDLE offer must receive an answer");
             assert_eq!(server.payload_type, 109);
             client.set_remote_description(RTCSessionDescription::answer(answer.sdp).unwrap()).await.unwrap();
             let channel = loop {
