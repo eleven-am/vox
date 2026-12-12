@@ -13,7 +13,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let client = VoxRtcServerClient::new(url)?;
     let call = timeout(Duration::from_secs(20), exchange(&client, offer)).await;
     client.disconnect().await;
-    println!("{}", call??);
+    let report = call??;
+    println!("{report}");
+    if report["answered"] != true || report["has_sdp"] != true {
+        return Err("The existing Rust SDK did not receive an SDP answer".into());
+    }
     Ok(())
 }
 

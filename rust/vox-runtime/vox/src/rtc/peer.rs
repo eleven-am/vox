@@ -32,7 +32,7 @@ use webrtc::{
     },
 };
 
-use super::media::RATE;
+use super::{bundle::BundleTransport, media::RATE};
 use crate::grpc::wire;
 
 pub(super) enum PeerEvent {
@@ -68,6 +68,7 @@ pub(super) struct Peer {
     pub(super) ssrc: u32,
     pub(super) payload_type: u8,
     pub(super) generation: Option<u64>,
+    bundle_transport: Option<BundleTransport>,
 }
 
 impl Peer {
@@ -83,6 +84,7 @@ impl Peer {
         }
         let offer = RTCSessionDescription::offer(offer.sdp)
             .map_err(|_| Status::invalid_argument("Invalid RTC SDP offer"))?;
+        let (offer, bundle_transport) = BundleTransport::remote_offer(offer)?;
         let mut engine = MediaEngine::default();
         engine
             .register_codec(
@@ -145,6 +147,7 @@ impl Peer {
             ssrc,
             payload_type: 111,
             generation,
+            bundle_transport,
         };
         let accepted = tokio::time::timeout(Duration::from_secs(2), peer.accept(offer))
             .await
@@ -179,6 +182,9 @@ impl Peer {
             .create_answer(None)
             .await
             .map_err(|error| peer_error("create_answer", error))?;
+        if let Some(transport) = &self.bundle_transport {
+            transport.verify_answer(&answer)?;
+        }
         self.connection
             .set_local_description(answer.clone())
             .await
@@ -208,6 +214,14 @@ impl Peer {
         candidate: Option<RTCIceCandidateInit>,
     ) -> Result<(), Status> {
         match candidate {
+            Some(candidate)
+                if self
+                    .bundle_transport
+                    .as_ref()
+                    .is_some_and(|transport| !transport.accepts_candidate(&candidate)) =>
+            {
+                Ok(())
+            }
             Some(candidate) => self
                 .connection
                 .add_ice_candidate(candidate)

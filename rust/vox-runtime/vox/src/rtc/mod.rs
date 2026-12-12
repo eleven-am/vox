@@ -1,3 +1,4 @@
+mod bundle;
 mod echo;
 mod grpc;
 mod ice;

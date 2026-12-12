@@ -72,12 +72,28 @@ try {
             }
         });
         client.on("remoteTrack", event => events.push({ type: "remote_track", kind: event.track.kind }));
-        client.on("dataChannelOpen", () => events.push({ type: "data_channel_open" }));
+        let notifyDataOpen;
+        const dataOpen = new Promise(resolve => { notifyDataOpen = resolve; });
+        client.on("dataChannelOpen", () => {
+            events.push({ type: "data_channel_open" });
+            notifyDataOpen();
+        });
         let failure = null;
         let connected = false;
         try {
             await client.connect();
             connected = peer.connectionState === "connected";
+            let timer;
+            try {
+                await Promise.race([
+                    dataOpen,
+                    new Promise((_, reject) => {
+                        timer = setTimeout(() => reject(new Error("Browser SDK data channel did not open")), 3000);
+                    }),
+                ]);
+            } finally {
+                clearTimeout(timer);
+            }
         } catch (error) {
             failure = error.message;
         } finally {
@@ -89,6 +105,10 @@ try {
     const { offer, ...report } = result;
     if (offer) await writeFile(offerPath, JSON.stringify(offer), { mode: 0o600 });
     console.log(JSON.stringify({ test: "browser_sdk", ...report, offer_captured: !!offer }));
+    if (report.failure || !report.connected ||
+        !["remote_track", "data_channel_open"].every(type => report.events.some(event => event.type === type))) {
+        process.exitCode = 1;
+    }
 } finally {
     await browser?.close();
     detach();
