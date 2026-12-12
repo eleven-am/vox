@@ -144,6 +144,8 @@ jobs:
           docker run --rm --network none --entrypoint /bin/bash vox-context:ci -euc '
             /opt/vox/context/bridge/bin/python - <<\PY
           import json, os, subprocess, tempfile, wave
+          from vox.speech_context.reducer import offset_context_spans
+          from vox.speech_context.runtime import RUNTIME_SPECS, create_worker_host
 
           with tempfile.TemporaryDirectory() as work:
               audio = os.path.join(work, "speech.wav")
@@ -163,7 +165,20 @@ jobs:
               assert ready == {"ready": True}, ready
               assert result["status"] == "complete", result
               assert result["schema_version"] == 2, result
-              assert any(result[key] for key in ("emotions", "vocal", "sounds")), result
+              for track, fields in (("speaker", ("emotions", "vocal")), ("sounds", ("sounds",))):
+                  host = create_worker_host(RUNTIME_SPECS[track], startup_timeout=12)
+                  try:
+                      reply = host.request({"op": "analyze_compact", "audio_path": audio}, timeout=12)
+                      compact = reply["result"]
+                      raw = compact["_pre_reduction"]
+                      if track == "speaker":
+                          assert any(window["text"].strip() for window in raw["windows"]), raw
+                      else:
+                          assert any(chunk["frame_count"] > 0 and chunk["class_maxima"] for chunk in raw["chunks"]), raw
+                      expected = offset_context_spans(compact, offset_ms=1000)
+                      assert all(result[field] == expected[field] for field in fields), (result, expected)
+                  finally:
+                      host.close()
               for key in ("emotions", "vocal", "sounds"):
                   assert isinstance(result[key], list), result
                   assert all(1000 <= span["start_ms"] < span["end_ms"] <= end_ms for span in result[key]), result
