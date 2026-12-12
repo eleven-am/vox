@@ -5,7 +5,16 @@ edition = "2021"
 rust-version = "1.93"
 publish = false
 
+[features]
+pocket-benchmark = []
+
+[[bin]]
+name = "vox-pocket-cuda-worker"
+path = "src/bin/vox-pocket-cuda-worker.rs"
+required-features = ["pocket-benchmark"]
+
 [dependencies]
+hound = "=3.5.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sherpa-onnx = { version = "=2.0.3", default-features = false, features = ["shared"] }
@@ -14,4 +23,5 @@ unicode-segmentation = "=1.12.0"
 vox-runtime = { path = "../vox-runtime" }
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread"] }

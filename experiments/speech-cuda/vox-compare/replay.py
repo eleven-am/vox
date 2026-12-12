@@ -404,8 +404,8 @@ def compare(python, rust):
             print(json.dumps(report), flush=True)
 
 
-async def check_pocket_lifecycle(stub):
-    pocket = "pocket-tts:1.0"
+async def check_chatterbox_lifecycle(stub):
+    chatterbox = "chatterbox-tts-turbo:0.1.7"
     kokoro = "kokoro-tts:v1.0"
     call = stub.Converse(timeout=120)
     clock = asyncio.get_running_loop()
@@ -423,15 +423,15 @@ async def check_pocket_lifecycle(stub):
             raise RuntimeError("bundled Vox did not acknowledge the model-switch session")
         for generation, model, cancel in (
             ("kokoro-before", None, False),
-            ("pocket-cancel", pocket, True),
-            ("pocket-after-cancel", pocket, False),
+            ("chatterbox-cancel", chatterbox, True),
+            ("chatterbox-after-cancel", chatterbox, False),
             ("kokoro-after", kokoro, False),
         ):
             start = clock.time()
             output = (
                 wire.ConversationResponseOutput(
                     model=model,
-                    voice="configured" if model == pocket else "af_heart",
+                    voice="configured" if model == chatterbox else "af_heart",
                 )
                 if model
                 else None
@@ -451,8 +451,8 @@ async def check_pocket_lifecycle(stub):
                     created = event.response_created
                     if created.generation_id != generation or created.output.model != (model or kokoro):
                         raise RuntimeError(f"{generation}: incorrect effective model")
-                    if model == pocket and created.output.voice != "configured":
-                        raise RuntimeError(f"{generation}: incorrect effective Pocket voice")
+                    if model == chatterbox and created.output.voice != "configured":
+                        raise RuntimeError(f"{generation}: incorrect effective Chatterbox voice")
                     response_id = created.response_id
                 elif kind == "audio_delta":
                     if not response_id or event.audio_delta.response_id != response_id or clear:
@@ -559,7 +559,7 @@ async def run(arm, root, bundled=False, adaptive=False):
             raise RuntimeError("no Rust preview was revoked on a labeled continuation")
         if bundled:
             print("VOX_BUNDLE_ENDPOINT " + json.dumps(check_endpoint_controls(controls)), flush=True)
-            await check_pocket_lifecycle(stub)
+            await check_chatterbox_lifecycle(stub)
         print("VOX_COMPARE " + json.dumps({"completed": len(trials) - len(errors)}), flush=True)
         if adaptive:
             print("VOX_PREVIEW " + json.dumps({"revoked_continuations": revoked_continuations}), flush=True)

@@ -12,13 +12,13 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::{sync::Semaphore, time::timeout};
-use vox_tts::{Pocket, POCKET_MODEL};
+use vox_tts::MAX_REFERENCE_BYTES;
 
 use super::{check_key, ApiError, App};
 use crate::voices::{Error, Metadata, Store};
 
 const FIELD_BYTES: usize = 1024;
-const BODY_BYTES: usize = Pocket::MAX_REFERENCE_BYTES + 16 * 1024;
+const BODY_BYTES: usize = MAX_REFERENCE_BYTES + 16 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
@@ -33,10 +33,23 @@ pub(super) fn routes(key: Option<Arc<str>>) -> Router<App> {
         operations: Arc::new(Semaphore::new(4)),
     };
     Router::new()
-        .route("/v1/audio/voices", get(list).post(create))
-        .route("/v1/audio/voices/{id}", delete(remove))
-        .layer(DefaultBodyLimit::max(BODY_BYTES))
-        .route_layer(middleware::from_fn_with_state(access, authorize))
+        .route(
+            "/v1/audio/voices",
+            get(list)
+                .layer(middleware::from_fn_with_state(
+                    access.key.clone(),
+                    super::authenticate,
+                ))
+                .merge(
+                    axum::routing::post(create)
+                        .layer(DefaultBodyLimit::max(BODY_BYTES))
+                        .layer(middleware::from_fn_with_state(access.clone(), authorize)),
+                ),
+        )
+        .route(
+            "/v1/audio/voices/{id}",
+            delete(remove).layer(middleware::from_fn_with_state(access, authorize)),
+        )
 }
 
 async fn authorize(
@@ -76,12 +89,11 @@ async fn list(
     query: Result<Query<ListQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<ListedVoices>, ApiError> {
     let Query(query) = query.map_err(|_| ApiError::invalid("Invalid voice query"))?;
-    if !matches!(query.model.as_deref(), None | Some(POCKET_MODEL)) {
-        return Err(ApiError::invalid(
-            "Voice management is supported for Pocket only",
-        ));
-    }
-    let voices = store(&app)?.list().await?;
+    let voices = app
+        .vox
+        .tts
+        .list_voices(query.model.as_deref().filter(|model| !model.is_empty()))
+        .await?;
     Ok(Json(ListedVoices { voices }))
 }
 
@@ -118,7 +130,7 @@ fn store(app: &App) -> Result<&Store, ApiError> {
     app.vox.tts.voice_store().ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Pocket voice storage is not configured",
+            "Voice storage is not configured",
         )
     })
 }
@@ -134,7 +146,7 @@ async fn read_registration(mut form: Multipart) -> Result<Registration, ApiError
     let mut consent = false;
     while let Some(mut field) = form.next_field().await.map_err(multipart_error)? {
         let limit = match field.name() {
-            Some("audio_sample") if wav.is_none() => Pocket::MAX_REFERENCE_BYTES,
+            Some("audio_sample") if wav.is_none() => MAX_REFERENCE_BYTES,
             Some("name") if name.is_none() => FIELD_BYTES,
             Some("consent_attested") if !consent => FIELD_BYTES,
             _ => {

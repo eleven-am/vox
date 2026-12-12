@@ -5,10 +5,10 @@ source /work/fetch-model.sh
 
 models=/opt/vox/models
 licenses=/usr/local/share/vox/licenses
-mkdir -p "$models"/{parakeet,kokoro,pocket} "$licenses"
+mkdir -p "$models"/{parakeet,kokoro,chatterbox} "$licenses"
 fetch_parakeet "$models/parakeet"
 fetch_kokoro "$models/kokoro"
-fetch_pocket "$models/pocket" false
+bash /work/chatterbox/fetch.sh "$models/chatterbox"
 
 turn_manifest=/work/fixtures.json
 turn_url=$(jq -er .smart_turn.model "$turn_manifest")
@@ -27,7 +27,8 @@ download 'https://raw.githubusercontent.com/microsoft/onnxruntime/refs/tags/v1.2
     2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c "$licenses/ONNX-Runtime-MIT.txt"
 download 'https://raw.githubusercontent.com/microsoft/onnxruntime/refs/tags/v1.28.2/ThirdPartyNotices.txt' \
     0e07b95f3a8d6230037707c5c4a2b554d12c4cb67369669ac255635528ffcee2 "$licenses/ONNX-Runtime-ThirdPartyNotices.txt"
-mv "$models/pocket/LICENSE" "$licenses/Pocket-CC-BY-4.0.txt"
+download 'https://raw.githubusercontent.com/resemble-ai/chatterbox/master/LICENSE' \
+    4248e910a928849fe5815a0f9236e17fa07768d95b9193212752c464b93d6caa "$licenses/Chatterbox-MIT.txt"
 cp /work/THIRD_PARTY.md "$licenses/"
 
 cd -- "$models"

@@ -241,7 +241,7 @@ def isolated_job(action, image, client, run_id):
                 {
                     "name": "reference",
                     "image": image,
-                    "command": ["espeak-ng", "-w", "/assets/pocket-smoke.wav", "This is a synthetic test voice."],
+                    "command": ["espeak-ng", "-w", "/assets/chatterbox-smoke.wav", "This is a synthetic test voice."],
                     "volumeMounts": [assets],
                 },
             ],

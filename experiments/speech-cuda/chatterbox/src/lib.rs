@@ -1,9 +1,109 @@
-use std::{env, error::Error, io, path::Path, process::Command, time::Duration};
+use std::{
+    env,
+    error::Error,
+    io,
+    path::Path,
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Duration,
+};
+
+use chatterbox_rs::{
+    ChatterboxTurbo, LoadOptions, config, default_environment,
+    ort::{logging::LogLevel, session::builder::SessionBuilder},
+};
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 pub const SAMPLE_RATE: u32 = 24_000;
 pub const WARM_RUNS: usize = 10;
+const CPU: u8 = 1;
+const CUDA: u8 = 2;
+
+pub fn load_cuda(directory: &Path, device: i32, print_placement: bool) -> Result<ChatterboxTurbo> {
+    *config::ONNX_DIR
+        .write()
+        .map_err(|_| "ONNX path lock poisoned")? = directory.join("onnx");
+    *config::TOKENIZER_PATH
+        .write()
+        .map_err(|_| "tokenizer path lock poisoned")? = directory.join("tokenizer.json");
+    let environment = default_environment()?;
+    let mut options = LoadOptions::cuda_with_environment(&environment, device)?;
+    let mut verified = Vec::new();
+    for (stage, builder, needs_cuda) in [
+        (
+            "speech_encoder",
+            &mut options.speech_encoder_session_builder,
+            true,
+        ),
+        (
+            "token_embedder",
+            &mut options.token_embedder_session_builder,
+            false,
+        ),
+        (
+            "language_model",
+            &mut options.language_model_session_builder,
+            true,
+        ),
+        (
+            "conditional_decoder",
+            &mut options.conditional_decoder_session_builder,
+            true,
+        ),
+    ] {
+        let placed = Arc::new(AtomicU8::new(0));
+        *builder = Some(placement_logger(
+            builder.take(),
+            stage,
+            Arc::clone(&placed),
+            print_placement,
+        )?);
+        verified.push((stage, needs_cuda, placed));
+    }
+    let model = ChatterboxTurbo::load_with_environment_and_options(&environment, options)?;
+    for (stage, needs_cuda, placed) in verified {
+        let observed = placed.load(Ordering::Relaxed);
+        if (needs_cuda && observed & CUDA == 0) || (!needs_cuda && observed != CPU) {
+            return Err(
+                format!("missing or unexpected ONNX placement for Chatterbox {stage}").into(),
+            );
+        }
+    }
+    Ok(model)
+}
+
+fn placement_logger(
+    builder: Option<SessionBuilder>,
+    stage: &'static str,
+    placement: Arc<AtomicU8>,
+    print: bool,
+) -> Result<SessionBuilder> {
+    Ok(builder
+        .ok_or("missing session builder")?
+        .with_logger(Arc::new(move |_, _, _, _, message| {
+            if message.contains("nodes placed on") || message.contains("Node(s) placed on") {
+                if message.contains("[CUDAExecutionProvider]") {
+                    placement.fetch_or(CUDA, Ordering::Relaxed);
+                } else if message.contains("[CPUExecutionProvider]") {
+                    placement.fetch_or(CPU, Ordering::Relaxed);
+                }
+                if print {
+                    eprintln!("placement {stage} {message}");
+                }
+            }
+        }))
+        .map_err(ort::Error::<()>::from)?
+        .with_log_id(stage)
+        .map_err(ort::Error::<()>::from)?
+        .with_log_level(LogLevel::Verbose)
+        .map_err(ort::Error::<()>::from)?
+        .with_log_verbosity(1)
+        .map_err(ort::Error::<()>::from)?)
+}
 const CASES: [(&str, &str); 3] = [
     ("short", "Hello. Can you hear me?"),
     (

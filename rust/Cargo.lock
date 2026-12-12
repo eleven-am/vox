@@ -3534,9 +3534,11 @@ dependencies = [
 name = "vox-tts"
 version = "0.1.0"
 dependencies = [
+ "hound",
  "serde",
  "serde_json",
  "sherpa-onnx",
+ "tempfile",
  "tokio",
  "unicode-segmentation",
  "vox-runtime",

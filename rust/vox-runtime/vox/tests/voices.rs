@@ -14,15 +14,15 @@ use vox::grpc::wire::{
     self, conversation_service_client::ConversationServiceClient,
     converse_client_message::Msg as Client, converse_server_message::Msg as Server,
 };
-use vox::{PocketVoice, Vox};
-use vox_tts::{Pocket, POCKET_MODEL};
+use vox::{ChatterboxVoice, Vox};
+use vox_tts::{read_reference_wav, CHATTERBOX_MODEL};
 
 const KEY: &str = "Authorization: Bearer local-voices-acceptance";
 const WAV_TEXT: &str = "The rain has finally stopped. Want to grab a coffee?";
 
 #[tokio::test]
 #[ignore = "requires bundled CUDA assets and two consented reference WAVs on an isolated GPU"]
-async fn pocket_voices_persist_and_resolve_across_http_and_live_grpc() {
+async fn chatterbox_voices_persist_and_resolve_across_http_and_live_grpc() {
     let assets = PathBuf::from(required_env("VOX_HTTP_TEST_ASSETS"));
     let paths = [
         PathBuf::from(required_env("VOX_VOICE_TEST_REFERENCE_A")),
@@ -35,6 +35,36 @@ async fn pocket_voices_persist_and_resolve_across_http_and_live_grpc() {
     let private = tempfile::tempdir().unwrap();
     let storage = private.path().join("voices");
     let server = ServerInstance::start(&assets, &storage, &paths[0]).await;
+    let models = curl(&format!("{}/models", server.http), true, &[]).await;
+    assert_eq!(models.code, 200);
+    let models: Value = serde_json::from_slice(&models.body).unwrap();
+    let names = models["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|model| model["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        [
+            "parakeet-stt:tdt-0.6b-v3",
+            "kokoro-tts:v1.0",
+            CHATTERBOX_MODEL
+        ]
+    );
+    let presets = curl(
+        &format!("{}/audio/voices?model=kokoro-tts:v1.0", server.http),
+        true,
+        &[],
+    )
+    .await;
+    assert_eq!(presets.code, 200);
+    let presets: Value = serde_json::from_slice(&presets.body).unwrap();
+    assert!(presets["voices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["id"] == "af_heart"));
     for (with_key, consent, expected) in [(false, true, 401), (true, false, 400)] {
         let response = register(&server.http, &paths[0], "Not saved", with_key, consent).await;
         assert_eq!(response.code, expected);
@@ -46,7 +76,7 @@ async fn pocket_voices_persist_and_resolve_across_http_and_live_grpc() {
 
     let server = ServerInstance::start(&assets, &storage, &paths[0]).await;
     let listing = curl(
-        &format!("{}/audio/voices?model={POCKET_MODEL}", server.http),
+        &format!("{}/audio/voices?model={CHATTERBOX_MODEL}", server.http),
         true,
         &[],
     )
@@ -54,26 +84,48 @@ async fn pocket_voices_persist_and_resolve_across_http_and_live_grpc() {
     assert_eq!(listing.code, 200);
     let listing: Value = serde_json::from_slice(&listing.body).unwrap();
     let listed = listing["voices"].as_array().unwrap();
-    assert_eq!(listed.len(), 2);
+    assert_eq!(listed.len(), 3);
+    assert!(listed.iter().any(|entry| entry["id"] == "configured"));
     for id in [&first, &second] {
         assert!(listed
             .iter()
             .any(|entry| entry["id"] == id.as_str() && entry.get("wav").is_none()));
     }
 
-    let first_http = speech(&server.http, POCKET_MODEL, serde_json::json!({"id": first})).await;
+    let first_http = speech(
+        &server.http,
+        CHATTERBOX_MODEL,
+        serde_json::json!({"id": first}),
+    )
+    .await;
     let second_http = speech(
         &server.http,
-        POCKET_MODEL,
+        CHATTERBOX_MODEL,
         serde_json::json!({"id": second}),
     )
     .await;
     assert_wav(&first_http);
     assert_wav(&second_http);
     assert_ne!(first_http.body, second_http.body);
-    let without_pocket = speech(&server.http, "", serde_json::json!({"id": &first})).await;
-    assert_eq!(without_pocket.code, 400);
-    assert_wav(&speech(&server.http, POCKET_MODEL, serde_json::json!("configured")).await);
+    let slower = speech_at_speed(
+        &server.http,
+        CHATTERBOX_MODEL,
+        serde_json::json!({"id": first}),
+        0.5,
+    )
+    .await;
+    assert_wav(&slower);
+    assert!(slower.body.len() > first_http.body.len() * 3 / 2);
+    let without_chatterbox = speech(&server.http, "", serde_json::json!({"id": &first})).await;
+    assert_eq!(without_chatterbox.code, 400);
+    assert_wav(
+        &speech(
+            &server.http,
+            CHATTERBOX_MODEL,
+            serde_json::json!("configured"),
+        )
+        .await,
+    );
     assert_wav(
         &speech(
             &server.http,
@@ -98,7 +150,7 @@ async fn pocket_voices_persist_and_resolve_across_http_and_live_grpc() {
     assert_eq!(deleted.code, 200);
     let rejected = speech(
         &server.http,
-        POCKET_MODEL,
+        CHATTERBOX_MODEL,
         serde_json::json!({"id": &first}),
     )
     .await;
@@ -137,13 +189,13 @@ impl ServerInstance {
                     cuda_device: 0,
                     model_directory: assets.join("kokoro"),
                 },
-                Some(PocketVoice {
-                    config: vox_tts::PocketConfig {
-                        cuda_worker: binaries.join("vox-pocket-cuda-worker"),
+                Some(ChatterboxVoice {
+                    config: vox_tts::ChatterboxConfig {
+                        cuda_worker: binaries.join("vox-chatterbox-cuda-worker"),
                         cuda_device: 0,
-                        model_directory: assets.join("pocket"),
+                        model_directory: assets.join("chatterbox"),
                     },
-                    reference: Some(Pocket::read_reference(configured).unwrap()),
+                    reference: Some(read_reference_wav(configured).unwrap()),
                 }),
                 Some(storage),
             )
@@ -194,7 +246,7 @@ impl LiveCall {
         commands
             .send(wire::ConverseClientMessage {
                 msg: Some(Client::SessionUpdate(wire::ConversationSessionUpdate {
-                    tts_model: POCKET_MODEL.into(),
+                    tts_model: CHATTERBOX_MODEL.into(),
                     voice: voice.into(),
                     sample_rate: 24_000,
                     ..Default::default()
@@ -296,7 +348,11 @@ async fn register(base: &str, sample: &Path, name: &str, authorized: bool, conse
 }
 
 async fn speech(base: &str, model: &str, voice: Value) -> Reply {
-    let body = serde_json::json!({"input": WAV_TEXT, "model": model, "voice": voice, "response_format": "wav"});
+    speech_at_speed(base, model, voice, 1.0).await
+}
+
+async fn speech_at_speed(base: &str, model: &str, voice: Value, speed: f32) -> Reply {
+    let body = serde_json::json!({"input": WAV_TEXT, "model": model, "voice": voice, "speed": speed, "response_format": "wav"});
     curl(
         &format!("{base}/audio/speech"),
         true,
@@ -351,5 +407,6 @@ fn assert_wav(reply: &Reply) {
 }
 
 fn required_env(key: &str) -> String {
-    std::env::var(key).unwrap_or_else(|_| panic!("Set {key} for isolated Pocket voice acceptance"))
+    std::env::var(key)
+        .unwrap_or_else(|_| panic!("Set {key} for isolated Chatterbox voice acceptance"))
 }

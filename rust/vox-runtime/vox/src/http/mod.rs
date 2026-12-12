@@ -9,7 +9,7 @@ use axum::{
     http::{header, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -58,6 +58,7 @@ pub fn router(vox: Arc<Vox>, key: Option<String>, upload_bytes: usize) -> io::Re
 
 fn routes(upload_body_limit: usize) -> Router<App> {
     Router::new()
+        .route("/v1/models", get(list_models))
         .route(
             "/v1/audio/transcriptions",
             post(transcription::transcribe).layer(DefaultBodyLimit::max(upload_body_limit)),
@@ -66,6 +67,47 @@ fn routes(upload_body_limit: usize) -> Router<App> {
             "/v1/audio/speech",
             post(synthesize).layer(DefaultBodyLimit::max(SPEECH_BODY_BYTES)),
         )
+}
+
+#[derive(Serialize)]
+struct Models {
+    models: Vec<ModelEntry>,
+}
+
+#[derive(Serialize)]
+struct ModelEntry {
+    name: &'static str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    format: &'static str,
+    architecture: &'static str,
+    size_bytes: u64,
+    description: &'static str,
+}
+
+async fn list_models(State(app): State<App>) -> Json<Models> {
+    let models = std::iter::once(ModelEntry {
+        name: speech::PARAKEET_MODEL,
+        kind: "stt",
+        format: "onnx",
+        architecture: "parakeet-tdt",
+        size_bytes: 0,
+        description: "CUDA transcription",
+    })
+    .chain(app.vox.tts.configured_models().map(|model| ModelEntry {
+        name: model.model,
+        kind: "tts",
+        format: "onnx",
+        architecture: model.model.split(':').next().unwrap(),
+        size_bytes: 0,
+        description: if model.reference_voice {
+            "CUDA synthesis with reference voices"
+        } else {
+            "CUDA synthesis with preset voices"
+        },
+    }))
+    .collect();
+    Json(Models { models })
 }
 
 async fn authenticate(
@@ -294,7 +336,7 @@ mod tests {
 
     #[test]
     fn speech_accepts_custom_ids_and_does_not_treat_preset_objects_as_voice_ids() {
-        let input = r#"{"input":"Hello.","model":"pocket-tts:1.0","voice":{"id":"voice_a123a123a123a123a123a123a123a123"}}"#;
+        let input = r#"{"input":"Hello.","model":"chatterbox-tts-turbo:0.1.7","voice":{"id":"voice_a123a123a123a123a123a123a123a123"}}"#;
         let body: SpeechBody = serde_json::from_str(input).unwrap();
         let (request, _, _) = body.into_request().unwrap();
         assert_eq!(request.voice, "voice_a123a123a123a123a123a123a123a123");

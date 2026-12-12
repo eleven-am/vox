@@ -21,6 +21,31 @@ COPY src/vox/streaming/assets/silero_vad.onnx /work/src/vox/streaming/assets/sil
 RUN rustup component add rustfmt && cargo fmt --all --check && \
     cargo build --workspace --release --locked && cargo test --workspace --release --no-run --locked
 
+FROM rust:1.100-bookworm AS chatterbox-build
+ENV ORT_SKIP_DOWNLOAD=1
+WORKDIR /work
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates ffmpeg
+COPY rust/vox-runtime /work/rust/vox-runtime
+COPY rust/vox-tts /work/rust/vox-tts
+COPY experiments/speech-cuda/chatterbox /work/experiments/speech-cuda/chatterbox
+WORKDIR /work/experiments/speech-cuda/chatterbox
+RUN rustup component add rustfmt && cargo fmt --check && \
+    cargo test --release --locked --no-default-features --bin vox-chatterbox-cuda-worker && \
+    cargo test --release --locked --no-default-features --bin vox-chatterbox-cuda-worker -- --ignored && \
+    cargo build --release --locked --no-default-features --bin vox-chatterbox-cuda-worker
+
+FROM debian:bookworm-slim AS chatterbox-runtime
+WORKDIR /work
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
+COPY experiments/speech-cuda/chatterbox/runtime.sh .
+RUN bash runtime.sh && \
+    mkdir -p /runtime/ort /runtime/cudnn /licenses && \
+    cp -P /opt/ort/lib/libonnxruntime.so* /opt/ort/lib/libonnxruntime_providers_shared.so /opt/ort/lib/libonnxruntime_providers_cuda.so /runtime/ort/ && \
+    cp -P /opt/cudnn/libcudnn*.so.9* /runtime/cudnn/ && \
+    cp /opt/cudnn/COPYRIGHT /licenses/Chatterbox-cuDNN-Copyright.txt && \
+    cp /opt/ort/LICENSE /licenses/Chatterbox-ONNX-Runtime-MIT.txt && \
+    cp /opt/ort/ThirdPartyNotices.txt /licenses/Chatterbox-ONNX-Runtime-ThirdPartyNotices.txt
+
 FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04 AS test
 ENV SHERPA_ONNX_LIB_DIR=/opt/sherpa/lib
 ENV LD_LIBRARY_PATH=/opt/sherpa/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64
@@ -28,7 +53,7 @@ ENV ORT_LIB_PATH=/opt/sherpa/lib ORT_PREFER_DYNAMIC_LINK=1 ORT_SKIP_DOWNLOAD=1
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake ffmpeg ca-certificates util-linux espeak-ng libprotobuf-dev libssl-dev pkg-config protobuf-compiler
 COPY --from=build /opt/sherpa/lib/ /opt/sherpa/lib/
 COPY --from=build /work/rust/target/release/vox-stt-cuda-worker /usr/local/bin/vox-stt-cuda-worker
-COPY --from=build /work/rust/target/release/vox-kokoro-cuda-worker /work/rust/target/release/vox-pocket-cuda-worker /usr/local/bin/
+COPY --from=build /work/rust/target/release/vox-kokoro-cuda-worker /usr/local/bin/
 COPY --from=build /work/rust/target/release/vox /usr/local/bin/vox
 COPY --from=build /work/src/vox/streaming/assets/silero_vad.onnx /usr/local/share/vox-stt/silero_vad.onnx
 COPY --from=build /usr/local/cargo/ /usr/local/cargo/
@@ -45,7 +70,7 @@ ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates espeak-ng ffmpeg util-linux && \
     rm -rf /var/lib/apt/lists/*
 COPY --from=test /opt/sherpa/lib/ /opt/sherpa/lib/
-COPY --from=test /usr/local/bin/vox /usr/local/bin/vox-stt-cuda-worker /usr/local/bin/vox-kokoro-cuda-worker /usr/local/bin/vox-pocket-cuda-worker /usr/local/bin/
+COPY --from=test /usr/local/bin/vox /usr/local/bin/vox-stt-cuda-worker /usr/local/bin/vox-kokoro-cuda-worker /usr/local/bin/
 COPY --from=test /usr/local/share/vox-stt/ /usr/local/share/vox-stt/
 ENTRYPOINT ["/usr/local/bin/vox"]
 
@@ -72,11 +97,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends bzip2 ca-certif
 WORKDIR /work
 COPY experiments/speech-cuda/fetch-model.sh ./
 COPY experiments/speech-cuda/turn-replay/fixtures.json ./
+COPY experiments/speech-cuda/chatterbox/fetch.sh experiments/speech-cuda/chatterbox/model.sha256 ./chatterbox/
 COPY rust/bundle/fetch.sh rust/bundle/THIRD_PARTY.md ./
 RUN bash fetch.sh
 
 FROM vox AS bundled
 LABEL org.opencontainers.image.source="https://github.com/eleven-am/vox"
+COPY --chmod=755 rust/bundle/chatterbox-worker.sh /usr/local/bin/vox-chatterbox-cuda-worker
+COPY --from=chatterbox-build /work/experiments/speech-cuda/chatterbox/target/release/vox-chatterbox-cuda-worker /opt/chatterbox/bin/
+COPY --from=chatterbox-runtime /runtime/ /opt/chatterbox/
+COPY --from=chatterbox-runtime /licenses/ /usr/local/share/vox/licenses/
 COPY --from=bundled-models /opt/vox/models/ /opt/vox/models/
 COPY --from=bundled-models /usr/local/share/vox/licenses/ /usr/local/share/vox/licenses/
 CMD ["serve-bundled", "127.0.0.1:50051"]
@@ -93,6 +123,6 @@ ENV VOX_HTTP_TEST_ASSETS=/opt/vox/models
 ENV VOX_HTTP_TEST_SILERO=/usr/local/share/vox-stt/silero_vad.onnx
 ENV VOX_CUDA_TEST_BIN_DIR=/usr/local/bin
 ENTRYPOINT ["/usr/local/bin/vox-voice-test"]
-CMD ["--ignored", "--exact", "pocket_voices_persist_and_resolve_across_http_and_live_grpc"]
+CMD ["--ignored", "--exact", "chatterbox_voices_persist_and_resolve_across_http_and_live_grpc"]
 
 FROM vox AS release

@@ -13,7 +13,7 @@ use std::{fmt, path::Path};
 
 use vox_runtime::Gpu;
 use vox_stt::Stt;
-use vox_tts::{Kokoro, KokoroConfig, Pocket, PocketConfig, ReferenceVoice, Tts};
+use vox_tts::{Chatterbox, ChatterboxConfig, Kokoro, KokoroConfig, ReferenceVoice, Tts};
 
 use synthesis::SynthesisModels;
 
@@ -22,8 +22,8 @@ pub struct Vox {
     tts: SynthesisModels,
 }
 
-pub struct PocketVoice {
-    pub config: PocketConfig,
+pub struct ChatterboxVoice {
+    pub config: ChatterboxConfig,
     pub reference: Option<ReferenceVoice>,
 }
 
@@ -32,9 +32,9 @@ pub enum StartError {
     Runtime(std::io::Error),
     Recognition(vox_stt::Error),
     Kokoro(vox_tts::Error),
-    Pocket(vox_tts::Error),
+    Chatterbox(vox_tts::Error),
     Voices(std::io::Error),
-    MissingPocket,
+    MissingChatterbox,
     DeviceMismatch,
 }
 
@@ -44,9 +44,9 @@ impl fmt::Display for StartError {
             Self::Runtime(error) => write!(formatter, "GPU runtime: {error}"),
             Self::Recognition(error) => write!(formatter, "Parakeet startup: {error}"),
             Self::Kokoro(error) => write!(formatter, "Kokoro startup: {error}"),
-            Self::Pocket(error) => write!(formatter, "Pocket configuration: {error}"),
+            Self::Chatterbox(error) => write!(formatter, "Chatterbox configuration: {error}"),
             Self::Voices(error) => write!(formatter, "Voice storage: {error}"),
-            Self::MissingPocket => formatter.write_str("Voice storage requires Pocket"),
+            Self::MissingChatterbox => formatter.write_str("Voice storage requires Chatterbox"),
             Self::DeviceMismatch => {
                 formatter.write_str("all Vox CUDA models must use the same device")
             }
@@ -60,22 +60,22 @@ impl Vox {
     pub fn start(
         stt: vox_stt::Config,
         kokoro: KokoroConfig,
-        pocket: Option<PocketVoice>,
+        chatterbox: Option<ChatterboxVoice>,
     ) -> Result<Self, StartError> {
-        Self::start_with_voice_storage(stt, kokoro, pocket, None)
+        Self::start_with_voice_storage(stt, kokoro, chatterbox, None)
     }
 
     pub fn start_with_voice_storage(
         stt: vox_stt::Config,
         kokoro: KokoroConfig,
-        pocket: Option<PocketVoice>,
+        chatterbox: Option<ChatterboxVoice>,
         voice_directory: Option<&Path>,
     ) -> Result<Self, StartError> {
-        if voice_directory.is_some() && pocket.is_none() {
-            return Err(StartError::MissingPocket);
+        if voice_directory.is_some() && chatterbox.is_none() {
+            return Err(StartError::MissingChatterbox);
         }
         if stt.cuda_device != kokoro.cuda_device
-            || pocket
+            || chatterbox
                 .as_ref()
                 .is_some_and(|voice| voice.config.cuda_device != stt.cuda_device)
         {
@@ -86,19 +86,19 @@ impl Vox {
             .transpose()
             .map_err(StartError::Voices)?;
         let gpu = Gpu::start().map_err(StartError::Runtime)?;
-        let pocket = pocket
+        let chatterbox = chatterbox
             .map(|voice| {
-                let adapter = Pocket::new(voice.config)?;
+                let adapter = Chatterbox::new(voice.config)?;
                 let tts = Tts::new(gpu.clone(), adapter)?;
                 Ok::<_, vox_tts::Error>((tts, voice.reference))
             })
             .transpose()
-            .map_err(StartError::Pocket)?;
+            .map_err(StartError::Chatterbox)?;
         let stt = Stt::start_on(gpu.clone(), stt).map_err(StartError::Recognition)?;
         let kokoro = Tts::start_on(gpu, kokoro).map_err(StartError::Kokoro)?;
         Ok(Self {
             stt,
-            tts: SynthesisModels::new(kokoro, pocket, voices),
+            tts: SynthesisModels::new(kokoro, chatterbox, voices),
         })
     }
 

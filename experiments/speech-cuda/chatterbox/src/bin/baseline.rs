@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use vox_chatterbox_probe::{Result, SAMPLE_RATE, audible, cases, ms, record, require_gpu};
+use vox_chatterbox_worker::{Result, SAMPLE_RATE, audible, cases, ms, record, require_gpu};
 use vox_runtime::Gpu;
 use vox_tts::{
     Event, KokoroConfig, Pocket, PocketConfig, Request, Synthesis, Synthesizer, Tts, Usage, Voice,
@@ -102,6 +102,7 @@ async fn collect(
             Event::Completed { samples: count } if count == samples.len() as u64 => {
                 return Ok((first.ok_or("no playable audio")?, start.elapsed(), samples));
             }
+            Event::SpanStarted { .. } | Event::SpanSized { .. } => {}
             _ => return Err("invalid baseline audio output".into()),
         }
     }

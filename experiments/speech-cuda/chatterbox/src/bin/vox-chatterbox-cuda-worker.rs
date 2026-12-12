@@ -1,0 +1,224 @@
+use std::{
+    env, fs,
+    io::{self, Cursor, Read, Write},
+    path::Path,
+    process::{Command, ExitCode, Stdio},
+};
+
+use chatterbox_rs::{ChatterboxTurbo, GenerateOptions, VoiceConditioning};
+use hound::{SampleFormat, WavSpec, WavWriter};
+use vox_chatterbox_worker::{Result, SAMPLE_RATE, load_cuda};
+use vox_runtime::cuda::{
+    Reply, STARTUP_MARKER,
+    reference::{ReferenceRequest, read_reference_request},
+    require_gpu, write_reply,
+};
+
+fn main() -> ExitCode {
+    let mut output = io::stdout().lock();
+    match run(&mut output) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let _ = write_reply(
+                &mut output,
+                &Reply::<usize>::Failed {
+                    reason: error.to_string(),
+                },
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(output: &mut impl Write) -> Result<()> {
+    require_gpu()?;
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let [directory, device, _] = args.as_slice() else {
+        return Err(
+            "expected Chatterbox directory, CUDA device, and a private startup directory".into(),
+        );
+    };
+    let ordinal = device
+        .to_str()
+        .ok_or("invalid CUDA ordinal")?
+        .parse::<u32>()?;
+    let directory = Path::new(directory);
+    verify_assets(directory)?;
+    let mut engine = load_cuda(directory, ordinal.try_into()?, false)?;
+    eprintln!("{STARTUP_MARKER}");
+    write_reply(output, &Reply::<usize>::Ready)?;
+    let mut input = io::stdin().lock();
+    let mut voice = None;
+    while let Some(request) = read_reference_request(&mut input)? {
+        let pcm = synthesize(&mut engine, &mut voice, request)?;
+        write_reply(
+            output,
+            &Reply::Output {
+                output: pcm.len() / 4,
+            },
+        )?;
+        output.write_all(&pcm)?;
+        output.flush()?;
+    }
+    Ok(())
+}
+
+fn verify_assets(directory: &Path) -> Result<()> {
+    for line in include_str!("../../model.sha256").lines() {
+        let (digest, file) = line.split_once("  ").ok_or("invalid Chatterbox manifest")?;
+        vox_runtime::cuda::checked_asset(&directory.join(file), digest)?;
+    }
+    Ok(())
+}
+
+struct CachedVoice {
+    rate: u32,
+    samples: Vec<f32>,
+    conditioning: VoiceConditioning,
+}
+
+fn synthesize(
+    engine: &mut ChatterboxTurbo,
+    voice: &mut Option<CachedVoice>,
+    request: ReferenceRequest,
+) -> Result<Vec<u8>> {
+    let ReferenceRequest {
+        text,
+        speed,
+        sample_rate,
+        samples,
+    } = request;
+    let conditioning = voice_conditioning(engine, voice, sample_rate, samples)?;
+    let audio = engine.generate_with_voice(&text, conditioning, GenerateOptions::default())?;
+    if audio.is_empty()
+        || audio.len() > (45 * SAMPLE_RATE) as usize
+        || audio.iter().any(|sample| !sample.is_finite())
+        || !audio.iter().any(|sample| sample.abs() > 0.0001)
+    {
+        return Err("Chatterbox produced empty, silent, nonfinite, or oversized PCM".into());
+    }
+    let pcm = audio
+        .into_iter()
+        .flat_map(|sample| sample.to_le_bytes())
+        .collect::<Vec<_>>();
+    if speed == 1.0 {
+        return Ok(pcm);
+    }
+    adjust_tempo(&pcm, speed)
+}
+
+fn voice_conditioning<'a>(
+    engine: &mut ChatterboxTurbo,
+    cache: &'a mut Option<CachedVoice>,
+    rate: u32,
+    samples: Vec<f32>,
+) -> Result<&'a VoiceConditioning> {
+    if cache
+        .as_ref()
+        .is_none_or(|voice| voice.rate != rate || voice.samples != samples)
+    {
+        let conditioning = engine.prepare_voice(reference_wav(rate, &samples)?)?;
+        *cache = Some(CachedVoice {
+            rate,
+            samples,
+            conditioning,
+        });
+    }
+    Ok(&cache.as_ref().unwrap().conditioning)
+}
+
+fn reference_wav(sample_rate: u32, samples: &[f32]) -> Result<Vec<u8>> {
+    let mut bytes = Cursor::new(Vec::new());
+    let mut writer = WavWriter::new(
+        &mut bytes,
+        WavSpec {
+            channels: 1,
+            sample_rate,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        },
+    )?;
+    for sample in samples {
+        writer.write_sample((sample * 32768.0).round() as i16)?;
+    }
+    writer.finalize()?;
+    Ok(bytes.into_inner())
+}
+
+fn adjust_tempo(pcm: &[u8], speed: f32) -> Result<Vec<u8>> {
+    let mut process = Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "f32le",
+            "-ar",
+            "24000",
+            "-ac",
+            "1",
+            "-i",
+            "pipe:0",
+            "-af",
+            &format!("atempo={speed}"),
+            "-f",
+            "f32le",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    let mut input = process.stdin.take().ok_or("could not open tempo input")?;
+    let mut output = process.stdout.take().ok_or("could not open tempo output")?;
+    let maximum = (90 * SAMPLE_RATE * 4) as u64;
+    let result: io::Result<Vec<u8>> = std::thread::scope(|scope| {
+        let feed = scope.spawn(move || input.write_all(pcm));
+        let mut audio = Vec::new();
+        let read = (&mut output).take(maximum + 1).read_to_end(&mut audio);
+        drop(output);
+        feed.join()
+            .map_err(|_| io::Error::other("tempo input failed"))??;
+        read?;
+        Ok(audio)
+    });
+    let status = process.wait()?;
+    let audio = result?;
+    if !status.success() || audio.is_empty() || audio.len() as u64 > maximum || audio.len() % 4 != 0
+    {
+        return Err("FFmpeg did not return valid tempo-adjusted speech".into());
+    }
+    Ok(audio)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_wav_encodes_the_input_rate_and_mono_pcm() {
+        let wav = reference_wav(16_000, &[-1.0, -0.5, 0.0, 0.5, 1.0]).unwrap();
+        let mut reader = hound::WavReader::new(Cursor::new(wav)).unwrap();
+        assert_eq!(reader.spec().sample_rate, 16_000);
+        assert_eq!(reader.spec().channels, 1);
+        let samples = reader
+            .samples::<i16>()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(samples, [-32768, -16384, 0, 16384, 32767]);
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg"]
+    fn tempo_changes_duration_without_changing_the_output_format() {
+        let pcm: Vec<_> = (0..SAMPLE_RATE)
+            .flat_map(|frame| (frame as f32 * 0.11).sin().to_le_bytes())
+            .collect();
+        let faster = adjust_tempo(&pcm, 2.0).unwrap();
+        let slower = adjust_tempo(&pcm, 0.5).unwrap();
+        assert!(faster.len() < pcm.len() * 3 / 4);
+        assert!(slower.len() > pcm.len() * 3 / 2);
+        assert_eq!(faster.len() % 4, 0);
+        assert_eq!(slower.len() % 4, 0);
+    }
+}

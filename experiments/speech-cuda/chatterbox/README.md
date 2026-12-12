@@ -1,11 +1,14 @@
 # Chatterbox Turbo, isolated Rust CUDA probe
 
-This image is not the Vox server image. It uses Resemble AI's MIT-licensed
+The standalone benchmark image is not the Vox server image. Both build the
+same CUDA adapter crate in its own Cargo workspace, separate from Vox's
+Sherpa/ONNX stack. It uses Resemble AI's MIT-licensed
 Chatterbox Turbo ONNX revision `d21799bd0354adb85e348b8a0442a8405110a2cf`,
 the `chatterbox-rs` 0.2.0 Rust crate, and the Linux ONNX Runtime 1.31.0
 CUDA 12 build. Chatterbox uses the pinned NVIDIA cuDNN 9.28.1 runtime;
 the Pocket and Kokoro baselines use the original Vox CUDA runtime. The
-model weights are not embedded in the image.
+model weights are not embedded in the benchmark image. The serving bundle
+includes the required weights but no voice references.
 `bash /usr/local/share/vox-chatterbox/fetch.sh /models/chatterbox` fetches
 and verifies just the required files (roughly 2.2 GB). Stage the existing
 Pocket and Kokoro model folders under `/models` with the same model fetcher

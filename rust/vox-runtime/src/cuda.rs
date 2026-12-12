@@ -18,6 +18,8 @@ use tokio::{
     time::timeout,
 };
 
+pub mod reference;
+
 pub const STARTUP_MARKER: &str = "vox: cuda startup complete";
 const STARTUP_DEADLINE: Duration = Duration::from_secs(180);
 const STOP_DEADLINE: Duration = Duration::from_secs(2);

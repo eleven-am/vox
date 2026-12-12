@@ -56,7 +56,7 @@ sample_bundle_resources() {
     free=$(gpu_free)
     if (( free < min_free )); then min_free=$free; fi
     vox_vram=$(nvidia-smi --query-compute-apps=process_name,used_gpu_memory --format=csv,noheader,nounits |
-        awk -F ', *' '$1 ~ /vox-(stt|kokoro|pocket)-cuda-worker$/ && $2 ~ /^[0-9]+$/ { total += $2; found=1 } END { if (found) print total }')
+        awk -F ', *' '$1 ~ /vox-(stt|kokoro|chatterbox)-cuda-worker$/ && $2 ~ /^[0-9]+$/ { total += $2; found=1 } END { if (found) print total }')
     if [[ -n "$vox_vram" ]] && { [[ "$peak_vox_vram" == unavailable ]] || (( vox_vram > peak_vox_vram )); }; then
         peak_vox_vram=$vox_vram
     fi
@@ -76,7 +76,7 @@ case "$arm" in
             /usr/local/share/vox-stt/silero_vad.onnx /assets/kokoro /assets/smart-turn.onnx 127.0.0.1:9090 &
         ;;
     bundled)
-        export VOX_POCKET_REFERENCE_WAV=/assets/pocket-smoke.wav
+        export VOX_CHATTERBOX_REFERENCE_WAV=/assets/chatterbox-smoke.wav
         setsid /usr/local/bin/vox serve-bundled 127.0.0.1:9090 &
         ;;
     *) exit 2 ;;

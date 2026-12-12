@@ -14,12 +14,29 @@ listen address as their final argument. `VOX_HTTP_LISTEN` defaults to
 `Authorization: Bearer …` or `X-API-Key`; the same check applies to both
 transports. There is no API for issuing keys.
 
-On `serve-bundled`, set `VOX_VOICE_DIRECTORY` to enable stored Pocket voices.
+On `serve-bundled`, set `VOX_VOICE_DIRECTORY` to enable stored Chatterbox
+voices, or `VOX_CHATTERBOX_REFERENCE_WAV` to mount a consented default as
+`configured`. The bundled model is selectable only when a reference or voice
+storage is configured. The bundle never contains a speaker reference.
 The directory must live on a private persistent volume for voices to survive
 container replacement. Its parent must already exist; Vox creates the
 directory with mode 0700 and the SQLite database with mode 0600. Keep it
 outside the model bundle and use one Vox instance per local database. A
 configured `VOX_API_KEY` is required even if both listeners use loopback.
+
+Chatterbox Turbo handles English text and loads its own CUDA worker on the
+first synthesis request. That request can take longer while the worker
+checks its assets and loads the graphs. Parakeet and Kokoro keep their
+existing runtime. The Linux `measure_bundled_vox` workflow reports the
+compressed per-layer sizes without publishing the image.
+
+## Discover models and voices
+
+`GET /v1/models` returns the configured Parakeet, Kokoro, and (if enabled)
+Chatterbox engines using the Vox model-list response shape. A missing size is
+reported as `0`; discovery does not start a GPU worker. `GET /v1/audio/voices`
+lists the Kokoro presets and, where configured, saved Chatterbox IDs and the
+mounted reference. Add `?model=<Vox model ID>` to list only that model's voices.
 
 ## Transcribe a recording
 
@@ -48,8 +65,9 @@ accepted defaults.
 `speed`, `language`, and `response_format`. The defaults are
 `kokoro-tts:v1.0`, `af_heart`, speed 1, and MP3. Choose `wav` explicitly
 if migrating a client that relied on Python Vox's WAV default. Use model
-and voice IDs from Vox, not OpenAI model IDs. Pocket (`pocket-tts:1.0`,
-voice `configured`) remains available with a server-configured reference.
+and voice IDs from Vox, not OpenAI model IDs. Select
+`chatterbox-tts-turbo:0.1.7` with voice `configured` when a default
+reference is mounted; omitting the voice selects that same reference.
 Stored voices may instead be selected by ID, as described below.
 The speed range is 0.5–2.0.
 
@@ -64,7 +82,7 @@ audio packet ends the stream. If synthesis fails after audio has started, the st
 the preceding audio is partial. `stream_format=audio` is supported; SSE,
 and voice instructions are not.
 
-## Pocket voice cloning
+## Chatterbox voice cloning
 
 `POST /v1/audio/voices` accepts multipart `name`, `audio_sample` and
 `consent_attested=true`. The sample must be a mono signed PCM16 WAV at
@@ -78,16 +96,18 @@ curl -H "Authorization: Bearer $VOX_API_KEY" \
   -F 'consent_attested=true' http://127.0.0.1:11435/v1/audio/voices
 ```
 
-`GET /v1/audio/voices?model=pocket-tts:1.0` lists stored metadata and
+`GET /v1/audio/voices?model=chatterbox-tts-turbo:0.1.7` lists voice metadata and
 never includes or links to the recordings. `DELETE /v1/audio/voices/{id}`
 removes the stored reference. A synthesis that already acquired that
 reference can finish; later requests (including replies on an existing live
 call) cannot acquire it. Deletion does not erase past audio or backups.
 
-Pass `"model":"pocket-tts:1.0","voice":{"id":"voice_…"}` to HTTP speech.
+Pass `"model":"chatterbox-tts-turbo:0.1.7","voice":{"id":"voice_…"}` to HTTP speech.
 The same ID can be passed as a string to live gRPC in `voice` or to HTTP for
-Vox clients that use string IDs. Specify the Pocket model when selecting a
-stored voice; omitting the model in HTTP still selects Kokoro.
+Vox clients that use string IDs. The existing Rust SQLite voice database is
+reused as-is: saved names, IDs, and reference WAVs stay the same. Explicit
+Pocket model IDs are no longer accepted by the Rust server; select Chatterbox
+with the saved voice ID instead. Omitting the model in HTTP still selects Kokoro.
 
 The HTTP speech voice object follows OpenAI's shape. Voice registration is
 a Vox extension that accepts an explicit consent attestation instead of

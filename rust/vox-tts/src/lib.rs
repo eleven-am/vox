@@ -1,15 +1,21 @@
 #![forbid(unsafe_code)]
 
+mod chatterbox;
 mod kokoro;
+#[cfg(feature = "pocket-benchmark")]
 mod pocket;
+mod reference;
 mod service;
 mod text;
 mod worker_support;
 
 use std::{fmt, future::Future, sync::Arc};
 
+pub use chatterbox::{Chatterbox, ChatterboxConfig, CHATTERBOX_MODEL};
 pub use kokoro::{run_kokoro_worker, Kokoro, KokoroConfig};
+#[cfg(feature = "pocket-benchmark")]
 pub use pocket::{pocket_capabilities, run_pocket_worker, Pocket, PocketConfig, POCKET_MODEL};
+pub use reference::{decode_reference_wav, read_reference_wav, MAX_REFERENCE_BYTES};
 pub use service::{Load, Synthesis, TextInput, Tts};
 
 #[derive(Debug)]

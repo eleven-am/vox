@@ -9,12 +9,13 @@ COPY rust/ rust/
 COPY experiments/speech-cuda/chatterbox/ experiments/speech-cuda/chatterbox/
 WORKDIR /work/experiments/speech-cuda/chatterbox
 RUN rustup component add rustfmt && cargo fmt --check && cargo test --locked --release && cargo build --locked --release --bins
-RUN cargo build --release --locked --manifest-path /work/rust/Cargo.toml --package vox-tts --bins
+RUN cargo build --release --locked --manifest-path /work/rust/Cargo.toml --package vox-tts --features pocket-benchmark --bins
 
 FROM debian:bookworm-slim AS ort
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
-RUN curl --fail --silent --show-error --location --retry 3 https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-linux-x64-gpu_cuda12-1.31.0.tgz --output /tmp/ort.tgz && printf '%s  %s\n' 62d3af5269af2143b5d37494337573f1ffb8885f3ad7477ae0cb1cc79c8dedfd /tmp/ort.tgz | sha256sum --check && mkdir -p /opt/ort && tar -xzf /tmp/ort.tgz -C /opt/ort --strip-components=1
-RUN curl --fail --silent --show-error --location --retry 3 https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/libcudnn9-cuda-12_9.28.1.4-1_amd64.deb --output /tmp/cudnn.deb && printf '%s  %s\n' 01308565dc6985ec0f8e522141c25eeed15e8f9b6bbdccb6169522f9f964dbfc /tmp/cudnn.deb | sha256sum --check && dpkg-deb --extract /tmp/cudnn.deb /tmp/cudnn && mkdir -p /opt/cudnn && cp -P /tmp/cudnn/usr/lib/x86_64-linux-gnu/libcudnn*.so.9* /opt/cudnn/
+WORKDIR /work
+COPY experiments/speech-cuda/chatterbox/runtime.sh .
+RUN bash runtime.sh
 
 FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04
 LABEL org.opencontainers.image.source="https://github.com/eleven-am/vox"

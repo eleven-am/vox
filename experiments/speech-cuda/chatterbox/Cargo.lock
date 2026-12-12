@@ -2411,7 +2411,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "vox-chatterbox-probe"
+name = "vox-chatterbox-worker"
 version = "0.1.0"
 dependencies = [
  "chatterbox-rs",
@@ -2438,6 +2438,7 @@ dependencies = [
 name = "vox-tts"
 version = "0.1.0"
 dependencies = [
+ "hound",
  "serde",
  "serde_json",
  "sherpa-onnx",

@@ -8,8 +8,8 @@ use std::{
     sync::Arc,
 };
 
-use vox::PocketVoice;
-use vox_tts::{Pocket, PocketConfig};
+use vox::ChatterboxVoice;
+use vox_tts::{read_reference_wav, ChatterboxConfig};
 
 const BUNDLED_MODELS: &str = "/opt/vox/models";
 const SILERO: &str = "/usr/local/share/vox-stt/silero_vad.onnx";
@@ -45,13 +45,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let parakeet = models.join("parakeet");
             serve(listen, &models.join("smart-turn.onnx"), || {
                 let directory = env::var_os("VOX_VOICE_DIRECTORY").map(PathBuf::from);
-                let pocket = configured_pocket(models, directory.is_some())?;
+                let chatterbox = configured_chatterbox(models, directory.is_some())?;
                 start_models(
                     parakeet.as_os_str(),
                     parakeet.join("source.wav").as_os_str(),
                     OsStr::new(SILERO),
                     models.join("kokoro").as_os_str(),
-                    pocket,
+                    chatterbox,
                     directory.as_deref(),
                 )
             }).await
@@ -109,20 +109,27 @@ async fn serve(
     result
 }
 
-fn configured_pocket(
+fn configured_chatterbox(
     models: &Path,
     voice_storage: bool,
-) -> Result<Option<PocketVoice>, vox_tts::Error> {
-    let reference = env::var_os("VOX_POCKET_REFERENCE_WAV")
-        .map(|path| Pocket::read_reference(Path::new(&path)))
+) -> Result<Option<ChatterboxVoice>, vox_tts::Error> {
+    if env::var_os("VOX_POCKET_REFERENCE_WAV").is_some()
+        && env::var_os("VOX_CHATTERBOX_REFERENCE_WAV").is_none()
+    {
+        return Err(vox_tts::Error::Invalid(
+            "set VOX_CHATTERBOX_REFERENCE_WAV to select a Chatterbox reference",
+        ));
+    }
+    let reference = env::var_os("VOX_CHATTERBOX_REFERENCE_WAV")
+        .map(|path| read_reference_wav(Path::new(&path)))
         .transpose()?;
     if reference.is_none() && !voice_storage {
         return Ok(None);
     }
-    Ok(Some(PocketVoice {
-        config: PocketConfig {
-            cuda_worker: PathBuf::from("/usr/local/bin/vox-pocket-cuda-worker"),
-            model_directory: models.join("pocket"),
+    Ok(Some(ChatterboxVoice {
+        config: ChatterboxConfig {
+            cuda_worker: PathBuf::from("/usr/local/bin/vox-chatterbox-cuda-worker"),
+            model_directory: models.join("chatterbox"),
             cuda_device: 0,
         },
         reference,
@@ -134,7 +141,7 @@ fn start_models(
     warmup: &OsStr,
     silero: &OsStr,
     kokoro: &OsStr,
-    pocket: Option<PocketVoice>,
+    chatterbox: Option<ChatterboxVoice>,
     voices: Option<&Path>,
 ) -> Result<vox::Vox, Box<dyn Error>> {
     let stt = vox_stt::Config {
@@ -151,6 +158,6 @@ fn start_models(
         model_directory: PathBuf::from(kokoro),
     };
     Ok(vox::Vox::start_with_voice_storage(
-        stt, tts, pocket, voices,
+        stt, tts, chatterbox, voices,
     )?)
 }

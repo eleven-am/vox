@@ -1,22 +1,22 @@
 use vox_tts::{
-    Capabilities, Error, Kokoro, Pocket, ReferenceVoice, Request, Synthesis, TextInput, Tts, Usage,
-    Voice,
+    Capabilities, Chatterbox, Error, Kokoro, ReferenceVoice, Request, Synthesis, TextInput, Tts,
+    Usage, Voice,
 };
 
 use crate::{grpc::wire::ConversationResponseOutput, voices};
 
-const POCKET_VOICE: &str = "configured";
+const CHATTERBOX_VOICE: &str = "configured";
 
 pub(crate) struct SynthesisModels {
     kokoro: Tts<Kokoro>,
-    pocket: Option<(Tts<Pocket>, Option<ReferenceVoice>)>,
+    chatterbox: Option<(Tts<Chatterbox>, Option<ReferenceVoice>)>,
     voices: Option<voices::Store>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Model {
     Kokoro,
-    Pocket,
+    Chatterbox,
 }
 
 pub(crate) struct SessionVoice {
@@ -45,18 +45,18 @@ pub(crate) struct OpenedReply {
 impl SynthesisModels {
     pub(crate) fn new(
         kokoro: Tts<Kokoro>,
-        pocket: Option<(Tts<Pocket>, Option<ReferenceVoice>)>,
+        chatterbox: Option<(Tts<Chatterbox>, Option<ReferenceVoice>)>,
         voices: Option<voices::Store>,
     ) -> Self {
         Self {
             kokoro,
-            pocket,
+            chatterbox,
             voices,
         }
     }
 
     pub(crate) fn voice_store(&self) -> Option<&voices::Store> {
-        self.pocket.as_ref()?;
+        self.chatterbox.as_ref()?;
         self.voices.as_ref()
     }
 
@@ -64,9 +64,72 @@ impl SynthesisModels {
         &self.kokoro
     }
 
+    pub(crate) fn configured_models(&self) -> impl Iterator<Item = &Capabilities> {
+        std::iter::once(self.kokoro.capabilities()).chain(
+            self.chatterbox
+                .as_ref()
+                .map(|(engine, _)| engine.capabilities()),
+        )
+    }
+
+    pub(crate) async fn list_voices(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<Vec<voices::Metadata>, voices::Error> {
+        let mut matched = requested.is_none();
+        let mut voices = Vec::new();
+        for model in self
+            .configured_models()
+            .filter(|model| requested.is_none_or(|name| name == model.model))
+        {
+            matched = true;
+            voices.extend(model.presets.iter().map(|preset| {
+                voices::Metadata::available(
+                    preset.id,
+                    preset.id,
+                    model.model,
+                    preset.language,
+                    false,
+                )
+            }));
+            if model.reference_voice {
+                self.append_reference_voices(model.model, &mut voices)
+                    .await?;
+            }
+        }
+        if !matched {
+            return Err(voices::Error::Invalid("Unknown synthesis model"));
+        }
+        Ok(voices)
+    }
+
+    async fn append_reference_voices(
+        &self,
+        model: &'static str,
+        voices: &mut Vec<voices::Metadata>,
+    ) -> Result<(), voices::Error> {
+        if self
+            .chatterbox
+            .as_ref()
+            .is_some_and(|(_, reference)| reference.is_some())
+        {
+            voices.push(voices::Metadata::available(
+                CHATTERBOX_VOICE,
+                "Configured reference",
+                model,
+                "en",
+                true,
+            ));
+        }
+        if let Some(store) = self.voice_store() {
+            voices.extend(store.list().await?);
+        }
+        Ok(())
+    }
+
     pub(crate) fn shutdown(&self) {
         self.kokoro.shutdown();
-        if let Some((tts, _)) = &self.pocket {
+        if let Some((tts, _)) = &self.chatterbox {
             tts.shutdown();
         }
     }
@@ -80,8 +143,8 @@ impl SynthesisModels {
         let selected = self
             .catalog()
             .select(Model::Kokoro, model, voice, language)?;
-        if selected.model == Model::Pocket {
-            self.pocket_reference(&selected.voice).await?;
+        if selected.model == Model::Chatterbox {
+            self.chatterbox_reference(&selected.voice).await?;
         }
         Ok(selected)
     }
@@ -140,14 +203,14 @@ impl SynthesisModels {
                 SynthesisEngine::Kokoro(&self.kokoro),
                 Voice::Preset(selected.voice),
             ),
-            Model::Pocket => {
+            Model::Chatterbox => {
                 let (tts, _) = self
-                    .pocket
+                    .chatterbox
                     .as_ref()
-                    .ok_or(Error::Unsupported("Pocket is not configured"))?;
+                    .ok_or(Error::Unsupported("Chatterbox is not configured"))?;
                 (
-                    SynthesisEngine::Pocket(tts),
-                    Voice::Reference(self.pocket_reference(&selected.voice).await?),
+                    SynthesisEngine::Chatterbox(tts),
+                    Voice::Reference(self.chatterbox_reference(&selected.voice).await?),
                 )
             }
         };
@@ -162,57 +225,57 @@ impl SynthesisModels {
         )
     }
 
-    async fn pocket_reference(&self, voice: &str) -> vox_tts::Result<ReferenceVoice> {
-        if voice == POCKET_VOICE {
+    async fn chatterbox_reference(&self, voice: &str) -> vox_tts::Result<ReferenceVoice> {
+        if voice == CHATTERBOX_VOICE {
             return self
-                .pocket
+                .chatterbox
                 .as_ref()
                 .and_then(|(_, reference)| reference.clone())
                 .ok_or(Error::Invalid(
-                    "Pocket needs a voice ID or a configured default",
+                    "Chatterbox needs a voice ID or a configured default",
                 ));
         }
         let store = self
             .voice_store()
             .ok_or(Error::Unsupported("Voice storage is not configured"))?;
         store.reference(voice).await.map_err(|error| match error {
-            voices::Error::Missing => Error::Invalid("Unknown Pocket voice ID"),
-            _ => Error::Model("Pocket voice storage is unavailable".into()),
+            voices::Error::Missing => Error::Invalid("Unknown Chatterbox voice ID"),
+            _ => Error::Model("Chatterbox voice storage is unavailable".into()),
         })
     }
 
     fn catalog(&self) -> VoiceCatalog<'_> {
         VoiceCatalog {
             kokoro: self.kokoro.capabilities(),
-            pocket: self.pocket.as_ref().map(|(tts, _)| tts.capabilities()),
+            chatterbox: self.chatterbox.as_ref().map(|(tts, _)| tts.capabilities()),
         }
     }
 }
 
 enum SynthesisEngine<'a> {
     Kokoro(&'a Tts<Kokoro>),
-    Pocket(&'a Tts<Pocket>),
+    Chatterbox(&'a Tts<Chatterbox>),
 }
 
 impl SynthesisEngine<'_> {
     fn open(self, request: Request) -> vox_tts::Result<(TextInput, Synthesis)> {
         match self {
             Self::Kokoro(tts) => tts.open(request),
-            Self::Pocket(tts) => tts.open(request),
+            Self::Chatterbox(tts) => tts.open(request),
         }
     }
 
     fn from_text(self, request: Request, text: String) -> vox_tts::Result<Synthesis> {
         match self {
             Self::Kokoro(tts) => tts.from_text(request, text),
-            Self::Pocket(tts) => tts.from_text(request, text),
+            Self::Chatterbox(tts) => tts.from_text(request, text),
         }
     }
 }
 
 struct VoiceCatalog<'a> {
     kokoro: &'a Capabilities,
-    pocket: Option<&'a Capabilities>,
+    chatterbox: Option<&'a Capabilities>,
 }
 
 impl VoiceCatalog<'_> {
@@ -228,8 +291,16 @@ impl VoiceCatalog<'_> {
             return Err(Error::Unsupported("synthesis parameters are not supported"));
         }
         let model = output.model.as_deref().unwrap_or_default();
-        let voice = output.voice.as_deref().unwrap_or(&default.voice);
-        let language = output.language.as_deref().unwrap_or(&default.language);
+        let same_model = model.is_empty() || model == self.model_name(default.model)?;
+        let voice = output
+            .voice
+            .as_deref()
+            .unwrap_or(if same_model { &default.voice } else { "" });
+        let language =
+            output
+                .language
+                .as_deref()
+                .unwrap_or(if same_model { &default.language } else { "" });
         let selected = self.select(default.model, model, voice, language)?;
         let effective = ConversationResponseOutput {
             model: Some(self.model_name(selected.model)?.into()),
@@ -251,7 +322,7 @@ impl VoiceCatalog<'_> {
         let model = match model {
             "" => default,
             name if name == self.kokoro.model => Model::Kokoro,
-            vox_tts::POCKET_MODEL => Model::Pocket,
+            vox_tts::CHATTERBOX_MODEL => Model::Chatterbox,
             _ => return Err(Error::Unsupported("unknown synthesis model")),
         };
         let capabilities = self.capabilities(model)?;
@@ -277,17 +348,17 @@ impl VoiceCatalog<'_> {
                 }
                 (voice, language)
             }
-            Model::Pocket => {
+            Model::Chatterbox => {
                 if !matches!(language, "en" | "en-us" | "en-gb") {
-                    return Err(Error::Unsupported("Pocket supports English text only"));
+                    return Err(Error::Unsupported("Chatterbox supports English text only"));
                 }
                 let voice = if voice.is_empty() {
-                    POCKET_VOICE
+                    CHATTERBOX_VOICE
                 } else {
                     voice
                 };
-                if voice != POCKET_VOICE && !voices::valid_id(voice) {
-                    return Err(Error::Invalid("Unknown Pocket voice ID"));
+                if voice != CHATTERBOX_VOICE && !voices::valid_id(voice) {
+                    return Err(Error::Invalid("Unknown Chatterbox voice ID"));
                 }
                 (voice, "en")
             }
@@ -302,9 +373,9 @@ impl VoiceCatalog<'_> {
     fn capabilities(&self, model: Model) -> vox_tts::Result<&Capabilities> {
         match model {
             Model::Kokoro => Ok(self.kokoro),
-            Model::Pocket => self
-                .pocket
-                .ok_or(Error::Unsupported("Pocket is not configured")),
+            Model::Chatterbox => self
+                .chatterbox
+                .ok_or(Error::Unsupported("Chatterbox is not configured")),
         }
     }
 
@@ -328,8 +399,8 @@ mod tests {
         default_voice: Some("reader"),
         reference_voice: false,
     };
-    const POCKET: Capabilities = Capabilities {
-        model: vox_tts::POCKET_MODEL,
+    const CHATTERBOX: Capabilities = Capabilities {
+        model: vox_tts::CHATTERBOX_MODEL,
         sample_rate: 24_000,
         presets: &[],
         default_voice: None,
@@ -340,30 +411,31 @@ mod tests {
     fn switching_models_requires_an_appropriate_voice_and_preserves_session_defaults() {
         let catalog = VoiceCatalog {
             kokoro: &KOKORO,
-            pocket: Some(&POCKET),
+            chatterbox: Some(&CHATTERBOX),
         };
         let default = catalog.select(Model::Kokoro, "", "", "en-gb").unwrap();
         assert_eq!(default.voice, "reader");
-        assert!(catalog
+        let (_, implicit) = catalog
             .reply(
                 &default,
                 ConversationResponseOutput {
-                    model: Some(vox_tts::POCKET_MODEL.into()),
+                    model: Some(vox_tts::CHATTERBOX_MODEL.into()),
                     ..Default::default()
-                }
+                },
             )
-            .is_err());
+            .unwrap();
+        assert_eq!(implicit.voice.as_deref(), Some("configured"));
         let (selected, effective) = catalog
             .reply(
                 &default,
                 ConversationResponseOutput {
-                    model: Some(vox_tts::POCKET_MODEL.into()),
+                    model: Some(vox_tts::CHATTERBOX_MODEL.into()),
                     voice: Some("configured".into()),
                     ..Default::default()
                 },
             )
             .unwrap();
-        assert_eq!(effective.model.as_deref(), Some(POCKET.model));
+        assert_eq!(effective.model.as_deref(), Some(CHATTERBOX.model));
         assert_eq!(effective.voice.as_deref(), Some("configured"));
         assert_eq!(effective.language.as_deref(), Some("en"));
         assert_eq!(
@@ -387,13 +459,13 @@ mod tests {
     }
 
     #[test]
-    fn pocket_is_rejected_if_its_reference_was_not_configured() {
+    fn chatterbox_is_rejected_if_its_reference_was_not_configured() {
         let catalog = VoiceCatalog {
             kokoro: &KOKORO,
-            pocket: None,
+            chatterbox: None,
         };
         assert!(matches!(
-            catalog.select(Model::Kokoro, POCKET.model, "", ""),
+            catalog.select(Model::Kokoro, CHATTERBOX.model, "", ""),
             Err(Error::Unsupported(_))
         ));
         assert!(catalog.select(Model::Kokoro, "", "", "").is_ok());
@@ -403,20 +475,20 @@ mod tests {
     fn model_specific_voice_and_language_overrides_are_validated() {
         let catalog = VoiceCatalog {
             kokoro: &KOKORO,
-            pocket: Some(&POCKET),
+            chatterbox: Some(&CHATTERBOX),
         };
         assert!(catalog
             .select(Model::Kokoro, KOKORO.model, "", "en-us")
             .is_err());
         assert!(catalog
-            .select(Model::Kokoro, POCKET.model, "reader", "en")
+            .select(Model::Kokoro, CHATTERBOX.model, "reader", "en")
             .is_err());
         assert!(catalog
-            .select(Model::Kokoro, POCKET.model, "configured", "fr")
+            .select(Model::Kokoro, CHATTERBOX.model, "configured", "fr")
             .is_err());
         assert_eq!(
             catalog
-                .select(Model::Kokoro, POCKET.model, "configured", "en-us")
+                .select(Model::Kokoro, CHATTERBOX.model, "configured", "en-us")
                 .unwrap()
                 .language,
             "en"

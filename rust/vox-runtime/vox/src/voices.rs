@@ -1,6 +1,5 @@
 use std::{
-    fs,
-    io::{self, Cursor},
+    fs, io,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::{Arc, Mutex},
@@ -10,7 +9,7 @@ use std::{
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use uuid::Uuid;
-use vox_tts::{Pocket, ReferenceVoice, POCKET_MODEL};
+use vox_tts::{decode_reference_wav, ReferenceVoice, CHATTERBOX_MODEL};
 
 const MAX_VOICES: i64 = 128;
 const MAX_NAME_CHARS: usize = 100;
@@ -27,19 +26,37 @@ pub(crate) enum Error {
 pub(crate) struct Metadata {
     id: String,
     name: String,
-    created_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_at: Option<i64>,
     model: &'static str,
     language: &'static str,
     is_cloned: bool,
 }
 
 impl Metadata {
+    pub(crate) fn available(
+        id: &str,
+        name: &str,
+        model: &'static str,
+        language: &'static str,
+        is_cloned: bool,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            created_at: None,
+            model,
+            language,
+            is_cloned,
+        }
+    }
+
     fn new(id: String, name: String, created_at: i64) -> Self {
         Self {
             id,
             name,
-            created_at,
-            model: POCKET_MODEL,
+            created_at: Some(created_at),
+            model: CHATTERBOX_MODEL,
             language: "en",
             is_cloned: true,
         }
@@ -205,35 +222,10 @@ pub(crate) fn valid_id(id: &str) -> bool {
 }
 
 fn decode(wav: &[u8]) -> Result<ReferenceVoice, Error> {
-    let invalid = Error::Invalid("Expected a mono PCM WAV with 1–3 seconds of audible audio");
-    if wav.len() > Pocket::MAX_REFERENCE_BYTES {
-        return Err(Error::Invalid("Voice reference WAV exceeds 512 KiB"));
-    }
-    let mut reader = hound::WavReader::new(Cursor::new(wav)).map_err(|_| invalid)?;
-    let spec = reader.spec();
-    if spec.channels != 1
-        || spec.sample_format != hound::SampleFormat::Int
-        || spec.bits_per_sample != 16
-        || reader.duration() as usize > Pocket::MAX_REFERENCE_SAMPLES
-    {
-        return Err(Error::Invalid(
-            "Expected a mono PCM16 WAV with 1–3 seconds of audible audio",
-        ));
-    }
-    let samples = reader
-        .samples::<i16>()
-        .map(|sample| sample.map(|sample| f32::from(sample) / 32768.0))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| Error::Invalid("Voice reference contains truncated PCM"))?;
-    let reference = ReferenceVoice {
-        samples: Arc::from(samples),
-        sample_rate: spec.sample_rate,
-        transcript: None,
-    };
-    Pocket::validate_reference(&reference).map_err(|_| {
-        Error::Invalid("Pocket requires 1–3 seconds of audible reference audio at 8–48 kHz")
-    })?;
-    Ok(reference)
+    decode_reference_wav(wav).map_err(|error| match error {
+        vox_tts::Error::Invalid(reason) => Error::Invalid(reason),
+        _ => Error::Unavailable,
+    })
 }
 
 impl From<rusqlite::Error> for Error {
@@ -244,6 +236,8 @@ impl From<rusqlite::Error> for Error {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
 
     fn wav(sample: i16, frames: usize) -> Vec<u8> {
@@ -294,11 +288,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn references_from_the_pocket_schema_keep_their_ids_and_audio() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("store");
+        fs::DirBuilder::new().mode(0o700).create(&storage).unwrap();
+        let database = storage.join("voices.sqlite3");
+        let file = fs::OpenOptions::new()
+            .mode(0o600)
+            .write(true)
+            .create_new(true)
+            .open(&database)
+            .unwrap();
+        drop(file);
+        let connection = Connection::open(&database).unwrap();
+        connection.execute_batch("CREATE TABLE voices (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, created_at INTEGER NOT NULL, wav BLOB NOT NULL)").unwrap();
+        let id = "voice_a123a123a123a123a123a123a123a123";
+        connection
+            .execute(
+                "INSERT INTO voices VALUES (?1, ?2, ?3, ?4)",
+                params![id, "Saved", 100, wav(300, 16_000)],
+            )
+            .unwrap();
+        drop(connection);
+        let store = Store::open(&storage).unwrap();
+        let listed = store.list().await.unwrap();
+        assert_eq!(listed[0].id, id);
+        assert_eq!(listed[0].model, CHATTERBOX_MODEL);
+        let reference = store.reference(id).await.unwrap();
+        assert_eq!(reference.samples.len(), 16_000);
+        assert_eq!(reference.samples[0], 300.0 / 32768.0);
+    }
+
+    #[tokio::test]
     async fn invalid_wavs_are_never_committed() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(&directory.path().join("store")).unwrap();
         for sample in [
-            vec![0; Pocket::MAX_REFERENCE_BYTES + 1],
+            vec![0; vox_tts::MAX_REFERENCE_BYTES + 1],
             wav(0, 16_000),
             wav(300, 8_000),
             wav(300, 48_001),
