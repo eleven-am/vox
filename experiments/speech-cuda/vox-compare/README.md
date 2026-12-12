@@ -16,8 +16,11 @@ With each isolated server started and its Parakeet and Kokoro models staged,
 run `contract capture` in the comparison client, using loopback in the same pod
 or explicit isolated ports. Save each run's JSON on the operator side, then run
 `contract compare python.json rust.json`. This checks liveness and readiness
-shapes, the required model IDs, the HTTP WAV default, and gRPC audio framing
-without recording the speech payload. It uses public fixed text and expects
+shapes, the required model IDs, Ferret-style filtered voice discovery,
+Readable-style article MP3, the HTTP WAV default, and gRPC audio framing
+without recording the speech payload. Pass `--fixture` with the same public
+recording for both runs to also check Readable's multipart recording upload.
+The probe uses public fixed text and expects
 the benchmark server's private, keyless listener. This probe does not replace
 the unmodified application checks.
 

@@ -25,8 +25,30 @@ against the configuration used by the consumers before interpreting differences.
 | `GET /v1/models/loaded`, `GET /v1/system/memory`, `POST /v1/system/trim`, `POST /v1/models/{name}/trim`, `POST /v1/models/unload_idle`; gRPC `ListLoaded` | Rust has internal admission, readiness and worker lifecycle controls, not Python's public management contract. | No matching residency/eviction responses. Do not invent memory figures or report unsupported no-ops as success. |
 | `/v1/audio/stream`; gRPC `StreamTranscribe` | Basic PCM16 config/ready/audio/end and final transcript lifecycle; gRPC also accepts raw Opus packets. | Verify request limits and timing fields. Encoded containers, partials, word timestamps and context are not supported. |
 | `/v1/audio/transcriptions/stream`, `/v1/audio/speech/stream` | Not ported. | These are standalone bidirectional operations, distinct from realtime STT and conversations. |
-| gRPC `Converse`, `RtcService`, `POST /v1/rtc/sessions`, PondSocket `/v1/socket`, RTC events and Opus | Rust has the existing SDK entry points, previews, cancellation, and confirmed spoken-prefix reporting on server-paced RTC. Reaped Parakeet exits have a bounded retry for live finals. | Verify defaults, event payloads and ordering, reconnect/replacement, post-recovery calls, audible playout, and resources using unchanged applications. Some optional session fields and behavior still differ. |
+| gRPC `Converse`, `RtcService`, `POST /v1/rtc/sessions`, PondSocket `/v1/socket`, RTC events and Opus | Rust has the existing SDK entry points, previews, cancellation, and confirmed spoken-prefix reporting on server-paced RTC. Reaped Parakeet exits have a bounded retry for live finals. | Both current consumers request speech context, which Rust rejects during session setup. Also verify defaults, event ordering, reconnect/replacement, post-recovery calls, audible playout, and resources. |
 | gRPC reflection; HTTP OpenAPI/docs | No equivalent Rust discovery verified. | Treat descriptors/docs as separate compatibility surfaces for dynamic clients and operator tooling. |
+
+## Unchanged consumer contracts
+
+- Readable source at
+  [`499edbe`](https://github.com/eleven-am/readable/commit/499edbe6b066145404802c10ca2ea652d66689f3)
+  uses Go RTC SDK 0.2.7 and the JS RTC client 0.2.5 range. Its upload client
+  always sends the multipart `speech_context` boolean and expects JSON
+  `text`. Article synthesis requests MP3 and removes optional ID3 metadata.
+  Its call manager explicitly enables speech context and derives agent context
+  from the returned emotion, vocal-event, and sound spans.
+- Ferret source at
+  [`654096a`](https://github.com/eleven-am/ferret/commit/654096ae5bba66f0ef7bba3601cb6f2fb866b027)
+  uses RTC server 0.2.8 and client 0.2.5. Before starting a call it requires
+  the configured STT model, TTS model and voice to be present in discovery.
+  It requests speech context on every call and uses the returned spans in
+  the agent. Its recording upload expects JSON `text`.
+
+Python speech context uses bounded SenseVoice and YAMNet analysis, with a v2
+payload that distinguishes complete, partial, and failed tracking. A missing
+or synthetic success payload does not satisfy this contract. The source checks
+above identify acceptance cases; neither application has been run against the
+Rust candidate.
 
 ## Required acceptance runs
 

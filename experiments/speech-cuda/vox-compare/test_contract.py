@@ -1,7 +1,8 @@
 import struct
 import unittest
+from unittest.mock import Mock, mock_open
 
-from contract import differences, model_names, wav_observation
+from contract import differences, model_names, readable_recording_payload, wav_observation
 
 
 class ContractTest(unittest.TestCase):
@@ -32,3 +33,13 @@ class ContractTest(unittest.TestCase):
     def test_catalog_requires_both_observed_models(self):
         with self.assertRaisesRegex(ValueError, "parakeet-stt"):
             model_names(["kokoro-tts:v1.0"], str)
+
+    def test_recording_uses_readable_multipart_defaults_without_publishing_audio(self):
+        fixture = Mock(name="fixture")
+        fixture.name = "public.wav"
+        fixture.open = mock_open(read_data=b"audio-content")
+        payload = readable_recording_payload(fixture, "fixture-boundary")
+        self.assertIn(b'filename="public.wav"\r\n', payload)
+        self.assertIn(b'name="speech_context"\r\n\r\nfalse', payload)
+        self.assertIn(b'name="temperature"\r\n\r\n0', payload)
+        self.assertTrue(payload.endswith(b"\r\n--fixture-boundary--\r\n"))

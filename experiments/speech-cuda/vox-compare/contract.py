@@ -2,6 +2,7 @@ import argparse
 import http.client
 import json
 import struct
+import uuid
 from pathlib import Path
 
 import grpc
@@ -12,6 +13,7 @@ from vox.grpc import vox_pb2_grpc as services
 
 EXPECTED_MODELS = {"parakeet-stt:tdt-0.6b-v3", "kokoro-tts:v1.0"}
 SPEECH_TEXT = "This is the Vox compatibility check."
+MAX_FIXTURE_BYTES = 16 * 1024 * 1024
 
 
 def request(connection, method, route, payload=None, headers=None, capture_limit=1024 * 1024):
@@ -50,7 +52,7 @@ def wav_observation(audio):
     }
 
 
-def observe_http(host, port):
+def observe_http(host, port, fixture):
     connection = http.client.HTTPConnection(host, port, timeout=30)
     try:
         probes = {}
@@ -61,6 +63,11 @@ def observe_http(host, port):
         if status != 200:
             raise ValueError(f"HTTP model discovery failed with {status}")
         models = model_names(json.loads(body)["models"], lambda model: model["name"])
+        status, _, body = request(
+            connection, "GET", "/v1/audio/voices?model=kokoro-tts%3Av1.0"
+        )
+        if status != 200 or not any(voice["id"] == "af_heart" for voice in json.loads(body)["voices"]):
+            raise ValueError("Selected Kokoro voice is missing from filtered discovery")
         status, headers, audio = request(
             connection,
             "POST",
@@ -76,9 +83,76 @@ def observe_http(host, port):
             "attachment": headers.get("Content-Disposition"),
             **wav_observation(audio),
         }
-        return {"probes": probes, "models": models, "speech": speech}
+        status, headers, mp3 = request(
+            connection,
+            "POST",
+            "/v1/audio/speech",
+            json.dumps({
+                "input": SPEECH_TEXT,
+                "model": "kokoro-tts:v1.0",
+                "voice": "af_heart",
+                "response_format": "mp3",
+            }),
+            {"Content-Type": "application/json"},
+            capture_limit=64 * 1024,
+        )
+        if status != 200 or not (mp3.startswith(b"ID3") or mp3.startswith(b"\xff")):
+            raise ValueError(f"Article MP3 synthesis failed with {status}")
+        return {
+            "probes": probes,
+            "models": models,
+            "filtered_voice_found": True,
+            "speech": speech,
+            "article_speech": {"content_type": headers.get_content_type()},
+            **({"recording": observe_recording(connection, fixture)} if fixture else {}),
+        }
     finally:
         connection.close()
+
+
+def readable_recording_payload(fixture, boundary):
+    with fixture.open("rb") as file:
+        audio = file.read(MAX_FIXTURE_BYTES + 1)
+    if not audio or len(audio) > MAX_FIXTURE_BYTES:
+        raise ValueError("Expected a nonempty public fixture no larger than 16 MiB")
+    filename = fixture.name
+    if not filename or any(character in filename for character in '\r\n"'):
+        raise ValueError("Invalid fixture filename")
+    prefix = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+        "Content-Type: application/octet-stream\r\n\r\n"
+    ).encode()
+    fields = {
+        "model": "parakeet-stt:tdt-0.6b-v3",
+        "language": "en",
+        "response_format": "json",
+        "temperature": "0",
+        "speech_context": "false",
+    }
+    suffix = "".join(
+        f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}'
+        for name, value in fields.items()
+    )
+    return prefix + audio + (suffix + f"\r\n--{boundary}--\r\n").encode()
+
+
+def observe_recording(connection, fixture):
+    boundary = uuid.uuid4().hex
+    status, _, raw = request(
+        connection,
+        "POST",
+        "/v1/audio/transcriptions",
+        readable_recording_payload(fixture, boundary),
+        {"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    if status != 200:
+        raise ValueError(f"Readable-style transcription request failed with {status}")
+    recording = json.loads(raw)
+    transcript = recording.get("text")
+    if not isinstance(transcript, str) or not transcript.strip():
+        raise ValueError("Recording transcription did not deliver nonempty text")
+    return {"keys": sorted(recording), "nonempty_text": True}
 
 
 def observe_grpc(address):
@@ -126,13 +200,14 @@ def main():
     capture.add_argument("--host", default="127.0.0.1")
     capture.add_argument("--http-port", type=int, default=11435)
     capture.add_argument("--grpc-port", type=int, default=9090)
+    capture.add_argument("--fixture", type=Path)
     compare = subcommands.add_parser("compare")
     compare.add_argument("python", type=Path)
     compare.add_argument("rust", type=Path)
     args = parser.parse_args()
     if args.action == "capture":
         print(json.dumps({
-            "http": observe_http(args.host, args.http_port),
+            "http": observe_http(args.host, args.http_port, args.fixture),
             "grpc": observe_grpc(f"{args.host}:{args.grpc_port}"),
         }, sort_keys=True))
         return 0
