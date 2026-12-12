@@ -912,14 +912,14 @@ impl LiveDecoder {
         let result = running.work.as_mut().await;
         let admission = running.admission.clone();
         let purpose = running.purpose;
-        let evidence_busy =
-            matches!(purpose, DecodePurpose::Evidence(_)) && matches!(&result, Err(Error::Busy));
-        *self = if result.is_ok() || evidence_busy {
+        let evidence_skipped = matches!(purpose, DecodePurpose::Evidence(_))
+            && matches!(&result, Err(Error::Busy | Error::WorkerInterrupted(_)));
+        *self = if result.is_ok() || evidence_skipped {
             Self::Idle(admission)
         } else {
             Self::Failed
         };
-        if evidence_busy {
+        if evidence_skipped {
             return Ok(None);
         }
         let recognition = result?;

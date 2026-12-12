@@ -203,6 +203,7 @@ impl From<Error> for ApiError {
             Error::Invalid(reason) => Self::invalid(reason),
             Error::Missing => Self::new(StatusCode::NOT_FOUND, "Unknown voice ID"),
             Error::Full => Self::new(StatusCode::CONFLICT, "The voice store is full"),
+            Error::Busy => Self::new(StatusCode::TOO_MANY_REQUESTS, "Voice storage is busy"),
             Error::Unavailable => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Voice storage is unavailable",

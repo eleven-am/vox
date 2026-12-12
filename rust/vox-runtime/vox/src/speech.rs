@@ -91,7 +91,9 @@ impl From<vox_stt::Error> for Error {
                 Self::Invalid("Unable to decode the uploaded audio")
             }
             vox_stt::Error::Busy => Self::Busy,
-            vox_stt::Error::Closed | vox_stt::Error::Model(_) => Self::Unavailable,
+            vox_stt::Error::Closed
+            | vox_stt::Error::Model(_)
+            | vox_stt::Error::WorkerInterrupted(_) => Self::Unavailable,
             _ => Self::Internal,
         }
     }

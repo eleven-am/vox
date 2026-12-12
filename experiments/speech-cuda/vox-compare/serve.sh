@@ -49,14 +49,34 @@ min_free=$(gpu_free)
 peak_ram=unavailable
 peak_vox_vram=unavailable
 memory_peak=/sys/fs/cgroup/memory.peak
+chatterbox_seen=false
+idle_reclaimed=false
+idle_samples=0
 
 sample_bundle_resources() {
-    local free vox_vram
+    local free workers vox_vram chatterbox_mib ram_now
     [[ "$arm" == bundled ]] || return 0
     free=$(gpu_free)
     if (( free < min_free )); then min_free=$free; fi
-    vox_vram=$(nvidia-smi --query-compute-apps=process_name,used_gpu_memory --format=csv,noheader,nounits |
-        awk -F ', *' '$1 ~ /vox-(stt|kokoro|chatterbox)-cuda-worker$/ && $2 ~ /^[0-9]+$/ { total += $2; found=1 } END { if (found) print total }')
+    workers=$(nvidia-smi --query-compute-apps=process_name,used_gpu_memory --format=csv,noheader,nounits)
+    vox_vram=$(awk -F ', *' '$1 ~ /vox-(stt|kokoro|chatterbox)-cuda-worker$/ && $2 ~ /^[0-9]+$/ { total += $2; found=1 } END { if (found) print total }' <<<"$workers")
+    chatterbox_mib=$(awk -F ', *' '$1 ~ /vox-chatterbox-cuda-worker$/ && $2 ~ /^[0-9]+$/ { total += $2 } END { print total+0 }' <<<"$workers")
+    ram_now=unavailable
+    if [[ -r /sys/fs/cgroup/memory.current ]]; then read -r ram_now </sys/fs/cgroup/memory.current; fi
+    if (( chatterbox_mib > 0 )) && [[ "$chatterbox_seen" == false ]]; then
+        chatterbox_seen=true
+        printf 'VOX_BUNDLE_RESIDENCY state=loaded free_gpu_mib=%s chatterbox_mib=%s cgroup_current_bytes=%s\n' "$free" "$chatterbox_mib" "$ram_now"
+    elif [[ -e /assets/chatterbox-idle-start ]] && (( chatterbox_mib == 0 )) &&
+            [[ -n "$vox_vram" && "$chatterbox_seen" == true && "$idle_reclaimed" == false ]]; then
+        idle_samples=$(( idle_samples + 1 ))
+        if (( idle_samples >= 3 )); then
+            idle_reclaimed=true
+            printf 'VOX_BUNDLE_RESIDENCY state=released free_gpu_mib=%s cgroup_current_bytes=%s\n' "$free" "$ram_now"
+            touch /assets/chatterbox-released
+        fi
+    else
+        idle_samples=0
+    fi
     if [[ -n "$vox_vram" ]] && { [[ "$peak_vox_vram" == unavailable ]] || (( vox_vram > peak_vox_vram )); }; then
         peak_vox_vram=$vox_vram
     fi
@@ -113,8 +133,8 @@ mark ready
 while kill -0 "$pid" 2>/dev/null; do
     sample_bundle_resources
     if [[ "$arm" == bundled && -e /assets/client-done ]]; then
-        printf 'VOX_BUNDLE_RESOURCES min_gpu_free_mib=%s sampled_vox_gpu_mib=%s container_peak_ram_bytes=%s\n' \
-            "$min_free" "$peak_vox_vram" "$peak_ram"
+        printf 'VOX_BUNDLE_RESOURCES min_gpu_free_mib=%s sampled_vox_gpu_mib=%s container_peak_ram_bytes=%s chatterbox_idle_reclaimed=%s\n' \
+            "$min_free" "$peak_vox_vram" "$peak_ram" "$idle_reclaimed"
     fi
     [[ ! -e /assets/client-done ]] || exit 0
     require_headroom 2048

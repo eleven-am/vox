@@ -126,16 +126,34 @@ fn configured_chatterbox(
     if reference.is_none() && !voice_storage {
         return Ok(None);
     }
-    Ok(Some(ChatterboxVoice {
-        config: ChatterboxConfig {
-            cuda_worker: PathBuf::from("/usr/local/bin/vox-chatterbox-cuda-worker"),
-            model_directory: models.join("chatterbox"),
-            cuda_device: 0,
-        },
-        reference,
-    }))
+    let mut config = ChatterboxConfig::new(
+        PathBuf::from("/usr/local/bin/vox-chatterbox-cuda-worker"),
+        models.join("chatterbox"),
+        0,
+    );
+    if let Some(value) = chatterbox_setting("VOX_CHATTERBOX_MIN_FREE_VRAM_MIB")? {
+        config.minimum_free_vram_mib = value;
+    }
+    if let Some(value) = chatterbox_setting("VOX_CHATTERBOX_MIN_FREE_RAM_MIB")? {
+        config.minimum_free_ram_mib = value;
+    }
+    if let Some(value) = chatterbox_setting("VOX_CHATTERBOX_IDLE_SECONDS")? {
+        config.idle_timeout = std::time::Duration::from_secs(value);
+    }
+    Ok(Some(ChatterboxVoice { config, reference }))
 }
 
+fn chatterbox_setting(name: &str) -> Result<Option<u64>, vox_tts::Error> {
+    match env::var(name) {
+        Ok(value) => value.parse().map(Some).map_err(|_| {
+            vox_tts::Error::Invalid("Chatterbox memory and idle settings must be integers")
+        }),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(_) => Err(vox_tts::Error::Invalid(
+            "Invalid Chatterbox memory or idle setting",
+        )),
+    }
+}
 fn start_models(
     parakeet: &OsStr,
     warmup: &OsStr,

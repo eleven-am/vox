@@ -1,9 +1,14 @@
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
 
-use tokio::{sync::Mutex, time::timeout};
+use tokio::{
+    sync::{watch, Mutex},
+    task::JoinHandle,
+    time::{sleep_until, timeout, Instant},
+};
 use vox_runtime::cuda::{
+    headroom::{available_ram_mib, available_vram_mib},
     reference::{encode_reference_request, validate_reference},
-    Worker,
+    Worker, MAX_SYNTHESIS_SECONDS,
 };
 
 use crate::{
@@ -14,30 +19,42 @@ use crate::{
 
 pub const CHATTERBOX_MODEL: &str = "chatterbox-tts-turbo:0.1.7";
 const SAMPLE_RATE: u32 = 24_000;
-const MAX_SAMPLES: usize = 90 * SAMPLE_RATE as usize;
+const MAX_SAMPLES: usize = (MAX_SYNTHESIS_SECONDS * SAMPLE_RATE) as usize;
 const SYNTHESIS_DEADLINE: Duration = Duration::from_secs(30);
+const LOAD_RETRY_DELAY: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct ChatterboxConfig {
     pub cuda_worker: PathBuf,
     pub model_directory: PathBuf,
     pub cuda_device: u32,
+    pub minimum_free_vram_mib: u64,
+    pub minimum_free_ram_mib: u64,
+    pub idle_timeout: Duration,
 }
 
 pub struct Chatterbox {
-    worker: Mutex<ChatterboxWorker>,
+    worker: Arc<Mutex<ChatterboxWorker>>,
+    activity: watch::Sender<Option<Instant>>,
+    reaper: JoinHandle<()>,
 }
 
 struct ChatterboxWorker {
     config: ChatterboxConfig,
     process: Option<Worker>,
+    phrase_leases: Arc<()>,
+    retry_at: Option<Instant>,
     recovery: TransportRecovery,
+    unreaped: bool,
+    #[cfg(test)]
+    fake_headroom: bool,
 }
 
 pub struct ChatterboxPhrase {
     text: String,
     speed: f32,
     reference: ReferenceVoice,
+    worker_lease: Arc<()>,
 }
 
 impl Chatterbox {
@@ -49,13 +66,99 @@ impl Chatterbox {
                 "Chatterbox worker and model paths are required",
             ));
         }
+        if config.minimum_free_vram_mib == 0
+            || config.minimum_free_ram_mib == 0
+            || !(Duration::from_secs(1)..=Duration::from_secs(3600)).contains(&config.idle_timeout)
+        {
+            return Err(Error::Invalid(
+                "Chatterbox needs positive memory and bounded idle limits",
+            ));
+        }
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|_| Error::Invalid("Chatterbox requires a Tokio runtime"))?;
+        let worker = Arc::new(Mutex::new(ChatterboxWorker {
+            config,
+            process: None,
+            phrase_leases: Arc::new(()),
+            retry_at: None,
+            recovery: TransportRecovery::default(),
+            unreaped: false,
+            #[cfg(test)]
+            fake_headroom: false,
+        }));
+        let (activity, idle) = watch::channel(None);
+        let reaper = runtime.spawn(reap_idle(Arc::downgrade(&worker), idle));
         Ok(Self {
-            worker: Mutex::new(ChatterboxWorker {
-                config,
-                process: None,
-                recovery: TransportRecovery::default(),
-            }),
+            worker,
+            activity,
+            reaper,
         })
+    }
+}
+
+impl ChatterboxConfig {
+    pub fn new(cuda_worker: PathBuf, model_directory: PathBuf, cuda_device: u32) -> Self {
+        Self {
+            cuda_worker,
+            model_directory,
+            cuda_device,
+            minimum_free_vram_mib: 6 * 1024,
+            minimum_free_ram_mib: 3 * 1024,
+            idle_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+impl Drop for Chatterbox {
+    fn drop(&mut self) {
+        self.reaper.abort();
+    }
+}
+
+async fn reap_idle(
+    worker: std::sync::Weak<Mutex<ChatterboxWorker>>,
+    mut activity: watch::Receiver<Option<Instant>>,
+) {
+    loop {
+        let deadline = *activity.borrow_and_update();
+        match deadline {
+            None => {
+                if activity.changed().await.is_err() {
+                    return;
+                }
+            }
+            Some(deadline) => tokio::select! {
+                biased;
+                changed = activity.changed() => if changed.is_err() { return },
+                _ = sleep_until(deadline) => {
+                    let Some(owner) = worker.upgrade() else { return };
+                    let mut worker = owner.lock().await;
+                    if *activity.borrow() != Some(deadline) {
+                        continue;
+                    }
+                    if Arc::strong_count(&worker.phrase_leases) > 1 {
+                        let retry = Instant::now() + worker.config.idle_timeout;
+                        drop(worker);
+                        tokio::select! {
+                            changed = activity.changed() => if changed.is_err() { return },
+                            _ = sleep_until(retry) => (),
+                        }
+                        continue;
+                    }
+                    if let Some(process) = worker.process.as_mut() {
+                        if !process.stop_and_reap().await {
+                            worker.unreaped = true;
+                        } else {
+                            worker.process.take();
+                        }
+                    }
+                    drop(worker);
+                    if activity.changed().await.is_err() {
+                        return;
+                    }
+                }
+            },
+        }
     }
 }
 
@@ -102,14 +205,20 @@ impl Synthesizer for Chatterbox {
             ));
         }
         let reference = reference_voice(&request)?;
+        let mut worker = self.worker.lock().await;
+        worker.ensure_started().await?;
+        self.activity
+            .send_replace(Some(Instant::now() + worker.config.idle_timeout));
         Ok(vec![ChatterboxPhrase {
             text,
             speed: request.speed,
             reference: reference.clone(),
+            worker_lease: Arc::clone(&worker.phrase_leases),
         }])
     }
 
     async fn synthesize(&self, phrase: Self::Prepared) -> Result<Pcm> {
+        let _lease = phrase.worker_lease;
         let payload = encode_reference_request(
             phrase.text,
             phrase.speed,
@@ -117,8 +226,11 @@ impl Synthesizer for Chatterbox {
             &phrase.reference.samples,
         )
         .map_err(model_error)?;
-        let mut worker = self.worker.lock().await;
-        worker.synthesize(&payload).await
+        let mut worker = self.worker.try_lock().map_err(|_| Error::Busy)?;
+        let result = worker.synthesize(&payload).await;
+        self.activity
+            .send_replace(Some(Instant::now() + worker.config.idle_timeout));
+        result
     }
 }
 
@@ -133,27 +245,67 @@ fn reference_voice(request: &Request) -> Result<&ReferenceVoice> {
 
 impl ChatterboxWorker {
     async fn ensure_started(&mut self) -> Result<()> {
-        if self.process.is_none() {
-            self.process = Some(
-                Worker::start(
-                    &self.config.cuda_worker,
-                    vec![
-                        self.config.model_directory.clone().into_os_string(),
-                        self.config.cuda_device.to_string().into(),
-                    ],
-                )
-                .await
-                .map_err(|error| Error::Model(format!("Chatterbox startup: {error}")))?,
-            );
+        if self.unreaped {
+            return Err(Error::WorkerUnavailable(
+                "Chatterbox worker termination was not confirmed".into(),
+            ));
         }
-        Ok(())
+        if self.process.is_some() {
+            return Ok(());
+        }
+        if self.retry_at.is_some_and(|retry| Instant::now() < retry) {
+            return Err(Error::Busy);
+        }
+        let result = self.start_with_headroom().await;
+        match result {
+            Ok(worker) => {
+                self.process = Some(worker);
+                self.retry_at = None;
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                self.retry_at = Some(Instant::now() + LOAD_RETRY_DELAY);
+                Err(Error::Busy)
+            }
+            Err(error) => {
+                self.retry_at = Some(Instant::now() + LOAD_RETRY_DELAY);
+                Err(Error::WorkerInterrupted(format!(
+                    "Chatterbox startup: {error}"
+                )))
+            }
+        }
+    }
+
+    async fn start_with_headroom(&self) -> io::Result<Worker> {
+        let config = &self.config;
+        #[cfg(test)]
+        let fake_headroom = self.fake_headroom;
+        #[cfg(not(test))]
+        let fake_headroom = false;
+        if !fake_headroom {
+            let vram = available_vram_mib(config.cuda_device).await?;
+            let ram = available_ram_mib()?;
+            config.require_headroom(vram, ram)?;
+        }
+        Worker::start(
+            &config.cuda_worker,
+            vec![
+                config.model_directory.clone().into_os_string(),
+                config.cuda_device.to_string().into(),
+            ],
+        )
+        .await
     }
 
     async fn synthesize(&mut self, payload: &[u8]) -> Result<Pcm> {
-        self.ensure_started().await?;
+        if self.unreaped {
+            return Err(Error::Model(
+                "Chatterbox worker termination was not confirmed".into(),
+            ));
+        }
         let Some(process) = self.process.as_mut() else {
             return Err(Error::WorkerInterrupted(
-                "Chatterbox worker is restarting".into(),
+                "Chatterbox worker is unavailable for this phrase".into(),
             ));
         };
         let failure = match timeout(
@@ -162,6 +314,11 @@ impl ChatterboxWorker {
         )
         .await
         {
+            Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidInput => {
+                return Err(Error::Invalid(
+                    "Chatterbox could not render this phrase within the audio limit",
+                ));
+            }
             Ok(Ok(mut samples)) if valid_pcm(&samples, MAX_SAMPLES) => {
                 for sample in &mut samples {
                     *sample = sample.clamp(-1.0, 1.0);
@@ -183,7 +340,11 @@ impl ChatterboxWorker {
             io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::TimedOut
         );
         let reaped = process.stop_and_reap().await;
-        self.process = None;
+        if reaped {
+            self.process = None;
+        } else {
+            self.unreaped = true;
+        }
         if self.recovery.allow_restart(closed && reaped) {
             Err(Error::WorkerInterrupted(failure.to_string()))
         } else if !reaped {
@@ -196,20 +357,52 @@ impl ChatterboxWorker {
     }
 }
 
+impl ChatterboxConfig {
+    fn require_headroom(&self, vram_mib: u64, ram_mib: u64) -> io::Result<()> {
+        if vram_mib >= self.minimum_free_vram_mib && ram_mib >= self.minimum_free_ram_mib {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "not enough measured memory to load Chatterbox",
+            ))
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::{fs, os::unix::fs::PermissionsExt};
 
     use super::*;
 
+    #[test]
+    fn cold_start_requires_both_ram_and_vram_headroom() {
+        let config = ChatterboxConfig::new("worker".into(), "models".into(), 0);
+        let vram = config.minimum_free_vram_mib;
+        let ram = config.minimum_free_ram_mib;
+        assert!(config.require_headroom(vram, ram).is_ok());
+        assert_eq!(
+            config.require_headroom(vram - 1, ram).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            config.require_headroom(vram, ram - 1).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
     #[tokio::test]
-    async fn cancellation_does_not_desynchronize_the_next_voice_request() {
+    async fn cold_worker_leaves_gpu_lane_open_and_reloads_after_idle() {
         let directory = tempfile::tempdir().unwrap();
         let worker = directory.path().join("worker");
         fs::write(
             &worker,
             r#"#!/bin/sh
 printf x >> "$1/starts"
+while [ ! -e "$1/allow-startup" ]; do
+    sleep 0.02
+done
 printf '%s\n' 'vox: cuda startup complete' >&2
 printf '%s\n' '{"status":"ready"}'
 request=0
@@ -225,16 +418,12 @@ done
         )
         .unwrap();
         fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
-        let tts = crate::Tts::new(
-            vox_runtime::Gpu::start().unwrap(),
-            Chatterbox::new(ChatterboxConfig {
-                cuda_worker: worker,
-                model_directory: directory.path().into(),
-                cuda_device: 0,
-            })
-            .unwrap(),
-        )
-        .unwrap();
+        let mut config = ChatterboxConfig::new(worker, directory.path().into(), 0);
+        config.idle_timeout = Duration::from_secs(3);
+        let chatterbox = Chatterbox::new(config).unwrap();
+        chatterbox.worker.lock().await.fake_headroom = true;
+        let gpu = vox_runtime::Gpu::start().unwrap();
+        let tts = crate::Tts::new(gpu.clone(), chatterbox).unwrap();
         let request = Request {
             usage: crate::Usage::Reply,
             voice: Voice::Reference(ReferenceVoice {
@@ -249,6 +438,27 @@ done
             .from_text(request.clone(), "First request.".into())
             .unwrap();
         timeout(Duration::from_secs(8), async {
+            while !directory.path().join("starts").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let recognition = timeout(
+            Duration::from_secs(1),
+            gpu.run(
+                vox_runtime::Engine::Recognition,
+                vox_runtime::Class::LiveFinal,
+                1,
+                async { "live work completed" },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(recognition, "live work completed");
+        fs::write(directory.path().join("allow-startup"), []).unwrap();
+        timeout(Duration::from_secs(8), async {
             while !directory.path().join("request-1").exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -256,7 +466,9 @@ done
         .await
         .unwrap();
         drop(first);
-        let mut second = tts.from_text(request, "Second request.".into()).unwrap();
+        let mut second = tts
+            .from_text(request.clone(), "Second request.".into())
+            .unwrap();
         let completed = timeout(Duration::from_secs(8), async {
             while let Some(event) = second.next_event().await.unwrap() {
                 if matches!(event, crate::Event::Completed { .. }) {
@@ -270,6 +482,15 @@ done
         assert!(completed);
         assert!(directory.path().join("request-2").exists());
         assert_eq!(fs::read(directory.path().join("starts")).unwrap(), b"x");
+        drop(second);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let mut after_idle = tts.from_text(request, "After idle.".into()).unwrap();
+        timeout(Duration::from_secs(8), async {
+            while after_idle.next_event().await.unwrap().is_some() {}
+        })
+        .await
+        .unwrap();
+        assert_eq!(fs::read(directory.path().join("starts")).unwrap(), b"xx");
         tts.shutdown();
     }
 }

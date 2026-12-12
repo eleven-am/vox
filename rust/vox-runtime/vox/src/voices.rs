@@ -8,17 +8,20 @@ use std::{
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 use vox_tts::{decode_reference_wav, ReferenceVoice, CHATTERBOX_MODEL};
 
 const MAX_VOICES: i64 = 128;
 const MAX_NAME_CHARS: usize = 100;
+const MAX_STORE_OPERATIONS: usize = 4;
 
 #[derive(Debug)]
 pub(crate) enum Error {
     Invalid(&'static str),
     Missing,
     Full,
+    Busy,
     Unavailable,
 }
 
@@ -64,7 +67,12 @@ impl Metadata {
 }
 
 #[derive(Clone)]
-pub(crate) struct Store(Arc<Mutex<Connection>>);
+pub(crate) struct Store(Arc<Database>);
+
+struct Database {
+    connection: Mutex<Connection>,
+    operations: Arc<Semaphore>,
+}
 
 impl Store {
     pub(crate) fn open(directory: &Path) -> io::Result<Self> {
@@ -120,7 +128,10 @@ impl Store {
                  );",
             )
             .map_err(io::Error::other)?;
-        Ok(Self(Arc::new(Mutex::new(connection))))
+        Ok(Self(Arc::new(Database {
+            connection: Mutex::new(connection),
+            operations: Arc::new(Semaphore::new(MAX_STORE_OPERATIONS)),
+        })))
     }
 
     pub(crate) async fn register(&self, name: String, wav: Vec<u8>) -> Result<Metadata, Error> {
@@ -198,9 +209,15 @@ impl Store {
         &self,
         operation: impl FnOnce(&mut Connection) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let connection = self.0.clone();
+        let database = self.0.clone();
+        let slot = database
+            .operations
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::Busy)?;
         tokio::task::spawn_blocking(move || {
-            let mut connection = connection.lock().map_err(|_| Error::Unavailable)?;
+            let _slot = slot;
+            let mut connection = database.connection.lock().map_err(|_| Error::Unavailable)?;
             operation(&mut connection)
         })
         .await
@@ -334,6 +351,52 @@ mod tests {
                 store.register("Rejected".into(), sample).await,
                 Err(Error::Invalid(_))
             ));
+        }
+        assert!(store.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_store_caller_does_not_release_active_database_capacity() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store")).unwrap();
+        let mut operations = Vec::new();
+        for index in 0..MAX_STORE_OPERATIONS {
+            let store = store.clone();
+            let (entered, started) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let task = tokio::spawn(async move {
+                store
+                    .run(move |_| {
+                        let _ = entered.send(());
+                        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                        Ok(())
+                    })
+                    .await
+            });
+            let first_started = if index == 0 {
+                started.await.unwrap();
+                None
+            } else {
+                Some(started)
+            };
+            operations.push((task, first_started, release));
+        }
+        let (caller, _, release) = operations.remove(0);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while store.0.operations.available_permits() != 0 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::task::yield_now().await;
+        }
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert!(matches!(store.list().await, Err(Error::Busy)));
+        release.send(()).unwrap();
+        for (_, _, release) in &operations {
+            release.send(()).unwrap();
+        }
+        for (task, started, _) in operations {
+            started.unwrap().await.unwrap();
+            task.await.unwrap().unwrap();
         }
         assert!(store.list().await.unwrap().is_empty());
     }

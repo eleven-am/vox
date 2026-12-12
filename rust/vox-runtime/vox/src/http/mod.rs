@@ -53,9 +53,24 @@ pub fn router(vox: Arc<Vox>, key: Option<String>, upload_bytes: usize) -> io::Re
     Ok(routes(app.uploads.body_limit())
         .layer(middleware::from_fn_with_state(key.clone(), authenticate))
         .merge(voices::routes(key))
+        .route("/v1/health", get(readiness))
         .with_state(app))
 }
 
+async fn readiness(State(app): State<App>) -> StatusCode {
+    readiness_status(
+        app.vox.stt.is_ready(),
+        app.vox.kokoro().load().gpu.available,
+    )
+}
+
+fn readiness_status(recognition: bool, default_synthesis: bool) -> StatusCode {
+    if recognition && default_synthesis {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
 fn routes(upload_body_limit: usize) -> Router<App> {
     Router::new()
         .route("/v1/models", get(list_models))
@@ -304,6 +319,19 @@ impl IntoResponse for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readiness_requires_both_default_engines() {
+        assert_eq!(readiness_status(true, true), StatusCode::OK);
+        assert_eq!(
+            readiness_status(false, true),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            readiness_status(true, false),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
 
     #[test]
     fn speech_has_openai_defaults_and_explicit_format_rejection() {

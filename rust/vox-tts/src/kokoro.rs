@@ -7,13 +7,16 @@ use tokio::{
     sync::Mutex,
     time::timeout,
 };
-use vox_runtime::{cuda::Worker, Engine, Gpu};
+use vox_runtime::{
+    cuda::{Worker, MAX_SYNTHESIS_SECONDS},
+    Engine, Gpu,
+};
 
 use crate::worker_support::{model_error, valid_pcm, TransportRecovery};
 use crate::{Capabilities, Error, Pcm, Request, Result, Synthesizer, Tts, Voice, VoiceInfo};
 
 pub(crate) const SAMPLE_RATE: u32 = 24_000;
-pub(crate) const MAX_PCM_SAMPLES: usize = 30 * SAMPLE_RATE as usize;
+pub(crate) const MAX_PCM_SAMPLES: usize = (MAX_SYNTHESIS_SECONDS * SAMPLE_RATE) as usize;
 const MAX_IPA: usize = 220;
 const MAX_IPA_BYTES: u64 = 8192;
 const PHONEMIZE_DEADLINE: Duration = Duration::from_secs(3);
@@ -297,7 +300,7 @@ impl Synthesizer for Kokoro {
                     io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
                 ),
             ),
-            Err(_) => ("exceeded the synthesis deadline".into(), false),
+            Err(_) => ("exceeded the synthesis deadline".into(), true),
         };
         let reaped = match state.process.take() {
             Some(mut worker) => worker.stop_and_reap().await,

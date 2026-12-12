@@ -5,6 +5,7 @@ use tokio::{
     task::{AbortHandle, JoinHandle},
 };
 use unicode_segmentation::UnicodeSegmentation;
+use vox_runtime::cuda::MAX_SYNTHESIS_SECONDS;
 use vox_runtime::{Class, Engine, Gpu, Outcome, QueueLoad};
 
 use crate::{
@@ -17,7 +18,6 @@ const OUTPUT_PACKETS: usize = 4;
 const OUTPUT_BLOCK_SAMPLES: usize = 2048;
 const MAX_REPLY_JOBS: usize = 8;
 const MAX_ARTICLE_JOBS: usize = 2;
-const MAX_CHUNK_SECONDS: usize = 30;
 const MAX_INLINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug)]
@@ -419,7 +419,7 @@ async fn publish_audio(output: &mpsc::Sender<Event>, pcm: Pcm, rate: u32) -> Res
 fn validate_pcm(pcm: Pcm, rate: u32) -> Result<Pcm> {
     if pcm.sample_rate != rate
         || pcm.samples.is_empty()
-        || pcm.samples.len() > rate as usize * MAX_CHUNK_SECONDS
+        || pcm.samples.len() > (rate * MAX_SYNTHESIS_SECONDS) as usize
         || pcm
             .samples
             .iter()

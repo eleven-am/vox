@@ -190,11 +190,11 @@ impl ServerInstance {
                     model_directory: assets.join("kokoro"),
                 },
                 Some(ChatterboxVoice {
-                    config: vox_tts::ChatterboxConfig {
-                        cuda_worker: binaries.join("vox-chatterbox-cuda-worker"),
-                        cuda_device: 0,
-                        model_directory: assets.join("chatterbox"),
-                    },
+                    config: vox_tts::ChatterboxConfig::new(
+                        binaries.join("vox-chatterbox-cuda-worker"),
+                        assets.join("chatterbox"),
+                        0,
+                    ),
                     reference: Some(read_reference_wav(configured).unwrap()),
                 }),
                 Some(storage),

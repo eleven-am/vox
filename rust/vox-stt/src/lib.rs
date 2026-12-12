@@ -26,7 +26,7 @@ pub use smart_turn::SmartTurn;
 pub use smart_turn::COMPLETE_THRESHOLD as SMART_TURN_THRESHOLD;
 pub use turn_endpoint::ENDPOINT_COMPLETION_THRESHOLD;
 
-use parakeet::CudaWorker;
+use parakeet::{CudaWorker, DecoderReadiness};
 use scheduler::Scheduler;
 use vox_runtime::{Gpu, GpuError};
 
@@ -44,6 +44,7 @@ pub enum Error {
     InvalidAudio(&'static str),
     RecordingDecode(io::Error),
     Resource(io::Error),
+    WorkerInterrupted(String),
     Model(String),
 }
 
@@ -57,6 +58,9 @@ impl fmt::Display for Error {
             Self::InvalidAudio(reason) => write!(formatter, "Invalid audio: {reason}"),
             Self::RecordingDecode(error) => write!(formatter, "Recording decoder failed: {error}"),
             Self::Resource(error) => write!(formatter, "STT resource error: {error}"),
+            Self::WorkerInterrupted(reason) => {
+                write!(formatter, "STT worker interrupted: {reason}")
+            }
             Self::Model(reason) => write!(formatter, "STT model error: {reason}"),
         }
     }
@@ -106,6 +110,7 @@ impl Default for Limits {
     }
 }
 
+#[derive(Clone)]
 pub struct Config {
     pub cuda_worker: PathBuf,
     pub cuda_device: u32,
@@ -120,6 +125,7 @@ pub struct Stt {
     scheduler: Arc<Scheduler>,
     live: Arc<live::Silero>,
     recording_byte_limit: u64,
+    decoder_ready: DecoderReadiness,
 }
 
 impl Stt {
@@ -143,15 +149,21 @@ impl Stt {
         let engine = gpu.prepare(vox_runtime::Engine::Recognition, async move {
             CudaWorker::start(&config).await
         })??;
+        let decoder_ready = engine.readiness();
         Ok(Self {
             scheduler: Scheduler::start_on(gpu, limits, move |audio| engine.recognize(audio)),
             live,
             recording_byte_limit,
+            decoder_ready,
         })
     }
 
     pub fn load(&self) -> Load {
         self.scheduler.load()
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.decoder_ready.is_ready() && self.load().available
     }
 
     pub fn shutdown(&self) {

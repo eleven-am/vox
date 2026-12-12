@@ -25,10 +25,21 @@ outside the model bundle and use one Vox instance per local database. A
 configured `VOX_API_KEY` is required even if both listeners use loopback.
 
 Chatterbox Turbo handles English text and loads its own CUDA worker on the
-first synthesis request. That request can take longer while the worker
-checks its assets and loads the graphs. Parakeet and Kokoro keep their
-existing runtime. The Linux `measure_bundled_vox` workflow reports the
-compressed per-layer sizes without publishing the image.
+first synthesis request. The worker starts outside the inference queue, so
+live work can still run, though startup competes for the same hardware.
+`VOX_CHATTERBOX_MIN_FREE_VRAM_MIB` and `VOX_CHATTERBOX_MIN_FREE_RAM_MIB` set
+the minimum measured free memory before startup (defaults 6144 and 3072 MiB).
+These are conservative admission floors, not peak measurements or hard memory
+caps. Chatterbox refuses startup if it cannot measure sufficient headroom.
+After `VOX_CHATTERBOX_IDLE_SECONDS` without pending phrases (default 60),
+Vox stops its worker and the next request reloads it. Parakeet and Kokoro
+remain warm. The Linux `measure_bundled_vox` workflow reports compressed
+per-layer sizes without publishing the image.
+
+`GET /v1/health` checks the default speech engines and returns 503 while
+Parakeet is recovering or unavailable. It reports observed failures; it does
+not run inference. Chatterbox is
+optional and does not affect default readiness.
 
 ## Discover models and voices
 

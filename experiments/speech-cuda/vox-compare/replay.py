@@ -491,6 +491,17 @@ async def check_chatterbox_lifecycle(stub):
         call.cancel()
 
 
+async def require_chatterbox_idle_reclaim():
+    marker = Path("/assets/chatterbox-released")
+    marker.with_name("chatterbox-idle-start").touch()
+    clock = asyncio.get_running_loop()
+    deadline = clock.time() + 120
+    while not marker.is_file():
+        if clock.time() >= deadline:
+            raise RuntimeError("no release of sampled Chatterbox VRAM after the configured idle interval")
+        await asyncio.sleep(1)
+
+
 def check_endpoint_controls(reports):
     observed = {}
     for trial, verdict in ENDPOINT_CONTROLS.items():
@@ -560,6 +571,7 @@ async def run(arm, root, bundled=False, adaptive=False):
         if bundled:
             print("VOX_BUNDLE_ENDPOINT " + json.dumps(check_endpoint_controls(controls)), flush=True)
             await check_chatterbox_lifecycle(stub)
+            await require_chatterbox_idle_reclaim()
         print("VOX_COMPARE " + json.dumps({"completed": len(trials) - len(errors)}), flush=True)
         if adaptive:
             print("VOX_PREVIEW " + json.dumps({"revoked_continuations": revoked_continuations}), flush=True)

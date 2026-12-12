@@ -75,6 +75,7 @@ pub(crate) async fn run(
         .session_voice(&update.tts_model, &update.voice, &update.language)
         .await
         .map_err(|error| match error {
+            vox_tts::Error::Busy => Status::resource_exhausted(error.to_string()),
             vox_tts::Error::Model(_) => Status::unavailable(error.to_string()),
             _ => Status::invalid_argument(error.to_string()),
         })?;

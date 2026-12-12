@@ -240,6 +240,7 @@ impl SynthesisModels {
             .ok_or(Error::Unsupported("Voice storage is not configured"))?;
         store.reference(voice).await.map_err(|error| match error {
             voices::Error::Missing => Error::Invalid("Unknown Chatterbox voice ID"),
+            voices::Error::Busy => Error::Busy,
             _ => Error::Model("Chatterbox voice storage is unavailable".into()),
         })
     }

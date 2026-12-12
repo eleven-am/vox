@@ -218,7 +218,7 @@ impl Admission {
                 if let Some(trace) = &trace {
                     trace.parakeet_finished();
                 }
-                if result.is_err() {
+                if matches!(&result, Err(Error::Model(_) | Error::Closed)) {
                     Outcome::then(result, move || scheduler.close())
                 } else {
                     Outcome::success(result)

@@ -18,9 +18,11 @@ use tokio::{
     time::timeout,
 };
 
+pub mod headroom;
 pub mod reference;
 
 pub const STARTUP_MARKER: &str = "vox: cuda startup complete";
+pub const MAX_SYNTHESIS_SECONDS: u32 = 30;
 const STARTUP_DEADLINE: Duration = Duration::from_secs(180);
 const STOP_DEADLINE: Duration = Duration::from_secs(2);
 const MAX_REPLY_BYTES: u64 = 512 * 1024;
@@ -43,6 +45,7 @@ const COMPUTE_FAMILIES: &[&str] = &[
 pub enum Reply<T> {
     Ready,
     Output { output: T },
+    Rejected { reason: String },
     Failed { reason: String },
 }
 
@@ -140,6 +143,7 @@ impl Worker {
             Err(error) => return Err(error),
         };
         match reply {
+            Reply::Rejected { reason } => Err(io::Error::new(io::ErrorKind::InvalidInput, reason)),
             Reply::Failed { reason } => Err(io::Error::other(reason)),
             reply => Ok(reply),
         }

@@ -9,10 +9,12 @@ use chatterbox_rs::{GenerateOptions, VoiceConditioning};
 use hound::{SampleFormat, WavSpec, WavWriter};
 use vox_chatterbox_worker::{CudaChatterbox, Result, SAMPLE_RATE, load_cuda};
 use vox_runtime::cuda::{
-    Reply, STARTUP_MARKER,
+    MAX_SYNTHESIS_SECONDS, Reply, STARTUP_MARKER,
     reference::{ReferenceRequest, read_reference_request},
     require_gpu, write_reply,
 };
+
+const MAX_SAMPLES: usize = (MAX_SYNTHESIS_SECONDS * SAMPLE_RATE) as usize;
 
 fn main() -> ExitCode {
     let mut output = io::stdout().lock();
@@ -50,7 +52,15 @@ fn run(output: &mut impl Write) -> Result<()> {
     let mut input = io::stdin().lock();
     let mut voice = None;
     while let Some(request) = read_reference_request(&mut input)? {
-        let pcm = synthesize(&mut engine, &mut voice, request)?;
+        let Some(pcm) = synthesize(&mut engine, &mut voice, request)? else {
+            write_reply(
+                output,
+                &Reply::<usize>::Rejected {
+                    reason: "Chatterbox exceeded the phrase audio limit".into(),
+                },
+            )?;
+            continue;
+        };
         write_reply(
             output,
             &Reply::Output {
@@ -81,7 +91,7 @@ fn synthesize(
     engine: &mut CudaChatterbox,
     voice: &mut Option<CachedVoice>,
     request: ReferenceRequest,
-) -> Result<Vec<u8>> {
+) -> Result<Option<Vec<u8>>> {
     let ReferenceRequest {
         text,
         speed,
@@ -91,18 +101,20 @@ fn synthesize(
     let conditioning = voice_conditioning(engine, voice, sample_rate, samples)?;
     let audio = engine.generate_with_voice(&text, conditioning, GenerateOptions::default())?;
     if audio.is_empty()
-        || audio.len() > (45 * SAMPLE_RATE) as usize
         || audio.iter().any(|sample| !sample.is_finite())
         || !audio.iter().any(|sample| sample.abs() > 0.0001)
     {
-        return Err("Chatterbox produced empty, silent, nonfinite, or oversized PCM".into());
+        return Err("Chatterbox produced empty, silent, or nonfinite PCM".into());
+    }
+    if audio.len() > MAX_SAMPLES {
+        return Ok(None);
     }
     let pcm = audio
         .into_iter()
         .flat_map(|sample| sample.to_le_bytes())
         .collect::<Vec<_>>();
     if speed == 1.0 {
-        return Ok(pcm);
+        return Ok(Some(pcm));
     }
     adjust_tempo(&pcm, speed)
 }
@@ -145,7 +157,7 @@ fn reference_wav(sample_rate: u32, samples: &[f32]) -> Result<Vec<u8>> {
     Ok(bytes.into_inner())
 }
 
-fn adjust_tempo(pcm: &[u8], speed: f32) -> Result<Vec<u8>> {
+fn adjust_tempo(pcm: &[u8], speed: f32) -> Result<Option<Vec<u8>>> {
     let mut process = Command::new("ffmpeg")
         .args([
             "-nostdin",
@@ -171,11 +183,13 @@ fn adjust_tempo(pcm: &[u8], speed: f32) -> Result<Vec<u8>> {
         .spawn()?;
     let mut input = process.stdin.take().ok_or("could not open tempo input")?;
     let mut output = process.stdout.take().ok_or("could not open tempo output")?;
-    let maximum = (90 * SAMPLE_RATE * 4) as u64;
+    let maximum = (MAX_SAMPLES * 4) as u64;
+    let mut exceeded = false;
     let result: io::Result<Vec<u8>> = std::thread::scope(|scope| {
         let feed = scope.spawn(move || input.write_all(pcm));
         let mut audio = Vec::new();
         let read = (&mut output).take(maximum + 1).read_to_end(&mut audio);
+        exceeded = audio.len() as u64 > maximum;
         drop(output);
         feed.join()
             .map_err(|_| io::Error::other("tempo input failed"))??;
@@ -183,12 +197,14 @@ fn adjust_tempo(pcm: &[u8], speed: f32) -> Result<Vec<u8>> {
         Ok(audio)
     });
     let status = process.wait()?;
+    if exceeded {
+        return Ok(None);
+    }
     let audio = result?;
-    if !status.success() || audio.is_empty() || audio.len() as u64 > maximum || audio.len() % 4 != 0
-    {
+    if !status.success() || audio.is_empty() || audio.len() % 4 != 0 {
         return Err("FFmpeg did not return valid tempo-adjusted speech".into());
     }
-    Ok(audio)
+    Ok(Some(audio))
 }
 
 #[cfg(test)]
@@ -214,11 +230,20 @@ mod tests {
         let pcm: Vec<_> = (0..SAMPLE_RATE)
             .flat_map(|frame| (frame as f32 * 0.11).sin().to_le_bytes())
             .collect();
-        let faster = adjust_tempo(&pcm, 2.0).unwrap();
-        let slower = adjust_tempo(&pcm, 0.5).unwrap();
+        let faster = adjust_tempo(&pcm, 2.0).unwrap().unwrap();
+        let slower = adjust_tempo(&pcm, 0.5).unwrap().unwrap();
         assert!(faster.len() < pcm.len() * 3 / 4);
         assert!(slower.len() > pcm.len() * 3 / 2);
         assert_eq!(faster.len() % 4, 0);
         assert_eq!(slower.len() % 4, 0);
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg"]
+    fn stretched_audio_over_the_shared_limit_is_rejected() {
+        let pcm: Vec<_> = (0..20 * SAMPLE_RATE)
+            .flat_map(|frame| (frame as f32 * 0.11).sin().to_le_bytes())
+            .collect();
+        assert!(adjust_tempo(&pcm, 0.5).unwrap().is_none());
     }
 }
