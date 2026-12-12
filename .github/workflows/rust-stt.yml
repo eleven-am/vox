@@ -74,6 +74,10 @@ on:
         description: Publish only the isolated RTC SDK diagnostic image
         type: boolean
         default: false
+      prepare_rtc_sdk_binary:
+        description: Stage a tested Linux Vox binary for the existing isolated RTC image
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -307,7 +311,7 @@ jobs:
           docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE"
 
   rtc-sdk-check:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/rust-turn-replay' && inputs.publish_rtc_sdk_check && !inputs.publish_bundled_vox && !inputs.publish_live_grpc_v2 && !inputs.publish_vox_comparison && !inputs.publish_voice_test && !inputs.measure_bundled_vox
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/rust-turn-replay' && (inputs.publish_rtc_sdk_check || inputs.prepare_rtc_sdk_binary) && !inputs.publish_bundled_vox && !inputs.publish_live_grpc_v2 && !inputs.publish_vox_comparison && !inputs.publish_voice_test && !inputs.measure_bundled_vox
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -322,11 +326,30 @@ jobs:
           persist-credentials: false
       - name: Build and verify the instrumented Linux Vox binary
         run: docker build --platform linux/amd64 --tag vox-candidate:ci --file rust/Dockerfile .
+      - name: Extract the tested Linux Vox binary
+        if: inputs.prepare_rtc_sdk_binary && !inputs.publish_rtc_sdk_check
+        run: |
+          container=$(docker create vox-candidate:ci)
+          trap 'docker rm "$container" >/dev/null' EXIT
+          docker cp "$container:/usr/local/bin/vox" "$RUNNER_TEMP/vox"
+          cd "$RUNNER_TEMP"
+          sha256sum vox > vox.sha256
+      - uses: actions/upload-artifact@v4
+        if: inputs.prepare_rtc_sdk_binary && !inputs.publish_rtc_sdk_check
+        with:
+          name: isolated-rtc-vox-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/vox
+            ${{ runner.temp }}/vox.sha256
+          if-no-files-found: error
+          retention-days: 1
       - name: Build the unchanged SDKs into the isolated image
+        if: inputs.publish_rtc_sdk_check
         run: |
           docker build --platform linux/amd64 --build-arg VOX_BUNDLE="$BUNDLE" --build-arg VOX_BINARY=vox-candidate:ci \
             --tag "$IMAGE" --file experiments/speech-cuda/vox-compare/rtc-sdk/Dockerfile .
       - name: Verify the browser and the Rust SDK probe executables
+        if: inputs.publish_rtc_sdk_check
         run: |
           docker run --rm --network none --entrypoint /bin/bash "$IMAGE" -euc '
             node --check browser.mjs
@@ -335,6 +358,7 @@ jobs:
             grep -F "Vox HTTP URL is required" /tmp/sdk-err
           '
       - name: Publish only the isolated RTC SDK diagnostic image
+        if: inputs.publish_rtc_sdk_check
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

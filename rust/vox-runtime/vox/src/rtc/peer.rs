@@ -9,6 +9,7 @@ use std::{
 
 use rtc::{
     media_stream::MediaStreamTrack,
+    peer_connection::transport::RTCDtlsRole,
     rtp_transceiver::rtp_sender::{
         RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
         RtpCodecKind,
@@ -28,7 +29,7 @@ use webrtc::{
         register_default_interceptors, MediaEngine, PeerConnection, PeerConnectionBuilder,
         PeerConnectionEventHandler, RTCBundlePolicy, RTCConfigurationBuilder, RTCIceCandidateInit,
         RTCIceConnectionState, RTCIceGatheringState, RTCIceServer, RTCPeerConnectionIceEvent,
-        RTCPeerConnectionState, RTCSessionDescription, Registry,
+        RTCPeerConnectionState, RTCSessionDescription, Registry, SettingEngineBuilder,
     },
 };
 
@@ -114,9 +115,13 @@ impl Peer {
             generation,
             overflow: AtomicBool::new(false),
         };
+        let transport = SettingEngineBuilder::new()
+            .with_answering_dtls_role(RTCDtlsRole::Server)
+            .build();
         let connection: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::new()
                 .with_configuration(config)
+                .with_setting_engine(transport)
                 .with_media_engine(engine)
                 .with_interceptor_registry(interceptors)
                 .with_handler(Arc::new(handler))
@@ -434,6 +439,7 @@ mod tests {
                 sdp: description.marshal(),
             }, Some(1), Vec::new(), udp, server_events).await.expect("initial BUNDLE offer must receive an answer");
             assert_eq!(server.payload_type, 109);
+            assert!(answer.sdp.lines().any(|line| line == "a=setup:passive"));
             client.set_remote_description(RTCSessionDescription::answer(answer.sdp).unwrap()).await.unwrap();
             let channel = loop {
                 tokio::select! {
