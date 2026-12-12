@@ -53,6 +53,11 @@ mod tests {
 }
 
 impl Vox {
+    pub(crate) fn bundled_model(&self, name: &str) -> Option<Model> {
+        self.models()
+            .find(|model| model.name == canonical_name(name))
+    }
+
     pub(crate) fn models(&self) -> impl Iterator<Item = Model> + '_ {
         std::iter::once(Model {
             name: speech::PARAKEET_MODEL,
@@ -74,5 +79,22 @@ impl Vox {
                 "CUDA synthesis with preset voices"
             },
         }))
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct PullStatus {
+    pub status: &'static str,
+    pub error: &'static str,
+}
+
+pub(crate) fn reject_bundled_pull(name: &str) -> PullStatus {
+    PullStatus {
+        status: "error",
+        error: if name.trim().is_empty() {
+            "Model name is required"
+        } else {
+            "This server uses bundled models and cannot pull models"
+        },
     }
 }

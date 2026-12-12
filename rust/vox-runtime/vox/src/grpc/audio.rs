@@ -191,14 +191,10 @@ impl TranscriptionService for Audio {
                 "Word timestamps and speech context are not available",
             ));
         }
-        if request.temperature != 0.0 {
-            return Err(Status::invalid_argument(
-                "Parakeet supports only temperature=0",
-            ));
-        }
-        if !request.language.is_empty() || !request.format_hint.is_empty() {
+        speech::validate_recognition_temperature(request.temperature).map_err(speech_status)?;
+        if !request.format_hint.is_empty() {
             return Err(Status::unimplemented(
-                "Explicit language and decoder format hints are not available",
+                "Explicit decoder format hints are not available",
             ));
         }
         if request.audio.is_empty() || request.audio.len() > RECORDING_BYTES {

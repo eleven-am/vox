@@ -16,6 +16,13 @@ pub(crate) fn synthesis_speed(speed: f32) -> f32 {
     }
 }
 
+pub(crate) fn validate_recognition_temperature(temperature: f32) -> Result<(), Error> {
+    if temperature != 0.0 {
+        return Err(Error::Invalid("Parakeet supports only temperature=0"));
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub(crate) enum Error {
     Invalid(&'static str),

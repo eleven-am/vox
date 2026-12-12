@@ -64,7 +64,7 @@ async fn drive(
     let (mut input, mut output) = streaming::Config {
         sample_rate: config.sample_rate,
         model: config.model,
-        language: config.language,
+        _language: config.language,
         temperature: config.temperature,
         partials: config.partials,
         include_word_timestamps: config.include_word_timestamps,

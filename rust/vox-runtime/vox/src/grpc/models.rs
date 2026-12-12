@@ -32,15 +32,11 @@ impl ModelService for Service {
         request: Request<wire::PullRequest>,
     ) -> Result<Response<Self::PullStream>, Status> {
         let request = self.authorized(request)?;
-        let error = if request.name.trim().is_empty() {
-            "Model name is required"
-        } else {
-            "This server uses bundled models and cannot pull models"
-        };
+        let progress = crate::models::reject_bundled_pull(&request.name);
         Ok(Response::new(tokio_stream::iter(std::iter::once(Ok(
             wire::PullProgress {
-                status: "error".into(),
-                error: error.into(),
+                status: progress.status.into(),
+                error: progress.error.into(),
                 ..Default::default()
             },
         )))))
@@ -71,11 +67,7 @@ impl ModelService for Service {
         request: Request<wire::ShowRequest>,
     ) -> Result<Response<wire::ShowResponse>, Status> {
         let request = self.authorized(request)?;
-        if !self
-            .vox
-            .models()
-            .any(|model| model.name == crate::models::canonical_name(&request.name))
-        {
+        if self.vox.bundled_model(&request.name).is_none() {
             return Err(Status::not_found("Model is not installed"));
         }
         Err(Status::unimplemented(
@@ -88,11 +80,7 @@ impl ModelService for Service {
         request: Request<wire::DeleteRequest>,
     ) -> Result<Response<wire::DeleteResponse>, Status> {
         let request = self.authorized(request)?;
-        if !self
-            .vox
-            .models()
-            .any(|model| model.name == crate::models::canonical_name(&request.name))
-        {
+        if self.vox.bundled_model(&request.name).is_none() {
             return Err(Status::not_found("Model is not installed"));
         }
         Err(Status::failed_precondition(

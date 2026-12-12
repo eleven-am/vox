@@ -120,7 +120,7 @@ mod tests {
             r#"{"type":"config","sample_rate":48000,"language":"en","partials":false,"partial_stride_ms":700}"#,
         ).unwrap();
         assert!(matches!(config, ClientCommand::Config(settings)
-            if settings.sample_rate == 48_000 && settings.language == "en" && !settings.partials));
+            if settings.sample_rate == 48_000 && settings._language == "en" && !settings.partials));
         assert!(matches!(
             serde_json::from_str::<ClientCommand>(r#"{"type":"end"}"#).unwrap(),
             ClientCommand::End

@@ -65,6 +65,8 @@ async fn read_upload(mut form: Multipart, limit: usize) -> Result<AudioUpload, A
     let mut file = None;
     let mut model = None;
     let mut format = None;
+    let mut language_seen = false;
+    let mut context_seen = false;
     let mut temperature = None;
     let mut stream = None;
     while let Some(field) = form.next_field().await.map_err(multipart_error)? {
@@ -72,19 +74,29 @@ async fn read_upload(mut form: Multipart, limit: usize) -> Result<AudioUpload, A
             Some("file") if file.is_none() => file = Some(spool(field, limit).await?),
             Some("model") if model.is_none() => model = Some(small_text(field).await?),
             Some("response_format") if format.is_none() => format = Some(small_text(field).await?),
+            Some("language") if !language_seen => {
+                small_text(field).await?;
+                language_seen = true;
+            }
+            Some("speech_context") if !context_seen => {
+                if form_boolean(&small_text(field).await?)? {
+                    return Err(ApiError::invalid(
+                        "Speech context is not supported on this endpoint",
+                    ));
+                }
+                context_seen = true;
+            }
             Some("temperature") if temperature.is_none() => {
                 temperature = Some(small_text(field).await?);
-                if temperature
+                let temperature = temperature
                     .as_deref()
                     .and_then(|text| text.parse::<f32>().ok())
-                    != Some(0.0)
-                {
-                    return Err(ApiError::invalid("Parakeet supports only temperature=0"));
-                }
+                    .ok_or_else(|| ApiError::invalid("Invalid transcription temperature"))?;
+                crate::speech::validate_recognition_temperature(temperature)?;
             }
             Some("stream") if stream.is_none() => {
                 stream = Some(small_text(field).await?);
-                if stream.as_deref() != Some("false") {
+                if form_boolean(stream.as_deref().unwrap_or_default())? {
                     return Err(ApiError::invalid(
                         "Transcription streaming is not supported on this endpoint",
                     ));
@@ -114,6 +126,14 @@ async fn read_upload(mut form: Multipart, limit: usize) -> Result<AudioUpload, A
         },
         plain_text,
     })
+}
+
+fn form_boolean(value: &str) -> Result<bool, ApiError> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "1" | "on" | "yes" | "y" | "t" => Ok(true),
+        "false" | "0" | "off" | "no" | "n" | "f" => Ok(false),
+        _ => Err(ApiError::invalid("Expected a boolean form value")),
+    }
 }
 
 async fn spool(mut field: Field<'_>, limit: usize) -> Result<File, ApiError> {

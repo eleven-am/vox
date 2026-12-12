@@ -11,7 +11,8 @@ use crate::{speech, Vox};
 pub(crate) struct Config {
     pub sample_rate: u32,
     pub model: String,
-    pub language: String,
+    #[serde(rename = "language")]
+    pub _language: String,
     pub temperature: f32,
     pub partials: bool,
     pub include_word_timestamps: bool,
@@ -26,19 +27,10 @@ impl Config {
         ) {
             return Err(speech::Error::Invalid("Unsupported transcription model"));
         }
-        if self.temperature != 0.0 {
-            return Err(speech::Error::Invalid(
-                "Parakeet supports only temperature=0",
-            ));
-        }
+        speech::validate_recognition_temperature(self.temperature)?;
         if self.partials || self.include_word_timestamps || self.speech_context {
             return Err(speech::Error::Invalid(
                 "Partials, word timestamps, and speech context are not available",
-            ));
-        }
-        if !matches!(self.language.as_str(), "" | "en") {
-            return Err(speech::Error::Invalid(
-                "Explicit language hints are not available",
             ));
         }
         let rate = if self.sample_rate == 0 {

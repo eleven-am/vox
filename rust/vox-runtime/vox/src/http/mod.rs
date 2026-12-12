@@ -1,3 +1,4 @@
+mod models;
 mod output;
 mod realtime;
 mod transcription;
@@ -83,7 +84,7 @@ async fn readiness(State(app): State<App>) -> impl IntoResponse {
 
 fn routes(upload_body_limit: usize) -> Router<App> {
     Router::new()
-        .route("/v1/models", get(list_models))
+        .merge(models::routes())
         .route("/v1/audio/stream", get(realtime::upgrade))
         .route(
             "/v1/audio/transcriptions",
@@ -93,17 +94,6 @@ fn routes(upload_body_limit: usize) -> Router<App> {
             "/v1/audio/speech",
             post(synthesize).layer(DefaultBodyLimit::max(SPEECH_BODY_BYTES)),
         )
-}
-
-#[derive(Serialize)]
-struct Models {
-    models: Vec<crate::models::Model>,
-}
-
-async fn list_models(State(app): State<App>) -> Json<Models> {
-    Json(Models {
-        models: app.vox.models().collect(),
-    })
 }
 
 async fn authenticate(

@@ -67,8 +67,8 @@ upload deadline. Place the process temporary directory on a volume with
 adequate space. Uploads are removed when the request ends. A decode error
 does not return a partial transcript as success.
 
-Parakeet uses automatic recognition. Explicit language hints, prompts,
-word timestamps, diarization, subtitle formats, `verbose_json`, and SSE
+Parakeet uses automatic recognition even when a client supplies a language
+hint. Prompts, word timestamps, diarization, subtitle formats, `verbose_json`, and SSE
 transcription are not supported. `temperature=0` and `stream=false` are
 accepted defaults.
 

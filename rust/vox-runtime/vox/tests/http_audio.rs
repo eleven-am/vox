@@ -212,6 +212,8 @@ async fn verify_audio_rpcs(address: &str, fixture: &std::path::Path) {
     let transcript = stt
         .transcribe(authenticated(wire::TranscribeRequest {
             audio,
+            language: "en".into(),
+            model: "parakeet".into(),
             ..Default::default()
         }))
         .await
