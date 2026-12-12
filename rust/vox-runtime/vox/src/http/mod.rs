@@ -1,4 +1,5 @@
 mod output;
+mod realtime;
 mod transcription;
 mod voices;
 
@@ -53,27 +54,37 @@ pub fn router(vox: Arc<Vox>, key: Option<String>, upload_bytes: usize) -> io::Re
     Ok(routes(app.uploads.body_limit())
         .layer(middleware::from_fn_with_state(key.clone(), authenticate))
         .merge(voices::routes(key))
-        .route("/v1/health", get(readiness))
+        .merge(probes())
         .with_state(app))
 }
 
-async fn readiness(State(app): State<App>) -> StatusCode {
-    readiness_status(
-        app.vox.stt.is_ready(),
-        app.vox.kokoro().load().gpu.available,
-    )
+fn probes() -> Router<App> {
+    Router::new()
+        .route("/health", get(health))
+        .route("/healthz", get(health))
+        .route("/v1/health", get(health))
+        .route("/readyz", get(readiness))
 }
 
-fn readiness_status(recognition: bool, default_synthesis: bool) -> StatusCode {
-    if recognition && default_synthesis {
+async fn health() -> Json<super::system::Health> {
+    Json(super::system::health())
+}
+
+async fn readiness(State(app): State<App>) -> impl IntoResponse {
+    let readiness =
+        super::system::Readiness::from_engines(app.vox.stt.is_ready(), app.vox.kokoro().is_ready());
+    let status = if readiness.unhealthy_models.is_empty() {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
-    }
+    };
+    (status, Json(readiness))
 }
+
 fn routes(upload_body_limit: usize) -> Router<App> {
     Router::new()
         .route("/v1/models", get(list_models))
+        .route("/v1/audio/stream", get(realtime::upgrade))
         .route(
             "/v1/audio/transcriptions",
             post(transcription::transcribe).layer(DefaultBodyLimit::max(upload_body_limit)),
@@ -86,43 +97,13 @@ fn routes(upload_body_limit: usize) -> Router<App> {
 
 #[derive(Serialize)]
 struct Models {
-    models: Vec<ModelEntry>,
-}
-
-#[derive(Serialize)]
-struct ModelEntry {
-    name: &'static str,
-    #[serde(rename = "type")]
-    kind: &'static str,
-    format: &'static str,
-    architecture: &'static str,
-    size_bytes: u64,
-    description: &'static str,
+    models: Vec<crate::models::Model>,
 }
 
 async fn list_models(State(app): State<App>) -> Json<Models> {
-    let models = std::iter::once(ModelEntry {
-        name: speech::PARAKEET_MODEL,
-        kind: "stt",
-        format: "onnx",
-        architecture: "parakeet-tdt",
-        size_bytes: 0,
-        description: "CUDA transcription",
+    Json(Models {
+        models: app.vox.models().collect(),
     })
-    .chain(app.vox.tts.configured_models().map(|model| ModelEntry {
-        name: model.model,
-        kind: "tts",
-        format: "onnx",
-        architecture: model.model.split(':').next().unwrap(),
-        size_bytes: 0,
-        description: if model.reference_voice {
-            "CUDA synthesis with reference voices"
-        } else {
-            "CUDA synthesis with preset voices"
-        },
-    }))
-    .collect();
-    Json(Models { models })
 }
 
 async fn authenticate(
@@ -130,21 +111,15 @@ async fn authenticate(
     request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    check_key(key.as_deref(), request.headers())?;
+    check_key(key.as_deref(), &request)?;
     Ok(next.run(request).await)
 }
 
-fn check_key(key: Option<&str>, headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
-    let authorization = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok());
-    let api_key = headers
-        .get("x-api-key")
-        .and_then(|value| value.to_str().ok());
-    if !auth::allowed(key, authorization, api_key) {
+fn check_key(key: Option<&str>, request: &Request) -> Result<(), ApiError> {
+    if !auth::allowed_http(key, request.headers(), request.uri()) {
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
-            "Missing or invalid API key",
+            "missing or invalid API key",
         ));
     }
     Ok(())
@@ -174,18 +149,25 @@ struct SpeechBody {
     language: Option<String>,
     response_format: Option<String>,
     stream_format: Option<String>,
-    stream: Option<bool>,
+    #[serde(rename = "stream")]
+    _stream: Option<bool>,
+    #[serde(default)]
+    params: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl SpeechBody {
-    fn into_request(self) -> Result<(speech::SpeechRequest, Format, bool), ApiError> {
+    fn into_request(self) -> Result<(speech::SpeechRequest, Format), ApiError> {
         if !matches!(self.stream_format.as_deref(), None | Some("audio")) {
             return Err(ApiError::invalid(
                 "Only the audio stream format is supported",
             ));
         }
         let format = Format::parse(self.response_format.as_deref())?;
-        let stream = self.stream.unwrap_or(true) && format != Format::Wav;
+        if !self.params.is_empty() {
+            return Err(ApiError::invalid(
+                "Synthesis parameters are not supported by this engine",
+            ));
+        }
         let voice = match self.voice {
             None => String::new(),
             Some(SpeechVoice::Name(name)) => name,
@@ -199,11 +181,10 @@ impl SpeechBody {
                 input: self.input,
                 model: self.model,
                 voice,
-                speed: self.speed.unwrap_or(1.0),
+                speed: speech::synthesis_speed(self.speed.unwrap_or_default()),
                 language: self.language.unwrap_or_default(),
             },
             format,
-            stream,
         ))
     }
 }
@@ -227,15 +208,19 @@ async fn synthesize(State(app): State<App>, request: Request) -> Result<Response
             ApiError::invalid("Invalid speech JSON or unsupported field")
         }
     })?;
-    let (request, format, stream) = body.into_request()?;
+    let (request, format) = body.into_request()?;
     let synthesis = app.vox.generate_speech(request).await?;
-    let body = timeout(
-        RESPONSE_TIMEOUT,
-        output::encode(synthesis, format, stream, permit),
+    let body = timeout(RESPONSE_TIMEOUT, output::encode(synthesis, format, permit))
+        .await
+        .map_err(|_| ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Speech response timed out"))??;
+    Ok((
+        [
+            (header::CONTENT_TYPE, format.content_type()),
+            (header::CONTENT_DISPOSITION, format.content_disposition()),
+        ],
+        body,
     )
-    .await
-    .map_err(|_| ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Speech response timed out"))??;
-    Ok(([(header::CONTENT_TYPE, format.content_type())], body).into_response())
+        .into_response())
 }
 
 #[derive(Debug)]
@@ -280,33 +265,18 @@ impl From<speech::Error> for ApiError {
 
 #[derive(Serialize)]
 struct ErrorBody {
-    error: ErrorDetail,
-}
-
-#[derive(Serialize)]
-struct ErrorDetail {
-    message: &'static str,
-    #[serde(rename = "type")]
-    kind: &'static str,
-    param: Option<&'static str>,
-    code: Option<&'static str>,
+    detail: &'static str,
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let kind = match self.status {
-            StatusCode::UNAUTHORIZED => "authentication_error",
-            StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
-            status if status.is_server_error() => "server_error",
-            _ => "invalid_request_error",
-        };
-        let detail = ErrorDetail {
-            message: self.message,
-            kind,
-            param: None,
-            code: None,
-        };
-        let mut response = (self.status, Json(ErrorBody { error: detail })).into_response();
+        let mut response = (
+            self.status,
+            Json(ErrorBody {
+                detail: self.message,
+            }),
+        )
+            .into_response();
         if self.status == StatusCode::UNAUTHORIZED {
             response
                 .headers_mut()
@@ -321,37 +291,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn readiness_requires_both_default_engines() {
-        assert_eq!(readiness_status(true, true), StatusCode::OK);
-        assert_eq!(
-            readiness_status(false, true),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert_eq!(
-            readiness_status(true, false),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-    }
-
-    #[test]
     fn speech_has_openai_defaults_and_explicit_format_rejection() {
         let body: SpeechBody = serde_json::from_str(r#"{"input":"Hello."}"#).unwrap();
-        let (request, format, stream) = body.into_request().unwrap();
+        let (request, format) = body.into_request().unwrap();
         assert_eq!(request.input, "Hello.");
         assert_eq!(request.speed, 1.0);
-        assert_eq!(format.content_type(), "audio/mpeg");
-        assert!(stream);
+        assert_eq!(format.content_type(), "audio/wav");
+        assert_eq!(
+            format.content_disposition(),
+            "attachment; filename=speech.wav"
+        );
 
         let body: SpeechBody =
             serde_json::from_str(r#"{"input":"Hello.","response_format":"wav","stream":true}"#)
                 .unwrap();
-        let (_, format, stream) = body.into_request().unwrap();
+        let (_, format) = body.into_request().unwrap();
         assert_eq!(format.content_type(), "audio/wav");
-        assert!(!stream);
 
         for options in [
             r#"{"input":"Hello.","stream_format":"sse"}"#,
-            r#"{"input":"Hello.","response_format":"flac"}"#,
+            r#"{"input":"Hello.","response_format":"unknown"}"#,
+            r#"{"input":"Hello.","params":{"unsupported":true}}"#,
         ] {
             let body: SpeechBody = serde_json::from_str(options).unwrap();
             assert!(body.into_request().is_err());
@@ -366,7 +326,7 @@ mod tests {
     fn speech_accepts_custom_ids_and_does_not_treat_preset_objects_as_voice_ids() {
         let input = r#"{"input":"Hello.","model":"chatterbox-tts-turbo:0.1.7","voice":{"id":"voice_a123a123a123a123a123a123a123a123"}}"#;
         let body: SpeechBody = serde_json::from_str(input).unwrap();
-        let (request, _, _) = body.into_request().unwrap();
+        let (request, _) = body.into_request().unwrap();
         assert_eq!(request.voice, "voice_a123a123a123a123a123a123a123a123");
         let input = r#"{"input":"Hello.","voice":{"id":"af_heart"}}"#;
         assert!(serde_json::from_str::<SpeechBody>(input)
@@ -395,7 +355,10 @@ mod tests {
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
         let body = to_bytes(denied.into_body(), 1024).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["error"]["type"], "authentication_error");
+        assert_eq!(
+            body,
+            serde_json::json!({"detail":"missing or invalid API key"})
+        );
         let accepted = service
             .call(
                 HttpRequest::post("/audio")
@@ -406,5 +369,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(accepted.status(), StatusCode::NO_CONTENT);
+        for (bearer, key, expected) in [
+            ("", "", StatusCode::NO_CONTENT),
+            ("Bearer incorrect", "example", StatusCode::UNAUTHORIZED),
+            ("", "incorrect", StatusCode::UNAUTHORIZED),
+        ] {
+            let response = service
+                .call(
+                    HttpRequest::post("/audio?api_key=exam%70le")
+                        .header("authorization", bearer)
+                        .header("x-api-key", key)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
     }
 }

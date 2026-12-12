@@ -3,7 +3,10 @@ use std::{future::Future, pin::Pin, sync::Arc};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use vox_runtime::{Class, Engine, Gpu, Outcome};
 
-use crate::{parakeet::Recognition, Error, Limits, Result, MAX_WINDOW_SAMPLES};
+use crate::{
+    parakeet::{DecoderReadiness, Recognition},
+    Error, Limits, Result, MAX_WINDOW_SAMPLES,
+};
 
 #[cfg(feature = "turn-replay")]
 use crate::turn_replay::PauseTrace;
@@ -45,10 +48,25 @@ pub(crate) struct Scheduler {
     recordings: Arc<Semaphore>,
     spoken_prefix: Arc<Semaphore>,
     limits: Limits,
+    readiness: Option<DecoderReadiness>,
 }
 
 impl Scheduler {
+    #[cfg(test)]
     pub fn start_on<F, D>(gpu: Gpu, limits: Limits, decode: D) -> Arc<Self>
+    where
+        F: Future<Output = Result<Recognition>> + Send + 'static,
+        D: Fn(Vec<f32>) -> F + Send + Sync + 'static,
+    {
+        Self::start_with_readiness(gpu, limits, None, decode)
+    }
+
+    pub fn start_with_readiness<F, D>(
+        gpu: Gpu,
+        limits: Limits,
+        readiness: Option<DecoderReadiness>,
+        decode: D,
+    ) -> Arc<Self>
     where
         F: Future<Output = Result<Recognition>> + Send + 'static,
         D: Fn(Vec<f32>) -> F + Send + Sync + 'static,
@@ -62,6 +80,7 @@ impl Scheduler {
             recordings: Arc::new(Semaphore::new(limits.recordings)),
             spoken_prefix: Arc::new(Semaphore::new(1)),
             limits,
+            readiness,
         })
     }
 
@@ -145,6 +164,46 @@ pub(crate) struct Admission {
 }
 
 impl Admission {
+    pub async fn decode_live_final(
+        &mut self,
+        audio: Vec<f32>,
+        #[cfg(feature = "turn-replay")] trace: Option<PauseTrace>,
+    ) -> Result<Recognition> {
+        let readiness = self.scheduler.readiness.clone();
+        let retry = readiness.as_ref().map(|_| audio.clone());
+        let result = self
+            .decode_inner(
+                audio,
+                Class::LiveFinal,
+                #[cfg(feature = "turn-replay")]
+                trace.clone(),
+            )
+            .await;
+        if !matches!(&result, Err(Error::WorkerInterrupted(_))) {
+            return result;
+        }
+        let (Some(readiness), Some(retry)) = (readiness, retry) else {
+            return result;
+        };
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            readiness.wait_until_ready(),
+        )
+        .await
+        {
+            Ok(Ok(())) => {
+                self.decode_inner(
+                    retry,
+                    Class::LiveFinal,
+                    #[cfg(feature = "turn-replay")]
+                    trace,
+                )
+                .await
+            }
+            _ => result,
+        }
+    }
+
     pub fn closed(&self) -> watch::Receiver<bool> {
         self.scheduler.closed.subscribe()
     }
@@ -161,15 +220,6 @@ impl Admission {
             None,
         )
         .await
-    }
-
-    #[cfg(feature = "turn-replay")]
-    pub(crate) async fn decode_replay(
-        &mut self,
-        audio: Vec<f32>,
-        trace: Option<PauseTrace>,
-    ) -> Result<Recognition> {
-        self.decode_inner(audio, self.work.class(), trace).await
     }
 
     pub(crate) async fn decode_evidence(&mut self, audio: Vec<f32>) -> Result<Recognition> {

@@ -35,6 +35,7 @@ exit 23
     };
     let gpu = Gpu::start().unwrap();
     let tts = Tts::start_on(gpu.clone(), config).unwrap();
+    assert!(tts.is_ready());
     let request = Request {
         usage: Usage::Reply,
         voice: Voice::Default,
@@ -46,6 +47,7 @@ exit 23
         failed_reply(&tts, request.clone()).await,
         Error::WorkerInterrupted(_)
     ));
+    assert!(!tts.is_ready());
     assert!(matches!(
         failed_reply(&tts, request.clone()).await,
         Error::WorkerInterrupted(_)

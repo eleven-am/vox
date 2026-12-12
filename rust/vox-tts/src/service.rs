@@ -56,6 +56,10 @@ impl<A> State<A> {
 }
 
 impl<A: Synthesizer> Tts<A> {
+    pub(crate) fn adapter(&self) -> Option<Arc<A>> {
+        self.state.adapter.lock().unwrap().clone()
+    }
+
     pub fn new(gpu: Gpu, adapter: A) -> Result<Self> {
         let capabilities = adapter.capabilities();
         if !(8_000..=48_000).contains(&capabilities.sample_rate) {
@@ -94,13 +98,7 @@ impl<A: Synthesizer> Tts<A> {
     pub fn open(&self, request: Request) -> Result<(TextInput, Synthesis)> {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| Error::Invalid("synthesis needs a Tokio runtime"))?;
-        let adapter = self
-            .state
-            .adapter
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or(Error::Closed)?;
+        let adapter = self.adapter().ok_or(Error::Closed)?;
         validate_request(&self.state.capabilities, &request)?;
         adapter.validate(&request)?;
         let limit = match request.usage {

@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::{fs::File, time::Instant};
 
 use serde::Serialize;
 use vox_tts::Synthesis;
@@ -8,12 +8,31 @@ use crate::Vox;
 pub(crate) const PARAKEET_MODEL: &str = "parakeet-stt:tdt-0.6b-v3";
 const MAX_TRANSCRIPT_BYTES: usize = 16 * 1024 * 1024;
 
+pub(crate) fn synthesis_speed(speed: f32) -> f32 {
+    if speed > 0.0 {
+        speed
+    } else {
+        1.0
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum Error {
     Invalid(&'static str),
     Busy,
     Unavailable,
     Internal,
+}
+
+impl Error {
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::Invalid(reason) => reason,
+            Self::Busy => "Speech capacity is full",
+            Self::Unavailable => "Speech engine unavailable",
+            Self::Internal => "Speech request failed",
+        }
+    }
 }
 
 pub(crate) struct RecordingRequest {
@@ -24,6 +43,13 @@ pub(crate) struct RecordingRequest {
 #[derive(Serialize)]
 pub(crate) struct Transcript {
     pub text: String,
+}
+
+pub(crate) struct DetailedTranscript {
+    pub text: String,
+    pub duration_samples: u64,
+    pub processing_ms: i32,
+    pub segments: Vec<vox_stt::TranscriptSegment>,
 }
 
 pub(crate) struct SpeechRequest {
@@ -39,19 +65,31 @@ impl Vox {
         &self,
         request: RecordingRequest,
     ) -> Result<Transcript, Error> {
+        let result = self.transcribe(request, false).await?;
+        Ok(Transcript { text: result.text })
+    }
+
+    pub(crate) async fn transcribe(
+        &self,
+        request: RecordingRequest,
+        include_segments: bool,
+    ) -> Result<DetailedTranscript, Error> {
         if !matches!(request.model.as_str(), "" | PARAKEET_MODEL) {
             return Err(Error::Invalid("Unsupported transcription model"));
         }
         let mut text = String::new();
         let mut transcript_limit = false;
+        let mut segments = Vec::new();
+        let start = Instant::now();
         let result = self
             .stt
             .transcribe_recording(request.file, |segment| {
-                let segment = segment.text.trim();
-                if segment.is_empty() {
+                let part = segment.text.trim();
+                if part.is_empty() {
                     return Ok(());
                 }
-                if text.len().saturating_add(segment.len()).saturating_add(1) > MAX_TRANSCRIPT_BYTES
+                if text.len().saturating_add(part.len()).saturating_add(1) > MAX_TRANSCRIPT_BYTES
+                    || (include_segments && segments.len() >= 16_384)
                 {
                     transcript_limit = true;
                     return Err(vox_stt::Error::Cancelled);
@@ -59,15 +97,23 @@ impl Vox {
                 if !text.is_empty() {
                     text.push(' ');
                 }
-                text.push_str(segment);
+                text.push_str(part);
+                if include_segments {
+                    segments.push(segment);
+                }
                 Ok(())
             })
             .await;
         if transcript_limit {
             return Err(Error::Invalid("Transcription exceeds the response limit"));
         }
-        result.map_err(Error::from)?;
-        Ok(Transcript { text })
+        let summary = result.map_err(Error::from)?;
+        Ok(DetailedTranscript {
+            text,
+            duration_samples: summary.duration_samples,
+            processing_ms: i32::try_from(start.elapsed().as_millis()).unwrap_or(i32::MAX),
+            segments,
+        })
     }
 
     pub(crate) async fn generate_speech(&self, req: SpeechRequest) -> Result<Synthesis, Error> {
@@ -79,6 +125,11 @@ impl Vox {
             .await
             .map_err(Error::from)
     }
+}
+
+pub(crate) fn sample_milliseconds(samples: u64) -> i32 {
+    i32::try_from(samples.saturating_mul(1000) / u64::from(vox_stt::SAMPLE_RATE))
+        .unwrap_or(i32::MAX)
 }
 
 impl From<vox_stt::Error> for Error {

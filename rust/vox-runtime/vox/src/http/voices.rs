@@ -4,9 +4,9 @@ use axum::{
     extract::{
         multipart::MultipartRejection, DefaultBodyLimit, Multipart, Path, Query, Request, State,
     },
-    http::StatusCode,
+    http::{header, HeaderValue, StatusCode},
     middleware::{self, Next},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{delete, get},
     Json, Router,
 };
@@ -48,7 +48,11 @@ pub(super) fn routes(key: Option<Arc<str>>) -> Router<App> {
         )
         .route(
             "/v1/audio/voices/{id}",
-            delete(remove).layer(middleware::from_fn_with_state(access, authorize)),
+            delete(remove).layer(middleware::from_fn_with_state(access.clone(), authorize)),
+        )
+        .route(
+            "/v1/audio/voices/{id}/reference",
+            get(reference).layer(middleware::from_fn_with_state(access, authorize)),
         )
 }
 
@@ -63,7 +67,7 @@ async fn authorize(
             "Voice management requires VOX_API_KEY",
         )
     })?;
-    check_key(Some(key), request.headers())?;
+    check_key(Some(key), &request)?;
     let _operation = access.operations.try_acquire().map_err(|_| {
         ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -74,14 +78,39 @@ async fn authorize(
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ListQuery {
     model: Option<String>,
 }
 
 #[derive(Serialize)]
 struct ListedVoices {
-    voices: Vec<Metadata>,
+    voices: Vec<ListedVoice>,
+}
+
+#[derive(Serialize)]
+struct ListedVoice {
+    id: String,
+    name: String,
+    language: &'static str,
+    gender: Option<&'static str>,
+    description: Option<&'static str>,
+    is_cloned: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'static str>,
+}
+
+impl ListedVoice {
+    fn from_metadata(voice: Metadata, include_model: bool) -> Self {
+        Self {
+            id: voice.id,
+            name: voice.name,
+            language: voice.language,
+            gender: None,
+            description: None,
+            is_cloned: voice.is_cloned,
+            model: include_model.then_some(voice.model),
+        }
+    }
 }
 
 async fn list(
@@ -89,27 +118,47 @@ async fn list(
     query: Result<Query<ListQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<ListedVoices>, ApiError> {
     let Query(query) = query.map_err(|_| ApiError::invalid("Invalid voice query"))?;
+    let requested = query.model.as_deref().filter(|model| !model.is_empty());
     let voices = app
         .vox
         .tts
-        .list_voices(query.model.as_deref().filter(|model| !model.is_empty()))
-        .await?;
+        .list_voices(requested)
+        .await?
+        .into_iter()
+        .map(|voice| ListedVoice::from_metadata(voice, requested.is_none()))
+        .collect();
     Ok(Json(ListedVoices { voices }))
+}
+
+#[derive(Serialize)]
+struct CreatedVoice {
+    id: String,
+    name: String,
+    language: &'static str,
+    gender: Option<&'static str>,
+    is_cloned: bool,
+    created_at: i64,
 }
 
 async fn create(
     State(app): State<App>,
     form: Result<Multipart, MultipartRejection>,
-) -> Result<(StatusCode, Json<Metadata>), ApiError> {
+) -> Result<Json<CreatedVoice>, ApiError> {
     let store = store(&app)?;
     let form = form.map_err(|_| ApiError::invalid("Expected multipart/form-data"))?;
     let voice = timeout(REQUEST_TIMEOUT, read_registration(form))
         .await
         .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "Voice upload timed out"))??;
-    Ok((
-        StatusCode::CREATED,
-        Json(store.register(voice.name, voice.wav).await?),
-    ))
+    let crate::voices::Registration { voice, created_at } =
+        store.register(voice.name, voice.wav).await?;
+    Ok(Json(CreatedVoice {
+        id: voice.id,
+        name: voice.name,
+        language: voice.language,
+        gender: None,
+        is_cloned: voice.is_cloned,
+        created_at,
+    }))
 }
 
 #[derive(Serialize)]
@@ -126,6 +175,20 @@ async fn remove(
     Ok(Json(DeletedVoice { id, deleted: true }))
 }
 
+async fn reference(State(app): State<App>, Path(id): Path<String>) -> Result<Response, ApiError> {
+    let wav = store(&app)?.reference_wav(&id).await?;
+    let attachment = HeaderValue::from_str(&format!("attachment; filename=\"{id}.wav\""))
+        .map_err(|_| ApiError::invalid("Invalid voice ID"))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("audio/wav")),
+            (header::CONTENT_DISPOSITION, attachment),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        wav,
+    )
+        .into_response())
+}
 fn store(app: &App) -> Result<&Store, ApiError> {
     app.vox.tts.voice_store().ok_or_else(|| {
         ApiError::new(

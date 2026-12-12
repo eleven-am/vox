@@ -151,7 +151,12 @@ impl Stt {
         })??;
         let decoder_ready = engine.readiness();
         Ok(Self {
-            scheduler: Scheduler::start_on(gpu, limits, move |audio| engine.recognize(audio)),
+            scheduler: Scheduler::start_with_readiness(
+                gpu,
+                limits,
+                Some(decoder_ready.clone()),
+                move |audio| engine.recognize(audio),
+            ),
             live,
             recording_byte_limit,
             decoder_ready,
@@ -173,6 +178,11 @@ impl Stt {
     pub fn open_live(&self, format: LiveFormat) -> Result<LiveSession> {
         let admission = self.scheduler.admit(scheduler::Work::Live)?;
         LiveSession::new(admission, &self.live, format)
+    }
+
+    pub fn open_streaming(&self, format: LiveFormat) -> Result<LiveSession> {
+        let admission = self.scheduler.admit(scheduler::Work::Live)?;
+        LiveSession::streaming(admission, &self.live, format)
     }
 
     pub fn open_conversation(

@@ -125,4 +125,17 @@ ENV VOX_CUDA_TEST_BIN_DIR=/usr/local/bin
 ENTRYPOINT ["/usr/local/bin/vox-voice-test"]
 CMD ["--ignored", "--exact", "chatterbox_voices_persist_and_resolve_across_http_and_live_grpc"]
 
+FROM voice-test-binary AS compatibility-test-binary
+RUN cargo test -p vox --test http_audio --release --no-run --locked --message-format=json > /tmp/vox-http-audio-test.json && \
+    install -m 755 "$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "http_audio" and .executable != null) | .executable' /tmp/vox-http-audio-test.json)" /usr/local/bin/vox-http-audio-test
+
+FROM voice-test AS compatibility-test
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv && \
+    python3 -m venv /opt/vox-contract-python && \
+    /opt/vox-contract-python/bin/pip install --no-cache-dir 'openai==2.15.0' && \
+    rm -rf /var/lib/apt/lists/*
+ENV PATH=/opt/vox-contract-python/bin:$PATH
+COPY --from=compatibility-test-binary /usr/local/bin/vox-http-audio-test /usr/local/bin/
+ENTRYPOINT ["/usr/local/bin/vox-http-audio-test", "--ignored", "--nocapture"]
+
 FROM vox AS release

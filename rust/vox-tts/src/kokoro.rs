@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::Mutex,
+    sync::{watch, Mutex},
     time::timeout,
 };
 use vox_runtime::{
@@ -22,6 +22,7 @@ const MAX_IPA_BYTES: u64 = 8192;
 const PHONEMIZE_DEADLINE: Duration = Duration::from_secs(3);
 const SYNTHESIS_DEADLINE: Duration = Duration::from_secs(10);
 const DEFAULT: &str = "af_heart";
+pub const KOKORO_MODEL: &str = "kokoro-tts:v1.0";
 
 const ENGLISH_VOICES: &[VoiceInfo] = &[
     VoiceInfo {
@@ -147,6 +148,7 @@ pub struct KokoroConfig {
 
 pub struct Kokoro {
     worker: Mutex<KokoroWorker>,
+    ready: watch::Sender<bool>,
 }
 
 struct KokoroWorker {
@@ -170,6 +172,13 @@ impl Tts<Kokoro> {
             gpu.prepare(Engine::Synthesis, async move { Kokoro::load(config).await })??;
         Self::new(gpu, kokoro)
     }
+
+    pub fn is_ready(&self) -> bool {
+        self.load().gpu.available
+            && self
+                .adapter()
+                .is_some_and(|adapter| *adapter.ready.borrow())
+    }
 }
 
 impl Kokoro {
@@ -177,6 +186,7 @@ impl Kokoro {
         validate_frontend().await?;
         let process = start_worker(&config).await?;
         Ok(Self {
+            ready: watch::channel(true).0,
             worker: Mutex::new(KokoroWorker {
                 config,
                 process: Some(process),
@@ -225,7 +235,7 @@ impl Synthesizer for Kokoro {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            model: "kokoro-tts:v1.0",
+            model: KOKORO_MODEL,
             sample_rate: SAMPLE_RATE,
             presets: ENGLISH_VOICES,
             default_voice: Some(DEFAULT),
@@ -240,7 +250,10 @@ impl Synthesizer for Kokoro {
     async fn prepare(&self, text: String, request: Arc<Request>) -> Result<Vec<Self::Prepared>> {
         {
             let mut state = self.worker.lock().await;
-            if let Some(restart) = state.restart.take_if(|restart| restart.is_finished()) {
+            if let Some(restart) = state
+                .restart
+                .take_if(|restart| restart.is_finished() || *self.ready.borrow())
+            {
                 let process = restart
                     .await
                     .map_err(|error| {
@@ -302,6 +315,7 @@ impl Synthesizer for Kokoro {
             ),
             Err(_) => ("exceeded the synthesis deadline".into(), true),
         };
+        self.ready.send_replace(false);
         let reaped = match state.process.take() {
             Some(mut worker) => worker.stop_and_reap().await,
             None => false,
@@ -309,7 +323,12 @@ impl Synthesizer for Kokoro {
         let reason = format!("{piece}: {error}");
         if state.recovery.allow_restart(transport_closed && reaped) {
             let config = state.config.clone();
-            state.restart = Some(tokio::spawn(async move { start_worker(&config).await }));
+            let ready = self.ready.clone();
+            state.restart = Some(tokio::spawn(async move {
+                let worker = start_worker(&config).await?;
+                ready.send_replace(true);
+                Ok(worker)
+            }));
             Err(Error::WorkerInterrupted(reason))
         } else if !reaped {
             Err(Error::Model(format!(

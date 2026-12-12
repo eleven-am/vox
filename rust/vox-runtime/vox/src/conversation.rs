@@ -535,7 +535,24 @@ impl Session {
             LiveEvent::TurnPreview { id, segment } => self.offer_preview(id, segment).await,
             LiveEvent::Transcript(segment) => self.turn.append(segment),
             LiveEvent::UtteranceCompleted { end_sample } => self.finish_turn(end_sample).await,
+            LiveEvent::UtteranceInterrupted => self.discard_unrecognized_turn().await,
         }
+    }
+
+    async fn discard_unrecognized_turn(&mut self) -> Result<(), Status> {
+        self.revoke_preview().await?;
+        self.turn = TurnText::default();
+        self.evidence.request(None);
+        self.reject_candidate("transcription_unavailable").await?;
+        if self.response.is_none() {
+            self.transition(State::Idle).await?;
+        }
+        self.error(
+            "transcription_unavailable",
+            "Transcription was interrupted. Please repeat your turn.",
+            "",
+        )
+        .await
     }
 
     async fn speech_started(&mut self, sample: u64) -> Result<(), Status> {

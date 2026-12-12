@@ -1,5 +1,34 @@
 use subtle::ConstantTimeEq;
 
+pub(crate) fn allowed_http(
+    key: Option<&str>,
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+) -> bool {
+    let authorization = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok());
+    let header_key = headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok());
+    if key.is_none()
+        || authorization.and_then(bearer_token).is_some()
+        || header_key.is_some_and(|value| !value.is_empty())
+    {
+        return allowed(key, authorization, header_key);
+    }
+    let query =
+        axum::extract::Query::<std::collections::HashMap<String, String>>::try_from_uri(uri).ok();
+    allowed(
+        key,
+        None,
+        query
+            .as_ref()
+            .and_then(|query| query.get("api_key"))
+            .map(String::as_str),
+    )
+}
+
 pub(crate) fn allowed(
     key: Option<&str>,
     authorization: Option<&str>,

@@ -83,6 +83,7 @@ pub enum LiveEvent {
     UtteranceCompleted {
         end_sample: u64,
     },
+    UtteranceInterrupted,
     SpeechStarted {
         sample: u64,
     },
@@ -174,6 +175,22 @@ pub fn collect_turn_audio(
 impl LiveSession {
     pub(crate) fn new(admission: Admission, silero: &Silero, format: LiveFormat) -> Result<Self> {
         Self::start(admission, silero, format, LiveMode::default())
+    }
+
+    pub(crate) fn streaming(
+        admission: Admission,
+        silero: &Silero,
+        format: LiveFormat,
+    ) -> Result<Self> {
+        Self::start(
+            admission,
+            silero,
+            format,
+            LiveMode {
+                conversation_events: true,
+                ..LiveMode::default()
+            },
+        )
     }
 
     pub(crate) fn conversation(
@@ -398,7 +415,14 @@ async fn run_live(
                 continue;
             }
             result = decoder.completed() => {
-                if let Some(mut decoded) = result? {
+                let result = match result {
+                    Err(Error::WorkerInterrupted(_)) => {
+                        turn.discard_interrupted(&mut processor.segmenter, &transcripts).await?;
+                        continue;
+                    }
+                    result => result?,
+                };
+                if let Some(mut decoded) = result {
                     let active = *evidence.borrow();
                     if let Some(event) = decoded.take_interruption_evidence(active) {
                         emit(&transcripts, event).await?;
@@ -434,19 +458,31 @@ async fn run_live(
         )?;
         let preview_eligible = backlog_drained && stays_open_for_preview(&processed.events);
         for event in processed.events {
-            match event {
-                SegmenterEvent::Candidate(window) => turn.set_candidate(window, &mut decoder),
-                SegmenterEvent::Resumed => turn.resume(&mut decoder),
+            let result = match event {
+                SegmenterEvent::Candidate(window) => {
+                    turn.set_candidate(window, &mut decoder);
+                    Ok(())
+                }
+                SegmenterEvent::Resumed => {
+                    turn.resume(&mut decoder);
+                    Ok(())
+                }
                 SegmenterEvent::Rollover(window) => {
-                    turn.rollover(window, &mut decoder, &transcripts).await?;
+                    turn.rollover(window, &mut decoder, &transcripts).await
                 }
                 SegmenterEvent::RetainPaused => {
-                    turn.retain_paused(&mut decoder, &transcripts).await?;
+                    turn.retain_paused(&mut decoder, &transcripts).await
                 }
-                SegmenterEvent::Ended => turn.finish(&mut decoder, &transcripts).await?,
-                SegmenterEvent::Committed => turn.commit_ready(&mut decoder, &transcripts).await?,
-                SegmenterEvent::Notify(event) => emit(&transcripts, event).await?,
+                SegmenterEvent::Ended => turn.finish(&mut decoder, &transcripts).await,
+                SegmenterEvent::Committed => turn.commit_ready(&mut decoder, &transcripts).await,
+                SegmenterEvent::Notify(event) => emit(&transcripts, event).await,
+            };
+            if matches!(&result, Err(Error::WorkerInterrupted(_))) {
+                turn.discard_interrupted(&mut processor.segmenter, &transcripts)
+                    .await?;
+                break;
             }
+            result?;
         }
         if preview_eligible && frames.is_empty() {
             turn.preview_open_pause(&processor.segmenter, &transcripts);
@@ -555,6 +591,17 @@ struct StitchedTurn {
 }
 
 impl LiveTurn {
+    async fn discard_interrupted(
+        &mut self,
+        segmenter: &mut Segmenter,
+        transcripts: &mpsc::Sender<LiveEvent>,
+    ) -> Result<()> {
+        self.candidate = None;
+        self.stitched = None;
+        self.offered_preview = None;
+        segmenter.discard_utterance();
+        emit(transcripts, LiveEvent::UtteranceInterrupted).await
+    }
     fn recognized_pause(&self) -> Option<RecognizedPause> {
         if let Some(Candidate::Recognized(window)) = &self.candidate {
             return Some(RecognizedPause {
@@ -870,10 +917,13 @@ impl LiveDecoder {
                 match purpose {
                     DecodePurpose::Evidence(_) => job_admission.decode_evidence(samples).await,
                     DecodePurpose::Final(_) => {
-                        #[cfg(not(feature = "turn-replay"))]
-                        let mut result = job_admission.decode(samples).await?;
-                        #[cfg(feature = "turn-replay")]
-                        let mut result = job_admission.decode_replay(samples, trace).await?;
+                        let mut result = job_admission
+                            .decode_live_final(
+                                samples,
+                                #[cfg(feature = "turn-replay")]
+                                trace,
+                            )
+                            .await?;
                         offsets.restore(&mut result.offsets);
                         Ok(result)
                     }
@@ -914,7 +964,10 @@ impl LiveDecoder {
         let purpose = running.purpose;
         let evidence_skipped = matches!(purpose, DecodePurpose::Evidence(_))
             && matches!(&result, Err(Error::Busy | Error::WorkerInterrupted(_)));
-        *self = if result.is_ok() || evidence_skipped {
+        *self = if result.is_ok()
+            || evidence_skipped
+            || matches!(&result, Err(Error::WorkerInterrupted(_)))
+        {
             Self::Idle(admission)
         } else {
             Self::Failed
@@ -1015,6 +1068,7 @@ impl Silero {
             detector,
             pending: Vec::new(),
             real_samples: 0,
+            detector_offset: 0,
             active_samples: 0,
             audio: VecDeque::with_capacity(LIVE_AUDIO_CAPACITY),
             tail_start: None,
@@ -1036,6 +1090,7 @@ struct Segmenter {
     detector: VoiceActivityDetector,
     pending: Vec<f32>,
     real_samples: u64,
+    detector_offset: u64,
     active_samples: usize,
     audio: VecDeque<f32>,
     tail_start: Option<u64>,
@@ -1162,6 +1217,26 @@ fn release_candidate(
 }
 
 impl Segmenter {
+    fn discard_utterance(&mut self) {
+        self.detector.reset();
+        self.detector.clear();
+        self.detector_offset = self.real_samples;
+        self.pending.clear();
+        self.audio.clear();
+        self.active_samples = 0;
+        self.tail_start = None;
+        self.speech_gaps.reset();
+        self.pause_from = None;
+        self.rollover_end = None;
+        self.rollover_pause_pending = false;
+        self.pause_history = PauseHistory::default();
+        self.speech_start = None;
+        self.active_pause = None;
+        self.evidence = EvidenceCadence::default();
+        if let Some(endpoint) = &mut self.mode.endpoint {
+            endpoint.resume();
+        }
+    }
     fn accept(&mut self, audio: Vec<f32>, end: bool) -> Result<Vec<SegmenterEvent>> {
         self.real_samples += audio.len() as u64;
         let mut pending = std::mem::take(&mut self.pending);
@@ -1401,7 +1476,8 @@ impl Segmenter {
         while let Some(segment) = self.detector.front() {
             self.detector.pop();
             let start = u64::try_from(segment.start())
-                .map_err(|_| Error::Model("Silero produced a negative offset".into()))?;
+                .map_err(|_| Error::Model("Silero produced a negative offset".into()))?
+                + self.detector_offset;
             let end = (start + segment.n().max(0) as u64).min(cursor);
             if end <= start
                 || self

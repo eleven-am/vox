@@ -23,16 +23,20 @@ pub(super) enum Format {
     Mp3,
     Wav,
     Pcm,
+    Flac,
+    Opus,
 }
 
 impl Format {
     pub(super) fn parse(value: Option<&str>) -> Result<Self, ApiError> {
-        match value {
-            None | Some("mp3") => Ok(Self::Mp3),
-            Some("wav") => Ok(Self::Wav),
-            Some("pcm") => Ok(Self::Pcm),
+        match value.unwrap_or_default().to_ascii_lowercase().as_str() {
+            "mp3" => Ok(Self::Mp3),
+            "" | "wav" => Ok(Self::Wav),
+            "pcm" => Ok(Self::Pcm),
+            "flac" => Ok(Self::Flac),
+            "opus" => Ok(Self::Opus),
             _ => Err(ApiError::invalid(
-                "Supported speech formats are mp3, wav, and pcm",
+                "Supported speech formats are wav, pcm, mp3, flac, and opus",
             )),
         }
     }
@@ -41,26 +45,59 @@ impl Format {
         match self {
             Self::Mp3 => "audio/mpeg",
             Self::Wav => "audio/wav",
-            Self::Pcm => "application/octet-stream",
+            Self::Pcm => "audio/L16",
+            Self::Flac => "audio/flac",
+            Self::Opus => "audio/opus",
         }
+    }
+
+    pub(super) fn content_disposition(self) -> &'static str {
+        match self {
+            Self::Wav => "attachment; filename=speech.wav",
+            Self::Pcm => "attachment; filename=speech.pcm",
+            Self::Mp3 => "attachment; filename=speech.mp3",
+            Self::Flac => "attachment; filename=speech.flac",
+            Self::Opus => "attachment; filename=speech.opus",
+        }
+    }
+
+    fn encoder_args(self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::Wav | Self::Pcm => None,
+            Self::Mp3 => Some(&[
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "128k",
+                "-write_xing",
+                "0",
+                "-f",
+                "mp3",
+            ]),
+            Self::Flac => Some(&["-c:a", "flac", "-f", "flac"]),
+            Self::Opus => Some(&["-c:a", "libopus", "-f", "ogg"]),
+        }
+    }
+
+    fn incremental(self) -> bool {
+        matches!(self, Self::Wav | Self::Pcm | Self::Mp3)
     }
 }
 
 pub(super) async fn encode(
     synthesis: Synthesis,
     format: Format,
-    streaming: bool,
     permit: OwnedSemaphorePermit,
 ) -> Result<Body, ApiError> {
     let mut pcm = Box::pin(pcm_packets(synthesis));
     let first = pcm.next().await.ok_or(Error::Internal)??;
     let pcm = pcm.map(|packet| packet.map_err(|error| io::Error::other(format!("{error:?}"))));
     let pcm = tokio_stream::once(Ok(first)).chain(pcm);
-    if format == Format::Mp3 {
-        let packets = mp3_packets(pcm)?;
-        return reply_body(packets, format, streaming, permit).await;
+    if let Some(args) = format.encoder_args() {
+        let packets = encoded_packets(pcm, args)?;
+        return reply_body(packets, format, permit).await;
     }
-    reply_body(pcm, format, streaming, permit).await
+    reply_body(pcm, format, permit).await
 }
 
 fn pcm_packets(mut synthesis: Synthesis) -> impl Stream<Item = Result<Bytes, Error>> + Send {
@@ -74,8 +111,7 @@ fn pcm_packets(mut synthesis: Synthesis) -> impl Stream<Item = Result<Bytes, Err
                     }
                     sample_count += audio.samples.len() as u64;
                     let pcm = audio.samples.into_iter().flat_map(|sample| {
-                        ((sample.clamp(-1.0, 32767.0 / 32768.0) * 32768.0).round() as i16)
-                            .to_le_bytes()
+                        ((sample * 32767.0).clamp(-32768.0, 32767.0) as i16).to_le_bytes()
                     }).collect::<Vec<_>>();
                     yield Bytes::from(pcm);
                 }
@@ -87,8 +123,9 @@ fn pcm_packets(mut synthesis: Synthesis) -> impl Stream<Item = Result<Bytes, Err
     }
 }
 
-fn mp3_packets(
+fn encoded_packets(
     pcm: impl Stream<Item = io::Result<Bytes>> + Send,
+    output_args: &[&str],
 ) -> Result<impl Stream<Item = io::Result<Bytes>> + Send, ApiError> {
     let mut encoder = Command::new("ffmpeg");
     let mut child = encoder
@@ -105,16 +142,9 @@ fn mp3_packets(
             "1",
             "-i",
             "pipe:0",
-            "-c:a",
-            "libmp3lame",
-            "-b:a",
-            "96k",
-            "-write_xing",
-            "0",
-            "-f",
-            "mp3",
-            "pipe:1",
         ])
+        .args(output_args)
+        .arg("pipe:1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -148,7 +178,7 @@ fn mp3_packets(
             feed.await?;
         }
         if !child.wait().await?.success() {
-            Err(io::Error::other("MP3 encoding failed"))?;
+            Err(io::Error::other("Speech encoding failed"))?;
         }
     })
 }
@@ -167,14 +197,16 @@ async fn feed_encoder(
 async fn reply_body(
     packets: impl Stream<Item = io::Result<Bytes>> + Send + 'static,
     format: Format,
-    streaming: bool,
     permit: OwnedSemaphorePermit,
 ) -> Result<Body, ApiError> {
     let mut packets = Box::pin(packets);
     let first = first_packet(&mut packets).await?;
-    if streaming {
+    if format.incremental() {
         let body = async_stream::try_stream! {
             let _permit = permit;
+            if format == Format::Wav {
+                yield Bytes::copy_from_slice(&streaming_wav_header());
+            }
             yield first;
             while let Some(packet) = timeout(PACKET_IDLE_TIMEOUT, packets.next())
                 .await
@@ -197,9 +229,6 @@ async fn reply_body(
     file.rewind().await.map_err(|_| Error::Internal)?;
     let body = async_stream::try_stream! {
         let _permit = permit;
-        if format == Format::Wav {
-            yield Bytes::copy_from_slice(&wav_header(size));
-        }
         let mut buffer = vec![0u8; PACKET_BYTES];
         loop {
             let read = file.read(&mut buffer).await?;
@@ -239,13 +268,13 @@ async fn append_packet(
     Ok(size)
 }
 
-fn wav_header(data_len: u32) -> [u8; 44] {
+fn streaming_wav_header() -> [u8; 44] {
     let mut header =
         *b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\0\0\0\0\0\0\0\0\x02\0\x10\0data\0\0\0\0";
-    header[4..8].copy_from_slice(&(36 + data_len).to_le_bytes());
+    header[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
     header[24..28].copy_from_slice(&SAMPLE_RATE.to_le_bytes());
     header[28..32].copy_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
-    header[40..44].copy_from_slice(&data_len.to_le_bytes());
+    header[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
     header
 }
 
@@ -257,25 +286,30 @@ mod tests {
     use tokio::sync::Semaphore;
 
     #[tokio::test]
-    async fn wav_sizes_match_the_actual_payload_and_release_admission_after_body_drop() {
+    async fn incremental_wav_uses_python_unknown_length_header_before_pcm() {
+        let permit = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
+        let pcm = Bytes::from_static(&[1, 0, 2, 0]);
+        let body = reply_body(tokio_stream::once(Ok(pcm.clone())), Format::Wav, permit)
+            .await
+            .unwrap();
+        let bytes = to_bytes(body, 1024).await.unwrap();
+        assert_eq!(&bytes[..4], b"RIFF");
+        assert_eq!(&bytes[4..8], &u32::MAX.to_le_bytes());
+        assert_eq!(&bytes[40..44], &u32::MAX.to_le_bytes());
+        assert_eq!(&bytes[44..], pcm.as_ref());
+    }
+
+    #[tokio::test]
+    async fn complete_encoded_response_holds_admission_until_body_drop() {
         let pool = Arc::new(Semaphore::new(1));
         let permit = pool.clone().acquire_owned().await.unwrap();
-        let pcm = Bytes::from_static(&[0x01, 0x00, 0xff, 0x7f]);
-        let body = reply_body(
-            tokio_stream::once(Ok(pcm.clone())),
-            Format::Wav,
-            false,
-            permit,
-        )
-        .await
-        .unwrap();
+        let flac = Bytes::from_static(b"fLaC");
+        let body = reply_body(tokio_stream::once(Ok(flac.clone())), Format::Flac, permit)
+            .await
+            .unwrap();
         assert!(pool.clone().try_acquire_owned().is_err());
         let output = to_bytes(body, 1024).await.unwrap();
-        assert_eq!(&output[0..4], b"RIFF");
-        assert_eq!(&output[4..8], &40u32.to_le_bytes());
-        assert_eq!(&output[24..28], &24_000u32.to_le_bytes());
-        assert_eq!(&output[40..44], &4u32.to_le_bytes());
-        assert_eq!(&output[44..], pcm.as_ref());
+        assert_eq!(output, flac);
         assert!(pool.try_acquire_owned().is_ok());
     }
 
@@ -287,9 +321,7 @@ mod tests {
             Ok(Bytes::from_static(&[0, 0])),
             Err(io::Error::other("synthesis stopped")),
         ]);
-        let body = reply_body(packets, Format::Pcm, true, permit)
-            .await
-            .unwrap();
+        let body = reply_body(packets, Format::Pcm, permit).await.unwrap();
         assert!(to_bytes(body, 1024).await.is_err());
         assert!(pool.try_acquire_owned().is_ok());
     }

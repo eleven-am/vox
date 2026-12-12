@@ -12,7 +12,7 @@ mod worker_support;
 use std::{fmt, future::Future, sync::Arc};
 
 pub use chatterbox::{Chatterbox, ChatterboxConfig, CHATTERBOX_MODEL};
-pub use kokoro::{run_kokoro_worker, Kokoro, KokoroConfig};
+pub use kokoro::{run_kokoro_worker, Kokoro, KokoroConfig, KOKORO_MODEL};
 #[cfg(feature = "pocket-benchmark")]
 pub use pocket::{pocket_capabilities, run_pocket_worker, Pocket, PocketConfig, POCKET_MODEL};
 pub use reference::{decode_reference_wav, read_reference_wav, MAX_REFERENCE_BYTES};

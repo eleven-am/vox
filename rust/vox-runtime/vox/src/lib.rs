@@ -4,9 +4,12 @@ mod auth;
 mod conversation;
 pub mod grpc;
 pub mod http;
+mod models;
 pub mod rtc;
 mod speech;
+mod streaming;
 mod synthesis;
+mod system;
 mod voices;
 
 use std::{fmt, path::Path};

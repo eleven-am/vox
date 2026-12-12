@@ -36,10 +36,12 @@ Vox stops its worker and the next request reloads it. Parakeet and Kokoro
 remain warm. The Linux `measure_bundled_vox` workflow reports compressed
 per-layer sizes without publishing the image.
 
-`GET /v1/health` checks the default speech engines and returns 503 while
-Parakeet is recovering or unavailable. It reports observed failures; it does
-not run inference. Chatterbox is
-optional and does not affect default readiness.
+`GET /v1/health`, `/health`, and `/healthz` report process liveness.
+Use `/readyz` to check the default speech engines. It returns 503 with
+`unhealthy_models` when a default engine is unavailable. Neither probe runs
+inference. Optional Chatterbox does not affect readiness. See the
+[Python compatibility inventory](rust-python-compatibility.md) for what has
+and has not been verified against the Python server.
 
 ## Discover models and voices
 
@@ -74,18 +76,18 @@ accepted defaults.
 
 `POST /v1/audio/speech` takes JSON `input`, plus optional `model`, `voice`,
 `speed`, `language`, and `response_format`. The defaults are
-`kokoro-tts:v1.0`, `af_heart`, speed 1, and MP3. Choose `wav` explicitly
-if migrating a client that relied on Python Vox's WAV default. Use model
+`kokoro-tts:v1.0`, `af_heart`, speed 1, and WAV. Use model
 and voice IDs from Vox, not OpenAI model IDs. Select
 `chatterbox-tts-turbo:0.1.7` with voice `configured` when a default
 reference is mounted; omitting the voice selects that same reference.
 Stored voices may instead be selected by ID, as described below.
 The speed range is 0.5–2.0.
 
-Formats are `mp3`, `wav`, and `pcm` (24 kHz mono signed PCM16, little-endian).
-MP3 and PCM stream raw bytes by default. `stream=false` completes the file
-before delivery. WAV always completes first so its header has the actual
-sample count. Completed files use temporary storage and a 256 MiB cap.
+Formats are `mp3`, `wav`, `pcm` (24 kHz mono signed PCM16, little-endian),
+`flac`, and `opus` (Opus in Ogg). As in Python Vox, WAV, PCM, and MP3 are
+delivered incrementally whether or not the request sets `stream`. The WAV
+header uses an unknown-length marker. FLAC and Ogg Opus complete first;
+completed files use temporary storage and a 256 MiB cap.
 There are four HTTP speech response slots, held until the response ends or
 is discarded. Speech request input and response preparation have separate
 five-minute deadlines. After streaming starts, a 30-second wait for the next
@@ -108,7 +110,9 @@ curl -H "Authorization: Bearer $VOX_API_KEY" \
 ```
 
 `GET /v1/audio/voices?model=chatterbox-tts-turbo:0.1.7` lists voice metadata and
-never includes or links to the recordings. `DELETE /v1/audio/voices/{id}`
+never includes or links to the recordings. Authenticated
+`GET /v1/audio/voices/{id}/reference` downloads a stored reference without
+allowing caching. `DELETE /v1/audio/voices/{id}`
 removes the stored reference. A synthesis that already acquired that
 reference can finish; later requests (including replies on an existing live
 call) cannot acquire it. Deletion does not erase past audio or backups.
@@ -116,9 +120,8 @@ call) cannot acquire it. Deletion does not erase past audio or backups.
 Pass `"model":"chatterbox-tts-turbo:0.1.7","voice":{"id":"voice_…"}` to HTTP speech.
 The same ID can be passed as a string to live gRPC in `voice` or to HTTP for
 Vox clients that use string IDs. The existing Rust SQLite voice database is
-reused as-is: saved names, IDs, and reference WAVs stay the same. Explicit
-Pocket model IDs are no longer accepted by the Rust server; select Chatterbox
-with the saved voice ID instead. Omitting the model in HTTP still selects Kokoro.
+reused as-is: saved names, IDs, and reference WAVs stay the same. This does
+not import a Python voice store. Omitting the model in HTTP selects Kokoro.
 
 The HTTP speech voice object follows OpenAI's shape. Voice registration is
 a Vox extension that accepts an explicit consent attestation instead of
@@ -198,6 +201,7 @@ Run the ignored Linux `http_audio` test with `VOX_HTTP_TEST_ASSETS`,
 assets, Silero file and CUDA workers. Make the OpenAI SDK available to `python3`
 and put `ffmpeg` and `curl` on PATH. The test exercises both listeners in one
 process, including an SDK file upload, HTTP speech, and a gRPC turn with reply audio.
+The `compatibility-test` Docker target packages this test with public fixtures.
 Run the ordinary Linux workspace tests for HTTP parsing, authentication,
 encoder response headers, and cancellation before the isolated GPU test.
 

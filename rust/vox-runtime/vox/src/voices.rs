@@ -7,7 +7,6 @@ use std::{
 };
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
-use serde::Serialize;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 use vox_tts::{decode_reference_wav, ReferenceVoice, CHATTERBOX_MODEL};
@@ -25,15 +24,17 @@ pub(crate) enum Error {
     Unavailable,
 }
 
-#[derive(Serialize)]
 pub(crate) struct Metadata {
-    id: String,
-    name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    created_at: Option<i64>,
-    model: &'static str,
-    language: &'static str,
-    is_cloned: bool,
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) model: &'static str,
+    pub(crate) language: &'static str,
+    pub(crate) is_cloned: bool,
+}
+
+pub(crate) struct Registration {
+    pub(crate) voice: Metadata,
+    pub(crate) created_at: i64,
 }
 
 impl Metadata {
@@ -47,18 +48,16 @@ impl Metadata {
         Self {
             id: id.into(),
             name: name.into(),
-            created_at: None,
             model,
             language,
             is_cloned,
         }
     }
 
-    fn new(id: String, name: String, created_at: i64) -> Self {
+    fn stored(id: String, name: String) -> Self {
         Self {
             id,
             name,
-            created_at: Some(created_at),
             model: CHATTERBOX_MODEL,
             language: "en",
             is_cloned: true,
@@ -134,7 +133,7 @@ impl Store {
         })))
     }
 
-    pub(crate) async fn register(&self, name: String, wav: Vec<u8>) -> Result<Metadata, Error> {
+    pub(crate) async fn register(&self, name: String, wav: Vec<u8>) -> Result<Registration, Error> {
         if name.trim().is_empty()
             || name.chars().count() > MAX_NAME_CHARS
             || name.chars().any(char::is_control)
@@ -163,33 +162,38 @@ impl Store {
                 params![id, name, created_at, wav],
             )?;
             transaction.commit()?;
-            Ok(Metadata::new(id, name, created_at))
+            Ok(Registration {
+                voice: Metadata::stored(id, name),
+                created_at,
+            })
         })
         .await
     }
 
     pub(crate) async fn list(&self) -> Result<Vec<Metadata>, Error> {
         self.run(|connection| {
-            let mut query = connection
-                .prepare("SELECT id, name, created_at FROM voices ORDER BY created_at, id")?;
-            let rows = query.query_map([], |row| {
-                Ok(Metadata::new(row.get(0)?, row.get(1)?, row.get(2)?))
-            })?;
+            let mut query =
+                connection.prepare("SELECT id, name FROM voices ORDER BY created_at, id")?;
+            let rows = query.query_map([], |row| Ok(Metadata::stored(row.get(0)?, row.get(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
         .await
     }
 
     pub(crate) async fn reference(&self, id: &str) -> Result<ReferenceVoice, Error> {
+        let wav = self.reference_wav(id).await?;
+        decode(&wav).map_err(|_| Error::Unavailable)
+    }
+
+    pub(crate) async fn reference_wav(&self, id: &str) -> Result<Vec<u8>, Error> {
         let id = voice_id(id)?;
         self.run(move |connection| {
-            let wav: Vec<u8> = connection
+            connection
                 .query_row("SELECT wav FROM voices WHERE id = ?1", [id], |row| {
                     row.get(0)
                 })
                 .optional()?
-                .ok_or(Error::Missing)?;
-            decode(&wav).map_err(|_| Error::Unavailable)
+                .ok_or(Error::Missing)
         })
         .await
     }
@@ -281,11 +285,13 @@ mod tests {
         let a = store
             .register("First".into(), wav(300, 16_000))
             .await
-            .unwrap();
+            .unwrap()
+            .voice;
         let b = store
             .register("Second".into(), wav(600, 16_000))
             .await
-            .unwrap();
+            .unwrap()
+            .voice;
         assert_ne!(a.id, b.id);
         drop(store);
 

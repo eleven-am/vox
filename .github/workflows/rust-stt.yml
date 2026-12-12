@@ -86,13 +86,21 @@ jobs:
         run: docker build --platform linux/amd64 --tag vox-rust:ci --file rust/Dockerfile .
       - name: Verify the speech encoding tools in the serving image
         run: |
-          docker run --rm --entrypoint ffmpeg vox-rust:ci -hide_banner -loglevel error -f lavfi -i anullsrc=r=24000:cl=mono -t 0.1 -c:a libmp3lame -b:a 96k -f mp3 pipe:1 >/dev/null
+          for spec in "libmp3lame mp3" "flac flac" "libopus ogg"; do
+            read -r codec container <<< "$spec"
+            docker run --rm --entrypoint ffmpeg vox-rust:ci -hide_banner -loglevel error -f lavfi -i anullsrc=r=24000:cl=mono -t 0.1 -c:a "$codec" -f "$container" pipe:1 >/dev/null
+          done
           docker run --rm --entrypoint prlimit vox-rust:ci --version
       - name: Check that the isolated voice acceptance test is built
         run: |
           docker build --platform linux/amd64 --target voice-test-binary --tag vox-rust-voice-test:ci --file rust/Dockerfile .
           docker run --rm --entrypoint vox-voice-test vox-rust-voice-test:ci --ignored --list |
             grep -Fx 'chatterbox_voices_persist_and_resolve_across_http_and_live_grpc: test'
+      - name: Check that the isolated API compatibility test is built
+        run: |
+          docker build --platform linux/amd64 --target compatibility-test-binary --tag vox-rust-compatibility:ci --file rust/Dockerfile .
+          docker run --rm --entrypoint vox-http-audio-test vox-rust-compatibility:ci --ignored --list |
+            grep -Fx 'http_audio_and_live_grpc_share_one_running_vox: test'
       - name: Build and verify the isolated Chatterbox worker without CUDA
         run: |
           docker build --platform linux/amd64 --target chatterbox-build --tag vox-chatterbox-worker:ci --file rust/Dockerfile .

@@ -9,6 +9,12 @@ use vox::grpc::wire::conversation_service_client::ConversationServiceClient;
 use vox::grpc::wire::{
     converse_client_message::Msg as Client, converse_server_message::Msg as Server,
 };
+use vox::grpc::wire::{
+    health_service_client::HealthServiceClient, model_service_client::ModelServiceClient,
+    streaming_service_client::StreamingServiceClient,
+    synthesis_service_client::SynthesisServiceClient,
+    transcription_service_client::TranscriptionServiceClient,
+};
 use vox_stt::SmartTurn;
 
 const KEY: &str = "local-http-audio-test";
@@ -56,6 +62,41 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
         grpc,
         Some(KEY.into()),
     ));
+    for route in ["health", "healthz", "v1/health", "readyz"] {
+        let health = curl([&format!("{base_url}/{route}")]).await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&health).unwrap(),
+            serde_json::json!({"status":"ok"}),
+            "{route}"
+        );
+    }
+    let mut health = HealthServiceClient::connect(grpc_url.clone())
+        .await
+        .unwrap();
+    let mut request = tonic::Request::new(wire::HealthRequest {});
+    request
+        .metadata_mut()
+        .insert("x-api-key", KEY.parse().unwrap());
+    assert_eq!(
+        health.health(request).await.unwrap().into_inner().status,
+        "ok"
+    );
+    let mut models = ModelServiceClient::connect(grpc_url.clone()).await.unwrap();
+    let mut request = tonic::Request::new(wire::ListModelsRequest {});
+    request
+        .metadata_mut()
+        .insert("x-api-key", KEY.parse().unwrap());
+    let models = models.list(request).await.unwrap().into_inner();
+    assert!(models
+        .models
+        .iter()
+        .any(|model| model.name == "kokoro-tts:v1.0"));
+    timeout(
+        Duration::from_secs(30),
+        verify_audio_rpcs(&grpc_url, &fixture),
+    )
+    .await
+    .unwrap();
 
     let recording = tempfile::tempdir().unwrap();
     let long_audio = recording.path().join("recording.m4a");
@@ -76,6 +117,12 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
         .await
         .unwrap();
     assert!(live_pcm.status.success() && live_pcm.stdout.len() > 640);
+    timeout(
+        Duration::from_secs(30),
+        verify_realtime_stt(&grpc_url, &live_pcm.stdout),
+    )
+    .await
+    .unwrap();
 
     let speech_url = format!("{base_url}/v1/audio/speech");
     let transcribe = sdk_transcribe(&base_url, &long_audio);
@@ -85,7 +132,7 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
         "-H",
         "Content-Type: application/json",
         "-d",
-        r#"{"input":"A short example for Rust Vox.","voice":"af_heart","response_format":"wav"}"#,
+        r#"{"input":"A short example for Rust Vox.","voice":"af_heart"}"#,
         &speech_url,
     ]);
     let live_call = timeout(
@@ -104,8 +151,11 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
     assert_eq!(transcript.as_object().unwrap().len(), 1);
     assert_eq!(&wav[..4], b"RIFF");
     assert_eq!(&wav[8..12], b"WAVE");
-    let wav_len = u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize;
-    assert_eq!(wav_len, wav.len() - 44);
+    assert_eq!(
+        u32::from_le_bytes(wav[40..44].try_into().unwrap()),
+        u32::MAX
+    );
+    assert!(wav.len() > 44);
 
     let mp3 = curl([
         "-H",
@@ -113,7 +163,7 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
         "-H",
         "Content-Type: application/json",
         "-d",
-        r#"{"input":"A short MP3 audio clip.","model":"kokoro-tts:v1.0","voice":"af_heart"}"#,
+        r#"{"input":"A short MP3 audio clip.","model":"kokoro-tts:v1.0","voice":"af_heart","response_format":"mp3"}"#,
         &speech_url,
     ])
     .await;
@@ -151,6 +201,119 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
     http_server.abort();
     grpc_server.abort();
     engine.shutdown();
+}
+
+async fn verify_audio_rpcs(address: &str, fixture: &std::path::Path) {
+    let mut stt = TranscriptionServiceClient::connect(address.to_owned())
+        .await
+        .unwrap();
+    let audio = tokio::fs::read(fixture).await.unwrap();
+    let transcript = stt
+        .transcribe(authenticated(wire::TranscribeRequest {
+            audio,
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(normalize(&transcript.text), EXPECTED);
+    assert!(transcript.duration_ms > 0);
+    assert!(!transcript.segments.is_empty());
+
+    let mut tts = SynthesisServiceClient::connect(address.to_owned())
+        .await
+        .unwrap();
+    let mut audio = tts
+        .synthesize(authenticated(wire::SynthesizeRequest {
+            input: "This is a streamed synthesis check.".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut completed = false;
+    let mut samples = 0;
+    while let Some(chunk) = audio.message().await.unwrap() {
+        assert!(!completed, "received audio after the final chunk");
+        assert_eq!(chunk.sample_rate, 24_000);
+        assert_eq!(chunk.audio.len() % 4, 0);
+        samples += chunk.audio.len() / 4;
+        completed = chunk.is_final;
+    }
+    assert!(completed && samples > 0);
+}
+
+fn authenticated<T>(value: T) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(value);
+    request
+        .metadata_mut()
+        .insert("x-api-key", KEY.parse().unwrap());
+    request
+}
+
+async fn verify_realtime_stt(address: &str, pcm: &[u8]) {
+    use wire::stream_input::Msg as Input;
+    use wire::stream_output::Msg as Output;
+
+    let mut client = StreamingServiceClient::connect(address.to_owned())
+        .await
+        .unwrap();
+    let (sender, receiver) = tokio::sync::mpsc::channel(2);
+    sender
+        .send(wire::StreamInput {
+            msg: Some(Input::Config(wire::StreamConfig {
+                sample_rate: 16_000,
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let mut output = client
+        .stream_transcribe(authenticated(tokio_stream::wrappers::ReceiverStream::new(
+            receiver,
+        )))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        output.message().await.unwrap().unwrap().msg,
+        Some(Output::Ready(_))
+    ));
+    let feed = async move {
+        for packet in pcm.chunks(640) {
+            sender
+                .send(wire::StreamInput {
+                    msg: Some(Input::Audio(wire::AudioFrame {
+                        pcm16: packet.to_vec(),
+                        sample_rate: 16_000,
+                    })),
+                })
+                .await
+                .unwrap();
+        }
+        sender
+            .send(wire::StreamInput {
+                msg: Some(Input::EndOfStream(wire::EndOfStream {})),
+            })
+            .await
+            .unwrap();
+    };
+    let receive = async {
+        let mut transcripts = Vec::new();
+        while let Some(event) = output.message().await.unwrap() {
+            match event.msg.unwrap() {
+                Output::Transcript(result) => {
+                    assert!(!result.is_partial);
+                    assert!(result.end_ms > result.start_ms);
+                    transcripts.push(result.text);
+                }
+                Output::Error(error) => panic!("{}", error.message),
+                _ => (),
+            }
+        }
+        assert_eq!(normalize(&transcripts.join(" ")), EXPECTED);
+    };
+    tokio::join!(feed, receive);
 }
 
 async fn verify_live(address: String, pcm: &[u8]) {

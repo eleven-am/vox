@@ -1,14 +1,11 @@
-use std::{
-    io,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{io, sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
-use tokio::{sync::Mutex, task::JoinHandle, time::timeout};
+use tokio::{
+    sync::{watch, Mutex},
+    task::JoinHandle,
+    time::timeout,
+};
 use vox_runtime::cuda::Worker;
 
 use crate::{Config, Error, Result};
@@ -24,7 +21,7 @@ pub(crate) struct Recognition {
 
 pub(crate) struct CudaWorker {
     connection: Arc<Mutex<Connection>>,
-    ready: Arc<AtomicBool>,
+    ready: watch::Sender<bool>,
 }
 
 struct Connection {
@@ -44,12 +41,12 @@ impl CudaWorker {
                 restart: None,
                 recovered: false,
             })),
-            ready: Arc::new(AtomicBool::new(true)),
+            ready: watch::channel(true).0,
         })
     }
 
     pub fn readiness(&self) -> DecoderReadiness {
-        DecoderReadiness(Arc::clone(&self.ready))
+        DecoderReadiness(self.ready.subscribe())
     }
 
     pub fn recognize(
@@ -57,7 +54,7 @@ impl CudaWorker {
         audio: Vec<f32>,
     ) -> impl std::future::Future<Output = Result<Recognition>> + Send + 'static {
         let connection = Arc::clone(&self.connection);
-        let ready = Arc::clone(&self.ready);
+        let ready = self.ready.clone();
         async move {
             let samples = audio.len();
             let mut payload = Vec::with_capacity(4 + samples * 4);
@@ -70,11 +67,19 @@ impl CudaWorker {
 }
 
 #[derive(Clone)]
-pub(crate) struct DecoderReadiness(Arc<AtomicBool>);
+pub(crate) struct DecoderReadiness(watch::Receiver<bool>);
 
 impl DecoderReadiness {
     pub fn is_ready(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        *self.0.borrow()
+    }
+
+    pub async fn wait_until_ready(mut self) -> Result<()> {
+        self.0
+            .wait_for(|ready| *ready)
+            .await
+            .map_err(|_| Error::Closed)?;
+        Ok(())
     }
 }
 
@@ -96,12 +101,12 @@ impl Connection {
         &mut self,
         payload: &[u8],
         samples: usize,
-        ready: &Arc<AtomicBool>,
+        ready: &watch::Sender<bool>,
     ) -> Result<Recognition> {
         if self
             .restart
             .as_ref()
-            .is_some_and(|restart| restart.is_finished())
+            .is_some_and(|restart| restart.is_finished() || *ready.borrow())
         {
             let restart = self.restart.take().unwrap();
             self.worker = Some(
@@ -118,14 +123,14 @@ impl Connection {
         };
         let failure = match timeout(DECODE_DEADLINE, worker.request::<Recognition>(payload)).await {
             Ok(Ok(result)) if valid_result(&result, samples) => {
-                ready.store(true, Ordering::Release);
+                ready.send_replace(true);
                 return Ok(result);
             }
             Ok(Ok(_)) => io::Error::other("CUDA worker sent an invalid transcript reply"),
             Ok(Err(error)) => error,
             Err(_) => io::Error::new(io::ErrorKind::TimedOut, "CUDA decode exceeded its deadline"),
         };
-        ready.store(false, Ordering::Release);
+        ready.send_replace(false);
         let reaped = worker.stop_and_reap().await;
         self.worker.take();
         if reaped
@@ -137,10 +142,10 @@ impl Connection {
         {
             self.recovered = true;
             let config = self.config.clone();
-            let ready = Arc::clone(ready);
+            let ready = ready.clone();
             self.restart = Some(tokio::spawn(async move {
                 let worker = start_worker(&config).await?;
-                ready.store(true, Ordering::Release);
+                ready.send_replace(true);
                 Ok(worker)
             }));
             return Err(Error::WorkerInterrupted(failure.to_string()));
@@ -225,31 +230,33 @@ done
             .unwrap()
             .unwrap();
         let ready = worker.readiness();
-        let scheduler =
-            Scheduler::start_on(gpu, Limits::default(), move |audio| worker.recognize(audio));
-        let first = scheduler.admit(Work::Live).unwrap().decode(vec![0.1]).await;
-        assert!(matches!(first, Err(Error::WorkerInterrupted(_))));
-        assert!(scheduler.load().available);
-        assert!(!ready.is_ready());
-        fs::write(directory.path().join("allow-recovery"), []).unwrap();
-        let result = timeout(Duration::from_secs(5), async {
-            loop {
-                match scheduler
-                    .admit(Work::Recording)
-                    .unwrap()
-                    .decode(vec![0.1])
-                    .await
-                {
-                    Err(Error::WorkerInterrupted(_)) => {
-                        tokio::time::sleep(Duration::from_millis(10)).await
-                    }
-                    result => break result.unwrap(),
+        let directory_path = directory.path();
+        let mut readiness = ready.0.clone();
+        let scheduler = Scheduler::start_with_readiness(
+            gpu,
+            Limits::default(),
+            Some(ready.clone()),
+            move |audio| worker.recognize(audio),
+        );
+        let mut admission = scheduler.admit(Work::Live).unwrap();
+        let (first, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                admission.decode_live_final(
+                    vec![0.1],
+                    #[cfg(feature = "turn-replay")]
+                    None
+                ),
+                async {
+                    readiness.wait_for(|ready| !*ready).await.unwrap();
+                    assert!(scheduler.load().available);
+                    fs::write(directory_path.join("allow-recovery"), []).unwrap();
                 }
-            }
+            )
         })
         .await
         .unwrap();
-        assert_eq!(result.text, "recovered");
+        assert_eq!(first.unwrap().text, "recovered");
+        assert_eq!(admission.decode(vec![0.2]).await.unwrap().text, "recovered");
         assert!(ready.is_ready());
     }
 }

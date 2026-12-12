@@ -1,0 +1,149 @@
+use std::{pin::Pin, sync::Arc, time::Duration};
+
+use tokio::{sync::mpsc, time::timeout};
+use tokio_stream::{wrappers::ReceiverStream, Stream};
+use tonic::{Request, Response, Status, Streaming};
+
+use super::{authenticate, wire};
+use crate::{speech, streaming, Vox};
+use wire::streaming_service_server::{StreamingService, StreamingServiceServer};
+use wire::{stream_input::Msg as Input, stream_output::Msg as Output};
+
+pub(super) fn service(vox: Arc<Vox>, key: Option<String>) -> StreamingServiceServer<Service> {
+    StreamingServiceServer::new(Service { vox, key }).max_decoding_message_size(512 * 1024)
+}
+
+pub(super) struct Service {
+    vox: Arc<Vox>,
+    key: Option<String>,
+}
+
+#[tonic::async_trait]
+impl StreamingService for Service {
+    type StreamTranscribeStream =
+        Pin<Box<dyn Stream<Item = Result<wire::StreamOutput, Status>> + Send>>;
+
+    async fn stream_transcribe(
+        &self,
+        request: Request<Streaming<wire::StreamInput>>,
+    ) -> Result<Response<Self::StreamTranscribeStream>, Status> {
+        authenticate(request.metadata(), self.key.as_deref())?;
+        let (sender, events) = mpsc::channel(8);
+        let vox = self.vox.clone();
+        tokio::spawn(async move {
+            let result = tokio::select! {
+                _ = sender.closed() => return,
+                result = drive(vox, request.into_inner(), &sender) => result,
+            };
+            if let Err(error) = result {
+                let _ = send(
+                    &sender,
+                    streaming::Event::Error {
+                        message: error.message(),
+                    },
+                )
+                .await;
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(events))))
+    }
+}
+
+async fn drive(
+    vox: Arc<Vox>,
+    mut client: Streaming<wire::StreamInput>,
+    events: &mpsc::Sender<Result<wire::StreamOutput, Status>>,
+) -> Result<(), speech::Error> {
+    let config = match timeout(Duration::from_secs(5), client.message()).await {
+        Ok(Ok(Some(message))) => match message.msg {
+            Some(Input::Config(config)) => config,
+            _ => return Err(speech::Error::Invalid("Send stream config first")),
+        },
+        _ => return Err(speech::Error::Invalid("Missing stream config")),
+    };
+    let (mut input, mut output) = streaming::Config {
+        sample_rate: config.sample_rate,
+        model: config.model,
+        language: config.language,
+        temperature: config.temperature,
+        partials: config.partials,
+        include_word_timestamps: config.include_word_timestamps,
+        speech_context: config.speech_context,
+    }
+    .open(&vox)?;
+    send(events, streaming::Event::Ready).await?;
+    let read = async {
+        while let Some(message) = client
+            .message()
+            .await
+            .map_err(|_| speech::Error::Internal)?
+        {
+            match message.msg {
+                Some(Input::Audio(audio)) => input.pcm(&audio.pcm16, audio.sample_rate).await?,
+                Some(Input::EndOfStream(_)) => break,
+                Some(Input::Config(_)) => {
+                    return Err(speech::Error::Invalid("Stream is already configured"))
+                }
+                Some(Input::EncodedAudio(_) | Input::OpusFrame(_)) => {
+                    return Err(speech::Error::Invalid(
+                        "This stream currently accepts PCM16 only",
+                    ));
+                }
+                None => continue,
+            }
+        }
+        input.finish().await
+    };
+    let write = async {
+        while let Some(event) = output.next().await? {
+            send(events, event).await?;
+        }
+        Ok::<(), speech::Error>(())
+    };
+    tokio::try_join!(read, write)?;
+    Ok(())
+}
+
+async fn send(
+    events: &mpsc::Sender<Result<wire::StreamOutput, Status>>,
+    event: streaming::Event,
+) -> Result<(), speech::Error> {
+    let msg = match event {
+        streaming::Event::Ready => Output::Ready(wire::StreamReady {}),
+        streaming::Event::SpeechStarted { timestamp_ms } => {
+            Output::SpeechStarted(wire::StreamSpeechStarted { timestamp_ms })
+        }
+        streaming::Event::SpeechStopped { timestamp_ms } => {
+            Output::SpeechStopped(wire::StreamSpeechStopped { timestamp_ms })
+        }
+        streaming::Event::Transcript {
+            text,
+            is_partial,
+            start_ms,
+            end_ms,
+            audio_duration_ms,
+            processing_duration_ms,
+            model,
+        } => Output::Transcript(wire::StreamTranscriptResult {
+            text,
+            is_partial,
+            start_ms,
+            end_ms,
+            audio_duration_ms,
+            processing_duration_ms,
+            model: model.into(),
+            ..Default::default()
+        }),
+        streaming::Event::Error { message } => Output::Error(wire::StreamErrorMessage {
+            message: message.into(),
+        }),
+        streaming::Event::Done => return Ok(()),
+    };
+    timeout(
+        Duration::from_secs(2),
+        events.send(Ok(wire::StreamOutput { msg: Some(msg) })),
+    )
+    .await
+    .map_err(|_| speech::Error::Unavailable)?
+    .map_err(|_| speech::Error::Unavailable)
+}

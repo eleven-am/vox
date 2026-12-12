@@ -1,3 +1,7 @@
+mod audio;
+mod models;
+mod realtime;
+
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use tokio::{
@@ -29,10 +33,7 @@ pub async fn serve(
     listen: SocketAddr,
     key: Option<String>,
 ) -> Result<(), tonic::transport::Error> {
-    Server::builder()
-        .add_service(service(vox, smart_turn, key))
-        .serve(listen)
-        .await
+    services(vox, smart_turn, key).serve(listen).await
 }
 
 pub async fn serve_listener(
@@ -41,8 +42,7 @@ pub async fn serve_listener(
     listener: TcpListener,
     key: Option<String>,
 ) -> Result<(), tonic::transport::Error> {
-    Server::builder()
-        .add_service(service(vox, smart_turn, key))
+    services(vox, smart_turn, key)
         .serve_with_incoming(TcpListenerStream::new(listener))
         .await
 }
@@ -54,11 +54,24 @@ pub async fn serve_with_rtc(
     listener: TcpListener,
     key: Option<String>,
 ) -> Result<(), tonic::transport::Error> {
-    Server::builder()
-        .add_service(service(vox, smart_turn, key.clone()))
+    services(vox, smart_turn, key.clone())
         .add_service(rtc.grpc(key))
         .serve_with_incoming(TcpListenerStream::new(listener))
         .await
+}
+
+fn services(
+    vox: Arc<Vox>,
+    smart_turn: SmartTurn,
+    key: Option<String>,
+) -> tonic::transport::server::Router {
+    Server::builder()
+        .add_service(service(vox.clone(), smart_turn, key.clone()))
+        .add_service(audio::health_service(key.clone()))
+        .add_service(models::service(vox.clone(), key.clone()))
+        .add_service(audio::synthesis_service(vox.clone(), key.clone()))
+        .add_service(realtime::service(vox.clone(), key.clone()))
+        .add_service(audio::transcription_service(vox, key))
 }
 
 fn service(

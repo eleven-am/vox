@@ -85,7 +85,16 @@ async fn chatterbox_voices_persist_and_resolve_across_http_and_live_grpc() {
     let listing: Value = serde_json::from_slice(&listing.body).unwrap();
     let listed = listing["voices"].as_array().unwrap();
     assert_eq!(listed.len(), 3);
+    assert!(listed.iter().all(|voice| voice.get("model").is_none()
+        && voice.get("gender").is_some()
+        && voice.get("description").is_some()
+        && voice.get("created_at").is_none()));
     assert!(listed.iter().any(|entry| entry["id"] == "configured"));
+    let download = format!("{}/audio/voices/{first}/reference", server.http);
+    assert_eq!(curl(&download, false, &[]).await.code, 401);
+    let saved = curl(&download, true, &[]).await;
+    assert_wav(&saved);
+    assert_eq!(saved.body, tokio::fs::read(&paths[0]).await.unwrap());
     for id in [&first, &second] {
         assert!(listed
             .iter()
@@ -148,6 +157,7 @@ async fn chatterbox_voices_persist_and_resolve_across_http_and_live_grpc() {
     )
     .await;
     assert_eq!(deleted.code, 200);
+    assert_eq!(curl(&download, true, &[]).await.code, 404);
     let rejected = speech(
         &server.http,
         CHATTERBOX_MODEL,
@@ -328,7 +338,7 @@ impl LiveCall {
 
 async fn create(base: &str, sample: &Path, name: &str) -> String {
     let response = register(base, sample, name, true, true).await;
-    assert_eq!(response.code, 201);
+    assert_eq!(response.code, 200);
     serde_json::from_slice::<Value>(&response.body).unwrap()["id"]
         .as_str()
         .unwrap()
