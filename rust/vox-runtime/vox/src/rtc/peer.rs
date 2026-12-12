@@ -92,9 +92,9 @@ impl Peer {
                 },
                 RtpCodecKind::Audio,
             )
-            .map_err(peer_error)?;
-        let interceptors =
-            register_default_interceptors(Registry::new(), &mut engine).map_err(peer_error)?;
+            .map_err(|error| peer_error("register_opus", error))?;
+        let interceptors = register_default_interceptors(Registry::new(), &mut engine)
+            .map_err(|error| peer_error("register_interceptors", error))?;
         let config = RTCConfigurationBuilder::new()
             .with_bundle_policy(RTCBundlePolicy::MaxBundle)
             .with_ice_servers(
@@ -122,7 +122,7 @@ impl Peer {
                 .with_udp_addrs(vec![udp])
                 .build()
                 .await
-                .map_err(peer_error)?,
+                .map_err(|error| peer_error("build_peer", error))?,
         );
         let ssrc = Uuid::new_v4().as_u128() as u32;
         let output = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
@@ -168,22 +168,25 @@ impl Peer {
         self.connection
             .set_remote_description(offer)
             .await
-            .map_err(peer_error)?;
+            .map_err(|error| peer_error("set_remote_description", error))?;
         let sender = self
             .connection
             .add_track(self.output.clone() as Arc<dyn TrackLocal>)
             .await
-            .map_err(peer_error)?;
+            .map_err(|error| peer_error("add_output_track", error))?;
         let answer = self
             .connection
             .create_answer(None)
             .await
-            .map_err(peer_error)?;
+            .map_err(|error| peer_error("create_answer", error))?;
         self.connection
             .set_local_description(answer.clone())
             .await
-            .map_err(peer_error)?;
-        let parameters = sender.get_parameters().await.map_err(peer_error)?;
+            .map_err(|error| peer_error("set_local_description", error))?;
+        let parameters = sender
+            .get_parameters()
+            .await
+            .map_err(|error| peer_error("get_sender_parameters", error))?;
         let payload_type = parameters
             .rtp_parameters
             .codecs
@@ -330,7 +333,20 @@ impl PeerConnectionEventHandler for Handler {
     }
 }
 
-fn peer_error(_: webrtc::error::Error) -> Status {
+fn peer_error(stage: &'static str, error: webrtc::error::Error) -> Status {
+    if std::env::var_os("VOX_RTC_TRACE_NEGOTIATION").is_some_and(|value| value == "1") {
+        let debug = format!("{error:?}");
+        let kind = debug.split(['(', ' ', '{']).next().unwrap_or_default();
+        let kind = if kind.starts_with("Err")
+            && kind.len() <= 96
+            && kind.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        {
+            kind
+        } else {
+            "other"
+        };
+        eprintln!("VOX_RTC_NEGOTIATION stage={stage} error_kind={kind}");
+    }
     Status::unavailable("RTC peer operation failed")
 }
 

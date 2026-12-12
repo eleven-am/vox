@@ -1,0 +1,12 @@
+[package]
+name = "vox-rtc-sdk-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+vox-rtc-server = "=0.3.5"
+
+[workspace]

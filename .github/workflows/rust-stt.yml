@@ -70,6 +70,10 @@ on:
         description: Publish only the commit-tagged Chatterbox voice acceptance image
         type: boolean
         default: false
+      publish_rtc_sdk_check:
+        description: Publish only the isolated RTC SDK diagnostic image
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -210,7 +214,7 @@ jobs:
           '
 
   live-grpc-test-image:
-    if: github.ref == 'refs/heads/codex/rust-turn-replay' && !inputs.publish_bundled_vox
+    if: github.ref == 'refs/heads/codex/rust-turn-replay' && !inputs.publish_bundled_vox && !inputs.publish_rtc_sdk_check
     needs: [build, mic-client]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -295,6 +299,42 @@ jobs:
           docker run --rm "$IMAGE" --ignored --list |
             grep -Fx 'chatterbox_voices_persist_and_resolve_across_http_and_live_grpc: test'
       - name: Publish only the isolated voice acceptance image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE"
+
+  rtc-sdk-check:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/rust-turn-replay' && inputs.publish_rtc_sdk_check && !inputs.publish_bundled_vox && !inputs.publish_live_grpc_v2 && !inputs.publish_vox_comparison && !inputs.publish_voice_test && !inputs.measure_bundled_vox
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/eleven-am/speech-cuda-probes:rust-rtc-sdk-check-${{ github.sha }}
+      BUNDLE: ghcr.io/eleven-am/speech-cuda-probes@sha256:4fc2bf8539ec9cb0eb8c5d419c6f451beca9b261d9c38f4f6ac929ac8b396fff
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and verify the instrumented Linux Vox binary
+        run: docker build --platform linux/amd64 --tag vox-candidate:ci --file rust/Dockerfile .
+      - name: Build the unchanged SDKs into the isolated image
+        run: |
+          docker build --platform linux/amd64 --build-arg VOX_BUNDLE="$BUNDLE" --build-arg VOX_BINARY=vox-candidate:ci \
+            --tag "$IMAGE" --file experiments/speech-cuda/vox-compare/rtc-sdk/Dockerfile .
+      - name: Verify the browser and the Rust SDK probe executables
+        run: |
+          docker run --rm --network none --entrypoint /bin/bash "$IMAGE" -euc '
+            node --check browser.mjs
+            node --input-type=module -e "import {chromium} from \"playwright\"; const browser=await chromium.launch(); await browser.close()"
+            if vox-rtc-sdk-check 2> /tmp/sdk-err; then exit 1; fi
+            grep -F "Vox HTTP URL is required" /tmp/sdk-err
+          '
+      - name: Publish only the isolated RTC SDK diagnostic image
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
