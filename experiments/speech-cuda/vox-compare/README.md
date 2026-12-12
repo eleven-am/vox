@@ -10,6 +10,17 @@ Run `python-runtime` into the benchmark claim (or a separate fresh benchmark cla
 
 Run Python then Rust, one at a time, only with at least 6 GiB free on the 5060 Ti before each. Each server rechecks headroom before loading and stops only its own replay if free VRAM drops below 2 GiB. Nothing mounts production storage. Capture both `replay` logs before the job TTL expires, compare using `replay.py compare <python.log> <rust.log>`, and remove the temporary claim after the jobs terminate.
 
+## Wire contract probe
+
+With each isolated server started and its Parakeet and Kokoro models staged,
+run `contract capture` in the comparison client, using loopback in the same pod
+or explicit isolated ports. Save each run's JSON on the operator side, then run
+`contract compare python.json rust.json`. This checks liveness and readiness
+shapes, the required model IDs, the HTTP WAV default, and gRPC audio framing
+without recording the speech payload. It uses public fixed text and expects
+the benchmark server's private, keyless listener. This probe does not replace
+the unmodified application checks.
+
 ## Bundled Rust arm
 
 Run `job.py bundled <bundle-digest> <run-id> --client-image <existing-comparison-digest>` with a temporary ConfigMap named `vox-compare-bundled-<run-id>` containing this directory's `serve.sh` and `replay.py`. Only the isolated Vox server requests CUDA. The init containers stage the pinned replay clips and generate a local eSpeak test reference; the model-bundled server mounts no model store or private recording. Use the same input fingerprint when comparing to a stored baseline.

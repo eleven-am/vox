@@ -12,7 +12,7 @@ case "${1:-}" in
         esac
         ;;
     check)
-        python -B -m unittest -v test_replay
+        python -B -m unittest -v test_replay test_contract
         bash /opt/vox-gpu-fixtures/live-grpc.sh check-fixtures
         ;;
     python|rust)
@@ -20,5 +20,6 @@ case "${1:-}" in
         python -B /opt/vox-compare/replay.py "$1" /assets/replay
         ;;
     compare) shift; exec python -B /opt/vox-compare/replay.py compare "$@" ;;
-    *) echo 'Usage: run.sh stage <arm>|check|python|rust|compare <python.log> <rust.log>' >&2; exit 2 ;;
+    contract) shift; exec python -B /opt/vox-compare/contract.py "$@" ;;
+    *) echo 'Usage: run.sh stage <arm>|check|python|rust|compare <python.log> <rust.log>|contract <capture|compare>' >&2; exit 2 ;;
 esac
