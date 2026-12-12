@@ -25,11 +25,6 @@ impl BundleTransport {
         let Some(tag) = members.first().copied() else {
             return Ok((offer, None));
         };
-        let transport_sections: Vec<_> = description
-            .media_descriptions
-            .iter()
-            .filter(|section| member(section, &members) && has_transport(section))
-            .collect();
         let tagged = description
             .media_descriptions
             .iter()
@@ -44,8 +39,7 @@ impl BundleTransport {
                 "Missing ICE credentials on BUNDLE transport",
             ));
         };
-        if transport_sections
-            .iter()
+        if transport_sections(&description)
             .all(|section| credentials(&description, section) == (Some(ufrag), Some(password)))
         {
             return Ok((offer, None));
@@ -60,17 +54,13 @@ impl BundleTransport {
                 "Independent ICE credentials require the first active media section as the BUNDLE tag",
             ));
         }
-        if description
-            .media_descriptions
-            .iter()
-            .any(|section| has_transport(section) && !member(section, &members))
-        {
+        if transport_sections(&description).any(|section| !member(section, &members)) {
             return Err(Status::invalid_argument(
                 "RTC does not support independent media transports outside the BUNDLE group",
             ));
         }
         let mut credentials_by_ufrag = std::collections::BTreeMap::new();
-        if transport_sections.iter().any(|section| {
+        if transport_sections(&description).any(|section| {
             let (Some(ufrag), Some(password)) = credentials(&description, section) else {
                 return true;
             };
@@ -188,6 +178,13 @@ fn bundle_groups(
 
 fn has_transport(media: &MediaDescription) -> bool {
     media.media_name.port.value != 0
+}
+
+fn transport_sections(description: &SessionDescription) -> impl Iterator<Item = &MediaDescription> {
+    description
+        .media_descriptions
+        .iter()
+        .filter(|section| has_transport(section))
 }
 
 fn member(media: &MediaDescription, members: &[&str]) -> bool {
