@@ -5,9 +5,9 @@ use std::{
     process::{Command, ExitCode, Stdio},
 };
 
-use chatterbox_rs::{ChatterboxTurbo, GenerateOptions, VoiceConditioning};
+use chatterbox_rs::{GenerateOptions, VoiceConditioning};
 use hound::{SampleFormat, WavSpec, WavWriter};
-use vox_chatterbox_worker::{Result, SAMPLE_RATE, load_cuda};
+use vox_chatterbox_worker::{CudaChatterbox, Result, SAMPLE_RATE, load_cuda};
 use vox_runtime::cuda::{
     Reply, STARTUP_MARKER,
     reference::{ReferenceRequest, read_reference_request},
@@ -78,7 +78,7 @@ struct CachedVoice {
 }
 
 fn synthesize(
-    engine: &mut ChatterboxTurbo,
+    engine: &mut CudaChatterbox,
     voice: &mut Option<CachedVoice>,
     request: ReferenceRequest,
 ) -> Result<Vec<u8>> {
@@ -108,7 +108,7 @@ fn synthesize(
 }
 
 fn voice_conditioning<'a>(
-    engine: &mut ChatterboxTurbo,
+    engine: &mut CudaChatterbox,
     cache: &'a mut Option<CachedVoice>,
     rate: u32,
     samples: Vec<f32>,

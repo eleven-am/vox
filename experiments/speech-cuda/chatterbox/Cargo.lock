@@ -2415,6 +2415,7 @@ name = "vox-chatterbox-worker"
 version = "0.1.0"
 dependencies = [
  "chatterbox-rs",
+ "half",
  "hound",
  "ort",
  "serde_json",

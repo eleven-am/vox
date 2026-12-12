@@ -17,13 +17,14 @@ use chatterbox_rs::{
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+pub type CudaChatterbox = ChatterboxTurbo<f32, f32, half::f16, f32>;
 
 pub const SAMPLE_RATE: u32 = 24_000;
 pub const WARM_RUNS: usize = 10;
 const CPU: u8 = 1;
 const CUDA: u8 = 2;
 
-pub fn load_cuda(directory: &Path, device: i32, print_placement: bool) -> Result<ChatterboxTurbo> {
+pub fn load_cuda(directory: &Path, device: i32, print_placement: bool) -> Result<CudaChatterbox> {
     *config::ONNX_DIR
         .write()
         .map_err(|_| "ONNX path lock poisoned")? = directory.join("onnx");
