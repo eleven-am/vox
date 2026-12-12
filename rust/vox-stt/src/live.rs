@@ -1,4 +1,3 @@
-mod context_audio;
 mod silence;
 
 use std::{collections::VecDeque, future::Future, path::Path, pin::Pin};
@@ -10,6 +9,7 @@ use tokio::{
     task::{AbortHandle, JoinHandle},
 };
 
+use crate::context_audio::{self, ContextAudio};
 use crate::stitch::{Stitcher, Window, OVERLAP_SAMPLES};
 use crate::{parakeet::Recognition, scheduler::Admission, Error, Result, TranscriptSegment};
 use crate::{
@@ -19,7 +19,6 @@ use crate::{
 use vox_runtime::cuda::checked_asset;
 
 use self::silence::{DecodeAudio, SpeechGaps};
-pub use context_audio::TurnAudio;
 
 #[cfg(feature = "turn-replay")]
 use crate::turn_replay::{Observation, PauseTrace, Trace};
@@ -85,7 +84,7 @@ pub enum LiveEvent {
     UtteranceCompleted {
         end_sample: u64,
     },
-    ContextAudio(TurnAudio),
+    ContextAudio(ContextAudio),
     UtteranceInterrupted,
     SpeechStarted {
         sample: u64,

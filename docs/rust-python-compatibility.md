@@ -17,7 +17,7 @@ against the configuration used by the consumers before interpreting differences.
 | --- | --- | --- |
 | `GET /health`, `/healthz`, `/v1/health`, `/readyz`; gRPC `Health` | Liveness aliases return `{"status":"ok"}`. Readiness reports unavailable default engines separately. | Verify actual worker recovery and probe status on both servers. Python probes its configured scheduler; Rust probes its default engines. |
 | Authenticated HTTP, WebSocket, gRPC and PondSocket | Bearer, header key, and HTTP query key support; ordinary gRPC uses headers. | Confirm rejected status/close payloads, query precedence and RTC ticket expiry with the fixed clients. |
-| `POST /v1/audio/transcriptions`; gRPC `Transcribe`, `Annotate` | HTTP JSON/text and baseline gRPC transcription use the same bounded long-recording decoder. Parakeet automatically recognizes language regardless of the supplied hint. | `verbose_json`, optional word timestamps, decoder format hints and annotation/context are incomplete. Unary gRPC is limited to 16 MiB. |
+| `POST /v1/audio/transcriptions`; gRPC `Transcribe`, `Annotate` | HTTP JSON/text and gRPC transcription use the same bounded long-recording decoder. Opt-in context is returned in JSON or the existing protobuf field. Parakeet automatically recognizes language regardless of the supplied hint. | `verbose_json`, optional word timestamps, decoder format hints and annotation are incomplete. Unary gRPC is limited to 16 MiB. Recording context is limited to 30 seconds; longer recordings are still fully transcribed. |
 | `POST /v1/audio/speech`; gRPC `Synthesize` | HTTP defaults to WAV, with incremental WAV/PCM/MP3 and complete FLAC/Ogg Opus; gRPC sends float32 PCM. | Verify effective model/voice against deployment config, supported request parameters, errors, first audio, final chunks and format interoperability. |
 | `GET/POST /v1/audio/voices`, `GET /v1/audio/voices/{id}/reference`, `DELETE /v1/audio/voices/{id}`; gRPC voice methods | Rust lists its own stored and preset voices. Reference download requires auth and is not cacheable. HTTP registration requires consent. The existing protobuf cannot carry that attestation. | Legacy IDs, references, metadata, input formats and limits do not carry over. gRPC `CreateVoice` explicitly rejects. Prove import of a consented, read-only snapshot into separate storage before claiming saved-voice compatibility. |
 | `GET /v1/models`; gRPC `ModelService.List` | Both Rust transports use the actual configured model list. | Python lists its installed catalog; Rust lists its bundle. Verify the IDs actually configured in each consumer. |
@@ -54,7 +54,11 @@ not wait for analysis before barge-in. The final transcript can wait at most
 classification or blocking further turns. This is a delivery cap, not an
 endpointing rule. None of the unchanged applications has been run against
 this candidate; measure analysis success rate and first-reply latency on
-their actual calls before enabling the image for them.
+their actual calls before enabling the image for them. Recording uploads
+reuse the same analyzer and timeline capture without decoding audio twice.
+Recording context allows a longer analysis budget than live context; a missing
+or overloaded analyzer or out-of-budget recording returns failed tracks, not
+an empty success. Text-form responses reject the context option.
 
 ## Required acceptance runs
 

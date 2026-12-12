@@ -3,14 +3,14 @@ use crate::SAMPLE_RATE;
 const MAX_SAMPLES: usize = 30 * SAMPLE_RATE as usize;
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct TurnAudio {
+pub struct ContextAudio {
     pub start_sample: u64,
     pub pcm: Vec<i16>,
 }
 
 #[derive(Default)]
 pub(super) struct Capture {
-    audio: Option<TurnAudio>,
+    audio: Option<ContextAudio>,
     truncated: bool,
 }
 
@@ -19,7 +19,7 @@ impl Capture {
         if self.truncated {
             return;
         }
-        let audio = self.audio.get_or_insert_with(|| TurnAudio {
+        let audio = self.audio.get_or_insert_with(|| ContextAudio {
             start_sample,
             pcm: Vec::new(),
         });
@@ -49,7 +49,7 @@ impl Capture {
         self.audio = None;
     }
 
-    pub(super) fn finish(&mut self) -> Option<TurnAudio> {
+    pub(super) fn finish(&mut self) -> Option<ContextAudio> {
         std::mem::take(self)
             .audio
             .filter(|audio| !audio.pcm.is_empty())

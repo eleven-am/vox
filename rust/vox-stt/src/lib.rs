@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod context_audio;
 mod endpoint_calibration;
 mod live;
 mod parakeet;
@@ -13,11 +14,12 @@ pub mod turn_replay;
 
 use std::{fmt, fs::File, io, path::PathBuf, sync::Arc};
 
+pub use context_audio::ContextAudio;
 #[cfg(feature = "turn-replay")]
 pub use live::collect_turn_audio;
 pub use live::{
     EvidenceControl, EvidenceRequest, EvidenceSource, LiveEvent, LiveFormat, LiveInput, LiveOutput,
-    LiveSession, TurnAudio,
+    LiveSession,
 };
 pub use parakeet::run_cuda_worker;
 pub use recording::RecordingSummary;
@@ -216,13 +218,14 @@ impl Stt {
     pub async fn transcribe_recording(
         &self,
         file: File,
+        capture_context: bool,
         emit: impl FnMut(TranscriptSegment) -> Result<()>,
     ) -> Result<RecordingSummary> {
         let admission = self.scheduler.admit(scheduler::Work::Recording)?;
         let mut closed = admission.closed();
         tokio::select! {
             biased;
-            result = recording::transcribe(admission, file, self.recording_byte_limit, emit) => result,
+            result = recording::transcribe(admission, file, self.recording_byte_limit, capture_context, emit) => result,
             _ = closed.wait_for(|closed| *closed) => Err(Error::Closed),
         }
     }

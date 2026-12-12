@@ -66,7 +66,7 @@ async fn read_upload(mut form: Multipart, limit: usize) -> Result<AudioUpload, A
     let mut model = None;
     let mut format = None;
     let mut language_seen = false;
-    let mut context_seen = false;
+    let mut speech_context = None;
     let mut temperature = None;
     let mut stream = None;
     while let Some(field) = form.next_field().await.map_err(multipart_error)? {
@@ -78,13 +78,8 @@ async fn read_upload(mut form: Multipart, limit: usize) -> Result<AudioUpload, A
                 small_text(field).await?;
                 language_seen = true;
             }
-            Some("speech_context") if !context_seen => {
-                if form_boolean(&small_text(field).await?)? {
-                    return Err(ApiError::invalid(
-                        "Speech context is not supported on this endpoint",
-                    ));
-                }
-                context_seen = true;
+            Some("speech_context") if speech_context.is_none() => {
+                speech_context = Some(form_boolean(&small_text(field).await?)?);
             }
             Some("temperature") if temperature.is_none() => {
                 temperature = Some(small_text(field).await?);
@@ -119,10 +114,17 @@ async fn read_upload(mut form: Multipart, limit: usize) -> Result<AudioUpload, A
             ))
         }
     };
+    let speech_context = speech_context.unwrap_or(false);
+    if plain_text && speech_context {
+        return Err(ApiError::invalid(
+            "speech_context requires a structured JSON response format",
+        ));
+    }
     Ok(AudioUpload {
         recording: RecordingRequest {
             file,
             model: model.unwrap_or_default(),
+            speech_context,
         },
         plain_text,
     })
@@ -225,5 +227,27 @@ mod tests {
         );
         let result = read_upload(multipart(&parts).await, 5).await;
         assert_eq!(result.err().unwrap().status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn speech_context_requires_structured_json_and_defaults_off() {
+        let upload = read_upload(multipart(FILE).await, 5).await.unwrap();
+        assert!(!upload.recording.speech_context);
+        let context = format!(
+            "{FILE}--vox\r\nContent-Disposition: form-data; name=\"speech_context\"\r\n\r\ntrue\r\n"
+        );
+        let upload = read_upload(multipart(&context).await, 5).await.unwrap();
+        assert!(upload.recording.speech_context);
+        let text = format!(
+            "{context}--vox\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\ntext\r\n"
+        );
+        let error = read_upload(multipart(&text).await, 5).await.err().unwrap();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        let serialized = serde_json::to_value(crate::speech::Transcript {
+            text: "One sentence.".into(),
+            speech_context: None,
+        })
+        .unwrap();
+        assert_eq!(serialized, serde_json::json!({"text":"One sentence."}));
     }
 }

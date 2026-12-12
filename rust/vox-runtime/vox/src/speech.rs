@@ -3,7 +3,7 @@ use std::{fs::File, time::Instant};
 use serde::Serialize;
 use vox_tts::Synthesis;
 
-use crate::Vox;
+use crate::{speech_context, Vox};
 
 pub(crate) const PARAKEET_MODEL: &str = "parakeet-stt:tdt-0.6b-v3";
 const MAX_TRANSCRIPT_BYTES: usize = 16 * 1024 * 1024;
@@ -45,11 +45,14 @@ impl Error {
 pub(crate) struct RecordingRequest {
     pub file: File,
     pub model: String,
+    pub speech_context: bool,
 }
 
 #[derive(Serialize)]
 pub(crate) struct Transcript {
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speech_context: Option<serde_json::Value>,
 }
 
 pub(crate) struct DetailedTranscript {
@@ -57,6 +60,7 @@ pub(crate) struct DetailedTranscript {
     pub duration_samples: u64,
     pub processing_ms: i32,
     pub segments: Vec<vox_stt::TranscriptSegment>,
+    pub speech_context: Option<speech_context::Context>,
 }
 
 pub(crate) struct SpeechRequest {
@@ -73,7 +77,12 @@ impl Vox {
         request: RecordingRequest,
     ) -> Result<Transcript, Error> {
         let result = self.transcribe(request, false).await?;
-        Ok(Transcript { text: result.text })
+        Ok(Transcript {
+            text: result.text,
+            speech_context: result
+                .speech_context
+                .map(|context| speech_context::wire_json(context.into_wire())),
+        })
     }
 
     pub(crate) async fn transcribe(
@@ -93,36 +102,50 @@ impl Vox {
         let start = Instant::now();
         let result = self
             .stt
-            .transcribe_recording(request.file, |segment| {
-                let part = segment.text.trim();
-                if part.is_empty() {
-                    return Ok(());
-                }
-                if text.len().saturating_add(part.len()).saturating_add(1) > MAX_TRANSCRIPT_BYTES
-                    || (include_segments && segments.len() >= 16_384)
-                {
-                    transcript_limit = true;
-                    return Err(vox_stt::Error::Cancelled);
-                }
-                if !text.is_empty() {
-                    text.push(' ');
-                }
-                text.push_str(part);
-                if include_segments {
-                    segments.push(segment);
-                }
-                Ok(())
-            })
+            .transcribe_recording(
+                request.file,
+                request.speech_context && self.speech_context.is_some(),
+                |segment| {
+                    let part = segment.text.trim();
+                    if part.is_empty() {
+                        return Ok(());
+                    }
+                    if text.len().saturating_add(part.len()).saturating_add(1)
+                        > MAX_TRANSCRIPT_BYTES
+                        || (include_segments && segments.len() >= 16_384)
+                    {
+                        transcript_limit = true;
+                        return Err(vox_stt::Error::Cancelled);
+                    }
+                    if !text.is_empty() {
+                        text.push(' ');
+                    }
+                    text.push_str(part);
+                    if include_segments {
+                        segments.push(segment);
+                    }
+                    Ok(())
+                },
+            )
             .await;
         if transcript_limit {
             return Err(Error::Invalid("Transcription exceeds the response limit"));
         }
         let summary = result.map_err(Error::from)?;
+        let context = if request.speech_context {
+            Some(match &self.speech_context {
+                Some(analyzer) => analyzer.analyze_recording(summary.context_audio).await,
+                None => speech_context::Context::failed(),
+            })
+        } else {
+            None
+        };
         Ok(DetailedTranscript {
             text,
             duration_samples: summary.duration_samples,
             processing_ms: i32::try_from(start.elapsed().as_millis()).unwrap_or(i32::MAX),
             segments,
+            speech_context: context,
         })
     }
 

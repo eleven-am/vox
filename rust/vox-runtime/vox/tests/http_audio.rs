@@ -115,10 +115,28 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
         .any(|model| model.name == "kokoro-tts:v1.0"));
     timeout(
         Duration::from_secs(30),
-        verify_audio_rpcs(&grpc_url, &fixture),
+        verify_audio_rpcs(&grpc_url, &fixture, with_context),
     )
     .await
     .unwrap();
+    if with_context {
+        let endpoint = format!("{base_url}/v1/audio/transcriptions");
+        let file = format!("file=@{}", fixture.display());
+        let context = curl([
+            "-H",
+            "Authorization: Bearer local-http-audio-test",
+            "-F",
+            &file,
+            "-F",
+            "speech_context=true",
+            &endpoint,
+        ])
+        .await;
+        let payload: serde_json::Value = serde_json::from_slice(&context).unwrap();
+        assert_eq!(normalize(payload["text"].as_str().unwrap()), EXPECTED);
+        assert_eq!(payload["speech_context"]["schema_version"], 2);
+        assert_eq!(payload["speech_context"]["status"], "complete");
+    }
 
     let recording = tempfile::tempdir().unwrap();
     let long_audio = recording.path().join("recording.m4a");
@@ -225,7 +243,7 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
     engine.shutdown();
 }
 
-async fn verify_audio_rpcs(address: &str, fixture: &std::path::Path) {
+async fn verify_audio_rpcs(address: &str, fixture: &std::path::Path, with_context: bool) {
     let mut stt = TranscriptionServiceClient::connect(address.to_owned())
         .await
         .unwrap();
@@ -235,6 +253,7 @@ async fn verify_audio_rpcs(address: &str, fixture: &std::path::Path) {
             audio,
             language: "en".into(),
             model: "parakeet".into(),
+            speech_context: with_context,
             ..Default::default()
         }))
         .await
@@ -243,6 +262,11 @@ async fn verify_audio_rpcs(address: &str, fixture: &std::path::Path) {
     assert_eq!(normalize(&transcript.text), EXPECTED);
     assert!(transcript.duration_ms > 0);
     assert!(!transcript.segments.is_empty());
+    if with_context {
+        assert_complete_context(transcript.speech_context);
+    } else {
+        assert!(transcript.speech_context.is_none());
+    }
 
     let mut tts = SynthesisServiceClient::connect(address.to_owned())
         .await
@@ -385,17 +409,7 @@ async fn verify_live(address: String, pcm: &[u8], with_context: bool) {
             match reply.message().await.unwrap().unwrap().msg.unwrap() {
                 Server::TranscriptDone(event) => {
                     if with_context {
-                        let context = event.speech_context.expect("missing speech context");
-                        assert_eq!(
-                            context.fields["status"].kind,
-                            Some(prost_types::value::Kind::StringValue("complete".into()))
-                        );
-                        for field in ["emotions", "vocal", "sounds"] {
-                            assert!(matches!(
-                                context.fields[field].kind,
-                                Some(prost_types::value::Kind::ListValue(_))
-                            ));
-                        }
+                        assert_complete_context(event.speech_context);
                     } else {
                         assert!(event.speech_context.is_none());
                     }
@@ -441,6 +455,20 @@ async fn verify_live(address: String, pcm: &[u8], with_context: bool) {
             Server::Error(error) => panic!("{}: {}", error.code, error.message),
             _ => (),
         }
+    }
+}
+
+fn assert_complete_context(context: Option<prost_types::Struct>) {
+    let context = context.expect("missing speech context");
+    assert_eq!(
+        context.fields["status"].kind,
+        Some(prost_types::value::Kind::StringValue("complete".into()))
+    );
+    for field in ["emotions", "vocal", "sounds"] {
+        assert!(matches!(
+            context.fields[field].kind,
+            Some(prost_types::value::Kind::ListValue(_))
+        ));
     }
 }
 

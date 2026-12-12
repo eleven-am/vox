@@ -14,6 +14,7 @@ use tokio::{
 };
 
 use crate::{
+    context_audio::{Capture, ContextAudio},
     scheduler::Admission,
     stitch::{Stitcher, Window, OVERLAP_SAMPLES},
     Error, Result, TranscriptSegment, MAX_WINDOW_SAMPLES, SAMPLE_RATE,
@@ -25,16 +26,18 @@ const READ_BYTES: usize = 16 * 1024;
 const DECODER_IDLE_LIMIT: Duration = Duration::from_secs(30);
 const DECODER_ADDRESS_LIMIT: &str = "--as=1073741824";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct RecordingSummary {
     pub duration_samples: u64,
     pub segments: u64,
+    pub context_audio: Option<ContextAudio>,
 }
 
 pub(crate) async fn transcribe(
     mut admission: Admission,
     file: File,
     byte_limit: u64,
+    capture_context: bool,
     mut emit: impl FnMut(TranscriptSegment) -> Result<()>,
 ) -> Result<RecordingSummary> {
     let mut decoder = RecordingDecoder::start(file, byte_limit, admission.hold_slot())?;
@@ -42,7 +45,9 @@ pub(crate) async fn transcribe(
     let mut summary = RecordingSummary {
         duration_samples: 0,
         segments: 0,
+        context_audio: None,
     };
+    let mut context = capture_context.then(Capture::default);
     let mut audio = Vec::with_capacity(MAX_WINDOW_SAMPLES);
     let mut offset = 0;
     loop {
@@ -53,6 +58,9 @@ pub(crate) async fn transcribe(
         }
         let end = offset + audio.len() as u64;
         summary.duration_samples = end;
+        if let Some(context) = &mut context {
+            context.append(offset, audio.iter().copied());
+        }
         let mut window = Vec::with_capacity(MAX_WINDOW_SAMPLES);
         window.extend_from_slice(&audio);
         if window.len() < MIN_DECODE_SAMPLES {
@@ -77,6 +85,7 @@ pub(crate) async fn transcribe(
         emit(segment)?;
         summary.segments += 1;
     }
+    summary.context_audio = context.and_then(|mut context| context.finish());
     Ok(summary)
 }
 
@@ -229,13 +238,14 @@ mod tests {
         .unwrap();
         let mut texts = Vec::new();
         let admission = scheduler.admit(Work::Recording).unwrap();
-        let summary = transcribe(admission, wav(45), 10_000_000, |segment| {
+        let summary = transcribe(admission, wav(45), 10_000_000, true, |segment| {
             texts.push(segment);
             Ok(())
         })
         .await
         .unwrap();
         assert_eq!(summary.duration_samples, 45 * u64::from(SAMPLE_RATE));
+        assert!(summary.context_audio.is_none());
         assert_eq!(summary.segments, texts.len() as u64);
         assert!(!texts.is_empty());
         assert!(texts
@@ -281,6 +291,7 @@ mod tests {
             admission,
             File::open(destination).unwrap(),
             10_000_000,
+            true,
             |segment| {
                 transcript = Some(segment);
                 Ok(())
@@ -289,6 +300,13 @@ mod tests {
         .await
         .unwrap();
         assert!(summary.duration_samples >= u64::from(SAMPLE_RATE));
+        let captured = summary.context_audio.unwrap();
+        assert_eq!(captured.start_sample, 0);
+        assert_eq!(captured.pcm.len() as u64, summary.duration_samples);
+        assert!(captured
+            .pcm
+            .iter()
+            .any(|sample| sample.unsigned_abs() > 300));
         assert_eq!(transcript.unwrap().text, "decoded");
     }
 }

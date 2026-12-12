@@ -706,7 +706,7 @@ impl Session {
             let analyzer = self.vox.speech_context.as_ref().ok_or_else(|| {
                 Status::failed_precondition("Speech context analyzers are not configured")
             })?;
-            let analysis = analyzer.submit(turn.context_audio);
+            let analysis = analyzer.submit_live(turn.context_audio);
             self.pending_transcript = Some(ContextualTranscript {
                 final_text,
                 analysis,
@@ -1036,7 +1036,7 @@ struct TurnText {
     probability: Option<f32>,
     retired_reply: Option<String>,
     preview: Option<TurnPreview>,
-    context_audio: Option<vox_stt::TurnAudio>,
+    context_audio: Option<vox_stt::ContextAudio>,
 }
 
 struct ContextualTranscript {

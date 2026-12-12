@@ -535,7 +535,7 @@ async fn both_engines_share_cuda_under_recording_and_article_load() {
                     speak(vox.stt.open_live(live).unwrap(), &pcm),
                     synthesize(&vox, Usage::Reply, sentence.into()),
                     synthesize(&vox, Usage::Article, format!("{sentence} ").repeat(12)),
-                    vox.stt.transcribe_recording(recording(), |_| Ok(())),
+                    vox.stt.transcribe_recording(recording(), false, |_| Ok(())),
                 )
             })
             .await

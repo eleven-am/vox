@@ -186,10 +186,8 @@ impl TranscriptionService for Audio {
         request: Request<wire::TranscribeRequest>,
     ) -> Result<Response<wire::TranscribeResponse>, Status> {
         let request = self.authorized(request)?;
-        if request.word_timestamps || request.speech_context {
-            return Err(Status::unimplemented(
-                "Word timestamps and speech context are not available",
-            ));
+        if request.word_timestamps {
+            return Err(Status::unimplemented("Word timestamps are not available"));
         }
         speech::validate_recognition_temperature(request.temperature).map_err(speech_status)?;
         if !request.format_hint.is_empty() {
@@ -222,6 +220,7 @@ impl TranscriptionService for Audio {
                 speech::RecordingRequest {
                     file: file.into_std().await,
                     model: request.model,
+                    speech_context: request.speech_context,
                 },
                 true,
             )
@@ -242,6 +241,7 @@ impl TranscriptionService for Audio {
                     words: Vec::new(),
                 })
                 .collect(),
+            speech_context: result.speech_context.map(|context| context.into_wire()),
             ..Default::default()
         }))
     }

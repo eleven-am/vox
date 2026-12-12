@@ -13,7 +13,7 @@ use tokio::{
     sync::{oneshot, Mutex, Semaphore},
     time::{timeout, Instant},
 };
-use vox_stt::{TurnAudio, SAMPLE_RATE};
+use vox_stt::{ContextAudio, SAMPLE_RATE};
 
 const STARTUP_DEADLINE: Duration = Duration::from_secs(30);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(12);
@@ -39,7 +39,19 @@ impl Analyzer {
         }))
     }
 
-    pub(crate) fn submit(self: &Arc<Self>, audio: Option<TurnAudio>) -> Pending {
+    pub(crate) fn submit_live(self: &Arc<Self>, audio: Option<ContextAudio>) -> Pending {
+        self.submit(audio, LIVE_CONTEXT_BUDGET)
+    }
+
+    pub(crate) async fn analyze_recording(
+        self: &Arc<Self>,
+        audio: Option<ContextAudio>,
+    ) -> Context {
+        let mut pending = self.submit(audio, REQUEST_DEADLINE);
+        Pending::ready(Some(&mut pending)).await
+    }
+
+    fn submit(self: &Arc<Self>, audio: Option<ContextAudio>, budget: Duration) -> Pending {
         let (sender, receiver) = oneshot::channel();
         if let (Some(audio), Ok(slot)) = (audio, self.slot.clone().try_acquire_owned()) {
             let analyzer = Arc::clone(self);
@@ -54,11 +66,11 @@ impl Analyzer {
         }
         Pending {
             receiver,
-            deadline: Instant::now() + LIVE_CONTEXT_BUDGET,
+            deadline: Instant::now() + budget,
         }
     }
 
-    async fn analyze(&self, audio: TurnAudio) -> io::Result<Context> {
+    async fn analyze(&self, audio: ContextAudio) -> io::Result<Context> {
         let offset_ms = audio.start_sample.saturating_mul(1000) / u64::from(SAMPLE_RATE);
         let end_ms = (audio.start_sample + audio.pcm.len() as u64)
             .saturating_mul(1000)
@@ -458,13 +470,13 @@ done
         .unwrap();
         let analyzer = Analyzer::start("/bin/sh".into(), script).await.unwrap();
         let audio = || {
-            Some(TurnAudio {
+            Some(ContextAudio {
                 start_sample: 16_000,
                 pcm: vec![0; 320],
             })
         };
-        let mut first = analyzer.submit(audio());
-        let mut second = analyzer.submit(audio());
+        let mut first = analyzer.submit_live(audio());
+        let mut second = analyzer.submit_live(audio());
         assert!(matches!(
             Pending::ready(Some(&mut second)).await.status,
             Status::Failed
@@ -473,7 +485,7 @@ done
             Pending::ready(Some(&mut first)).await.status,
             Status::Complete
         ));
-        let mut next = analyzer.submit(audio());
+        let mut next = analyzer.submit_live(audio());
         assert!(matches!(
             Pending::ready(Some(&mut next)).await.status,
             Status::Complete

@@ -183,7 +183,7 @@ pub use runtime::run_cuda_worker;
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
 
     use super::*;
     use crate::{
@@ -195,7 +195,7 @@ mod tests {
     async fn a_reaped_decoder_exit_does_not_close_stt() {
         let directory = tempfile::tempdir().unwrap();
         let script = directory.path().join("decoder");
-        fs::write(&script, r#"#!/bin/sh
+        fs::write(&script, r#"
 if [ ! -e "$1/started" ]; then
     : > "$1/started"
     printf '%s\n' 'vox: cuda startup complete' >&2
@@ -213,11 +213,10 @@ while dd bs=1 count=8 of=/dev/null 2>/dev/null; do
     sleep 1
 done
 "#).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
         let config = Config {
-            cuda_worker: script,
+            cuda_worker: "/bin/sh".into(),
             cuda_device: 0,
-            parakeet_directory: directory.path().into(),
+            parakeet_directory: script,
             silero_model: directory.path().into(),
             cuda_warmup_wav: directory.path().into(),
             limits: Limits::default(),

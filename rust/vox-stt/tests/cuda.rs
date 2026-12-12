@@ -222,7 +222,7 @@ async fn two_live_sessions_and_long_recording_share_cuda_without_losing_final_te
     assert!(matches!(stt.open_live(audio_format), Err(Error::Busy)));
     let file = speech_recording(&pcm, SAMPLE_RATE as usize, 16);
     let mut segments = Vec::new();
-    let file_request = stt.transcribe_recording(file, |segment| {
+    let file_request = stt.transcribe_recording(file, false, |segment| {
         segments.push(segment);
         Ok(())
     });
@@ -273,7 +273,7 @@ async fn reused_worker_transcribes_varied_lengths_up_to_the_recording_window_lim
         let file = speech_recording(&pcm, length.checked_sub(pcm.len()).unwrap(), 1);
         let mut segments = Vec::new();
         let summary = stt
-            .transcribe_recording(file, |segment| {
+            .transcribe_recording(file, false, |segment| {
                 segments.push(segment);
                 Ok(())
             })
