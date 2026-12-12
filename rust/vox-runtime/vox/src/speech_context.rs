@@ -27,10 +27,19 @@ pub(crate) struct Analyzer {
     process: Mutex<Option<Bridge>>,
     slot: Arc<Semaphore>,
     closed: watch::Sender<bool>,
+    request_deadline: Duration,
 }
 
 impl Analyzer {
     pub(crate) async fn start(python: PathBuf, script: PathBuf) -> io::Result<Arc<Self>> {
+        Self::start_with_deadline(python, script, REQUEST_DEADLINE).await
+    }
+
+    async fn start_with_deadline(
+        python: PathBuf,
+        script: PathBuf,
+        request_deadline: Duration,
+    ) -> io::Result<Arc<Self>> {
         let process = Bridge::start(&python, &script).await?;
         Ok(Arc::new(Self {
             python,
@@ -38,6 +47,7 @@ impl Analyzer {
             process: Mutex::new(Some(process)),
             slot: Arc::new(Semaphore::new(1)),
             closed: watch::channel(false).0,
+            request_deadline,
         }))
     }
 
@@ -57,7 +67,7 @@ impl Analyzer {
         self: &Arc<Self>,
         audio: Option<ContextAudio>,
     ) -> Context {
-        let mut pending = self.submit(audio, REQUEST_DEADLINE);
+        let mut pending = self.submit(audio, self.request_deadline);
         Pending::ready(Some(&mut pending)).await
     }
 
@@ -102,17 +112,16 @@ impl Analyzer {
         if process.is_none() {
             *process = Some(Bridge::start(&self.python, &self.script).await?);
         }
+        let bridge = process.as_mut().unwrap();
         let result = timeout(
-            REQUEST_DEADLINE,
-            process.as_mut().unwrap().analyze(file.path(), offset_ms),
+            self.request_deadline,
+            bridge.analyze(file.path(), offset_ms),
         )
         .await;
         match result {
             Ok(Ok(context)) if context.valid(offset_ms, end_ms) => Ok(context),
             _ => {
-                if let Some(bridge) = process.as_mut() {
-                    bridge.stop().await;
-                }
+                bridge.stop().await;
                 *process = None;
                 Err(io::Error::other(
                     "speech context worker did not return valid results",
@@ -225,15 +234,6 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
-    #[cfg(test)]
-    pub(crate) fn unavailable() -> Self {
-        let (_, receiver) = oneshot::channel();
-        Self {
-            receiver,
-            deadline: Instant::now(),
-        }
-    }
-
     pub(crate) async fn ready(pending: Option<&mut Self>) -> Context {
         let Some(pending) = pending else {
             return std::future::pending().await;
@@ -568,5 +568,51 @@ IFS= read -r line
             analyzer.analyze_recording(audio()).await.status,
             Status::Failed
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_worker_request_timeout_reaps_the_bridge_and_allows_the_next_analysis() {
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("bridge");
+        std::fs::write(
+            &script,
+            r#"
+if [ ! -e "$0.started" ]; then
+    : > "$0.started"
+    printf '{"ready":true}\n'
+    IFS= read -r line
+    IFS= read -r line
+else
+    printf '{"ready":true}\n'
+    IFS= read -r line
+    printf '{"schema_version":2,"status":"complete","emotions":[],"vocal":[],"sounds":[]}\n'
+fi
+"#,
+        )
+        .unwrap();
+        let analyzer =
+            Analyzer::start_with_deadline("/bin/sh".into(), script, Duration::from_millis(100))
+                .await
+                .unwrap();
+        let audio = || {
+            Some(ContextAudio {
+                start_sample: 0,
+                pcm: vec![0; 320],
+            })
+        };
+        let budget = Duration::from_secs(3);
+        let mut first = analyzer.submit(audio(), budget);
+        assert!(matches!(
+            Pending::ready(Some(&mut first)).await.status,
+            Status::Failed
+        ));
+        assert!(analyzer.process.lock().await.is_none());
+        let mut next = analyzer.submit(audio(), budget);
+        assert!(matches!(
+            Pending::ready(Some(&mut next)).await.status,
+            Status::Complete
+        ));
+        analyzer.shutdown().await;
     }
 }

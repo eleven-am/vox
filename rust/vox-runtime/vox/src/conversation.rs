@@ -461,7 +461,7 @@ impl Session {
     }
 
     async fn reject_response_before_final(&self, generation: &str) -> Result<bool, Status> {
-        if !self.turn.blocks_response(self.pending_transcript.as_ref()) {
+        if !self.turn.is_in_progress() && self.pending_transcript.is_none() {
             return Ok(false);
         }
         self.error(
@@ -1051,10 +1051,6 @@ struct TurnPreview {
 }
 
 impl TurnText {
-    fn blocks_response(&self, unpublished: Option<&ContextualTranscript>) -> bool {
-        self.is_in_progress() || unpublished.is_some()
-    }
-
     fn is_in_progress(&self) -> bool {
         self.speech_start.is_some()
     }
@@ -1199,19 +1195,5 @@ mod tests {
         let _completed = std::mem::take(&mut turn);
         assert!(!turn.is_in_progress());
         assert!(matches!(turn.idle_state(), State::Idle));
-    }
-
-    #[test]
-    fn a_committed_turn_still_blocks_responses_until_its_final_is_published() {
-        let turn = TurnText::default();
-        let pending = ContextualTranscript {
-            final_text: wire::ConversationTranscriptDone {
-                transcript: "A finished sentence.".into(),
-                ..Default::default()
-            },
-            analysis: speech_context::Pending::unavailable(),
-        };
-        assert!(turn.blocks_response(Some(&pending)));
-        assert!(!turn.blocks_response(None));
     }
 }
