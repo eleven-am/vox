@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import sys
+from pathlib import Path
 
 from vox.core.worker_host import install_parent_death_signal, worker_parent_lost
 from vox.speech_context.service import SpeechContextService
@@ -15,7 +16,7 @@ async def run(protocol):
         print('{"ready":true}', file=protocol, flush=True)
         for line in sys.stdin:
             request = json.loads(line)
-            path = request["path"]
+            path = Path(request["path"])
             offset = request["offset_ms"]
             result = await service.analyze_wave_path(path, timeline_offset_ms=offset)
             print(json.dumps(speech_context_payload(result)), file=protocol, flush=True)
