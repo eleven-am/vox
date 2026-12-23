@@ -201,21 +201,20 @@ async fn read_registration(mut form: Multipart, audio_bytes: usize) -> Result<Ne
     let mut language = None;
     let mut gender = None;
     let mut reference_text = None;
-    let mut consent = false;
+    let mut consent = None;
     while let Some(mut field) = form.next_field().await.map_err(multipart_error)? {
-        let limit = match field.name() {
-            Some("audio_sample") if audio.is_none() => audio_bytes,
-            Some("name") if name.is_none() => FIELD_BYTES,
-            Some("language") if language.is_none() => FIELD_BYTES,
-            Some("gender") if gender.is_none() => FIELD_BYTES,
-            Some("reference_text") if reference_text.is_none() => FIELD_BYTES,
-            Some("consent_attested") if !consent => FIELD_BYTES,
-            Some(
-                "audio_sample" | "name" | "language" | "gender" | "reference_text"
-                | "consent_attested",
-            ) => return Err(ApiError::invalid("Duplicate voice upload field")),
+        let (received, limit) = match field.name() {
+            Some("audio_sample") => (&mut audio, audio_bytes),
+            Some("name") => (&mut name, FIELD_BYTES),
+            Some("language") => (&mut language, FIELD_BYTES),
+            Some("gender") => (&mut gender, FIELD_BYTES),
+            Some("reference_text") => (&mut reference_text, FIELD_BYTES),
+            Some("consent_attested") => (&mut consent, FIELD_BYTES),
             _ => continue,
         };
+        if received.is_some() {
+            return Err(ApiError::invalid("Duplicate voice upload field"));
+        }
         let mut bytes = Vec::new();
         while let Some(chunk) = field.chunk().await.map_err(multipart_error)? {
             if bytes.len().saturating_add(chunk.len()) > limit {
@@ -223,21 +222,16 @@ async fn read_registration(mut form: Multipart, audio_bytes: usize) -> Result<Ne
             }
             bytes.extend_from_slice(&chunk);
         }
-        match field.name() {
-            Some("audio_sample") => audio = Some(bytes),
-            Some("name") => name = Some(voice_field(bytes)?),
-            Some("language") => language = Some(voice_field(bytes)?),
-            Some("gender") => gender = Some(voice_field(bytes)?),
-            Some("reference_text") => reference_text = Some(voice_field(bytes)?),
-            _ if bytes == b"true" => consent = true,
-            _ => {
-                return Err(ApiError::invalid(
-                    "Explicit consent_attested=true is required",
-                ))
-            }
-        }
+        *received = Some(bytes);
     }
-    if !consent {
+    let text = |bytes: Option<Vec<u8>>| bytes.map(voice_field).transpose();
+    let (name, language, gender, reference_text) = (
+        text(name)?,
+        text(language)?,
+        text(gender)?,
+        text(reference_text)?,
+    );
+    if consent.as_deref() != Some(b"true".as_slice()) {
         return Err(ApiError::invalid(
             "Explicit consent_attested=true is required",
         ));
@@ -330,6 +324,13 @@ mod tests {
         let mut extra = fields.to_vec();
         extra.push(("description", "ignored like Python's form handling"));
         assert!(read_registration(multipart(&extra).await, 7).await.is_ok());
+        let mut refused = fields.to_vec();
+        refused[5] = ("consent_attested", "false");
+        let error = read_registration(multipart(&refused).await, 7)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
         let mut duplicate = fields.to_vec();
         duplicate.push(("language", "fr"));
         let error = read_registration(multipart(&duplicate).await, 7)

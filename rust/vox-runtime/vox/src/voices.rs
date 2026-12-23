@@ -446,10 +446,14 @@ mod tests {
     use super::*;
 
     fn wav(sample: i16, frames: usize) -> Vec<u8> {
+        wav_at(16_000, sample, frames)
+    }
+
+    fn wav_at(sample_rate: u32, sample: i16, frames: usize) -> Vec<u8> {
         let mut bytes = Cursor::new(Vec::new());
         let spec = hound::WavSpec {
             channels: 1,
-            sample_rate: 16_000,
+            sample_rate,
             bits_per_sample: 16,
             sample_format: hound::SampleFormat::Int,
         };
@@ -563,7 +567,8 @@ mod tests {
     async fn longer_voice_keeps_download_and_metadata_separate_from_synthesis_excerpt() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(&directory.path().join("store")).unwrap();
-        let original = wav(800, 30 * 16_000);
+        let original = wav_at(48_000, 800, 30 * 48_000);
+        assert!(original.len() > vox_tts::MAX_REFERENCE_BYTES);
         let registration = store
             .register(NewVoice {
                 name: "  Named reference  ".into(),
@@ -577,10 +582,9 @@ mod tests {
         let id = registration.voice.id;
         assert_eq!(registration.voice.name, "Named reference");
         assert_eq!(store.reference_wav(&id).await.unwrap(), original);
-        assert_eq!(
-            store.reference(&id).await.unwrap().samples.len(),
-            10 * 16_000
-        );
+        let excerpt = store.reference(&id).await.unwrap();
+        assert_eq!(excerpt.sample_rate, 48_000);
+        assert_eq!(excerpt.samples.len(), 10 * 48_000);
         let listed = store.list().await.unwrap();
         assert_eq!(listed[0].language.as_deref(), Some("fr"));
         assert_eq!(listed[0].gender.as_deref(), Some("female"));

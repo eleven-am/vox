@@ -2,38 +2,46 @@
 //! flags and their environment variables.
 
 use std::{
-    env,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     time::Duration,
 };
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{builder::BoolishValueParser, Parser, Subcommand, ValueEnum};
 
 /// Directory the image bundles Parakeet, Kokoro, Chatterbox and Smart Turn in.
 pub const BUNDLED_MODELS: &str = "/opt/vox/models";
 
+/// The parsed `vox` command line.
 #[derive(Parser)]
 #[command(name = "vox", version, about = "Vox speech runtime")]
 pub struct Cli {
+    /// The subcommand to run.
     #[command(subcommand)]
     pub command: Command,
 }
 
+/// What the `vox` binary does.
 #[derive(Subcommand)]
 pub enum Command {
     /// Start the Vox HTTP and gRPC server with the bundled models.
     Serve(ServeArgs),
     /// Load Parakeet and Kokoro from explicit paths, report readiness and exit.
     CheckModels {
+        /// Parakeet model directory.
         parakeet: PathBuf,
+        /// WAV file Parakeet transcribes to warm up.
         warmup_wav: PathBuf,
+        /// Silero VAD model file.
         silero: PathBuf,
+        /// Kokoro model directory.
         kokoro: PathBuf,
     },
     /// Import saved voices from a Python Vox voices directory.
     ImportPythonVoices {
+        /// Python Vox voices directory to read.
         source: PathBuf,
+        /// Voice directory to import into.
         destination: PathBuf,
         /// Confirms every imported speaker consented to voice cloning.
         #[arg(long, required = true)]
@@ -60,24 +68,29 @@ pub struct ServeArgs {
     #[arg(long = "max-loaded", default_value_t = 3)]
     _max_loaded: u32,
     /// Seconds an idle Chatterbox worker stays loaded (0 keeps it warm).
+    /// Any positive value is accepted, as in Python Vox.
     #[arg(long, default_value_t = 300, env = "VOX_CHATTERBOX_IDLE_SECONDS")]
     ttl: u64,
     /// Accepted for Python compatibility; the runtime keeps no trimmable model memory.
     #[arg(long = "idle-trim-ttl", default_value_t = 0, env = "VOX_IDLE_TRIM_TTL")]
     _idle_trim_ttl: u64,
     /// Model to warm at startup (repeatable). Env: VOX_PRELOAD=ref1,ref2.
+    /// An unknown model is logged and skipped, as in Python Vox.
     #[arg(long = "preload")]
     preload_models: Vec<String>,
-    /// Accepted for Python compatibility; Silero VAD is always loaded.
-    #[arg(long = "preload-vad", env = "VOX_PRELOAD_VAD")]
+    /// Accepted for Python compatibility; Silero VAD is always loaded. The
+    /// environment value is read as Python's Click reads a boolean flag:
+    /// 1/true/t/yes/y/on or 0/false/f/no/n/off, in any case.
+    #[arg(long = "preload-vad", env = "VOX_PRELOAD_VAD", value_parser = BoolishValueParser::new())]
     _preload_vad: bool,
     /// Turn detector to warm at startup; Smart Turn, which serves the LiveKit
-    /// names, is always loaded.
+    /// names, is always loaded. An unknown name is logged and ignored, as in
+    /// Python Vox.
     #[arg(long, env = "VOX_PRELOAD_TURN_DETECTOR")]
     preload_turn_detector: Option<String>,
     /// Directory holding the bundled models.
     #[arg(long, env = "VOX_MODELS", default_value = BUNDLED_MODELS)]
-    pub models: PathBuf,
+    models: PathBuf,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -90,6 +103,7 @@ enum Device {
 
 /// Validated `serve` settings.
 pub struct Serve {
+    /// HTTP listen address.
     pub http: SocketAddr,
     /// gRPC listen address, or `None` when gRPC is disabled.
     pub grpc: Option<SocketAddr>,
@@ -97,23 +111,28 @@ pub struct Serve {
     pub chatterbox_idle: Option<Duration>,
     /// Bundled models to warm at startup, flags first, then VOX_PRELOAD.
     pub preload: Vec<String>,
+    /// Directory holding the bundled models.
     pub models: PathBuf,
 }
 
 impl ServeArgs {
     /// Checks the flags and resolves them into server settings.
-    pub fn resolve(self) -> Result<Serve, String> {
+    ///
+    /// `listed_preload` is the comma-separated `VOX_PRELOAD` value; its models
+    /// follow the `--preload` flags, without duplicates or blank names. An
+    /// unknown turn detector is logged as a warning and ignored. Fails for a
+    /// device other than CUDA.
+    pub fn resolve(self, listed_preload: &str) -> Result<Serve, String> {
         if matches!(self.device, Device::Cpu | Device::Mps) {
             return Err("This Vox build runs on CUDA only; use --device auto or cuda".into());
         }
         if let Some(detector) = &self.preload_turn_detector {
             if !vox::is_turn_detector(detector) {
-                return Err(format!("Unknown turn detector to preload: {detector}"));
+                tracing::warn!("Failed to preload turn detector {detector}: unknown turn detector");
             }
         }
         let mut preload = Vec::new();
-        let listed = env::var("VOX_PRELOAD").unwrap_or_default();
-        let from_env = listed.split(',').map(str::trim).map(str::to_owned);
+        let from_env = listed_preload.split(',').map(str::trim).map(str::to_owned);
         for name in self.preload_models.into_iter().chain(from_env) {
             if !name.is_empty() && !preload.contains(&name) {
                 preload.push(name);
@@ -133,13 +152,17 @@ impl ServeArgs {
 mod tests {
     use super::*;
 
-    fn serve(args: &[&str]) -> Result<Serve, String> {
+    fn serve_with_env(args: &[&str], listed_preload: &str) -> Result<Serve, String> {
         let cli =
             Cli::try_parse_from(["vox", "serve"].iter().chain(args)).map_err(|e| e.to_string())?;
         let Command::Serve(args) = cli.command else {
             unreachable!()
         };
-        args.resolve()
+        args.resolve(listed_preload)
+    }
+
+    fn serve(args: &[&str]) -> Result<Serve, String> {
+        serve_with_env(args, "")
     }
 
     #[test]
@@ -178,9 +201,25 @@ mod tests {
     }
 
     #[test]
-    fn cpu_devices_and_unknown_detectors_are_rejected() {
+    fn cpu_devices_are_rejected_and_unknown_detectors_ignored() {
         assert!(serve(&["--device", "cpu"]).is_err());
-        assert!(serve(&["--preload-turn-detector", "ten"]).is_err());
         assert!(serve(&["--device", "unknown"]).is_err());
+        assert!(serve(&["--preload-turn-detector", "ten"]).is_ok());
+    }
+
+    #[test]
+    fn idle_limits_beyond_an_hour_are_kept() {
+        let settings = serve(&["--ttl", "7200"]).unwrap();
+        assert_eq!(settings.chatterbox_idle, Some(Duration::from_secs(7200)));
+    }
+
+    #[test]
+    fn preload_lists_flags_then_the_environment_without_blanks_or_duplicates() {
+        let settings = serve_with_env(
+            &["--preload", "kokoro", "--preload", "chatterbox"],
+            " chatterbox, ,parakeet,kokoro,",
+        )
+        .unwrap();
+        assert_eq!(settings.preload, ["kokoro", "chatterbox", "parakeet"]);
     }
 }

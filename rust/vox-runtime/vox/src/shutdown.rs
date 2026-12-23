@@ -103,17 +103,21 @@ impl ShutdownSignal {
         self.requested_at().await;
     }
 
-    /// Resolves with the time shutdown was requested. If the [`Shutdown`] is
-    /// dropped without a request, resolves with the time it was dropped.
+    /// Resolves with the time shutdown was requested. A [`Shutdown`] dropped
+    /// without a request was never requested, so this then never resolves.
     pub async fn requested_at(self) -> Instant {
-        let Some(mut receiver) = self.0 else {
-            return std::future::pending().await;
+        let requested = match self.0 {
+            Some(mut receiver) => receiver
+                .wait_for(Option::is_some)
+                .await
+                .ok()
+                .and_then(|requested| *requested),
+            None => None,
         };
-        let requested = receiver
-            .wait_for(Option::is_some)
-            .await
-            .map(|requested| *requested);
-        requested.ok().flatten().unwrap_or_else(Instant::now)
+        match requested {
+            Some(at) => at,
+            None => std::future::pending().await,
+        }
     }
 }
 
@@ -181,6 +185,13 @@ mod tests {
         )
         .await;
         assert_eq!(output, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_dropped_without_a_request_never_fires() {
+        let signal = Shutdown::new().signal();
+        let fired = timeout(Duration::from_millis(50), signal.requested_at()).await;
+        assert!(fired.is_err());
     }
 
     #[tokio::test]

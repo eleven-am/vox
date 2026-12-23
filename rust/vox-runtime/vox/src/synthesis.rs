@@ -2,41 +2,30 @@ use std::sync::Arc;
 
 use vox_tts::{
     Capabilities, Chatterbox, Error, GenerationParams, Kokoro, ReferenceVoice, Request, Synthesis,
-    TextInput, Tts, Usage, Voice,
+    TextInput, Tts, Usage, Voice, VoiceInfo,
 };
 
 use crate::{grpc::wire::ConversationResponseOutput, models::Kind, voices, Vox};
 
 const CHATTERBOX_VOICE: &str = "reference";
 
+/// The language every Chatterbox voice speaks: generic English.
+const CHATTERBOX_SPEECH: VoiceInfo = VoiceInfo {
+    id: CHATTERBOX_VOICE,
+    language: "en",
+    gender: None,
+};
+
 /// Reads a client's synthesis `params` object.
 ///
-/// Only Python Vox's Chatterbox settings, `max_new_tokens` and
-/// `repetition_penalty`, are known; any other key or a non-numeric value is
-/// invalid. Each engine checks whether it accepts the settings and their ranges.
+/// The known settings are `max_new_tokens` (an integer) and
+/// `repetition_penalty` (a number); any other key or value type is invalid.
+/// Each engine then checks whether it accepts the settings and their ranges.
 pub(crate) fn generation_params(
     params: serde_json::Map<String, serde_json::Value>,
 ) -> vox_tts::Result<GenerationParams> {
-    serde_json::from_value(serde_json::Value::Object(params)).map_err(|_| {
-        Error::Invalid("Synthesis params accept only numeric max_new_tokens and repetition_penalty")
-    })
-}
-
-/// Encodes generation settings as the `params` reported back to clients.
-pub(crate) fn generation_struct(generation: GenerationParams) -> prost_types::Struct {
-    let number = |value: f64| prost_types::Value {
-        kind: Some(prost_types::value::Kind::NumberValue(value)),
-    };
-    let fields = [
-        ("max_new_tokens", generation.max_new_tokens.map(f64::from)),
-        ("repetition_penalty", generation.repetition_penalty),
-    ];
-    prost_types::Struct {
-        fields: fields
-            .into_iter()
-            .filter_map(|(name, value)| Some((name.to_owned(), number(value?))))
-            .collect(),
-    }
+    serde_json::from_value(serde_json::Value::Object(params))
+        .map_err(|_| Error::Invalid("Unknown or invalid synthesis params"))
 }
 
 pub(crate) struct SynthesisModels {
@@ -94,8 +83,19 @@ impl SessionVoice {
     }
 }
 
+/// The model, voice, language, speed and generation settings a reply is
+/// synthesized with.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ReplyOutput {
+    pub model: &'static str,
+    pub voice: String,
+    pub language: String,
+    pub speed: f32,
+    pub generation: GenerationParams,
+}
+
 pub(crate) struct OpenedReply {
-    pub effective: ConversationResponseOutput,
+    pub effective: ReplyOutput,
     pub sample_rate: u32,
     pub input: TextInput,
     pub audio: Synthesis,
@@ -265,15 +265,15 @@ impl SynthesisModels {
         output: ConversationResponseOutput,
     ) -> vox_tts::Result<OpenedReply> {
         let (selected, effective) = self.catalog().reply(default, output)?;
-        let speed = effective.speed.unwrap_or(1.0);
-        let generation = generation_params(crate::grpc::struct_json_map(
-            effective.params.clone().unwrap_or_default(),
-        ))?;
         let sample_rate = self.catalog().capabilities(selected.model)?.sample_rate;
         let (input, audio) = self
-            .with_voice(selected, Usage::Reply, speed, generation, |tts, request| {
-                tts.open(request)
-            })
+            .with_voice(
+                selected,
+                Usage::Reply,
+                effective.speed,
+                effective.generation,
+                |tts, request| tts.open(request),
+            )
             .await?;
         Ok(OpenedReply {
             effective,
@@ -423,7 +423,7 @@ impl VoiceCatalog<'_> {
         &self,
         default: &SessionVoice,
         output: ConversationResponseOutput,
-    ) -> vox_tts::Result<(SessionVoice, ConversationResponseOutput)> {
+    ) -> vox_tts::Result<(SessionVoice, ReplyOutput)> {
         let generation = generation_params(crate::grpc::struct_json_map(
             output.params.unwrap_or_default(),
         ))?;
@@ -439,23 +439,20 @@ impl VoiceCatalog<'_> {
                 .as_deref()
                 .unwrap_or(if same_model { &default.language } else { "" });
         let selected = self.select(default.model, model, voice, language)?;
-        let effective = ConversationResponseOutput {
-            model: Some(self.model_name(selected.model)?.into()),
-            voice: Some(selected.voice.clone()),
-            language: Some(selected.language.clone()),
-            speed: Some(output.speed.unwrap_or(1.0)),
-            params: Some(generation_struct(generation)),
+        let effective = ReplyOutput {
+            model: self.model_name(selected.model)?,
+            voice: selected.voice.clone(),
+            language: selected.language.clone(),
+            speed: output.speed.unwrap_or(1.0),
+            generation,
         };
         Ok((selected, effective))
     }
 
     /// Resolves the model, voice and language used for one synthesis.
     ///
-    /// Language tags are compared without regard to case. On an English voice an
-    /// empty tag or `en` keeps generic English and any other English tag selects
-    /// the voice's own dialect. A voice in another language defaults to its own
-    /// language and accepts that language with or without a region, such as
-    /// `pt-br`; any other tag is rejected.
+    /// The voice speaks the language [`VoiceInfo::language_for`] picks for the
+    /// requested tag; every Chatterbox voice speaks generic English.
     fn select(
         &self,
         default: Model,
@@ -470,8 +467,6 @@ impl VoiceCatalog<'_> {
             _ => return Err(Error::Unsupported("unknown synthesis model")),
         };
         let capabilities = self.capabilities(model)?;
-        let language = language.trim().to_ascii_lowercase();
-        let english = matches!(language.as_str(), "" | "en") || language.starts_with("en-");
         let (voice, language) = match model {
             Model::Kokoro => {
                 let voice = if voice.is_empty() {
@@ -486,29 +481,15 @@ impl VoiceCatalog<'_> {
                     .iter()
                     .find(|preset| preset.id == voice)
                     .ok_or(Error::Unsupported("unknown synthesis voice"))?;
-                let english_voice = preset.language.starts_with("en");
-                let language = match language.as_str() {
-                    "" | "en" if english_voice => "en",
-                    "" => preset.language,
-                    _ if english && english_voice => preset.language,
-                    requested
-                        if requested == preset.language
-                            || requested.split('-').next() == Some(preset.language) =>
-                    {
-                        preset.language
-                    }
-                    _ => {
-                        return Err(Error::Unsupported(
-                            "requested language does not match the synthesis voice",
-                        ))
-                    }
-                };
+                let language = preset.language_for(language).ok_or(Error::Unsupported(
+                    "requested language does not match the synthesis voice",
+                ))?;
                 (voice, language)
             }
             Model::Chatterbox => {
-                if !english {
-                    return Err(Error::Unsupported("Chatterbox supports English text only"));
-                }
+                let language = CHATTERBOX_SPEECH
+                    .language_for(language)
+                    .ok_or(Error::Unsupported("Chatterbox supports English text only"))?;
                 let voice = if voice.is_empty() {
                     CHATTERBOX_VOICE
                 } else {
@@ -517,7 +498,7 @@ impl VoiceCatalog<'_> {
                 if voice != CHATTERBOX_VOICE && !voices::valid_id(voice) {
                     return Err(Error::Invalid("Unknown Chatterbox voice ID"));
                 }
-                (voice, "en")
+                (voice, language)
             }
         };
         Ok(SessionVoice {
@@ -544,7 +525,6 @@ impl VoiceCatalog<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vox_tts::VoiceInfo;
 
     const KOKORO: Capabilities = Capabilities {
         model: "kokoro-tts:v1.0",
@@ -589,7 +569,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(implicit.voice.as_deref(), Some("reference"));
+        assert_eq!(implicit.voice, "reference");
         let (selected, effective) = catalog
             .reply(
                 &default,
@@ -600,9 +580,9 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(effective.model.as_deref(), Some(CHATTERBOX.model));
-        assert_eq!(effective.voice.as_deref(), Some("reference"));
-        assert_eq!(effective.language.as_deref(), Some("en"));
+        assert_eq!(effective.model, CHATTERBOX.model);
+        assert_eq!(effective.voice, "reference");
+        assert_eq!(effective.language, "en");
         assert_eq!(
             catalog
                 .reply(&selected, ConversationResponseOutput::default())
@@ -620,7 +600,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(effective.voice.as_deref(), KOKORO.default_voice);
+        assert_eq!(Some(effective.voice.as_str()), KOKORO.default_voice);
     }
 
     #[test]
@@ -649,21 +629,32 @@ mod tests {
             chatterbox: Some(&CHATTERBOX),
         };
         let default = catalog.select(Model::Kokoro, "", "", "en").unwrap();
-        let requested = generation_struct(GenerationParams {
-            max_new_tokens: Some(512),
-            repetition_penalty: Some(1.5),
-        });
-        let (_, effective) = catalog
-            .reply(
+        let reply = |params: serde_json::Value| {
+            let serde_json::Value::Object(params) = params else {
+                unreachable!()
+            };
+            catalog.reply(
                 &default,
                 ConversationResponseOutput {
                     model: Some(vox_tts::CHATTERBOX_MODEL.into()),
-                    params: Some(requested.clone()),
+                    params: Some(crate::grpc::json_struct(params).unwrap()),
                     ..Default::default()
                 },
             )
-            .unwrap();
-        assert_eq!(effective.params, Some(requested));
+        };
+        let (_, effective) =
+            reply(serde_json::json!({"max_new_tokens": 512, "repetition_penalty": 1.5})).unwrap();
+        assert_eq!(
+            effective.generation,
+            GenerationParams {
+                max_new_tokens: Some(512),
+                repetition_penalty: Some(1.5),
+            }
+        );
+        assert!(matches!(
+            reply(serde_json::json!({"temperature": 0.5})),
+            Err(Error::Invalid(_))
+        ));
         let unknown = serde_json::json!({"temperature": 0.5});
         let serde_json::Value::Object(unknown) = unknown else {
             unreachable!()

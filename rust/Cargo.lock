@@ -3716,6 +3716,8 @@ dependencies = [
  "sherpa-onnx",
  "tempfile",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "unicode-segmentation",
  "vox-runtime",
 ]

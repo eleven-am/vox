@@ -418,10 +418,11 @@ impl Output {
     fn wire(self) -> Result<wire::ConversationResponseOutput, Status> {
         let params = self
             .params
-            .map(crate::synthesis::generation_params)
-            .transpose()
-            .map_err(|error| invalid(crate::speech::Error::from(error).message()))?
-            .map(crate::synthesis::generation_struct);
+            .map(|params| {
+                crate::grpc::json_struct(params)
+                    .ok_or_else(|| invalid("Invalid conversation payload"))
+            })
+            .transpose()?;
         Ok(wire::ConversationResponseOutput {
             model: self.model,
             voice: self.voice,
@@ -917,6 +918,27 @@ mod tests {
         };
         assert_eq!(start.generation_id, "reply-1");
         assert_eq!(start.output.unwrap().voice.as_deref(), Some("af_heart"));
+
+        let start = browser_command(
+            "response.start",
+            json!({"response":{"output":{"params":{"max_new_tokens":512}}}}),
+            true,
+        )
+        .unwrap();
+        let ControlCommand::Conversation(Command::ResponseStart(start)) = start else {
+            panic!("wrong command");
+        };
+        let params = start.output.unwrap().params.unwrap();
+        assert_eq!(
+            crate::grpc::struct_json(params),
+            json!({"max_new_tokens":512})
+        );
+        assert!(browser_command(
+            "response.start",
+            json!({"response":{"output":{"params":5}}}),
+            true
+        )
+        .is_err());
     }
 
     #[test]

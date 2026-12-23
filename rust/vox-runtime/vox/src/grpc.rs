@@ -1,6 +1,7 @@
 mod audio;
 mod closing;
 mod models;
+mod output;
 mod realtime;
 mod reflection;
 
@@ -27,6 +28,8 @@ use wire::{
     converse_client_message::Msg as Command,
     ConverseClientMessage, ConverseServerMessage,
 };
+
+pub(crate) use output::json_struct;
 
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(2);
 

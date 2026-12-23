@@ -363,15 +363,11 @@ fn speaker(request: &Request) -> Result<(i32, &'static str)> {
         .iter()
         .find(|preset| preset.info.id == id)
         .ok_or(Error::Unsupported("unknown Kokoro preset voice"))?;
-    let english = preset.info.language.starts_with("en");
-    if let Some(language) = &request.language {
-        if !(english && language.eq_ignore_ascii_case("en"))
-            && !language.eq_ignore_ascii_case(preset.info.language)
-        {
-            return Err(Error::Unsupported(
-                "requested language does not match the Kokoro voice",
-            ));
-        }
+    let requested = request.language.as_deref().unwrap_or_default();
+    if preset.info.language_for(requested).is_none() {
+        return Err(Error::Unsupported(
+            "requested language does not match the Kokoro voice",
+        ));
     }
     Ok((preset.speaker, preset.espeak))
 }
@@ -502,6 +498,18 @@ mod tests {
         assert_eq!(speaker(&request).unwrap(), (44, "pt-br"));
         request.language = Some("en".into());
         assert!(matches!(speaker(&request), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn regional_tags_of_a_voice_language_are_accepted() {
+        let request = Request {
+            usage: crate::Usage::Reply,
+            voice: Voice::Preset("pm_santa".into()),
+            speed: 1.0,
+            language: Some("pt-BR".into()),
+            generation: Default::default(),
+        };
+        assert_eq!(speaker(&request).unwrap(), (44, "pt-br"));
     }
 
     #[test]

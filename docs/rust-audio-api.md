@@ -39,10 +39,13 @@ tracks the remaining cutover work.
 
 `vox serve` takes Python Vox's flags: `--port` (HTTP, default 11435),
 `--grpc-port` (default 9090, `0` disables gRPC), `--host` (default
-`127.0.0.1`), `--device` (`auto` or `cuda`; `cpu` and `mps` are refused),
+`127.0.0.1`, where Python binds `0.0.0.0`; a non-loopback address needs
+`VOX_API_KEY`, so the keyless default stays on loopback), `--device` (`auto` or `cuda`; `cpu` and `mps` are refused),
 `--ttl` (Chatterbox idle seconds, default 300, `0` keeps it warm; env
 `VOX_CHATTERBOX_IDLE_SECONDS`), `--preload <model>` (repeatable; env
-`VOX_PRELOAD`), `--preload-vad` and `--preload-turn-detector`. `--max-loaded`
+`VOX_PRELOAD`), `--preload-vad` and `--preload-turn-detector`. As in Python, an
+unknown `--preload` model or turn detector is logged as a warning and skipped.
+`--max-loaded`
 and `--idle-trim-ttl` are accepted for compatibility; all three bundled models
 stay resident. `--models` (env `VOX_MODELS`, default `/opt/vox/models`) names a
 directory with `parakeet/`, `kokoro/`, `chatterbox/` and `smart-turn.onnx`.
@@ -75,7 +78,7 @@ the minimum measured free memory before startup (defaults 6144 and 3072 MiB).
 These are conservative admission floors, not peak measurements or hard memory
 caps. Chatterbox refuses startup if it cannot measure sufficient headroom.
 After `--ttl` seconds without pending phrases (default 300, Python's model
-TTL; at most 3600), Vox stops the Chatterbox worker and the next request
+TTL), Vox stops the Chatterbox worker and the next request
 reloads it. `--ttl 0` keeps Chatterbox warm: Vox starts loading it at startup
 and never unloads it for idleness; `--preload chatterbox` only starts loading it
 early. Parakeet and Kokoro remain warm. The Linux `measure_bundled_vox` workflow reports compressed
