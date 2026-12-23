@@ -1,3 +1,6 @@
+//! The calibrated model that turns a Smart Turn score and the session's pause
+//! history into the risk that the speaker resumes.
+
 const PRIOR: [f64; 5] = [
     -2.08311157721980944e+00,
     -1.55954900277685016e+00,
@@ -8,8 +11,15 @@ const PRIOR: [f64; 5] = [
 const LOG_SCALE: f64 = -3.67574193788176906e-01;
 const LOG_SHAPE: f64 = 2.29266070092998575e+00;
 
+/// The largest resume risk at which a pause ends the turn.
 pub(crate) const MAX_RESUME_RISK: f32 = 3.30540715367533267e-05;
 
+/// The calibrated probability that the speaker resumes after a pause that
+/// has lasted `pause_samples`.
+///
+/// A logistic prior over the Smart Turn score and the session's earlier
+/// resumed pauses and voiced audio is combined with a log-logistic survival
+/// of the pause's length, so the risk falls as the pause grows.
 pub(crate) fn risk(
     smart_turn_score: f32,
     pause_samples: u64,

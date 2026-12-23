@@ -1,3 +1,6 @@
+//! Residency reporting for CUDA worker processes: which worker is running,
+//! since when, and how much memory it holds.
+
 use std::{
     io,
     sync::{
@@ -7,9 +10,13 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// Where a CUDA worker reports itself while its process runs, so its status
+/// can be read without owning the worker. Clones share it.
 #[derive(Clone)]
 pub struct WorkerPresence(Arc<std::sync::Mutex<Weak<ResidentProcess>>>);
 
+/// The running process attached to a [`WorkerPresence`]; dropping it detaches
+/// the process.
 pub(super) struct Instance(Arc<ResidentProcess>);
 
 struct ResidentProcess {
@@ -19,10 +26,16 @@ struct ResidentProcess {
     attached: AtomicBool,
 }
 
+/// A running CUDA worker's status.
 pub struct ResidentWorker {
+    /// When the worker started, in Unix seconds.
     pub loaded_at: f64,
+    /// When the worker last received a request, in Unix seconds.
     pub last_used: f64,
+    /// The process's resident memory in bytes, when requested and readable.
     pub rss_bytes: Option<u64>,
+    /// The process's peak resident memory in bytes, when requested and
+    /// readable.
     pub peak_rss_bytes: Option<u64>,
 }
 
@@ -46,6 +59,9 @@ impl WorkerPresence {
         Instance(resident)
     }
 
+    /// The attached worker's status, or `None` if no worker is attached or
+    /// its process has exited. With `include_rss`, its memory use is read
+    /// from `/proc`.
     pub fn snapshot(&self, include_rss: bool) -> Option<ResidentWorker> {
         let resident = self.0.lock().unwrap().upgrade()?;
         let identity = resident.identity.as_ref()?;
@@ -191,6 +207,8 @@ mod tests {
     }
 }
 
+/// The value of the `name` field of a `/proc/<pid>/status` text, given in kB,
+/// converted to bytes.
 pub fn status_kib(status: &str, name: &str) -> Option<u64> {
     let value = status.lines().find_map(|line| line.strip_prefix(name))?;
     let mut fields = value.split_whitespace();

@@ -1,3 +1,5 @@
+//! GPU and host memory headroom, measured before loading a model.
+
 use std::{io, process::Stdio, time::Duration};
 
 use tokio::{process::Command, time::timeout};
@@ -5,16 +7,21 @@ use tokio::{process::Command, time::timeout};
 const MIB: u64 = 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Free memory, in MiB, on CUDA `device` as `nvidia-smi` reports it.
 pub async fn available_vram_mib(device: u32) -> io::Result<u64> {
     let output = query_gpu(device, "--query-gpu=memory.free").await?;
     parse_free_mib(&output)
 }
 
+/// A CUDA device's memory.
 pub struct DeviceMemory {
+    /// Free memory in bytes.
     pub free_bytes: u64,
+    /// Total memory in bytes.
     pub total_bytes: u64,
 }
 
+/// Free and total memory on CUDA `device` as `nvidia-smi` reports it.
 pub async fn device_memory(device: u32) -> io::Result<DeviceMemory> {
     let output = query_gpu(device, "--query-gpu=memory.free,memory.total").await?;
     parse_device_memory(&output)
@@ -97,6 +104,8 @@ fn parse_device_memory(output: &[u8]) -> io::Result<DeviceMemory> {
     })
 }
 
+/// Memory available to this process, in MiB: the host's available memory,
+/// capped by the headroom left in its cgroup's limit.
 #[cfg(target_os = "linux")]
 pub fn available_ram_mib() -> io::Result<u64> {
     let limit = std::fs::read_to_string("/sys/fs/cgroup/memory.max")?;
@@ -118,6 +127,7 @@ pub fn available_ram_mib() -> io::Result<u64> {
     Ok(group.min(host))
 }
 
+/// Memory available to this process; unsupported off Linux.
 #[cfg(not(target_os = "linux"))]
 pub fn available_ram_mib() -> io::Result<u64> {
     Err(io::Error::other(

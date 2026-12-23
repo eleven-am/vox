@@ -127,8 +127,8 @@ impl Stt {
         LiveSession::with_replay(admission, &self.live, format, model, trace, false)
     }
 
-    /// Transcribes at most three seconds of 16 kHz audio, such as the start
-    /// of a reference recording.
+    /// Transcribes at most three seconds of 16 kHz audio at spoken-prefix
+    /// priority.
     pub async fn transcribe_spoken_prefix(&self, audio: Vec<f32>) -> Result<String> {
         if audio.len() > (SAMPLE_RATE * MAX_SPOKEN_PREFIX_SECONDS) as usize {
             return Err(Error::InvalidAudio(

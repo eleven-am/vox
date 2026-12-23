@@ -57,8 +57,8 @@ impl<T> Outcome<T> {
         }
     }
 
-    /// A result followed by `after_reply`, which runs on the lane once the
-    /// caller has received `value` and before the next job starts.
+    /// A result followed by `after_reply`, which runs on the lane after
+    /// `value` has been sent to the caller and before the next job starts.
     pub fn then(value: T, after_reply: impl FnOnce() + Send + 'static) -> Self {
         Self {
             value,

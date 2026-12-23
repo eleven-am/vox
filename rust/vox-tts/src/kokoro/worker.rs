@@ -1,3 +1,5 @@
+//! The Kokoro CUDA worker process: loading the model and answering requests.
+
 use std::{
     env,
     io::{self, BufRead, Read, Write},
@@ -25,6 +27,12 @@ const CUDA_ARENA_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_COMMAND_BYTES: u64 = 8192;
 const WARMUP_IPA: &str = "həlˈoʊ wˈɜːld";
 
+/// Runs the Kokoro CUDA worker process on stdin and stdout.
+///
+/// Takes the Kokoro model directory, the CUDA device ordinal and a private
+/// startup directory as arguments, loads the model, and answers synthesis
+/// requests until stdin closes. A fatal error is also reported to the parent
+/// as a failed reply.
 pub fn run_kokoro_worker() -> Result<()> {
     let mut output = io::stdout().lock();
     let result = run(&mut io::stdin().lock(), &mut output);

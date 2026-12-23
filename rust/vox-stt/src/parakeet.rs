@@ -1,3 +1,5 @@
+//! Parakeet recognition on its CUDA worker process.
+
 use std::{io, sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
@@ -19,9 +21,13 @@ const DECODE_DEADLINE: Duration = Duration::from_secs(20);
 /// samples from the window's start.
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct Recognition {
+    /// The window's transcript.
     pub text: String,
+    /// The transcript's tokens.
     pub tokens: Vec<String>,
+    /// Each token's start in samples from the window's start.
     pub offsets: Vec<u32>,
+    /// Each token's length in samples, or empty when the worker gave none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub durations: Vec<u32>,
 }
@@ -57,6 +63,7 @@ struct Connection {
 }
 
 impl CudaWorker {
+    /// Starts the worker and waits until it is ready.
     pub async fn start(config: &Config) -> Result<Self> {
         let presence = WorkerPresence::default();
         let worker = start_worker(config, &presence).await?;
@@ -73,14 +80,18 @@ impl CudaWorker {
         })
     }
 
+    /// A view of whether the worker is ready, false while it restarts.
     pub fn readiness(&self) -> DecoderReadiness {
         DecoderReadiness(self.ready.subscribe())
     }
 
+    /// The worker process's residency report.
     pub fn presence(&self) -> WorkerPresence {
         self.presence.clone()
     }
 
+    /// Recognizes one window of 16 kHz audio, restarting the worker once if
+    /// it was interrupted.
     pub fn recognize(
         &self,
         audio: Arc<Vec<f32>>,
@@ -98,14 +109,17 @@ impl CudaWorker {
     }
 }
 
+/// Whether the Parakeet worker is ready to decode.
 #[derive(Clone)]
 pub(crate) struct DecoderReadiness(watch::Receiver<bool>);
 
 impl DecoderReadiness {
+    /// Whether the worker is ready now.
     pub fn is_ready(&self) -> bool {
         *self.0.borrow()
     }
 
+    /// Waits until the worker is ready; fails if it never will be.
     pub async fn wait_until_ready(mut self) -> Result<()> {
         self.0
             .wait_for(|ready| *ready)

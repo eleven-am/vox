@@ -1,3 +1,6 @@
+//! Long silences inside a decode window: cutting them before decoding and
+//! mapping token positions back afterwards.
+
 use std::{collections::VecDeque, ops::Range};
 
 use crate::{parakeet::Recognition, SAMPLE_RATE};
@@ -5,6 +8,7 @@ use crate::{parakeet::Recognition, SAMPLE_RATE};
 const MIN_GAP_SAMPLES: u64 = SAMPLE_RATE as u64 * 2;
 const SPEECH_PADDING: u64 = SAMPLE_RATE as u64 * 3 / 10;
 
+/// The long silences between utterances, cut from decode windows.
 #[derive(Default)]
 pub(super) struct SpeechGaps {
     last_speech_end: Option<u64>,
@@ -12,6 +16,9 @@ pub(super) struct SpeechGaps {
 }
 
 impl SpeechGaps {
+    /// Records a speech span, noting the silence since the previous one as a
+    /// cut if it lasted two seconds or more, and forgets cuts before
+    /// `window_start`.
     pub fn observe(&mut self, speech: Range<u64>, window_start: u64) {
         self.cuts.retain(|cut| cut.start >= window_start);
         if let Some(previous_end) = self.last_speech_end {
@@ -23,11 +30,14 @@ impl SpeechGaps {
         self.last_speech_end = Some(speech.end);
     }
 
+    /// Forgets all speech and cuts.
     pub fn reset(&mut self) {
         self.last_speech_end = None;
         self.cuts.clear();
     }
 
+    /// The audio of `span` with the cuts inside it removed, where `audio`
+    /// starts at sample `head`, and the offsets to map recognized tokens back.
     pub fn prepare(&self, audio: &VecDeque<f32>, head: u64, span: Range<u64>) -> DecodeAudio {
         let mut samples = Vec::new();
         let mut offsets = OriginalOffsets::default();
@@ -45,12 +55,16 @@ impl SpeechGaps {
     }
 }
 
+/// Audio to decode and how to map its sample positions back to the session.
 pub(super) struct DecodeAudio {
+    /// The audio with its silences cut.
     pub samples: Vec<f32>,
+    /// Where the cuts were made.
     pub offsets: OriginalOffsets,
 }
 
 impl DecodeAudio {
+    /// Audio decoded as it is, with no cuts.
     pub fn unchanged(samples: Vec<f32>) -> Self {
         Self {
             samples,
@@ -59,6 +73,7 @@ impl DecodeAudio {
     }
 }
 
+/// The cuts made in a decode window, for mapping positions back.
 #[derive(Default)]
 pub(super) struct OriginalOffsets {
     cuts: Vec<Removal>,
@@ -78,6 +93,8 @@ impl OriginalOffsets {
         });
     }
 
+    /// Maps `recognition`'s token offsets and durations from the cut audio
+    /// back onto the uncut window.
     pub fn restore(&self, recognition: &mut Recognition) {
         if self.cuts.is_empty() {
             return;

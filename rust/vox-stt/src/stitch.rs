@@ -27,6 +27,7 @@ pub(crate) struct Window {
 }
 
 impl Window {
+    /// The window `recognition` covers, from sample `start` to `end`.
     pub fn from_recognition(recognition: Recognition, start: u64, end: u64) -> Self {
         Self {
             recognition,

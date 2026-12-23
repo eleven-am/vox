@@ -1,3 +1,5 @@
+//! Text limits and the cutting of text into the chunks engines render.
+
 use unicode_segmentation::UnicodeSegmentation;
 
 pub(crate) const MAX_CHUNK_CHARS: usize = 180;
@@ -6,15 +8,21 @@ const MIN_OPENING_CLAUSE_CHARS: usize = 60;
 const MAX_GRAPHEME_BYTES: usize = 64;
 pub(crate) const MAX_CHUNK_BYTES: usize = MAX_CHUNK_CHARS * MAX_GRAPHEME_BYTES;
 
+/// Streamed text waiting to be cut into chunks.
 #[derive(Default)]
 pub(crate) struct TextBuffer(String);
 
 impl TextBuffer {
+    /// Appends `text`; `false` means the buffer exceeded its byte limit.
     pub fn push(&mut self, text: &str) -> bool {
         self.0.push_str(text);
         self.0.len() <= MAX_INPUT_BYTES * 4
     }
 
+    /// Removes and returns the next chunk to synthesize, or `None` until
+    /// more text arrives. With `end`, the buffered text is final and is
+    /// drained completely; with `opening_reply`, a reply's first chunk may
+    /// end at an early clause so its audio starts sooner.
     pub fn next(&mut self, end: bool, opening_reply: bool) -> Option<String> {
         loop {
             let cut = split_at(&self.0, end, opening_reply)?;
@@ -44,6 +52,10 @@ pub(crate) fn valid_chunk(text: &str) -> bool {
             .all(|symbol| symbol.len() <= MAX_GRAPHEME_BYTES)
 }
 
+/// Splits narration `text` into trimmed chunks of at most `max_chars`
+/// characters, cut at the last complete sentence, else the last clause, else
+/// the last word, else mid-word on a grapheme boundary. A `max_chars` of zero
+/// yields the whole text as one chunk.
 pub fn narration_chunks(text: &str, max_chars: usize) -> impl Iterator<Item = &str> {
     let mut remaining = text.trim();
     std::iter::from_fn(move || {

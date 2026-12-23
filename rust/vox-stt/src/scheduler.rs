@@ -71,6 +71,7 @@ pub(crate) struct Scheduler {
 }
 
 impl Scheduler {
+    /// A scheduler on `gpu` that decodes with `decode`, for tests.
     #[cfg(test)]
     pub fn start_on<F, D>(gpu: Gpu, limits: Limits, decode: D) -> Arc<Self>
     where
@@ -166,6 +167,8 @@ impl Scheduler {
             .any(|engine| self.gpu.load(engine).pending_jobs > 0)
     }
 
+    /// A scheduler on its own GPU lane that decodes with the synchronous
+    /// decoder `initialize` returns, for tests.
     #[cfg(test)]
     pub fn start<D>(limits: Limits, initialize: impl FnOnce() -> Result<D>) -> Result<Arc<Self>>
     where

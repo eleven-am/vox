@@ -5,6 +5,7 @@
 //! activity detection, and conversations end turns with [`SmartTurn`].
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 mod config;
 mod context_audio;
