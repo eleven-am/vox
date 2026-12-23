@@ -1,0 +1,190 @@
+//! Kokoro as a [`Synthesizer`]: preparing pieces and rendering them on the
+//! resident worker, restarting it once after an interruption.
+
+use std::{io, sync::Arc, time::Duration};
+
+use tokio::{task::JoinHandle, time::timeout};
+use vox_runtime::cuda::{
+    recovery::{Failure, RestartBudget},
+    Worker,
+};
+
+use super::{
+    phonemes::pieces,
+    presets::{speaker, DEFAULT, VOICES},
+    start_worker, Kokoro, KokoroConfig, KokoroPiece, KOKORO_MODEL, MAX_PCM_SAMPLES, SAMPLE_RATE,
+};
+use crate::{worker_support::valid_pcm, Capabilities, Error, Pcm, Request, Result, Synthesizer};
+
+const SYNTHESIS_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The resident worker, its restart budget and any restart in progress.
+pub(super) struct KokoroWorker {
+    config: KokoroConfig,
+    process: Option<Worker>,
+    recovery: RestartBudget,
+    restart: Option<JoinHandle<Result<Worker>>>,
+}
+
+impl KokoroWorker {
+    pub(super) fn new(config: KokoroConfig, process: Worker) -> Self {
+        Self {
+            config,
+            process: Some(process),
+            recovery: RestartBudget::default(),
+            restart: None,
+        }
+    }
+}
+
+impl Drop for KokoroWorker {
+    fn drop(&mut self) {
+        if let Some(restart) = self.restart.take() {
+            restart.abort();
+        }
+    }
+}
+
+impl Synthesizer for Kokoro {
+    type Prepared = KokoroPiece;
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            model: KOKORO_MODEL,
+            sample_rate: SAMPLE_RATE,
+            presets: VOICES.as_slice(),
+            default_voice: Some(DEFAULT),
+            reference_voice: false,
+        }
+    }
+
+    fn validate(&self, request: &Request) -> Result<()> {
+        if !request.generation.is_default() {
+            return Err(Error::Unsupported(
+                "Kokoro does not accept synthesis parameters",
+            ));
+        }
+        speaker(request).map(|_| ())
+    }
+
+    async fn prepare(&self, text: String, request: Arc<Request>) -> Result<Vec<Self::Prepared>> {
+        {
+            let mut state = self.worker.lock().await;
+            if let Some(restart) = state
+                .restart
+                .take_if(|restart| restart.is_finished() || *self.ready.borrow())
+            {
+                let process = restart
+                    .await
+                    .map_err(|error| {
+                        Error::WorkerUnavailable(format!("Kokoro restart stopped: {error}"))
+                    })?
+                    .map_err(|error| {
+                        Error::WorkerUnavailable(format!("Kokoro could not restart: {error}"))
+                    })?;
+                state.process = Some(process);
+            }
+            if state.restart.is_some() {
+                return Err(Error::WorkerInterrupted(
+                    "Kokoro is restarting; retry after recovery".into(),
+                ));
+            }
+            if state.process.is_none() {
+                return Err(Error::Closed);
+            }
+        }
+        let (speaker, language) = speaker(&request)?;
+        pieces(&text, speaker, language, request.speed).await
+    }
+
+    async fn synthesize(&self, chunk: Self::Prepared) -> Result<Pcm> {
+        let piece = SynthesisPiece::from(&chunk);
+        let mut payload =
+            serde_json::to_vec(&chunk).map_err(|error| Error::Model(error.to_string()))?;
+        payload.push(b'\n');
+        let mut state = self.worker.lock().await;
+        let Some(worker) = state.process.as_mut() else {
+            return Err(if state.restart.is_some() {
+                Error::WorkerInterrupted("Kokoro recovery is pending".into())
+            } else {
+                Error::Closed
+            });
+        };
+        let output = timeout(
+            SYNTHESIS_DEADLINE,
+            worker.request_audio(&payload, MAX_PCM_SAMPLES),
+        )
+        .await;
+        let failure = match output {
+            Ok(Ok(samples)) if valid_pcm(&samples, MAX_PCM_SAMPLES) => {
+                state.recovery.succeeded();
+                return Ok(Pcm {
+                    samples: samples
+                        .into_iter()
+                        .map(|sample| sample.clamp(-1.0, 1.0))
+                        .collect(),
+                    sample_rate: SAMPLE_RATE,
+                });
+            }
+            Ok(Ok(_)) => Failure::Broken(io::Error::other("returned invalid audio")),
+            Ok(Err(error)) => Failure::classify(error),
+            Err(_) => Failure::Interrupted(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "exceeded the synthesis deadline",
+            )),
+        };
+        let error = match &failure {
+            Failure::Rejected(reason) => return Err(Error::Rejected(reason.clone())),
+            Failure::Interrupted(error) | Failure::Broken(error) => error.to_string(),
+        };
+        self.ready.send_replace(false);
+        let reaped = match state.process.take() {
+            Some(mut worker) => worker.stop_and_reap().await,
+            None => false,
+        };
+        let reason = format!("{piece}: {error}");
+        if state.recovery.allows_restart(&failure, reaped) {
+            let config = state.config.clone();
+            let ready = self.ready.clone();
+            let presence = self.presence.clone();
+            state.restart = Some(tokio::spawn(async move {
+                let worker = start_worker(&config, &presence).await?;
+                ready.send_replace(true);
+                Ok(worker)
+            }));
+            Err(Error::WorkerInterrupted(reason))
+        } else if !reaped {
+            Err(Error::Model(format!(
+                "{reason}; worker termination was not confirmed"
+            )))
+        } else {
+            Err(Error::Model(reason))
+        }
+    }
+}
+
+struct SynthesisPiece {
+    codepoints: usize,
+    speaker: i32,
+    speed: f32,
+}
+
+impl From<&KokoroPiece> for SynthesisPiece {
+    fn from(piece: &KokoroPiece) -> Self {
+        Self {
+            codepoints: piece.phonemes.chars().count(),
+            speaker: piece.speaker,
+            speed: piece.speed,
+        }
+    }
+}
+
+impl std::fmt::Display for SynthesisPiece {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            "Kokoro piece ({} codepoints, speaker {}, speed {})",
+            self.codepoints, self.speaker, self.speed
+        )
+    }
+}
