@@ -353,7 +353,7 @@ impl EventHandler for Receive {
         ctx.reply(
             "error",
             json!({
-                "code":error.code().to_string(), "message":error.message(), "recoverable":true,
+                "code":"command_invalid", "message":error.message(), "recoverable":true,
             }),
         )
         .await

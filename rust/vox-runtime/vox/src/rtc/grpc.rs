@@ -77,7 +77,7 @@ impl RtcService for Service {
                                 }
                             }
                             Err(error) => {
-                                if !deliver(&output, to_event(ControlEvent::error(error, true), &id)).await {
+                                if !deliver(&output, to_event(ControlEvent::error(error, true, None), &id)).await {
                                     break;
                                 }
                             }
@@ -203,10 +203,12 @@ fn to_event(event: ControlEvent, id: &str) -> Output {
             code,
             message,
             recoverable,
+            generation,
         } => Output::Error(wire::RtcSignalingError {
-            code,
+            code: code.into(),
             message,
             recoverable,
+            generation,
             ..Default::default()
         }),
         ControlEvent::Closed(reason) => Output::Closed(wire::RtcControlClosed {

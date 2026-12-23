@@ -460,9 +460,10 @@ pub(super) fn outgoing(event: ControlEvent, id: &str) -> (&'static str, Value) {
             code,
             message,
             recoverable,
+            generation,
         } => (
             "rtc.signaling_error",
-            json!({"code":code,"message":message,"recoverable":recoverable}),
+            json!({"code":code,"message":message,"recoverable":recoverable,"generation":generation}),
         ),
         ControlEvent::Disconnected(reason) => ("rtc.client.disconnected", json!({"reason":reason})),
         ControlEvent::Closed(reason) => ("rtc.session.closed", json!({"reason":reason})),
@@ -979,5 +980,24 @@ mod tests {
         let (name, payload) = outgoing(ControlEvent::Conversation(event), "rtc_test");
         assert_eq!(name, "turn.preview");
         assert_eq!(payload["preview_id"], 7);
+    }
+
+    #[test]
+    fn signaling_errors_carry_a_vox_code_and_the_negotiation_generation() {
+        let (name, payload) = outgoing(
+            ControlEvent::error(Status::invalid_argument("Missing RTC offer"), true, Some(3)),
+            "s1",
+        );
+        assert_eq!(name, "rtc.signaling_error");
+        assert_eq!(
+            payload,
+            json!({"code":"command_invalid","message":"Missing RTC offer","recoverable":true,"generation":3,"session_id":"s1"})
+        );
+        let (_, payload) = outgoing(
+            ControlEvent::error(Status::internal("peer failed"), false, None),
+            "s1",
+        );
+        assert_eq!(payload["code"], "session_failed");
+        assert_eq!(payload["recoverable"], false);
     }
 }

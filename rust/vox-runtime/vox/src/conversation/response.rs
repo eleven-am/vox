@@ -159,7 +159,7 @@ pub(super) struct Response {
     pub output: ConversationResponseOutput,
     pub interruptible: bool,
     pub candidate: Option<Candidate>,
-    text: Option<mpsc::Sender<String>>,
+    text: Option<mpsc::UnboundedSender<String>>,
     worker: JoinHandle<()>,
     generated: String,
     sequence: u32,
@@ -205,7 +205,7 @@ impl Response {
             response: uuid::Uuid::new_v4().to_string(),
             generation,
         };
-        let (text, commands) = mpsc::channel(16);
+        let (text, commands) = mpsc::unbounded_channel();
         let worker = tokio::spawn(pump_response(
             id.clone(),
             reply.input,
@@ -230,9 +230,17 @@ impl Response {
         })
     }
 
+    /// Queues reply text for synthesis.
+    ///
+    /// An empty delta is accepted and has no effect. Deltas are queued without
+    /// waiting, so a burst of text is never dropped; the 64 KiB response text
+    /// limit bounds the queue.
     pub fn delta(&mut self, text: String) -> Result<(), &'static str> {
-        if self.is_committed() || text.is_empty() || text.len() > 4096 {
-            return Err("expected a nonempty response delta of at most 4 KiB before commit");
+        if self.is_committed() || text.len() > 4096 {
+            return Err("expected a response delta of at most 4 KiB before commit");
+        }
+        if text.is_empty() {
+            return Ok(());
         }
         if self.generated.len() + text.len() > 65536 {
             return Err("response text limit exceeded");
@@ -240,8 +248,8 @@ impl Response {
         self.text
             .as_ref()
             .ok_or("response input is closed")?
-            .try_send(text.clone())
-            .map_err(|_| "response input is busy or closed")?;
+            .send(text.clone())
+            .map_err(|_| "response input is closed")?;
         self.generated.push_str(&text);
         Ok(())
     }
@@ -476,7 +484,7 @@ async fn pump_response(
     id: Identity,
     text: TextInput,
     mut synthesis: Synthesis,
-    mut commands: mpsc::Receiver<String>,
+    mut commands: mpsc::UnboundedReceiver<String>,
     sink: mpsc::Sender<ResponseEvent>,
 ) {
     let feed = async move {
@@ -574,6 +582,24 @@ mod tests {
             .unwrap()
             .unwrap();
         response.audio_sent(frame.audio.len() / 2, sent_at);
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_deltas_is_queued_in_order_and_empty_deltas_are_accepted() {
+        let mut response = response_with_text("");
+        let (text, mut queued) = mpsc::unbounded_channel();
+        response.text = Some(text);
+        for index in 0..200 {
+            response.delta(format!("word{index} ")).unwrap();
+            response.delta(String::new()).unwrap();
+        }
+        for index in 0..200 {
+            assert_eq!(queued.recv().await.unwrap(), format!("word{index} "));
+        }
+        assert!(queued.try_recv().is_err());
+        assert!(response.delta("x".repeat(4097)).is_err());
+        assert!(response.commit());
+        assert!(response.delta("late".into()).is_err());
     }
 
     #[tokio::test]

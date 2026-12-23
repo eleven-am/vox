@@ -1,9 +1,37 @@
+//! Conversation settings resolved from a `session.update`.
+//!
+//! The runtime always detects speech with Silero and ends turns with Smart
+//! Turn. It accepts Python Vox's configuration vocabulary for compatibility:
+//! every Python turn profile and alias, the LiveKit detector names and the
+//! numeric turn policy. Those choices do not change endpointing; the
+//! `session.created` reply reports the detector, profile and policy values
+//! actually in effect.
+
 use vox_stt::{ConversationOptions, SAMPLE_RATE};
 
 use crate::grpc::wire::{ConversationSessionUpdate, ConversationTurnPolicy};
 
 pub(super) const VAD: &str = "silero";
 pub(super) const TURN_DETECTOR: &str = "smart-turn";
+const DEFAULT_PROFILE: &str = "default";
+const PROFILES: &[&str] = &[
+    DEFAULT_PROFILE,
+    "browser_default",
+    "headset",
+    "speakerphone",
+    "noisy_room",
+];
+const PROFILE_ALIASES: &[(&str, &str)] = &[
+    ("browser", "browser_default"),
+    ("web", "browser_default"),
+    ("headphones", "headset"),
+    ("loudspeaker", "speakerphone"),
+    ("speaker", "speakerphone"),
+    ("noisy", "noisy_room"),
+];
+const VAD_NAMES: &[&str] = &["silero", "silero-onnx"];
+const DETECTOR_NAMES: &[&str] = &[TURN_DETECTOR, "livekit", "livekit-eou", "eou"];
+
 pub(super) struct Settings {
     pub sample_rate: u32,
     pub language: String,
@@ -14,16 +42,21 @@ pub(super) struct Settings {
 }
 
 impl Settings {
+    /// Resolves the settings of a conversation from its `session.update`.
+    ///
+    /// Fails with a client-facing reason for an unknown VAD, turn detector or
+    /// profile, or a sample rate outside 8–48 kHz. Numeric turn policy fields
+    /// are accepted and not applied; only the two interruption switches are.
     pub fn from_update(update: ConversationSessionUpdate) -> Result<Self, &'static str> {
-        if !allowed(&update.vad_backend, VAD)
-            || !allowed(&update.turn_detector, TURN_DETECTOR)
-            || !matches!(
-                update.turn_profile.as_str(),
-                "" | "default" | "browser_default"
-            )
-        {
-            return Err("unsupported detector or profile");
+        if !known_name(&update.vad_backend, VAD_NAMES) {
+            return Err("unsupported VAD backend; expected silero");
         }
+        if !known_name(&update.turn_detector, DETECTOR_NAMES) {
+            return Err("unsupported turn detector; expected smart-turn or livekit");
+        }
+        let turn_profile = canonical_profile(&update.turn_profile).ok_or(
+            "unknown turn profile; expected default, browser_default, headset, speakerphone or noisy_room",
+        )?;
         let sample_rate = if update.sample_rate == 0 {
             SAMPLE_RATE
         } else {
@@ -33,22 +66,6 @@ impl Settings {
             return Err("expected mono PCM at 8–48 kHz");
         }
         let policy = update.policy.unwrap_or_default();
-        if policy.vad_min_silence_ms.is_some()
-            || policy.min_interrupt_duration_ms.is_some()
-            || policy.max_endpointing_delay_ms.is_some()
-            || policy.false_interruption_timeout_ms.is_some()
-            || policy.min_interrupt_words.is_some()
-            || policy.dynamic_endpointing.is_some()
-            || policy.min_endpointing_delay_ms.is_some()
-            || policy.speaking_interrupt_min_duration_ms.is_some()
-            || policy.speaking_interrupt_min_words.is_some()
-            || policy.self_echo_min_words.is_some()
-            || policy.self_echo_min_overlap.is_some()
-            || policy.aec_warmup_ms.is_some()
-            || policy.backchannel_end_cooldown_ms.is_some()
-        {
-            return Err("this conversation service does not support custom numeric turn policy");
-        }
         Ok(Self {
             sample_rate,
             language: if update.language.is_empty() {
@@ -63,14 +80,12 @@ impl Settings {
                 capture_context: update.speech_context,
                 word_timestamps: update.include_word_timestamps,
             },
-            turn_profile: if update.turn_profile.is_empty() {
-                "default".into()
-            } else {
-                update.turn_profile
-            },
+            turn_profile: turn_profile.into(),
         })
     }
 
+    /// The turn policy in effect: the interruption switches, without the
+    /// numeric fields the runtime does not apply.
     pub fn policy(&self) -> ConversationTurnPolicy {
         ConversationTurnPolicy {
             allow_interrupt_while_speaking: Some(self.allow_interruptions),
@@ -80,8 +95,25 @@ impl Settings {
     }
 }
 
-fn allowed(value: &str, expected: &str) -> bool {
-    value.is_empty() || value == expected
+fn normalized(name: &str) -> String {
+    name.trim().to_ascii_lowercase().replace('_', "-")
+}
+
+fn known_name(name: &str, known: &[&str]) -> bool {
+    let name = normalized(name);
+    name.is_empty() || known.contains(&name.as_str())
+}
+
+fn canonical_profile(name: &str) -> Option<&'static str> {
+    let name = name.trim().to_ascii_lowercase();
+    if name.is_empty() {
+        return Some(DEFAULT_PROFILE);
+    }
+    PROFILE_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == name)
+        .map(|(_, profile)| *profile)
+        .or_else(|| PROFILES.iter().copied().find(|profile| *profile == name))
 }
 
 #[cfg(test)]
@@ -101,26 +133,67 @@ mod tests {
     }
 
     #[test]
-    fn conversation_policy_does_not_advertise_a_silence_commit_delay() {
-        let settings = Settings::from_update(ConversationSessionUpdate::default()).unwrap();
-        assert_eq!(settings.policy().vad_min_silence_ms, None);
-        assert_eq!(settings.policy().max_endpointing_delay_ms, None);
+    fn python_profiles_and_aliases_resolve_to_their_canonical_names() {
+        for (requested, canonical) in [
+            ("", "default"),
+            ("default", "default"),
+            ("Browser", "browser_default"),
+            ("web", "browser_default"),
+            ("headphones", "headset"),
+            ("speaker", "speakerphone"),
+            ("loudspeaker", "speakerphone"),
+            ("noisy", "noisy_room"),
+            ("noisy_room", "noisy_room"),
+        ] {
+            let settings = Settings::from_update(ConversationSessionUpdate {
+                turn_profile: requested.into(),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(settings.turn_profile, canonical, "{requested}");
+        }
     }
 
     #[test]
-    fn unsupported_configuration_is_not_silently_substituted() {
-        assert!(Settings::from_update(ConversationSessionUpdate {
-            turn_detector: "livekit".into(),
-            ..Default::default()
-        })
-        .is_err());
-        assert!(Settings::from_update(ConversationSessionUpdate {
-            policy: Some(ConversationTurnPolicy {
-                vad_min_silence_ms: Some(800),
+    fn python_detectors_and_numeric_policy_are_accepted_without_changing_endpointing() {
+        for detector in ["livekit", "LiveKit_EOU", "eou", "smart-turn", "smart_turn"] {
+            let settings = Settings::from_update(ConversationSessionUpdate {
+                turn_detector: detector.into(),
+                vad_backend: "silero_onnx".into(),
+                policy: Some(ConversationTurnPolicy {
+                    vad_min_silence_ms: Some(800),
+                    min_interrupt_words: Some(2),
+                    allow_interrupt_while_speaking: Some(false),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        })
-        .is_err());
+            })
+            .unwrap();
+            let policy = settings.policy();
+            assert_eq!(policy.vad_min_silence_ms, None);
+            assert_eq!(policy.min_interrupt_words, None);
+            assert_eq!(policy.max_endpointing_delay_ms, None);
+            assert_eq!(policy.allow_interrupt_while_speaking, Some(false));
+        }
+    }
+
+    #[test]
+    fn unknown_detectors_profiles_and_vads_are_rejected() {
+        for update in [
+            ConversationSessionUpdate {
+                turn_detector: "ten".into(),
+                ..Default::default()
+            },
+            ConversationSessionUpdate {
+                turn_profile: "studio".into(),
+                ..Default::default()
+            },
+            ConversationSessionUpdate {
+                vad_backend: "webrtc".into(),
+                ..Default::default()
+            },
+        ] {
+            assert!(Settings::from_update(update).is_err());
+        }
     }
 }

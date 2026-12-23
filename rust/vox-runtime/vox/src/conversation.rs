@@ -75,34 +75,38 @@ impl State {
     }
 }
 
+/// Runs one conversation from its first `session.update` until its client
+/// closes the command stream.
+///
+/// A `session.update` naming an unknown model, voice, profile or detector is
+/// answered with a recoverable `command_invalid` error, and the conversation
+/// waits for another `session.update` before it opens recognition. Capacity
+/// and engine failures end the conversation with an error status.
 pub(crate) async fn run(
     vox: Arc<Vox>,
     model: SmartTurn,
-    update: wire::ConversationSessionUpdate,
-    commands: mpsc::Receiver<Option<Command>>,
+    mut update: wire::ConversationSessionUpdate,
+    mut commands: mpsc::Receiver<Option<Command>>,
     output: Sink,
     playout: Option<Arc<dyn OutputPlayout>>,
 ) -> Result<(), Status> {
-    vox.select_requested_model(&update.stt_model, Kind::Stt)
-        .map_err(model_selection_status)?;
-    let tts_model = vox
-        .select_requested_model(&update.tts_model, Kind::Tts)
-        .map_err(model_selection_status)?;
-    let voice = vox
-        .tts
-        .session_voice(tts_model, &update.voice, &update.language)
-        .await
-        .map_err(|error| match error {
-            vox_tts::Error::Busy => Status::resource_exhausted(error.to_string()),
-            vox_tts::Error::Model(_) => Status::unavailable(error.to_string()),
-            _ => Status::invalid_argument(error.to_string()),
-        })?;
-    let settings = Settings::from_update(update).map_err(Status::invalid_argument)?;
-    if settings.recognition.capture_context && vox.speech_context.is_none() {
-        return Err(Status::failed_precondition(
-            "Speech context analyzers are not configured",
-        ));
-    }
+    let (voice, settings) = loop {
+        match configure(&vox, update).await {
+            Ok(configured) => break configured,
+            Err(status) if rejects_configuration(&status) => {
+                publish(
+                    &output,
+                    command_error("command_invalid", status.message(), ""),
+                )
+                .await?;
+                match next_session_update(&mut commands, &output).await? {
+                    Some(next) => update = next,
+                    None => return Ok(()),
+                }
+            }
+            Err(status) => return Err(status),
+        }
+    };
     let LiveSession { input, output: stt } = vox
         .stt
         .open_conversation(
@@ -738,15 +742,13 @@ impl Session {
             let transcript = older.into_unenriched();
             self.publish_final_transcript(transcript).await?;
         }
-        let context = if capture_context {
-            let analyzer = self.vox.speech_context.as_ref().ok_or_else(|| {
-                Status::failed_precondition("Speech context analyzers are not configured")
-            })?;
-            Some(analyzer.submit_live(turn.context_audio))
-        } else {
-            None
-        };
-        if self.vox.annotation.is_none() && context.is_none() {
+        let context = self
+            .vox
+            .speech_context
+            .as_ref()
+            .filter(|_| capture_context)
+            .map(|analyzer| analyzer.submit_live(turn.context_audio));
+        if self.vox.annotation.is_none() && !capture_context {
             return self.publish_final_transcript(final_text).await;
         }
         self.pending_transcript = Some(PendingTranscript::new(
@@ -1191,7 +1193,76 @@ fn cancellation_events(id: &Identity, reason: &str, replacement: &str) -> [Event
     ]
 }
 
-fn command_error(code: &str, message: &str, generation: &str) -> Event {
+/// Resolves the voice and settings a `session.update` asks for.
+async fn configure(
+    vox: &Vox,
+    update: wire::ConversationSessionUpdate,
+) -> Result<(SessionVoice, Settings), Status> {
+    vox.select_requested_model(&update.stt_model, Kind::Stt)
+        .map_err(model_selection_status)?;
+    let tts_model = vox
+        .select_requested_model(&update.tts_model, Kind::Tts)
+        .map_err(model_selection_status)?;
+    let voice = vox
+        .tts
+        .session_voice(tts_model, &update.voice, &update.language)
+        .await
+        .map_err(|error| match error {
+            vox_tts::Error::Busy => Status::resource_exhausted(error.to_string()),
+            vox_tts::Error::Model(_) => Status::unavailable(error.to_string()),
+            _ => Status::invalid_argument(error.to_string()),
+        })?;
+    let settings = Settings::from_update(update).map_err(Status::invalid_argument)?;
+    Ok((voice, settings))
+}
+
+/// Whether a configuration failure is the client's to correct with another
+/// `session.update`, rather than a capacity or engine failure.
+fn rejects_configuration(status: &Status) -> bool {
+    matches!(
+        status.code(),
+        tonic::Code::InvalidArgument | tonic::Code::NotFound
+    )
+}
+
+/// Waits for the client's next `session.update`, answering every other
+/// command with `command_invalid` and ignoring audio sent before the
+/// conversation is configured. Returns `None` when the client closes.
+async fn next_session_update(
+    commands: &mut mpsc::Receiver<Option<Command>>,
+    output: &Sink,
+) -> Result<Option<wire::ConversationSessionUpdate>, Status> {
+    while let Some(command) = commands.recv().await {
+        match command {
+            Some(Command::SessionUpdate(update)) => return Ok(Some(update)),
+            Some(Command::AudioAppend(_)) => (),
+            command => {
+                let generation = command.as_ref().map_or("", command_generation);
+                publish(
+                    output,
+                    command_error("command_invalid", "Send session.update first", generation),
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The response generation a command refers to, or `""` for commands that
+/// refer to none.
+pub(crate) fn command_generation(command: &Command) -> &str {
+    match command {
+        Command::ResponseStart(command) => &command.generation_id,
+        Command::ResponseDelta(command) => &command.generation_id,
+        Command::ResponseCommit(command) => &command.generation_id,
+        Command::ResponseCancel(command) => &command.generation_id,
+        Command::ResponseReplaceText(_) | Command::SessionUpdate(_) | Command::AudioAppend(_) => "",
+    }
+}
+
+/// A conversation `error` event; every code except `session_failed` is recoverable.
+pub(crate) fn command_error(code: &str, message: &str, generation: &str) -> Event {
     Event::Error(wire::ConversationError {
         code: code.into(),
         message: message.into(),
@@ -1241,6 +1312,64 @@ fn milliseconds(sample: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn commands_before_configuration_are_rejected_until_the_next_session_update() {
+        let (commands, mut input) = mpsc::channel(8);
+        let (output, mut events) = mpsc::channel(8);
+        commands
+            .send(Some(Command::ResponseStart(
+                wire::ConversationResponseStart {
+                    generation_id: "g1".into(),
+                    ..Default::default()
+                },
+            )))
+            .await
+            .unwrap();
+        commands
+            .send(Some(Command::AudioAppend(Default::default())))
+            .await
+            .unwrap();
+        commands
+            .send(Some(Command::SessionUpdate(
+                wire::ConversationSessionUpdate {
+                    turn_profile: "headset".into(),
+                    ..Default::default()
+                },
+            )))
+            .await
+            .unwrap();
+        let update = next_session_update(&mut input, &output)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(update.turn_profile, "headset");
+        let Some(Event::Error(error)) = events.recv().await else {
+            panic!("expected one command error");
+        };
+        assert_eq!(
+            (
+                error.code.as_str(),
+                error.generation_id.as_str(),
+                error.recoverable
+            ),
+            ("command_invalid", "g1", true)
+        );
+        assert!(events.try_recv().is_err());
+        drop(commands);
+        assert!(next_session_update(&mut input, &output)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn only_client_configuration_mistakes_wait_for_another_session_update() {
+        assert!(rejects_configuration(&Status::invalid_argument("profile")));
+        assert!(rejects_configuration(&Status::not_found("model")));
+        assert!(!rejects_configuration(&Status::resource_exhausted("busy")));
+        assert!(!rejects_configuration(&Status::unavailable("engine")));
+    }
 
     #[tokio::test]
     async fn taking_an_older_pending_final_does_not_wait_for_annotation_or_invent_it() {

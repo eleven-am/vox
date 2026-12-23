@@ -1154,10 +1154,23 @@ async fn verify_conversation_model_errors(address: &str) {
         Some(RtcOutput::Attached(_))
     ));
     assert!(matches!(events.message().await.unwrap().unwrap().msg,
-        Some(RtcOutput::Error(error)) if !error.recoverable && error.message == "Model is not installed"));
-    assert!(matches!(events.message().await.unwrap().unwrap().msg,
-        Some(RtcOutput::Closed(event)) if event.reason == "session_failed"));
-    assert!(events.message().await.unwrap().is_none());
+        Some(RtcOutput::Conversation(wire::ConverseServerMessage {
+            msg: Some(wire::converse_server_message::Msg::Error(error)),
+        })) if error.recoverable && error.code == "command_invalid" && error.message == "Model is not installed"));
+    sender
+        .send(wire::RtcControlClientMessage {
+            msg: Some(RtcInput::SessionUpdate(
+                wire::ConversationSessionUpdate::default(),
+            )),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        events.message().await.unwrap().unwrap().msg,
+        Some(RtcOutput::Conversation(wire::ConverseServerMessage {
+            msg: Some(wire::converse_server_message::Msg::SessionCreated(_)),
+        }))
+    ));
 }
 
 async fn verify_realtime_stt(address: &str, pcm: &[u8], with_context: bool, with_annotation: bool) {

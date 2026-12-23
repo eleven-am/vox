@@ -50,7 +50,10 @@ pub(super) async fn run(
     let close_reason = match session.drive(&mut commands).await {
         Ok(reason) => reason,
         Err(status) => {
-            let _ = session.publish(ControlEvent::error(status, false)).await;
+            let generation = session.generation();
+            let _ = session
+                .publish(ControlEvent::error(status, false, generation))
+                .await;
             "session_failed".into()
         }
     };
@@ -149,16 +152,22 @@ impl Session {
             tokio::select! {
                 _ = self.output.closed() => return Ok("transport_closed".into()),
                 _ = tokio::time::sleep_until(self.connect_until),
-                    if (self.media && !self.connected) || (!self.media && self.conversation_input.is_none()) => {
+                    if self.media && self.peer.is_some() && !self.connected => {
                     return Err(Status::deadline_exceeded("RTC connection timed out"));
                 },
                 command = commands.recv(), if pending.is_none() => match command {
                     Some(ControlCommand::Close(reason)) => return Ok(if reason.is_empty() { "client_close".into() } else { reason }),
                     Some(ControlCommand::Conversation(Command::SessionUpdate(update))) if input.is_none() => self.open_conversation(update),
                     Some(ControlCommand::Conversation(command)) if input.is_some() => pending = Some(command),
+                    Some(ControlCommand::Conversation(command)) => {
+                        let generation = conversation::command_generation(&command);
+                        let error = conversation::command_error("command_invalid", "Send session.update first", generation);
+                        self.publish_conversation(error).await?;
+                    }
                     Some(command) => {
+                        let generation = command.generation().or(self.generation());
                         if let Err(error) = self.command(command).await {
-                            self.publish(ControlEvent::error(error, true)).await?;
+                            self.publish(ControlEvent::error(error, true, generation)).await?;
                         }
                     }
                     None => return Ok("transport_closed".into()),
@@ -225,7 +234,7 @@ impl Session {
                 Err(Status::invalid_argument("Invalid browser event name"))
             }
             ControlCommand::Conversation(_) => {
-                Err(Status::failed_precondition("Send session.update first"))
+                Err(Status::internal("RTC conversation command was not routed"))
             }
             ControlCommand::Close(_) => Err(Status::internal("RTC close was not routed")),
         }
@@ -253,6 +262,11 @@ impl Session {
             output,
             playout,
         ));
+    }
+
+    /// The negotiation generation of the current peer connection, if any.
+    fn generation(&self) -> Option<u64> {
+        self.peer.as_ref().and_then(|peer| peer.generation)
     }
 
     async fn offer(&mut self, offer: wire::RtcControlOffer) -> Result<(), Status> {
@@ -494,12 +508,6 @@ fn browser_settings(
     mut update: wire::ConversationSessionUpdate,
 ) -> wire::ConversationSessionUpdate {
     update.sample_rate = media::RATE;
-    if matches!(update.turn_profile.as_str(), "browser" | "web") {
-        update.turn_profile = "browser_default".into();
-    }
-    if update.turn_profile == "browser_default" && update.turn_detector == "livekit" {
-        update.turn_detector = "smart-turn".into();
-    }
     update
 }
 
@@ -555,7 +563,7 @@ mod tests {
         });
         assert_eq!(update.stt_model, "parakeet-stt-onnx:tdt-0.6b-v3");
         assert_eq!(update.tts_model, "kokoro-tts-onnx:v1.0");
-        assert_eq!(update.turn_detector, "smart-turn");
+        assert_eq!(update.turn_detector, "livekit");
         assert_eq!(update.turn_profile, "browser_default");
         assert_eq!(update.voice, "af_heart");
         assert_eq!(update.sample_rate, media::RATE);

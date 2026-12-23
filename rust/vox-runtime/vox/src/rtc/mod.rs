@@ -52,9 +52,10 @@ enum ControlEvent {
         generation: Option<u64>,
     },
     Error {
-        code: String,
+        code: &'static str,
         message: String,
         recoverable: bool,
+        generation: Option<u64>,
     },
     Disconnected(String),
     Closed(String),
@@ -67,12 +68,30 @@ enum ControlEvent {
     },
 }
 
+impl ControlCommand {
+    /// The negotiation generation an offer or candidate refers to.
+    fn generation(&self) -> Option<u64> {
+        match self {
+            Self::Offer(offer) => offer.generation,
+            Self::Candidate { generation, .. } => *generation,
+            _ => None,
+        }
+    }
+}
+
 impl ControlEvent {
-    fn error(error: Status, recoverable: bool) -> Self {
+    /// A signaling error for `generation`: `command_invalid` when the session
+    /// keeps running, `session_failed` when it ends.
+    fn error(error: Status, recoverable: bool, generation: Option<u64>) -> Self {
         Self::Error {
-            code: error.code().to_string(),
+            code: if recoverable {
+                "command_invalid"
+            } else {
+                "session_failed"
+            },
             message: error.message().to_owned(),
             recoverable,
+            generation,
         }
     }
 }
