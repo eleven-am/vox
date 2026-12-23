@@ -124,9 +124,7 @@ pub(super) fn pcm16_samples(samples: Vec<f32>) -> Result<impl Iterator<Item = i1
     if samples.is_empty() || samples.iter().any(|sample| !sample.is_finite()) {
         return Err(Error::Internal);
     }
-    Ok(samples
-        .into_iter()
-        .map(|sample| (sample.clamp(-1.0, 1.0) * 32767.0) as i16))
+    Ok(samples.into_iter().map(vox_runtime::pcm::f32_to_i16))
 }
 
 pub(super) fn pcm16_bytes(samples: impl Iterator<Item = i16>) -> Bytes {
