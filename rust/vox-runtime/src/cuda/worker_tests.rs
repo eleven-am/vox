@@ -1,0 +1,67 @@
+use super::*;
+use crate::cuda::stderr::{STDERR_LINE_CHARS, STDERR_TAIL_LINES};
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn detaching_the_reaper_does_not_hide_a_worker_before_exit() {
+    let child = Command::new("sleep")
+        .arg("1")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let presence = WorkerPresence::default();
+    let resident = presence.attach(child.id().unwrap());
+    reap_in_background(&tokio::runtime::Handle::current(), child, resident);
+    assert!(presence.snapshot(false).is_some());
+    timeout(Duration::from_secs(5), async {
+        while presence.snapshot(false).is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn request_preserves_native_diagnostics_after_abrupt_exit() {
+    let mut worker = Worker::start(
+        Path::new("/bin/sh"),
+        vec![
+            "-c".into(),
+            r#"
+                printf 'vox: cuda startup complete\n' >&2
+                printf '{"status":"ready"}\n'
+                read request
+                i=0
+                while [ "$i" -lt 7 ]; do
+                    printf 'setup %s\n' "$i" >&2
+                    i=$((i + 1))
+                done
+                printf 'native allocation failed\n' >&2
+                printf 'native context%016000d continuation\n' 0 >&2
+                printf 'fatal runtime error: foreign exception\n' >&2
+                exit 23
+            "#
+            .into(),
+        ],
+    )
+    .await
+    .unwrap();
+    let error = worker.request_audio(b"request\n", 12).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    assert!(error.to_string().contains("23"), "{error}");
+    assert!(!error.to_string().contains("native allocation failed"));
+    let tail = worker.stderr_tail.borrow();
+    assert_eq!(tail.len(), STDERR_TAIL_LINES);
+    assert_eq!(tail.front().unwrap(), "setup 2");
+    assert_eq!(tail[STDERR_TAIL_LINES - 3], "native allocation failed");
+    let context = &tail[STDERR_TAIL_LINES - 2];
+    assert!(context.starts_with("native context"));
+    assert!(!context.contains("continuation"));
+    assert_eq!(context.len(), STDERR_LINE_CHARS);
+    assert_eq!(
+        tail.back().unwrap(),
+        "fatal runtime error: foreign exception"
+    );
+}
