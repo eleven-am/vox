@@ -364,7 +364,7 @@ fn peer_error(stage: &'static str, error: webrtc::error::Error) -> Status {
         } else {
             "other"
         };
-        eprintln!("VOX_RTC_NEGOTIATION stage={stage} error_kind={kind}");
+        tracing::info!("VOX_RTC_NEGOTIATION stage={stage} error_kind={kind}");
     }
     Status::unavailable("RTC peer operation failed")
 }

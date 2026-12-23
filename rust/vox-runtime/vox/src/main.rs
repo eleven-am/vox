@@ -32,6 +32,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
+    vox::logging::init()?;
     match cli.command {
         Command::ImportPythonVoices {
             source,
@@ -125,8 +126,11 @@ async fn serve(settings: Serve) -> Result<(), Box<dyn Error>> {
             .merge(rtc.router(key.clone()).await?),
         &env::var("VOX_CORS_ORIGINS").unwrap_or_default(),
     )?;
+    let shutdown = vox::shutdown::Shutdown::new();
+    let signals = vox::shutdown::termination_signals()?;
     let grpc = async {
         if let Some(listener) = grpc_listener {
+            tracing::info!("Serving gRPC on {}", listener.local_addr()?);
             vox::grpc::serve_with_rtc_upload_limit(
                 vox.clone(),
                 smart_turn,
@@ -134,17 +138,26 @@ async fn serve(settings: Serve) -> Result<(), Box<dyn Error>> {
                 listener,
                 key,
                 upload_limit,
+                shutdown.signal(),
             )
             .await?;
         }
         Ok::<(), Box<dyn Error>>(())
     };
     let http = async {
-        axum::serve(http_listener, app).await?;
+        tracing::info!("Serving HTTP on {}", http_listener.local_addr()?);
+        axum::serve(http_listener, app)
+            .with_graceful_shutdown(shutdown.signal().requested())
+            .await?;
         Ok::<(), Box<dyn Error>>(())
     };
-    let result = tokio::try_join!(grpc, http).map(|_| ());
+    let servers = async { tokio::try_join!(grpc, http).map(|_| ()) };
+    let result = shutdown
+        .run(servers, signals, vox::shutdown::DRAIN_DEADLINE)
+        .await
+        .unwrap_or(Ok(()));
     vox.shutdown().await;
+    tracing::info!("Vox server stopped");
     result
 }
 

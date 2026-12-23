@@ -94,6 +94,7 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
         grpc,
         Some(KEY.into()),
         UPLOAD_BYTES,
+        vox::shutdown::ShutdownSignal::never(),
     ));
     timeout(Duration::from_secs(10), verify_grpc_discovery(&grpc_url))
         .await
