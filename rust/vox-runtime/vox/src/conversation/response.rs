@@ -32,15 +32,21 @@ const PLAYOUT_TIMER_GRACE: Duration = Duration::from_millis(5);
 /// The response and generation ids a reply is reported under.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Identity {
+    /// The response id.
     pub response: String,
+    /// The generation id.
     pub generation: String,
 }
 
 /// An active reply, from `response.start` until it finishes or is cancelled.
 pub(super) struct Response {
+    /// The ids the reply is reported under.
     pub id: Identity,
+    /// The effective voice and format of the reply.
     pub output: ReplyOutput,
+    /// Whether user speech may interrupt the reply.
     pub interruptible: bool,
+    /// The user speech currently holding the reply, if any.
     pub candidate: Option<Candidate>,
     text: Option<mpsc::UnboundedSender<String>>,
     worker: JoinHandle<()>,
@@ -50,21 +56,29 @@ pub(super) struct Response {
     synthesis_rate: u32,
     resampler: Option<LinearResampler>,
     next_audio: Instant,
+    /// Whether synthesis has produced its last audio.
     pub synthesis_done: bool,
 }
 
 /// One synthesis event of a reply.
 pub(super) enum Output {
+    /// A span of reply text started; its audio follows.
     SpanStarted(String),
+    /// Reply audio.
     Audio(Pcm),
+    /// The current span ends at this sample of the reply's audio.
     SpanSized(u64),
+    /// Synthesis finished.
     Done,
+    /// Synthesis failed with this message.
     Failed(String),
 }
 
 /// A synthesis event tagged with the reply it belongs to.
 pub(super) struct ResponseEvent {
+    /// The reply the event belongs to.
     pub id: Identity,
+    /// What synthesis produced.
     pub output: Output,
 }
 

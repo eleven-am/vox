@@ -18,6 +18,7 @@ mod response_start;
 mod session;
 mod settings;
 mod speech_events;
+/// What the user heard of an interrupted reply.
 pub(crate) mod spoken_history;
 mod turn;
 

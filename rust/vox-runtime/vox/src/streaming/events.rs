@@ -29,25 +29,37 @@ pub(crate) enum Event {
 /// stream for finals and to the utterance for partials.
 #[derive(Serialize)]
 pub(crate) struct Transcript {
+    /// The transcript text; for a partial, only its new words.
     pub text: String,
+    /// Whether this is a rolling partial rather than a final.
     pub is_partial: bool,
+    /// When the speech starts.
     pub start_ms: u32,
+    /// When the speech ends.
     pub end_ms: u32,
+    /// How much audio the transcript covers.
     pub audio_duration_ms: u32,
+    /// The recognizer's latency: decode time for a partial, time since speech stopped for a final.
     pub processing_duration_ms: u32,
+    /// The recognition model.
     pub model: &'static str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// Word timings, when requested.
     pub words: Vec<Word>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// The timed segments of the transcript.
     pub segments: Vec<StreamSegment>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// Entities found in a final transcript.
     pub entities: Vec<Entity>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// Topics of a final transcript.
     pub topics: Vec<String>,
     #[serde(
         serialize_with = "serialize_context",
         skip_serializing_if = "Option::is_none"
     )]
+    /// Speech context of a final transcript, when requested.
     pub speech_context: Option<prost_types::Struct>,
 }
 
@@ -55,12 +67,14 @@ pub(crate) struct Transcript {
 #[derive(Serialize)]
 pub(crate) struct StreamSegment {
     #[serde(flatten)]
+    /// The segment's text and timing.
     pub timing: Segment,
     language: Option<String>,
     confidence: Option<f32>,
 }
 
 impl StreamSegment {
+    /// A segment with its timing and language.
     pub(super) fn new(timing: Segment, language: Option<&str>) -> Self {
         Self {
             timing,

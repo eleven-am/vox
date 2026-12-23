@@ -39,6 +39,7 @@ struct Queue {
 
 /// One 20 ms frame of playout and the reply samples it carries.
 pub(super) struct Frame {
+    /// The 48 kHz mono samples to send.
     pub(super) pcm: [i16; FRAME],
     from_response: Option<Arc<str>>,
     response_samples: usize,

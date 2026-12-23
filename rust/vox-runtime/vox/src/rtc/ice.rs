@@ -7,6 +7,7 @@ use sha1::Sha1;
 use crate::{conversation::Error, grpc::wire};
 
 #[derive(Default)]
+/// The STUN and TURN servers given to browsers and used by the server peer.
 pub(super) struct Ice {
     stun: Vec<String>,
     turn: Vec<String>,
@@ -27,6 +28,8 @@ enum TurnAuth {
 }
 
 impl Ice {
+    /// Reads the `VOX_RTC_*` server and TURN credential settings; TURN URLs
+    /// without credentials are rejected.
     pub(super) fn from_env() -> Result<Self, std::io::Error> {
         let stun = optional_urls("VOX_RTC_STUN_URLS").unwrap_or_default();
         let turn = optional_urls("VOX_RTC_TURN_URLS").unwrap_or_default();
@@ -68,10 +71,12 @@ impl Ice {
         })
     }
 
+    /// The ICE servers for the browser, with TURN credentials valid at `now`.
     pub(super) fn browser(&self, now: u64) -> Result<Vec<wire::RtcIceServer>, Error> {
         self.servers(now, &self.stun, &self.turn)
     }
 
+    /// The ICE servers for the server peer, which default to the browser's.
     pub(super) fn server(&self, now: u64) -> Result<Vec<wire::RtcIceServer>, Error> {
         self.servers(
             now,

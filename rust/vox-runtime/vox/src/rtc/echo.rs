@@ -7,11 +7,13 @@ use crate::conversation::Error;
 
 const DSP_FRAME: usize = RATE as usize / 100;
 
+/// Removes reply audio that the microphone picks back up.
 pub(super) struct EchoCancellerSession {
     processing: Mutex<AudioProcessing>,
 }
 
 impl EchoCancellerSession {
+    /// A canceller for 48 kHz mono audio in both directions.
     pub(super) fn new() -> Self {
         let format = StreamConfig::new(RATE, 1);
         let processing = AudioProcessing::builder()
@@ -27,6 +29,7 @@ impl EchoCancellerSession {
         }
     }
 
+    /// Feeds audio sent to the browser as the echo reference.
     pub(super) fn remember_playout(&self, samples: &[i16]) -> Result<(), Error> {
         let mut processing = self.processing.lock().map_err(|_| unavailable())?;
         let mut unused = [0; DSP_FRAME];
@@ -38,6 +41,7 @@ impl EchoCancellerSession {
         Ok(())
     }
 
+    /// The microphone audio with the reply's echo removed, same length.
     pub(super) fn clean_mic(&self, samples: &[i16]) -> Result<Vec<i16>, Error> {
         let mut processing = self.processing.lock().map_err(|_| unavailable())?;
         let mut clean = Vec::with_capacity(samples.len());

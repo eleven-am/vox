@@ -64,6 +64,8 @@ fn scope_payload(payload: &mut Value, id: &str) {
     }
 }
 
+/// The browser-facing copy of a conversation event for the data channel, or
+/// `None` for events only the agent receives.
 pub(in crate::rtc) fn native_event(event: &Event, id: &str) -> Option<ApplicationEvent> {
     if !matches!(
         event,

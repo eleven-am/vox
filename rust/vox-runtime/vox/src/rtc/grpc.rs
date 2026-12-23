@@ -23,12 +23,14 @@ use crate::{
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The gRPC `RtcService`: session bootstrap and the control stream.
 pub(crate) struct Service {
     rtc: Arc<Rtc>,
     key: Option<String>,
 }
 
 impl Service {
+    /// A service that requires `key`, when set, on every call.
     pub(super) fn new(rtc: Arc<Rtc>, key: Option<String>) -> Self {
         Self { rtc, key }
     }

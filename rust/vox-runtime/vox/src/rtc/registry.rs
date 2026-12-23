@@ -14,6 +14,8 @@ use crate::{conversation::Error, grpc::wire};
 const ATTACH_TTL: Duration = Duration::from_secs(120);
 const MAX_PENDING: usize = 64;
 
+/// Bootstrapped sessions waiting for their control connection, and the
+/// limit of 16 attached sessions.
 pub(super) struct Registry {
     pending: Mutex<HashMap<String, Pending>>,
     attached: Arc<tokio::sync::Semaphore>,
@@ -26,13 +28,18 @@ struct Pending {
     browser_events: bool,
 }
 
+/// An attached session: its call slot and how it was bootstrapped.
 pub(super) struct Attachment {
+    /// The call slot, released when the session ends.
     pub(super) permit: OwnedSemaphorePermit,
+    /// Whether the data channel carries browser events.
     pub(super) browser_events: bool,
+    /// Whether this is an RTC session rather than a PCM conversation.
     pub(super) media: bool,
 }
 
 impl Registry {
+    /// An empty registry using `ice` for bootstrap and peers.
     pub(super) fn new(ice: Ice) -> Self {
         Self {
             pending: Mutex::new(HashMap::new()),
@@ -41,6 +48,8 @@ impl Registry {
         }
     }
 
+    /// Bootstraps an RTC session for `control` that must be attached within
+    /// two minutes; at most 64 may wait at once.
     pub(super) fn create(
         &self,
         control: Control,
@@ -76,6 +85,8 @@ impl Registry {
         })
     }
 
+    /// Attaches a bootstrapped RTC session over the transport it was created
+    /// for, taking a call slot.
     pub(super) fn attach(&self, id: &str, control: Control) -> Result<Attachment, Error> {
         let mut pending = self
             .pending
@@ -104,6 +115,7 @@ impl Registry {
         })
     }
 
+    /// Takes a call slot for a PCM conversation, which needs no bootstrap.
     pub(super) fn attach_pcm(&self) -> Result<Attachment, Error> {
         let permit = self
             .attached
@@ -117,6 +129,7 @@ impl Registry {
         })
     }
 
+    /// The ICE servers for a server peer created now.
     pub(super) fn server_ice(&self) -> Result<Vec<wire::RtcIceServer>, Error> {
         self.ice.server(unix_time()?)
     }

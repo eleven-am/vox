@@ -133,6 +133,8 @@ fn word_timestamp(word: wire::WordTimestamp) -> Value {
     payload
 }
 
+/// The `session.created` payload, with the speech context and word timing
+/// flags the session was configured with.
 pub(super) fn session_created(
     session: wire::ConversationSessionCreated,
     speech_context: bool,

@@ -106,6 +106,7 @@ fn recoverable_code(error: &Error) -> &'static str {
     }
 }
 
+/// WebRTC and PCM conversation sessions, controlled over PondSocket or gRPC.
 pub struct Rtc {
     vox: Arc<Vox>,
     smart_turn: SmartTurn,
@@ -114,6 +115,7 @@ pub struct Rtc {
 }
 
 impl Rtc {
+    /// Reads the UDP bind address and ICE settings from `VOX_RTC_*`.
     pub fn from_env(vox: Arc<Vox>, smart_turn: SmartTurn) -> io::Result<Arc<Self>> {
         let udp = std::env::var("VOX_RTC_UDP_BIND")
             .unwrap_or_else(|_| "0.0.0.0:0".into())
@@ -127,10 +129,12 @@ impl Rtc {
         }))
     }
 
+    /// The PondSocket HTTP routes, requiring `key` when set.
     pub async fn router(self: &Arc<Self>, key: Option<String>) -> io::Result<axum::Router> {
         pond::router(self.clone(), key).await
     }
 
+    /// The gRPC `RtcService`, requiring `key` when set.
     pub(crate) fn grpc(
         self: &Arc<Self>,
         key: Option<String>,

@@ -6,6 +6,8 @@ use crate::conversation::Error;
 const ICE_UFRAG: &str = "ice-ufrag";
 const ICE_PASSWORD: &str = "ice-pwd";
 
+/// The single ICE transport of a BUNDLE offer whose media sections carry
+/// their own ICE credentials, and the media sections it carries.
 pub(super) struct BundleTransport {
     tag: String,
     ufrag: String,
@@ -13,6 +15,10 @@ pub(super) struct BundleTransport {
 }
 
 impl BundleTransport {
+    /// The offer to apply and, when its BUNDLE members have independent ICE
+    /// credentials, the transport the answer must keep: the other members'
+    /// credentials and candidates are removed. Fails with [`Error::Invalid`]
+    /// for an offer this server cannot bundle.
     pub(super) fn remote_offer(
         offer: RTCSessionDescription,
     ) -> Result<(RTCSessionDescription, Option<Self>), Error> {
@@ -120,6 +126,7 @@ impl BundleTransport {
         Ok((offer, Some(transport)))
     }
 
+    /// Fails unless the answer bundles on the offer's transport tag.
     pub(super) fn verify_answer(&self, answer: &RTCSessionDescription) -> Result<(), Error> {
         if bundle_groups(&parse(answer)?)
             .next()
@@ -133,6 +140,8 @@ impl BundleTransport {
         Ok(())
     }
 
+    /// Whether a remote candidate belongs to the kept transport; candidates
+    /// for the dropped members' transports are not added.
     pub(super) fn accepts_candidate(&self, candidate: &RTCIceCandidateInit) -> bool {
         let has_selected_credentials = match candidate.username_fragment.as_deref() {
             Some(ufrag) if ufrag == self.ufrag => true,

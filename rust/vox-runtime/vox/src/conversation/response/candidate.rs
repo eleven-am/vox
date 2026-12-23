@@ -9,8 +9,11 @@ use vox_stt::{EvidenceRequest, EvidenceSource};
 use super::evidence::{classify_early_evidence, tentative_word, EarlyEvidence};
 use crate::conversation::events::milliseconds;
 
+/// How long a reply is held for interruption evidence by default.
 pub(super) const EVIDENCE_DEADLINE: Duration = Duration::from_millis(1000);
+/// The hold while speech continues after an opening word that needs a retry.
 pub(super) const OPENING_RETRY_DEADLINE: Duration = Duration::from_millis(1200);
+/// The hold once a tentative word shows the user is speaking.
 pub(super) const SPEECH_EVIDENCE_DEADLINE: Duration = Duration::from_millis(2400);
 
 /// User speech that may interrupt the active reply, and how long the reply's

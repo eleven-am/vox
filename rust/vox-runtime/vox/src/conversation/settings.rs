@@ -36,11 +36,17 @@ const DETECTOR_NAMES: &[&str] = &[TURN_DETECTOR, "livekit", "livekit-eou", "eou"
 
 /// The settings of one conversation.
 pub(super) struct Settings {
+    /// The PCM rate of conversation audio.
     pub sample_rate: u32,
+    /// The transcript language.
     pub language: String,
+    /// Whether user speech may interrupt replies by default.
     pub allow_interruptions: bool,
+    /// Whether partial transcripts may confirm an interruption.
     pub partial_interrupts: bool,
+    /// The canonical turn-taking profile name.
     pub turn_profile: String,
+    /// The recognizer options of the session.
     pub recognition: ConversationOptions,
 }
 

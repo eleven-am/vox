@@ -24,7 +24,9 @@ use crate::conversation::Error;
 /// channel.
 #[derive(Clone, Deserialize, serde::Serialize)]
 pub(super) struct ApplicationEvent {
+    /// The event name.
     pub(super) event: String,
+    /// The event payload, `null` when absent.
     #[serde(default)]
     pub(super) payload: Value,
 }
