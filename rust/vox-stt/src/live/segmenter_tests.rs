@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use super::{
     boundary::{tail_needs_rollover, tail_needs_rollover_for},
     pause::{confirmed_silence, release_candidate},
@@ -7,7 +5,7 @@ use super::{
 };
 use crate::{
     live::{
-        silero::Silero,
+        test_support,
         window::{PauseId, RecognizedPause},
         MAX_SMART_PAUSE_SPAN, MAX_SMART_TURN_TAIL, MAX_TURN_TAIL, ONSET_LOOKAHEAD_SAMPLES,
         TURN_SILENCE_SAMPLES, VAD_PAUSE_SAMPLES,
@@ -16,12 +14,7 @@ use crate::{
 };
 
 fn segmenter() -> Segmenter {
-    let model = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../src/vox/streaming/assets/silero_vad.onnx");
-    Silero::load(&model)
-        .unwrap()
-        .segmenter(LiveMode::default())
-        .unwrap()
+    test_support::segmenter(LiveMode::default())
 }
 
 #[test]

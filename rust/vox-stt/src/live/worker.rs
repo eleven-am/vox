@@ -75,7 +75,8 @@ async fn run_live(
             result = decoder.completed() => {
                 let result = match result {
                     Err(error) if error.is_utterance_scoped() => {
-                        turn.discard_utterance(&mut processor.segmenter, &transcripts).await?;
+                        turn.discard_utterance(&transcripts).await?;
+                        processor.segmenter.discard_utterance();
                         continue;
                     }
                     result => result?,
@@ -151,8 +152,12 @@ async fn run_live(
 
 /// Applies one packet's segmenter events to the turn, in order.
 ///
-/// An utterance-scoped decode failure discards the utterance and the rest of
-/// the packet's events.
+/// An utterance-scoped decode failure discards the utterance. When the
+/// failing event ended or committed the turn, the segmenter has already
+/// closed it and the packet's later events belong to what follows, so they
+/// are still applied. Otherwise the utterance is still open: the segmenter
+/// forgets it, and the rest of the packet, which describes the audio it
+/// forgot, is dropped.
 async fn apply_events(
     events: Vec<SegmenterEvent>,
     turn: &mut LiveTurn,
@@ -161,6 +166,7 @@ async fn apply_events(
     transcripts: &mpsc::Sender<LiveEvent>,
 ) -> Result<()> {
     for event in events {
+        let closes_turn = matches!(event, SegmenterEvent::Ended | SegmenterEvent::Committed);
         let result = match event {
             SegmenterEvent::Candidate(window) => {
                 turn.set_candidate(window, decoder);
@@ -177,7 +183,12 @@ async fn apply_events(
             SegmenterEvent::Notify(event) => emit(transcripts, event).await,
         };
         if result.as_ref().is_err_and(Error::is_utterance_scoped) {
-            return turn.discard_utterance(segmenter, transcripts).await;
+            turn.discard_utterance(transcripts).await?;
+            if closes_turn {
+                continue;
+            }
+            segmenter.discard_utterance();
+            return Ok(());
         }
         result?;
     }
@@ -225,3 +236,7 @@ impl LiveProcessor {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "worker_tests.rs"]
+mod tests;

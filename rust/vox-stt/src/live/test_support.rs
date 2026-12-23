@@ -1,11 +1,20 @@
-//! Fixtures shared by the live session's decoder and turn tests.
+//! Fixtures shared by the live session's tests.
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use tokio::sync::{mpsc, Semaphore};
 
-use super::{events::LiveEvent, silence::DecodeAudio, window::AudioWindow};
+use super::{
+    events::LiveEvent, mode::LiveMode, segmenter::Segmenter, silence::DecodeAudio, silero::Silero,
+    window::AudioWindow,
+};
 use crate::{parakeet::Recognition, scheduler::Scheduler, Limits, Result, TranscriptSegment};
+
+pub(super) fn segmenter(mode: LiveMode) -> Segmenter {
+    let model = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../src/vox/streaming/assets/silero_vad.onnx");
+    Silero::load(&model).unwrap().segmenter(mode).unwrap()
+}
 
 pub(super) fn gated_recording_of_decodes() -> (
     Arc<Scheduler>,

@@ -52,15 +52,14 @@ impl LiveTurn {
         }
     }
 
+    /// Drops the utterance's unpublished windows and reports the discard.
     pub(super) async fn discard_utterance(
         &mut self,
-        segmenter: &mut Segmenter,
         transcripts: &mpsc::Sender<LiveEvent>,
     ) -> Result<()> {
         self.candidate = None;
         self.stitched = None;
         self.offered_preview = None;
-        segmenter.discard_utterance();
         emit(transcripts, LiveEvent::UtteranceDiscarded).await
     }
 
