@@ -1,17 +1,18 @@
 use std::io;
 
 use axum::{
-    extract::Request,
     http::{header, HeaderName, HeaderValue, Method},
-    middleware::{self, Next},
-    response::Response,
-    Router,
+    middleware, Router,
 };
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
-const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+use super::request_id::{request_id, REQUEST_ID};
+
 const API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 
+/// Wraps `router` with the layers every HTTP route shares: CORS for the
+/// comma-separated `allowed_origins` (none when empty, any for `*`) and the
+/// request-ID and access-log middleware. Fails on an invalid origin.
 pub fn with_request_policy(router: Router, allowed_origins: &str) -> io::Result<Router> {
     let router = match cors(allowed_origins)? {
         Some(layer) => router.layer(layer),
@@ -49,26 +50,6 @@ fn cors(config: &str) -> io::Result<Option<CorsLayer>> {
             .expose_headers([REQUEST_ID])
             .max_age(std::time::Duration::from_secs(600)),
     ))
-}
-
-async fn request_id(mut request: Request, next: Next) -> Response {
-    let id = request
-        .headers()
-        .get(&REQUEST_ID)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .and_then(|value| HeaderValue::from_str(value).ok())
-        .unwrap_or_else(new_request_id);
-    request.headers_mut().insert(REQUEST_ID, id.clone());
-    let mut response = next.run(request).await;
-    response.headers_mut().insert(REQUEST_ID, id);
-    response
-}
-
-fn new_request_id() -> HeaderValue {
-    let id = uuid::Uuid::new_v4().simple().to_string();
-    HeaderValue::from_str(&id[..12]).expect("generated request ID is ASCII hex")
 }
 
 #[cfg(test)]

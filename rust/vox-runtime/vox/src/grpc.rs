@@ -3,7 +3,7 @@ mod models;
 mod realtime;
 mod reflection;
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
 use tokio::{
     net::TcpListener,
@@ -117,10 +117,14 @@ pub async fn serve_with_rtc(
         listener,
         key,
         crate::http::DEFAULT_UPLOAD_BYTES,
+        std::future::pending(),
     )
     .await
 }
 
+/// Serves every gRPC service, including RTC, on `listener` with the given
+/// upload limit until `shutdown` resolves; then stops accepting connections
+/// and returns once in-flight calls finish.
 pub async fn serve_with_rtc_upload_limit(
     vox: Arc<Vox>,
     smart_turn: SmartTurn,
@@ -128,9 +132,10 @@ pub async fn serve_with_rtc_upload_limit(
     listener: TcpListener,
     key: Option<String>,
     upload_bytes: usize,
+    shutdown: impl Future<Output = ()>,
 ) -> Result<(), tonic::transport::Error> {
     services(vox, smart_turn, key, Some(rtc), upload_bytes)
-        .serve_with_incoming(TcpListenerStream::new(listener))
+        .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
         .await
 }
 

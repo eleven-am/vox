@@ -5,6 +5,7 @@ mod output;
 mod policy;
 mod realtime;
 mod recording_stream;
+mod request_id;
 mod transcription;
 mod voices;
 

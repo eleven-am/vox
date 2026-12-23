@@ -268,9 +268,9 @@ impl Worker {
             .collect::<Vec<_>>()
             .join(" | ");
         if tail.is_empty() {
-            eprintln!("CUDA worker {failure}");
+            tracing::error!("CUDA worker {failure}");
         } else {
-            eprintln!("CUDA worker {failure}; recent stderr: {tail}");
+            tracing::error!("CUDA worker {failure}; recent stderr: {tail}");
         }
     }
 

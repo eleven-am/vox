@@ -547,7 +547,7 @@ impl Session {
                         let remaining_ms = candidate
                             .deadline()
                             .map(|deadline| deadline.saturating_duration_since(now).as_millis());
-                        eprintln!("VOX_INTERRUPTION_EVIDENCE response={} candidate={} source={source:?} decision={evidence:?} age_ms={age_ms} remaining_ms={remaining_ms:?}", response.id.response, request.candidate_id);
+                        tracing::info!("VOX_INTERRUPTION_EVIDENCE response={} candidate={} source={source:?} decision={evidence:?} age_ms={age_ms} remaining_ms={remaining_ms:?}", response.id.response, request.candidate_id);
                     }
                 }
                 match evidence {

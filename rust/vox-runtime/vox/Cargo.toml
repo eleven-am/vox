@@ -31,12 +31,14 @@ subtle = "2.6"
 sync_wrapper = "=1.0.3"
 tempfile = "3"
 time = { version = "0.3", features = ["formatting"] }
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tower-http = { version = "0.6", features = ["cors"] }
 tonic = "=0.14.9"
 tonic-prost = "=0.14.9"
 tonic-reflection = "=0.14.9"
+tracing = "0.1"
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["registry"] }
 uuid = { version = "1", features = ["v4"] }
 vox-runtime = { path = ".." }
 vox-stt = { path = "../../vox-stt" }
