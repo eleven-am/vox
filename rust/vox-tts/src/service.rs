@@ -1,32 +1,42 @@
+//! The synthesis service: admission and capacity for one adapter, and the
+//! streams a caller writes text into and reads audio from.
+//!
+//! Requests are checked in `validation`, a request's text and audio flow
+//! through the halves in `stream`, and each request's worker renders its
+//! text in `pipeline`.
+
+mod pipeline;
+mod stream;
+mod validation;
+
 use std::sync::Arc;
 
-use tokio::{
-    sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore, TryAcquireError},
-    task::{AbortHandle, JoinHandle},
-};
+use tokio::sync::{mpsc, watch, OwnedRwLockWriteGuard, RwLock, Semaphore, TryAcquireError};
 use unicode_segmentation::UnicodeSegmentation;
-use vox_runtime::cuda::MAX_SYNTHESIS_SECONDS;
-use vox_runtime::{Class, Engine, Gpu, Outcome, QueueLoad};
+use vox_runtime::{Engine, Gpu, QueueLoad};
 
-use crate::{
-    text::{valid_input, TextBuffer, MAX_INPUT_BYTES},
-    Capabilities, Error, Event, Pcm, Request, Result, Synthesizer, Usage, Voice,
-};
+use crate::{text::valid_input, Capabilities, Error, Request, Result, Synthesizer, Usage};
+
+pub use self::stream::{Synthesis, TextInput};
 
 const INPUT_PACKETS: usize = 4;
 const OUTPUT_PACKETS: usize = 4;
-const OUTPUT_BLOCK_SAMPLES: usize = 2048;
 const MAX_REPLY_JOBS: usize = 8;
 const MAX_ARTICLE_JOBS: usize = 2;
 const MAX_INLINE_BYTES: usize = 1024 * 1024;
 
+/// How much of the service's capacity is in use.
 #[derive(Clone, Copy, Debug)]
 pub struct Load {
+    /// Reply syntheses running, of at most 8.
     pub replies: usize,
+    /// Article syntheses running, of at most 2.
     pub articles: usize,
+    /// The shared GPU queue's synthesis load.
     pub gpu: QueueLoad,
 }
 
+/// A synthesis service around one adapter; clones share it.
 pub struct Tts<A: Synthesizer> {
     state: Arc<State<A>>,
 }
@@ -46,7 +56,7 @@ struct State<A> {
     replies: Arc<Semaphore>,
     articles: Arc<Semaphore>,
     closed: watch::Sender<bool>,
-    admission: Arc<tokio::sync::RwLock<()>>,
+    admission: Arc<RwLock<()>>,
 }
 
 impl<A> State<A> {
@@ -61,6 +71,7 @@ impl<A: Synthesizer> Tts<A> {
         self.state.adapter.lock().unwrap().clone()
     }
 
+    /// Wraps `adapter`; fails with [`Error::Invalid`] for a sample rate outside 8–48 kHz.
     pub fn new(gpu: Gpu, adapter: A) -> Result<Self> {
         let capabilities = adapter.capabilities();
         if !(8_000..=48_000).contains(&capabilities.sample_rate) {
@@ -74,15 +85,17 @@ impl<A: Synthesizer> Tts<A> {
                 replies: Arc::new(Semaphore::new(MAX_REPLY_JOBS)),
                 articles: Arc::new(Semaphore::new(MAX_ARTICLE_JOBS)),
                 closed: watch::channel(false).0,
-                admission: Arc::new(tokio::sync::RwLock::new(())),
+                admission: Arc::new(RwLock::new(())),
             }),
         })
     }
 
+    /// What the adapter can synthesize.
     pub fn capabilities(&self) -> &Capabilities {
         &self.state.capabilities
     }
 
+    /// The service's current load; the GPU is unavailable once shut down.
     pub fn load(&self) -> Load {
         let mut gpu = self.state.gpu.load(Engine::Synthesis);
         gpu.available &= !*self.state.closed.borrow();
@@ -93,22 +106,28 @@ impl<A: Synthesizer> Tts<A> {
         }
     }
 
-    pub(crate) fn reserve_idle(&self) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+    /// Holds off new requests while none are running, so the adapter may unload.
+    pub(crate) fn reserve_idle(&self) -> Option<OwnedRwLockWriteGuard<()>> {
         let guard = self.state.admission.clone().try_write_owned().ok()?;
         let load = self.load();
         (load.replies == 0 && load.articles == 0 && !*self.state.closed.borrow()).then_some(guard)
     }
 
+    /// Closes the service: running requests fail with [`Error::Closed`] and the adapter is dropped.
     pub fn shutdown(&self) {
         self.state.close();
     }
 
+    /// Checks `request` against the service's and the adapter's rules.
     pub fn validate(&self, request: &Request) -> Result<()> {
         let adapter = self.adapter().ok_or(Error::Closed)?;
-        validate_request(&self.state.capabilities, request)?;
+        validation::validate_request(&self.state.capabilities, request)?;
         adapter.validate(request)
     }
 
+    /// Starts a streaming synthesis: write text into the input, read events from the output.
+    ///
+    /// Fails with [`Error::Busy`] when the request's usage is at capacity.
     pub fn open(&self, request: Request) -> Result<(TextInput, Synthesis)> {
         self.open_shared(Arc::new(request))
     }
@@ -141,25 +160,22 @@ impl<A: Synthesizer> Tts<A> {
             let _admission = admission;
             tokio::select! {
                 biased;
-                result = synthesize(state, Arc::new(permit), request, packets, output) => result,
+                result = pipeline::synthesize(state, Arc::new(permit), request, packets, output) => result,
                 _ = closed.wait_for(|closed| *closed) => Err(Error::Closed),
             }
         });
-        let abort = Some(worker.abort_handle());
         Ok((
-            TextInput { text, abort },
-            Synthesis {
-                events,
-                worker: Some(worker),
-                feeder: None,
-            },
+            TextInput::new(text, worker.abort_handle()),
+            Synthesis::new(events, worker),
         ))
     }
 
+    /// Synthesizes `text` in one request of up to 1 MiB.
     pub fn from_text(&self, request: Request, text: String) -> Result<Synthesis> {
         self.from_shared_text(Arc::new(request), text)
     }
 
+    /// Synthesizes shared-request `text` in one request of up to 1 MiB.
     pub fn from_shared_text(&self, request: Arc<Request>, text: String) -> Result<Synthesis> {
         if text.len() > MAX_INLINE_BYTES || !text.graphemes(true).all(valid_input) {
             return Err(Error::Invalid(
@@ -167,286 +183,7 @@ impl<A: Synthesizer> Tts<A> {
             ));
         }
         let (input, mut output) = self.open_shared(request)?;
-        output.feeder = Some(tokio::spawn(send_text(input, text)));
+        output.feed(input, text);
         Ok(output)
     }
-}
-
-async fn send_text(mut input: TextInput, text: String) {
-    let mut start = 0;
-    for (index, grapheme) in text.grapheme_indices(true) {
-        if index + grapheme.len() - start > MAX_INPUT_BYTES {
-            if input.send(&text[start..index]).await.is_err() {
-                input.abort = None;
-                return;
-            }
-            start = index;
-        }
-    }
-    if input.send(&text[start..]).await.is_err() {
-        input.abort = None;
-        return;
-    }
-    let _ = input.finish().await;
-}
-
-enum Packet {
-    Text(String),
-    Boundary,
-    End,
-}
-
-pub struct TextInput {
-    text: mpsc::Sender<Packet>,
-    abort: Option<AbortHandle>,
-}
-
-impl TextInput {
-    pub async fn send(&mut self, text: &str) -> Result<()> {
-        if !valid_input(text) {
-            return Err(Error::Invalid("invalid or oversized text packet"));
-        }
-        if !text.is_empty() {
-            let slot = self.text.reserve().await.map_err(|_| Error::Closed)?;
-            slot.send(Packet::Text(text.into()));
-        }
-        Ok(())
-    }
-
-    pub async fn finish(mut self) -> Result<()> {
-        let result = self.text.send(Packet::End).await.map_err(|_| Error::Closed);
-        self.abort = None;
-        result
-    }
-
-    pub async fn flush_boundary(&mut self) -> Result<()> {
-        self.text
-            .send(Packet::Boundary)
-            .await
-            .map_err(|_| Error::Closed)
-    }
-}
-
-impl Drop for TextInput {
-    fn drop(&mut self) {
-        if let Some(abort) = self.abort.take() {
-            abort.abort();
-        }
-    }
-}
-
-pub struct Synthesis {
-    events: mpsc::Receiver<Event>,
-    worker: Option<JoinHandle<Result<()>>>,
-    feeder: Option<JoinHandle<()>>,
-}
-
-impl Synthesis {
-    pub async fn next_event(&mut self) -> Result<Option<Event>> {
-        if let Some(event) = self.events.recv().await {
-            return Ok(Some(event));
-        }
-        let worker = self.worker.as_mut().ok_or(Error::Closed)?;
-        let result = worker.await;
-        self.worker = None;
-        match result {
-            Ok(result) => result.map(|()| None),
-            Err(error) if error.is_cancelled() => Err(Error::Cancelled),
-            Err(error) => Err(Error::Model(format!("synthesis task failed: {error}"))),
-        }
-    }
-}
-
-impl Drop for Synthesis {
-    fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            worker.abort();
-        }
-        if let Some(feeder) = self.feeder.take() {
-            feeder.abort();
-        }
-    }
-}
-
-fn validate_request(capabilities: &Capabilities, request: &Request) -> Result<()> {
-    if !(0.5..=2.0).contains(&request.speed) {
-        return Err(Error::Invalid("speed must be between 0.5 and 2.0"));
-    }
-    if request
-        .language
-        .as_ref()
-        .is_some_and(|language| language.len() > 32)
-    {
-        return Err(Error::Invalid("language tag exceeds 32 bytes"));
-    }
-    match &request.voice {
-        Voice::Default if capabilities.default_voice.is_none() => {
-            Err(Error::Unsupported("this model has no default voice"))
-        }
-        Voice::Preset(id) if !capabilities.presets.iter().any(|voice| voice.id == *id) => {
-            Err(Error::Unsupported("unknown preset voice"))
-        }
-        Voice::Reference(_) if !capabilities.reference_voice => {
-            Err(Error::Unsupported("this model does not clone voices"))
-        }
-        Voice::Reference(reference) => validate_reference(reference),
-        _ => Ok(()),
-    }
-}
-
-fn validate_reference(reference: &crate::ReferenceVoice) -> Result<()> {
-    if !(8_000..=48_000).contains(&reference.sample_rate)
-        || reference.samples.is_empty()
-        || reference.samples.len() > reference.sample_rate as usize * 30
-        || reference
-            .samples
-            .iter()
-            .any(|sample| !sample.is_finite() || sample.abs() > 1.0)
-    {
-        return Err(Error::Invalid("invalid reference voice"));
-    }
-    Ok(())
-}
-
-async fn synthesize<A: Synthesizer>(
-    state: Arc<State<A>>,
-    slot: Arc<OwnedSemaphorePermit>,
-    request: Arc<Request>,
-    mut packets: mpsc::Receiver<Packet>,
-    output: mpsc::Sender<Event>,
-) -> Result<()> {
-    let mut buffer = TextBuffer::default();
-    let reply = request.usage == Usage::Reply;
-    let mut produced = 0;
-    while let Some(packet) = packets.recv().await {
-        let (boundary, end) = match packet {
-            Packet::Text(text) if buffer.push(&text) => (false, false),
-            Packet::Text(_) => return Err(Error::Invalid("text buffer exceeded its byte limit")),
-            Packet::Boundary => (true, false),
-            Packet::End => (true, true),
-        };
-        while let Some(text) = buffer.next(boundary, reply && produced == 0) {
-            let units = text.len();
-            let pieces = prepare_chunk(&state, &slot, &request, text.clone()).await?;
-            if pieces.is_empty() {
-                continue;
-            }
-            if reply {
-                output
-                    .send(Event::SpanStarted { text })
-                    .await
-                    .map_err(|_| Error::Cancelled)?;
-            }
-            let mut pieces = pieces.into_iter().peekable();
-            while let Some(piece) = pieces.next() {
-                let class = if reply && produced == 0 {
-                    Class::ReplyOpening
-                } else {
-                    Class::Background
-                };
-                let pcm = synthesize_chunk(&state, &slot, class, units, piece).await?;
-                if reply && pieces.peek().is_none() {
-                    output
-                        .send(Event::SpanSized {
-                            through_sample: produced + pcm.samples.len() as u64,
-                        })
-                        .await
-                        .map_err(|_| Error::Cancelled)?;
-                }
-                produced += publish_audio(&output, pcm, state.capabilities.sample_rate).await?;
-            }
-        }
-        if end {
-            if produced == 0 {
-                return Err(Error::Invalid("no speakable text"));
-            }
-            return output
-                .send(Event::Completed { samples: produced })
-                .await
-                .map_err(|_| Error::Cancelled);
-        }
-    }
-    Err(Error::Cancelled)
-}
-
-async fn prepare_chunk<A: Synthesizer>(
-    state: &Arc<State<A>>,
-    slot: &Arc<OwnedSemaphorePermit>,
-    request: &Arc<Request>,
-    text: String,
-) -> Result<Vec<A::Prepared>> {
-    let adapter = state.adapter.lock().unwrap().clone().ok_or(Error::Closed)?;
-    let request = Arc::clone(request);
-    let slot = Arc::clone(slot);
-    let result = tokio::spawn(async move {
-        let _slot = slot;
-        adapter.prepare(text, request).await
-    })
-    .await
-    .map_err(|error| Error::Model(format!("text preparation failed: {error}")))?;
-    if matches!(&result, Err(Error::WorkerUnavailable(_))) {
-        state.close();
-    }
-    result
-}
-
-async fn synthesize_chunk<A: Synthesizer>(
-    state: &Arc<State<A>>,
-    slot: &Arc<OwnedSemaphorePermit>,
-    class: Class,
-    units: usize,
-    prepared: A::Prepared,
-) -> Result<Pcm> {
-    let weak = Arc::downgrade(state);
-    let slot = Arc::clone(slot);
-    state
-        .gpu
-        .run_with_outcome(Engine::Synthesis, class, units, async move {
-            let _slot = slot;
-            let Some(state) = weak.upgrade() else {
-                return Outcome::success(Err(Error::Closed));
-            };
-            let adapter = state.adapter.lock().unwrap().clone();
-            let Some(adapter) = adapter else {
-                return Outcome::success(Err(Error::Closed));
-            };
-            let result = adapter
-                .synthesize(prepared)
-                .await
-                .and_then(|pcm| validate_pcm(pcm, state.capabilities.sample_rate));
-            if matches!(&result, Err(Error::Model(_))) {
-                Outcome::then(result, move || state.close())
-            } else {
-                Outcome::success(result)
-            }
-        })
-        .await?
-}
-
-async fn publish_audio(output: &mpsc::Sender<Event>, pcm: Pcm, rate: u32) -> Result<u64> {
-    let samples = pcm.samples.len() as u64;
-    for block in pcm.samples.chunks(OUTPUT_BLOCK_SAMPLES) {
-        output
-            .send(Event::Audio(Pcm {
-                samples: block.to_vec(),
-                sample_rate: rate,
-            }))
-            .await
-            .map_err(|_| Error::Cancelled)?;
-    }
-    Ok(samples)
-}
-
-fn validate_pcm(pcm: Pcm, rate: u32) -> Result<Pcm> {
-    if pcm.sample_rate != rate
-        || pcm.samples.is_empty()
-        || pcm.samples.len() > (rate * MAX_SYNTHESIS_SECONDS) as usize
-        || pcm
-            .samples
-            .iter()
-            .any(|sample| !sample.is_finite() || sample.abs() > 1.0)
-    {
-        return Err(Error::Model("adapter returned invalid PCM".into()));
-    }
-    Ok(pcm)
 }
