@@ -8,6 +8,7 @@ use std::{
 
 use sherpa_onnx::{LinearResampler, Wave};
 use tokio::time::{sleep_until, timeout, Instant};
+use vox_runtime::pcm::f32_to_i16;
 use vox_stt::{Config, Error, Limits, LiveEvent, LiveFormat, LiveSession, Stt, SAMPLE_RATE};
 
 const EXPECTED: &str =
@@ -59,10 +60,7 @@ fn pcm16(speech: &Path) -> Vec<i16> {
             .unwrap()
             .resample(wave.samples(), true)
     };
-    samples
-        .into_iter()
-        .map(|sample| (sample.clamp(-1.0, 1.0) * 32767.0) as i16)
-        .collect()
+    samples.into_iter().map(f32_to_i16).collect()
 }
 
 fn speech_recording(pcm: &[i16], trailing_silence_samples: usize, repeats: usize) -> File {

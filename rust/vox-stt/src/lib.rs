@@ -52,6 +52,8 @@ pub enum Error {
     Cancelled,
     InvalidAudio(&'static str),
     /// The engine refused this window's audio; the worker keeps serving.
+    ///
+    /// Carries the worker's rejection reason unchanged.
     Rejected(String),
     RecordingDecode(io::Error),
     Resource(io::Error),

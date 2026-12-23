@@ -1,6 +1,7 @@
 use std::{fs, io::Cursor, path::Path, sync::Arc};
 
 use vox_runtime::cuda::reference::{validate_reference, MAX_REFERENCE_SAMPLES};
+use vox_runtime::pcm::i16_to_f32;
 
 use crate::{Error, ReferenceVoice, Result};
 
@@ -35,7 +36,7 @@ pub fn decode_reference_wav(wav: &[u8]) -> Result<ReferenceVoice> {
     }
     let samples = reader
         .samples::<i16>()
-        .map(|sample| sample.map(|sample| f32::from(sample) / 32768.0))
+        .map(|sample| sample.map(i16_to_f32))
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|_| Error::Invalid("Voice reference contains truncated PCM"))?;
     validate_reference(spec.sample_rate, &samples).map_err(|_| Error::Invalid(INVALID_WAV))?;

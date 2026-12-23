@@ -224,9 +224,7 @@ impl Response {
     ) -> Result<Option<ConversationAudioDelta>, &'static str> {
         let audio: Vec<_> = samples
             .into_iter()
-            .flat_map(|sample| {
-                ((sample.clamp(-1.0, 32767.0 / 32768.0) * 32768.0).round() as i16).to_le_bytes()
-            })
+            .flat_map(|sample| vox_runtime::pcm::f32_to_i16(sample).to_le_bytes())
             .collect();
         if audio.is_empty() {
             return Ok(None);

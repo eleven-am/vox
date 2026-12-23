@@ -1,5 +1,7 @@
 use std::{io::BufWriter, path::Path};
 
+use vox_runtime::pcm::f32_to_i16;
+
 use crate::{Error, Result, SAMPLE_RATE};
 
 const MAX_SAMPLES: usize = 30 * SAMPLE_RATE as usize;
@@ -65,7 +67,7 @@ impl RecordingCapture {
                 let result = samples
                     .iter()
                     .skip(overlap)
-                    .try_for_each(|sample| self.writer.write_sample(to_pcm16(*sample)));
+                    .try_for_each(|sample| self.writer.write_sample(f32_to_i16(*sample)));
                 if result.is_ok() {
                     self.samples = self.samples.max(end);
                     Some(self)
@@ -95,10 +97,6 @@ impl RecordingCapture {
         .ok()
         .flatten()
     }
-}
-
-fn to_pcm16(sample: f32) -> i16 {
-    (sample.clamp(-1.0, 1.0) * 32767.0) as i16
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -134,7 +132,7 @@ impl Capture {
         let mut fresh = samples.skip(overlap).peekable();
         audio
             .pcm
-            .extend(fresh.by_ref().take(remaining).map(to_pcm16));
+            .extend(fresh.by_ref().take(remaining).map(f32_to_i16));
         if fresh.peek().is_some() {
             self.truncate();
         }
