@@ -10,7 +10,6 @@ on:
       - examples/*rust_mic_echo.py
       - examples/rtc-browser-client.html
       - examples/rust-browser-acceptance/**
-      - experiments/speech-cuda/chatterbox/**
       - experiments/speech-cuda/fetch-model.sh
       - experiments/speech-cuda/rust-turn-fixtures.py
       - experiments/speech-cuda/vox-compare/**
@@ -33,7 +32,6 @@ on:
       - examples/*rust_mic_echo.py
       - examples/rtc-browser-client.html
       - examples/rust-browser-acceptance/**
-      - experiments/speech-cuda/chatterbox/**
       - experiments/speech-cuda/fetch-model.sh
       - experiments/speech-cuda/vox-compare/**
       - .github/workflows/rust-stt.yml
@@ -168,7 +166,7 @@ jobs:
       - name: Build and verify the isolated Chatterbox worker without CUDA
         run: |
           docker build --platform linux/amd64 --target chatterbox-build --tag vox-chatterbox-worker:ci --file rust/Dockerfile .
-          binary=/work/experiments/speech-cuda/chatterbox/target/release/vox-chatterbox-cuda-worker
+          binary=/work/rust/vox-chatterbox/target/release/vox-chatterbox-cuda-worker
           if docker run --rm --network none --runtime=runc --env NVIDIA_VISIBLE_DEVICES=void --entrypoint "$binary" vox-chatterbox-worker:ci /unused 0 /unused > "$RUNNER_TEMP/chatterbox-no-cuda.log" 2>&1; then
             echo 'Chatterbox unexpectedly started without a GPU' >&2
             exit 1

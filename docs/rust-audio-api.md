@@ -19,7 +19,8 @@ not in the server or its HTTP, gRPC and WebRTC contracts:
 | `compatibility` | Same server and models, plus speech-context and text-annotation workers. Use this target for Readable and Ferret acceptance testing. |
 | `vox` / `release` | Runtime without the bundled model weights. Mount assets and run `vox serve --models <dir>`. |
 
-The [standalone CUDA probes](../experiments/speech-cuda/README.md)
+The [Chatterbox worker](../rust/vox-chatterbox/README.md) builds in its own
+Cargo workspace. The [standalone CUDA probes](../experiments/speech-cuda/README.md)
 are not alternative serving builds. The [compatibility inventory](rust-python-compatibility.md)
 tracks the remaining cutover work.
 

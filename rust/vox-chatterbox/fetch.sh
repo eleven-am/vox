@@ -9,7 +9,7 @@ fi
 root=$(cd -- "$(dirname -- "$0")" && pwd)
 manifest=$root/model.sha256
 if [[ ! -f "$manifest" ]]; then
-    manifest=$root/../../../rust/vox-runtime/src/cuda/chatterbox.sha256
+    manifest=$root/../vox-runtime/src/cuda/chatterbox.sha256
 fi
 test -r "$manifest"
 revision=d21799bd0354adb85e348b8a0442a8405110a2cf

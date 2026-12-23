@@ -27,8 +27,8 @@ WORKDIR /work
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates ffmpeg
 COPY rust/vox-runtime /work/rust/vox-runtime
 COPY rust/vox-tts /work/rust/vox-tts
-COPY experiments/speech-cuda/chatterbox /work/experiments/speech-cuda/chatterbox
-WORKDIR /work/experiments/speech-cuda/chatterbox
+COPY rust/vox-chatterbox /work/rust/vox-chatterbox
+WORKDIR /work/rust/vox-chatterbox
 RUN rustup component add rustfmt && cargo fmt --check && \
     cargo test --release --locked --no-default-features --bin vox-chatterbox-cuda-worker && \
     cargo test --release --locked --no-default-features --bin vox-chatterbox-cuda-worker -- --ignored && \
@@ -37,7 +37,7 @@ RUN rustup component add rustfmt && cargo fmt --check && \
 FROM debian:bookworm-slim AS chatterbox-runtime
 WORKDIR /work
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
-COPY experiments/speech-cuda/chatterbox/runtime.sh .
+COPY rust/vox-chatterbox/runtime.sh .
 RUN bash runtime.sh && \
     mkdir -p /runtime/ort /runtime/cudnn /licenses && \
     cp -P /opt/ort/lib/libonnxruntime.so* /opt/ort/lib/libonnxruntime_providers_shared.so /opt/ort/lib/libonnxruntime_providers_cuda.so /runtime/ort/ && \
@@ -99,7 +99,7 @@ WORKDIR /work
 COPY experiments/speech-cuda/fetch-model.sh ./
 COPY rust/vox-runtime/src/cuda/parakeet.sha256 rust/vox-runtime/src/cuda/kokoro.sha256 ./
 COPY experiments/speech-cuda/turn-replay/fixtures.json ./
-COPY experiments/speech-cuda/chatterbox/fetch.sh ./chatterbox/
+COPY rust/vox-chatterbox/fetch.sh ./chatterbox/
 COPY rust/vox-runtime/src/cuda/chatterbox.sha256 ./chatterbox/model.sha256
 COPY rust/bundle/fetch.sh rust/bundle/THIRD_PARTY.md ./
 RUN bash fetch.sh
@@ -107,7 +107,7 @@ RUN bash fetch.sh
 FROM vox AS bundled
 LABEL org.opencontainers.image.source="https://github.com/eleven-am/vox"
 COPY --chmod=755 rust/bundle/chatterbox-worker.sh /usr/local/bin/vox-chatterbox-cuda-worker
-COPY --from=chatterbox-build /work/experiments/speech-cuda/chatterbox/target/release/vox-chatterbox-cuda-worker /opt/chatterbox/bin/
+COPY --from=chatterbox-build /work/rust/vox-chatterbox/target/release/vox-chatterbox-cuda-worker /opt/chatterbox/bin/
 COPY --from=chatterbox-runtime /runtime/ /opt/chatterbox/
 COPY --from=chatterbox-runtime /licenses/ /usr/local/share/vox/licenses/
 COPY --from=bundled-models /opt/vox/models/ /opt/vox/models/
