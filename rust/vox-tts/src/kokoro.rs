@@ -298,7 +298,7 @@ impl Synthesizer for Kokoro {
             )),
         };
         let error = match &failure {
-            Failure::Rejected(reason) => return Err(Error::Rejected(format!("{piece}: {reason}"))),
+            Failure::Rejected(reason) => return Err(Error::Rejected(reason.clone())),
             Failure::Interrupted(error) | Failure::Broken(error) => error.to_string(),
         };
         self.ready.send_replace(false);
@@ -475,6 +475,41 @@ mod tests {
             .await
             .unwrap();
         assert!(question.last().unwrap().phonemes.ends_with('?'));
+    }
+
+    #[tokio::test]
+    async fn a_rejection_carries_the_worker_reason_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let worker = directory.path().join("worker");
+        std::fs::write(
+            &worker,
+            r#"#!/bin/sh
+printf 'vox: cuda startup complete\n' >&2
+printf '{"status":"ready"}\n'
+while IFS= read -r request; do
+    printf '{"status":"rejected","reason":"Kokoro returned no audio"}\n'
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let kokoro = Kokoro::load(KokoroConfig {
+            cuda_worker: worker,
+            model_directory: directory.path().into(),
+            cuda_device: 0,
+        })
+        .await
+        .unwrap();
+        let piece = KokoroPiece {
+            speaker: 3,
+            speed: 1.0,
+            phonemes: "həlˈoʊ".into(),
+        };
+        let Err(Error::Rejected(reason)) = kokoro.synthesize(piece).await else {
+            panic!("expected a rejection");
+        };
+        assert_eq!(reason, "Kokoro returned no audio");
     }
 
     #[test]

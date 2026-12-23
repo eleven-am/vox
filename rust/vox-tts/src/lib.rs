@@ -24,6 +24,8 @@ pub enum Error {
     Invalid(&'static str),
     Unsupported(&'static str),
     /// The engine refused this request's input; the worker keeps serving.
+    ///
+    /// Carries the worker's rejection reason unchanged.
     Rejected(String),
     WorkerInterrupted(String),
     WorkerUnavailable(String),
