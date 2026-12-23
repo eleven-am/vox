@@ -1,0 +1,9 @@
+01	Parakeet	spoken	Can you switch the recognizer back to Parakeet?
+02	parakeets	spoken	She kept two parakeets near the kitchen.
+03	Vox	spoken	Vox needs to finish the transcript before it responds.
+04	Forseti	spoken	Ask Forseti to check the latest build.
+05	Kubernetes	spoken	Inspect the Kubernetes logs before you restart anything.
+06	Parakeet	absent	Put a pair of keys on the kitchen table.
+07	Vox	absent	The fox ran straight past the box.
+08	Forseti	absent	Save four settings for the next run.
+09	Kubernetes	absent	The cabinet contains a few extra cables.
