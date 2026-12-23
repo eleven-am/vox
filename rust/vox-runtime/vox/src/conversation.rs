@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use sync_wrapper::SyncWrapper;
 use tokio::{
     sync::mpsc,
     task::JoinHandle,
@@ -1077,7 +1078,7 @@ struct TurnText {
 struct PendingTranscript {
     final_text: wire::ConversationTranscriptDone,
     capture_context: bool,
-    analysis: Pin<Box<dyn Future<Output = LiveMetadata> + Send>>,
+    analysis: SyncWrapper<Pin<Box<dyn Future<Output = LiveMetadata> + Send>>>,
 }
 
 impl PendingTranscript {
@@ -1090,14 +1091,14 @@ impl PendingTranscript {
         let text = final_text.transcript.clone();
         let language = final_text.language.clone();
         let deadline = Instant::now() + LIVE_METADATA_BUDGET;
-        let analysis = Box::pin(async move {
+        let analysis: Pin<Box<dyn Future<Output = LiveMetadata> + Send>> = Box::pin(async move {
             vox.live_metadata(&text, &language, context, capture_context, deadline)
                 .await
         });
         Self {
             final_text,
             capture_context,
-            analysis,
+            analysis: SyncWrapper::new(analysis),
         }
     }
 
@@ -1105,7 +1106,7 @@ impl PendingTranscript {
         let Some(transcript) = transcript else {
             return pending().await;
         };
-        transcript.analysis.as_mut().await
+        transcript.analysis.get_mut().as_mut().await
     }
 
     fn into_unenriched(self) -> wire::ConversationTranscriptDone {
@@ -1252,7 +1253,9 @@ mod tests {
                     ..Default::default()
                 },
                 capture_context,
-                analysis: Box::pin(async { panic!("discarded analysis must not be polled") }),
+                analysis: SyncWrapper::new(Box::pin(async {
+                    panic!("discarded analysis must not be polled")
+                })),
             }
             .into_unenriched();
             assert_eq!(transcript.transcript, "Keep the original turn.");

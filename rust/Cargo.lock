@@ -3504,6 +3504,7 @@ dependencies = [
  "sherpa-onnx",
  "sonora",
  "subtle",
+ "sync_wrapper",
  "tempfile",
  "time",
  "tokio",
