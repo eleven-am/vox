@@ -5,7 +5,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{live::LiveSession, scheduler::Work, Error, LiveFormat, Result, SmartTurn, Stt};
+use crate::{live::LiveSession, Error, LiveFormat, Result, SmartTurn, Stt};
 type Runs = Arc<Mutex<TraceState>>;
 
 #[derive(Default)]
@@ -165,9 +165,8 @@ impl Trace {
 }
 
 pub fn open(stt: &Stt, format: LiveFormat, model: SmartTurn) -> Result<(LiveSession, Trace)> {
-    let admission = stt.scheduler.admit(Work::Live)?;
     let trace = Trace::new();
-    let live = LiveSession::with_replay(admission, &stt.live, format, model, trace.clone(), false)?;
+    let live = stt.open_replay(format, model, trace.clone())?;
     Ok((live, trace))
 }
 
