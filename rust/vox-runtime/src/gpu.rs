@@ -1,44 +1,55 @@
-use std::{
-    collections::VecDeque,
-    fmt,
-    future::Future,
-    pin::Pin,
-    sync::{Arc, Mutex},
-};
+//! The single GPU lane shared by speech recognition and synthesis.
+//!
+//! [`Gpu`] runs one job at a time on its own thread. Live final transcripts
+//! and reply openings go first, alternating when both wait, but a waiting
+//! background job runs after at most three interactive jobs in a row.
 
-use tokio::{
-    runtime::{Builder, Handle},
-    sync::{oneshot, Notify},
-};
+use std::{fmt, future::Future, sync::Arc};
 
-const INTERACTIVE_BURST: usize = 3;
-const MAX_PENDING: usize = 96;
+use tokio::{runtime::Builder, sync::oneshot};
 
+mod queue;
+
+use queue::{dispatch, Job, Owner, Queue};
+
+/// The engine a GPU job belongs to, for queue-load reporting.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Engine {
+    /// Speech recognition.
     Recognition,
+    /// Speech synthesis.
     Synthesis,
 }
 
+/// A GPU job's scheduling priority.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Class {
+    /// The final transcript of a live turn, which the conversation waits on.
     LiveFinal,
+    /// The first audio of a reply, which the listener waits on.
     ReplyOpening,
+    /// Work nobody is waiting on yet, such as model loading or long articles.
     Background,
 }
 
+/// Why the GPU lane did not run a job.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GpuError {
+    /// The queue already holds its maximum of waiting jobs.
     Busy,
+    /// The lane has shut down.
     Closed,
 }
 
+/// A job's result, with optional work to run on the GPU lane after the result
+/// has been handed back.
 pub struct Outcome<T> {
     value: T,
     after_reply: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl<T> Outcome<T> {
+    /// A result with nothing to run afterwards.
     pub fn success(value: T) -> Self {
         Self {
             value,
@@ -46,6 +57,8 @@ impl<T> Outcome<T> {
         }
     }
 
+    /// A result followed by `after_reply`, which runs on the lane once the
+    /// caller has received `value` and before the next job starts.
     pub fn then(value: T, after_reply: impl FnOnce() + Send + 'static) -> Self {
         Self {
             value,
@@ -65,18 +78,26 @@ impl fmt::Display for GpuError {
 
 impl std::error::Error for GpuError {}
 
+/// One engine's share of the GPU lane.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct QueueLoad {
+    /// Jobs waiting to run.
     pub pending_jobs: usize,
+    /// Work units of the waiting jobs.
     pub pending_units: usize,
+    /// Work units of this engine's running job, or zero.
     pub running_units: usize,
+    /// Whether the lane still accepts jobs.
     pub available: bool,
 }
 
+/// A handle to the GPU lane. Clones share it; dropping the last one closes
+/// the lane and discards the jobs still waiting.
 #[derive(Clone)]
 pub struct Gpu(Arc<Owner>);
 
 impl Gpu {
+    /// Starts the lane's dispatcher on a new `vox-gpu` thread.
     pub fn start() -> std::io::Result<Self> {
         let runtime = Builder::new_current_thread().enable_all().build()?;
         let handle = runtime.handle().clone();
@@ -88,6 +109,8 @@ impl Gpu {
         Ok(Self(Arc::new(Owner { queue, handle })))
     }
 
+    /// Runs `initialize` as a background job and blocks the calling thread
+    /// until it finishes. For engine startup outside an async context.
     pub fn prepare<T, F>(&self, engine: Engine, initialize: F) -> Result<T, GpuError>
     where
         T: Send + 'static,
@@ -101,6 +124,12 @@ impl Gpu {
         result.recv().map_err(|_| GpuError::Closed)?
     }
 
+    /// Queues `work` and returns its result once it has run.
+    ///
+    /// `units` sizes the job for [`Gpu::load`]. Fails with
+    /// [`GpuError::Busy`] if the queue is full and [`GpuError::Closed`] if the
+    /// lane has shut down. Dropping the returned future withdraws a job that
+    /// has not started.
     pub async fn run<T, F>(
         &self,
         engine: Engine,
@@ -121,6 +150,8 @@ impl Gpu {
         .await
     }
 
+    /// Like [`Gpu::run`], for work that also leaves follow-up work on the lane
+    /// through its [`Outcome`].
     pub async fn run_with_outcome<T, F>(
         &self,
         engine: Engine,
@@ -133,9 +164,8 @@ impl Gpu {
         F: Future<Output = Outcome<T>> + Send + 'static,
     {
         let (reply, result) = oneshot::channel();
-        let identity = Arc::new(());
         let job = Job {
-            ticket: Arc::clone(&identity),
+            ticket: Arc::new(()),
             engine,
             class,
             units,
@@ -149,265 +179,16 @@ impl Gpu {
                 }
             }),
         };
-        let queue = &self.0.queue;
-        queue.push(job)?;
-        let _pending = Pending { queue, identity };
+        let _pending = self.0.queue.push(job)?;
         result.await.map_err(|_| GpuError::Closed)
     }
 
+    /// The current queue load of `engine`'s jobs.
     pub fn load(&self, engine: Engine) -> QueueLoad {
-        let state = self.0.queue.state.lock().unwrap();
-        let mut load = QueueLoad {
-            available: !state.closed,
-            ..QueueLoad::default()
-        };
-        for job in state.waiting.iter().filter(|job| job.engine == engine) {
-            load.pending_jobs += 1;
-            load.pending_units += job.units;
-        }
-        if let Some((running, units)) = state.running {
-            if running == engine {
-                load.running_units = units;
-            }
-        }
-        load
-    }
-}
-
-struct Owner {
-    queue: Arc<Queue>,
-    handle: Handle,
-}
-
-impl Drop for Owner {
-    fn drop(&mut self) {
-        self.queue.close();
-    }
-}
-
-#[derive(Default)]
-struct Queue {
-    state: Mutex<State>,
-    ready: Notify,
-}
-
-impl Queue {
-    fn push(&self, job: Job) -> Result<(), GpuError> {
-        let mut state = self.state.lock().unwrap();
-        if state.closed {
-            return Err(GpuError::Closed);
-        }
-        if state.waiting.len() == MAX_PENDING {
-            return Err(GpuError::Busy);
-        }
-        state.waiting.push_back(job);
-        self.ready.notify_one();
-        Ok(())
-    }
-
-    fn close(&self) {
-        let waiting = {
-            let mut state = self.state.lock().unwrap();
-            state.closed = true;
-            std::mem::take(&mut state.waiting)
-        };
-        self.ready.notify_one();
-        drop(waiting);
-    }
-
-    async fn next(&self) -> Option<Job> {
-        loop {
-            {
-                let mut state = self.state.lock().unwrap();
-                if state.closed {
-                    return None;
-                }
-                if let Some(job) = state.pop() {
-                    state.running = Some((job.engine, job.units));
-                    return Some(job);
-                }
-            }
-            self.ready.notified().await;
-        }
-    }
-}
-
-#[derive(Default)]
-struct State {
-    waiting: VecDeque<Job>,
-    running: Option<(Engine, usize)>,
-    interactive_burst: usize,
-    last_interactive: Option<Class>,
-    closed: bool,
-}
-
-impl State {
-    fn pop(&mut self) -> Option<Job> {
-        let first = |class| self.waiting.iter().position(|job| job.class == class);
-        let live = first(Class::LiveFinal);
-        let opening = first(Class::ReplyOpening);
-        let background = first(Class::Background);
-        let preferred = if self.last_interactive == Some(Class::LiveFinal) {
-            opening.or(live)
-        } else {
-            live.or(opening)
-        };
-        let index = if self.interactive_burst >= INTERACTIVE_BURST {
-            background.or(preferred)
-        } else {
-            preferred.or(background)
-        }?;
-        let job = self.waiting.remove(index)?;
-        if job.class == Class::Background {
-            self.interactive_burst = 0;
-        } else {
-            self.interactive_burst = (self.interactive_burst + 1).min(INTERACTIVE_BURST);
-            self.last_interactive = Some(job.class);
-        }
-        Some(job)
-    }
-}
-
-struct Job {
-    ticket: Arc<()>,
-    engine: Engine,
-    class: Class,
-    units: usize,
-    work: Pin<Box<dyn Future<Output = ()> + Send>>,
-}
-
-struct Pending<'a> {
-    queue: &'a Queue,
-    identity: Arc<()>,
-}
-
-impl Drop for Pending<'_> {
-    fn drop(&mut self) {
-        let removed = {
-            let mut state = self.queue.state.lock().unwrap();
-            state
-                .waiting
-                .iter()
-                .position(|job| Arc::ptr_eq(&job.ticket, &self.identity))
-                .and_then(|index| state.waiting.remove(index))
-        };
-        drop(removed);
-    }
-}
-
-struct Dispatcher(Arc<Queue>);
-
-impl Drop for Dispatcher {
-    fn drop(&mut self) {
-        self.0.state.lock().unwrap().running = None;
-        self.0.close();
-    }
-}
-
-async fn dispatch(queue: Arc<Queue>) {
-    let dispatcher = Dispatcher(queue);
-    while let Some(job) = dispatcher.0.next().await {
-        let _ = tokio::spawn(job.work).await;
-        dispatcher.0.state.lock().unwrap().running = None;
+        self.0.queue.load(engine)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::time::Duration;
-    use tokio::{
-        sync::{mpsc, oneshot},
-        time::{sleep, timeout},
-    };
-
-    use super::*;
-
-    async fn wait_until(mut predicate: impl FnMut() -> bool) {
-        timeout(Duration::from_secs(3), async {
-            while !predicate() {
-                sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn shared_lane_prioritizes_live_and_opening_audio_but_serves_waiting_articles() {
-        let gpu = Gpu::start().unwrap();
-        let (entered, running) = oneshot::channel();
-        let (release, blocker) = oneshot::channel();
-        let gate = gpu.clone();
-        let active = tokio::spawn(async move {
-            gate.run(Engine::Recognition, Class::Background, 1, async move {
-                entered.send(()).unwrap();
-                blocker.await.unwrap();
-            })
-            .await
-            .unwrap();
-        });
-        timeout(Duration::from_secs(3), running)
-            .await
-            .unwrap()
-            .unwrap();
-        let (report, mut reports) = mpsc::unbounded_channel();
-        let mut jobs = Vec::new();
-        for (index, (engine, class)) in [
-            (Engine::Synthesis, Class::Background),
-            (Engine::Synthesis, Class::ReplyOpening),
-            (Engine::Recognition, Class::LiveFinal),
-            (Engine::Synthesis, Class::ReplyOpening),
-            (Engine::Recognition, Class::LiveFinal),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let gate = gpu.clone();
-            let report = report.clone();
-            jobs.push(tokio::spawn(async move {
-                gate.run(engine, class, 1, async move {
-                    report.send(index).unwrap();
-                })
-                .await
-                .unwrap();
-            }));
-            wait_until(|| {
-                gpu.load(Engine::Recognition).pending_jobs
-                    + gpu.load(Engine::Synthesis).pending_jobs
-                    == index + 1
-            })
-            .await;
-        }
-        release.send(()).unwrap();
-        for expected in [2, 1, 4, 0, 3] {
-            assert_eq!(
-                timeout(Duration::from_secs(3), reports.recv())
-                    .await
-                    .unwrap(),
-                Some(expected)
-            );
-        }
-        active.await.unwrap();
-        for job in jobs {
-            job.await.unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn failed_synthesis_does_not_close_recognition() {
-        let gpu = Gpu::start().unwrap();
-        let failed = gpu
-            .run(Engine::Synthesis, Class::ReplyOpening, 1, async {
-                Err::<(), _>("worker died")
-            })
-            .await
-            .unwrap();
-        assert_eq!(failed, Err("worker died"));
-        assert_eq!(
-            gpu.run(Engine::Recognition, Class::LiveFinal, 1, async { "final" })
-                .await
-                .unwrap(),
-            "final"
-        );
-    }
-}
+#[path = "gpu_tests.rs"]
+mod tests;
