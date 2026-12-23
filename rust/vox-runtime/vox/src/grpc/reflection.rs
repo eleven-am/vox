@@ -32,7 +32,7 @@ mod tests {
     use super::*;
     use tokio::{net::TcpListener, time::timeout};
     use tokio_stream::wrappers::TcpListenerStream;
-    use tonic::transport::Server;
+    use tonic::transport::{Channel, Server};
     use tonic_reflection::pb::v1alpha::{
         server_reflection_client::ServerReflectionClient,
         server_reflection_request::MessageRequest, server_reflection_response::MessageResponse,
@@ -58,7 +58,12 @@ mod tests {
                 .add_service(service(rtc_enabled))
                 .serve_with_incoming(TcpListenerStream::new(listener)),
         );
-        let mut client = ServerReflectionClient::connect(address).await.unwrap();
+        let channel = Channel::from_shared(address)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = ServerReflectionClient::new(channel);
         let requests = [
             MessageRequest::ListServices(String::new()),
             MessageRequest::FileContainingSymbol("vox.TranscriptionService.Transcribe".into()),

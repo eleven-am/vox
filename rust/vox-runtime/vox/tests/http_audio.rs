@@ -1192,9 +1192,12 @@ async fn verify_realtime_stt(address: &str, pcm: &[u8], with_context: bool, with
 }
 
 async fn verify_grpc_discovery(address: &str) {
-    let mut discovery = ServerReflectionClient::connect(address.to_owned())
+    let channel = tonic::transport::Channel::from_shared(address.to_owned())
+        .unwrap()
+        .connect()
         .await
         .unwrap();
+    let mut discovery = ServerReflectionClient::new(channel);
     let request = ServerReflectionRequest {
         message_request: Some(MessageRequest::ListServices(String::new())),
         ..Default::default()
