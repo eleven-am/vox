@@ -102,22 +102,44 @@ impl Chatterbox {
             #[cfg(test)]
             fake_headroom: false,
         }));
-        if keep_warm {
-            let worker = Arc::clone(&worker);
-            runtime.spawn(async move { worker.lock().await.ensure_started().await });
-        }
         let (activity, idle) = watch::channel(None);
         let reaper = runtime.spawn(reap_idle(Arc::downgrade(&worker), idle));
-        Ok(Self {
+        let chatterbox = Self {
             worker,
             activity,
             reaper,
             presence,
-        })
+        };
+        if keep_warm {
+            chatterbox.warm();
+        }
+        Ok(chatterbox)
+    }
+
+    /// Starts loading the worker in the background, as a first request would.
+    ///
+    /// A loaded worker then follows the usual idle policy. A failed load is
+    /// retried by the next request, which reports the failure.
+    pub fn warm(&self) {
+        let worker = Arc::clone(&self.worker);
+        let activity = self.activity.clone();
+        tokio::spawn(async move {
+            let mut worker = worker.lock().await;
+            if worker.ensure_started().await.is_ok() {
+                activity.send_replace(worker.config.idle_deadline());
+            }
+        });
     }
 }
 
 impl crate::Tts<Chatterbox> {
+    /// Starts loading the Chatterbox worker in the background.
+    pub fn warm(&self) {
+        if let Some(adapter) = self.adapter() {
+            adapter.warm();
+        }
+    }
+
     pub fn resident_worker(&self, include_rss: bool) -> Option<ResidentWorker> {
         self.adapter()?.presence.snapshot(include_rss)
     }

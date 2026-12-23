@@ -15,9 +15,9 @@ not in the server or its HTTP, gRPC and WebRTC contracts:
 
 | Target | Use |
 | --- | --- |
-| `bundled` | Standard standalone image. Includes Parakeet, Kokoro, Chatterbox Turbo, Silero and Smart Turn. Use `serve-bundled`. |
+| `bundled` | Standard standalone image. Includes Parakeet, Kokoro, Chatterbox Turbo, Silero and Smart Turn. Run `vox serve`. |
 | `compatibility` | Same server and models, plus speech-context and text-annotation workers. Use this target for Readable and Ferret acceptance testing. |
-| `vox` / `release` | Runtime without the bundled model weights. Supply assets explicitly with `serve`. |
+| `vox` / `release` | Runtime without the bundled model weights. Mount assets and run `vox serve --models <dir>`. |
 
 The [standalone CUDA probes](../experiments/speech-cuda/README.md)
 are not alternative serving builds. The [compatibility inventory](rust-python-compatibility.md)
@@ -25,19 +25,29 @@ tracks the remaining cutover work.
 
 ## Start the server
 
-The existing `vox serve` and `vox serve-bundled` commands still take the gRPC
-listen address as their final argument. `VOX_HTTP_LISTEN` defaults to
-`127.0.0.1:11435`. If either listener binds a non-loopback address, configure
+`vox serve` takes Python Vox's flags: `--port` (HTTP, default 11435),
+`--grpc-port` (default 9090, `0` disables gRPC), `--host` (default
+`127.0.0.1`), `--device` (`auto` or `cuda`; `cpu` and `mps` are refused),
+`--ttl` (Chatterbox idle seconds, default 300, `0` keeps it warm; env
+`VOX_CHATTERBOX_IDLE_SECONDS`), `--preload <model>` (repeatable; env
+`VOX_PRELOAD`), `--preload-vad` and `--preload-turn-detector`. `--max-loaded`
+and `--idle-trim-ttl` are accepted for compatibility; all three bundled models
+stay resident. `--models` (env `VOX_MODELS`, default `/opt/vox/models`) names a
+directory with `parakeet/`, `kokoro/`, `chatterbox/` and `smart-turn.onnx`.
+If `--host` is not a loopback address, configure
 `VOX_API_KEY` and terminate TLS on a trusted proxy. Supply it with
 `Authorization: Bearer …` or `X-API-Key`; the same check applies to both
 transports. There is no API for issuing keys.
 
-On `serve-bundled`, set `VOX_VOICE_DIRECTORY` to enable stored Chatterbox
-voices, or `VOX_CHATTERBOX_REFERENCE_WAV` to mount a consented default as
+With `VOX_API_KEY` set, stored Chatterbox voices live in
+`$VOX_HOME/voices` (default `~/.vox/voices`), as in Python Vox;
+`VOX_VOICE_DIRECTORY` overrides the location. Without a key voice storage is
+off; Vox creates a missing `$VOX_HOME`. Set `VOX_CHATTERBOX_REFERENCE_WAV` to mount a consented default as
 `reference`, the same ID Python uses. The bundled model is selectable only when a reference or voice
 storage is configured. The bundle never contains a speaker reference.
 The directory must live on a private persistent volume for voices to survive
-container replacement. Its parent must already exist; Vox creates the
+container replacement. An explicit `VOX_VOICE_DIRECTORY`'s parent must
+already exist; Vox creates the
 directory with mode 0700 and the SQLite database with mode 0600. Keep it
 outside the model bundle and use one Vox instance per local database. A
 configured `VOX_API_KEY` is required even if both listeners use loopback.
@@ -52,10 +62,11 @@ live work can still run, though startup competes for the same hardware.
 the minimum measured free memory before startup (defaults 6144 and 3072 MiB).
 These are conservative admission floors, not peak measurements or hard memory
 caps. Chatterbox refuses startup if it cannot measure sufficient headroom.
-After `VOX_CHATTERBOX_IDLE_SECONDS` without pending phrases (default 300,
-Python's model TTL; at most 3600), Vox stops its worker and the next request
-reloads it. Set it to `0` to keep Chatterbox warm: Vox starts loading it at
-startup and never unloads it for idleness. Parakeet and Kokoro remain warm. The Linux `measure_bundled_vox` workflow reports compressed
+After `--ttl` seconds without pending phrases (default 300, Python's model
+TTL; at most 3600), Vox stops the Chatterbox worker and the next request
+reloads it. `--ttl 0` keeps Chatterbox warm: Vox starts loading it at startup
+and never unloads it for idleness; `--preload chatterbox` only starts loading it
+early. Parakeet and Kokoro remain warm. The Linux `measure_bundled_vox` workflow reports compressed
 per-layer sizes without publishing the image.
 
 `GET /v1/health`, `/health`, and `/healthz` report process liveness.

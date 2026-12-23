@@ -112,7 +112,7 @@ COPY --from=chatterbox-runtime /runtime/ /opt/chatterbox/
 COPY --from=chatterbox-runtime /licenses/ /usr/local/share/vox/licenses/
 COPY --from=bundled-models /opt/vox/models/ /opt/vox/models/
 COPY --from=bundled-models /usr/local/share/vox/licenses/ /usr/local/share/vox/licenses/
-CMD ["serve-bundled", "127.0.0.1:50051"]
+CMD ["serve"]
 
 FROM ghcr.io/astral-sh/uv:0.10.0 AS context-uv
 

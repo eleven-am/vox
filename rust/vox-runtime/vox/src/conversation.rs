@@ -1,5 +1,7 @@
 mod response;
 mod settings;
+
+pub(crate) use settings::is_turn_detector;
 pub(crate) mod spoken_history;
 
 use std::{

@@ -3,10 +3,7 @@
 This client requires an isolated GPU test Pod with the Rust Vox test image and its public model assets staged in `/assets`. The replay runner's `stage` command prepares those same paths. Inside the isolated Pod, start Vox bound to loopback:
 
 ```sh
-/usr/local/bin/vox serve \
-  /assets/parakeet /assets/parakeet/source.wav \
-  /usr/local/share/vox-stt/silero_vad.onnx \
-  /assets/kokoro /assets/smart-turn.onnx 127.0.0.1:50051
+/usr/local/bin/vox serve --models /assets --grpc-port 50051
 ```
 
 Forward the test Pod's gRPC port to loopback on your machine, for example:

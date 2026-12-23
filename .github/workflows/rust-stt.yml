@@ -390,7 +390,7 @@ jobs:
         run: docker buildx build --platform linux/amd64 --target bundled --load --tag "$IMAGE" --file rust/Dockerfile .
       - name: Verify the complete model bundle and absence of voice references
         run: |
-          test "$(docker image inspect --format '{{json .Config.Cmd}}' "$IMAGE")" = '["serve-bundled","127.0.0.1:50051"]'
+          test "$(docker image inspect --format '{{json .Config.Cmd}}' "$IMAGE")" = '["serve"]'
           docker run --rm --network none --entrypoint /bin/bash "$IMAGE" -euc '
             cd /opt/vox/models
             licenses=/usr/local/share/vox/licenses

@@ -23,6 +23,12 @@ use vox_tts::{Chatterbox, ChatterboxConfig, Kokoro, KokoroConfig, ReferenceVoice
 use synthesis::SynthesisModels;
 pub use voices::import_python_voices;
 
+/// Whether a turn detector name is one a conversation may request: Smart Turn
+/// or one of Python Vox's LiveKit names, which Smart Turn serves.
+pub fn is_turn_detector(name: &str) -> bool {
+    conversation::is_turn_detector(name)
+}
+
 pub struct Vox {
     pub stt: Stt,
     tts: SynthesisModels,

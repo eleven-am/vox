@@ -92,18 +92,16 @@ case "$arm" in
             --device cuda --max-loaded 2 --ttl 7200 --preload-vad --preload-turn-detector livekit &
         ;;
     rust)
-        setsid /usr/local/bin/vox serve /assets/parakeet /assets/parakeet/source.wav \
-            /usr/local/share/vox-stt/silero_vad.onnx /assets/kokoro /assets/smart-turn.onnx 127.0.0.1:9090 &
+        setsid /usr/local/bin/vox serve --models /assets --port 11435 --grpc-port 9090 &
         ;;
     bundled)
         export VOX_CHATTERBOX_REFERENCE_WAV=/assets/chatterbox-smoke.wav
-        setsid /usr/local/bin/vox serve-bundled 127.0.0.1:9090 &
+        setsid /usr/local/bin/vox serve --port 11435 --grpc-port 9090 &
         ;;
     compatibility)
         test -x "${VOX_SPEECH_CONTEXT_PYTHON:?the compatibility image must configure speech context}"
         test -r "${VOX_SPEECH_CONTEXT_BRIDGE:?the compatibility image must stage the analyzer bridge}"
-        export VOX_HTTP_LISTEN=127.0.0.1:11435
-        setsid /usr/local/bin/vox serve-bundled 127.0.0.1:9090 &
+        setsid /usr/local/bin/vox serve --port 11435 --grpc-port 9090 &
         ;;
     *) exit 2 ;;
 esac

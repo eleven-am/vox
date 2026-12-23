@@ -331,6 +331,23 @@ impl Vox {
     pub(crate) fn pull_status(&self, name: &str) -> Result<PullStatus, SelectionError> {
         self.catalog.pull_status(name)
     }
+
+    /// Warms a bundled model at startup, as Python Vox's `--preload` does.
+    ///
+    /// Parakeet and Kokoro are always resident; Chatterbox starts loading in
+    /// the background and then follows its idle policy. Fails with a message
+    /// for a name that is not a bundled model.
+    pub fn preload(&self, name: &str) -> Result<(), &'static str> {
+        let model = self
+            .bundled_model(name)
+            .ok_or(SelectionError::Missing.message())?;
+        if model.name == vox_tts::CHATTERBOX_MODEL {
+            if let Some(chatterbox) = self.tts.chatterbox() {
+                chatterbox.warm();
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize)]

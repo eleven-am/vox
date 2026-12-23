@@ -51,7 +51,7 @@ impl Settings {
         if !known_name(&update.vad_backend, VAD_NAMES) {
             return Err("unsupported VAD backend; expected silero");
         }
-        if !known_name(&update.turn_detector, DETECTOR_NAMES) {
+        if !is_turn_detector(&update.turn_detector) {
             return Err("unsupported turn detector; expected smart-turn or livekit");
         }
         let turn_profile = canonical_profile(&update.turn_profile).ok_or(
@@ -93,6 +93,11 @@ impl Settings {
             ..Default::default()
         }
     }
+}
+
+/// Whether a turn detector name is one a session may request.
+pub(crate) fn is_turn_detector(name: &str) -> bool {
+    known_name(name, DETECTOR_NAMES)
 }
 
 fn normalized(name: &str) -> String {
