@@ -19,7 +19,11 @@ use tokio::{
 };
 
 pub mod headroom;
+pub mod model_assets;
 pub mod reference;
+mod residency;
+
+pub use residency::{status_kib, ResidentWorker, WorkerPresence};
 
 pub const STARTUP_MARKER: &str = "vox: cuda startup complete";
 pub const MAX_SYNTHESIS_SECONDS: u32 = 30;
@@ -56,15 +60,29 @@ pub fn write_reply<T: Serialize>(output: &mut impl Write, reply: &Reply<T>) -> i
 }
 
 pub struct Worker {
-    child: Child,
+    child: Option<Child>,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     registration: Option<oneshot::Receiver<io::Result<()>>>,
     stderr_tail: watch::Receiver<VecDeque<String>>,
     startup_files: tempfile::TempDir,
+    resident: Option<residency::Instance>,
+    runtime: tokio::runtime::Handle,
 }
 
 impl Worker {
+    pub async fn start_tracked(
+        executable: &Path,
+        args: Vec<OsString>,
+        presence: &WorkerPresence,
+    ) -> io::Result<Self> {
+        let mut worker = Self::start(executable, args).await?;
+        if let Some(pid) = worker.child.as_ref().and_then(Child::id) {
+            worker.resident = Some(presence.attach(pid));
+        }
+        Ok(worker)
+    }
+
     pub async fn start(executable: &Path, args: Vec<OsString>) -> io::Result<Self> {
         let mut worker = Self::spawn(executable, args)?;
         let result = timeout(STARTUP_DEADLINE, worker.ready()).await;
@@ -108,10 +126,12 @@ impl Worker {
         Ok(Self {
             input: child.stdin.take().unwrap(),
             output: BufReader::new(child.stdout.take().unwrap()),
-            child,
+            child: Some(child),
             startup_files,
             registration: Some(registration),
             stderr_tail,
+            resident: None,
+            runtime: tokio::runtime::Handle::current(),
         })
     }
 
@@ -188,6 +208,9 @@ impl Worker {
     }
 
     async fn send(&mut self, input: &[u8]) -> io::Result<()> {
+        if let Some(resident) = &self.resident {
+            resident.used();
+        }
         match self.input.write_all(input).await {
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
                 Err(self.interrupted_output(error).await)
@@ -197,7 +220,10 @@ impl Worker {
     }
 
     async fn interrupted_output(&mut self, error: io::Error) -> io::Error {
-        let Ok(Ok(status)) = timeout(Duration::from_millis(100), self.child.wait()).await else {
+        let Some(child) = self.child.as_mut() else {
+            return error;
+        };
+        let Ok(Ok(status)) = timeout(Duration::from_millis(100), child.wait()).await else {
             return error;
         };
         self.drain_stderr().await;
@@ -218,8 +244,16 @@ impl Worker {
 
     pub async fn stop_and_reap(&mut self) -> bool {
         let _ = self.input.shutdown().await;
-        let _ = self.child.start_kill();
-        matches!(timeout(STOP_DEADLINE, self.child.wait()).await, Ok(Ok(_)))
+        let Some(child) = self.child.as_mut() else {
+            return true;
+        };
+        let _ = child.start_kill();
+        let stopped = matches!(timeout(STOP_DEADLINE, child.wait()).await, Ok(Ok(_)));
+        if stopped {
+            self.child.take();
+            self.resident.take();
+        }
+        stopped
     }
 
     fn log_native_failure(&self, failure: &str) {
@@ -246,6 +280,31 @@ impl Worker {
             }
         }
     }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let _ = child.start_kill();
+        if let Some(resident) = self.resident.take() {
+            reap_in_background(&self.runtime, child, resident);
+        }
+    }
+}
+
+fn reap_in_background(
+    runtime: &tokio::runtime::Handle,
+    mut child: Child,
+    resident: residency::Instance,
+) {
+    runtime.spawn(async move {
+        while child.wait().await.is_err() && resident.is_running() {
+            let _ = child.start_kill();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
 }
 
 fn decode_reply<T: DeserializeOwned>(line: &[u8]) -> io::Result<Reply<T>> {
@@ -333,6 +392,27 @@ async fn monitor_stderr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn detaching_the_reaper_does_not_hide_a_worker_before_exit() {
+        let child = Command::new("sleep")
+            .arg("1")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let presence = WorkerPresence::default();
+        let resident = presence.attach(child.id().unwrap());
+        reap_in_background(&tokio::runtime::Handle::current(), child, resident);
+        assert!(presence.snapshot(false).is_some());
+        timeout(Duration::from_secs(5), async {
+            while presence.snapshot(false).is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn reply_failures_distinguish_worker_exit_truncation_and_oversize() {
