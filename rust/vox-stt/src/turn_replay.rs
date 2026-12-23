@@ -1,11 +1,18 @@
+//! Endpoint replay collection: a conversation session that records, for each
+//! pause, its endpoint features, Smart Turn score and outcome, for endpoint
+//! calibration and replay. Built only with the `turn-replay` feature.
+
 use std::{
     sync::{Arc, Mutex},
     time::Instant,
 };
 
-use serde::{Deserialize, Serialize};
+use crate::{live::LiveSession, Error, LiveFormat, Result, SmartTurn, Stt};
 
-use crate::{live::LiveSession, scheduler::Work, Error, LiveFormat, Result, SmartTurn, Stt};
+mod evidence;
+
+pub use evidence::{Observation, PauseEvidence, PauseOutcome, PauseScore, ScoreObservation};
+
 type Runs = Arc<Mutex<TraceState>>;
 
 #[derive(Default)]
@@ -30,61 +37,7 @@ struct PauseRun {
     evidence: PauseEvidence,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PauseEvidence {
-    pub speech_end_sample: u64,
-    #[serde(default)]
-    pub prior_resumes: u32,
-    #[serde(default)]
-    pub prior_pause_samples: u64,
-    #[serde(default)]
-    pub voiced_samples: u64,
-    pub score: Option<PauseScore>,
-    pub score_seen: Option<ScoreObservation>,
-    pub outcome: Option<PauseOutcome>,
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct PauseScore {
-    pub probability: f32,
-    pub ready_after_candidate_ms: f64,
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct ScoreObservation {
-    pub cursor: u64,
-    pub confirmed_silence: u64,
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PauseOutcome {
-    Resumed {
-        cursor: u64,
-        #[serde(default)]
-        confirmed_silence: u64,
-    },
-    Committed {
-        cursor: u64,
-    },
-    Eof {
-        cursor: u64,
-        confirmed_silence: u64,
-    },
-}
-
-#[derive(Default)]
-pub struct Observation {
-    pub predictions: usize,
-    pub paired_requests: usize,
-    pub overlaps: usize,
-    pub overlap_ms: f64,
-    pub pauses: Vec<PauseEvidence>,
-    pub last_onset: Option<u64>,
-    pub last_segment: Option<(u64, u64)>,
-    pub previews: usize,
-}
-
+/// The recorder a replayed session writes its pauses into. Clones share it.
 #[derive(Clone)]
 pub struct Trace(Runs);
 
@@ -129,6 +82,8 @@ impl Trace {
         }
     }
 
+    /// The session's observation. Fails if a pause's Smart Turn scoring was
+    /// neither finished nor cancelled.
     pub fn finish(self) -> Result<Observation> {
         let runs = self.0.lock().unwrap();
         let mut observation = Observation {
@@ -164,10 +119,11 @@ impl Trace {
     }
 }
 
+/// Opens a conversation session on `stt` that records its pauses, and the
+/// trace to read them from once the session ends.
 pub fn open(stt: &Stt, format: LiveFormat, model: SmartTurn) -> Result<(LiveSession, Trace)> {
-    let admission = stt.scheduler.admit(Work::Live)?;
     let trace = Trace::new();
-    let live = LiveSession::with_replay(admission, &stt.live, format, model, trace.clone(), false)?;
+    let live = stt.open_replay(format, model, trace.clone())?;
     Ok((live, trace))
 }
 

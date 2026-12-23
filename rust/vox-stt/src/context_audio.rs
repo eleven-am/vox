@@ -1,10 +1,18 @@
+//! Speech audio kept as context for later synthesis: a live utterance's audio
+//! in memory, and a recording's audio in a temporary WAV file of at most five
+//! minutes.
+
 use std::{io::BufWriter, path::Path};
+
+use vox_runtime::pcm::f32_to_i16;
 
 use crate::{Error, Result, SAMPLE_RATE};
 
 const MAX_SAMPLES: usize = 30 * SAMPLE_RATE as usize;
 const MAX_RECORDING_SAMPLES: u64 = 300 * SAMPLE_RATE as u64;
 
+/// A recording's decoded audio, kept as a temporary 16 kHz mono PCM16 WAV
+/// file that is deleted when this is dropped.
 #[derive(Debug)]
 pub struct RecordingContextAudio {
     file: tempfile::TempPath,
@@ -12,10 +20,12 @@ pub struct RecordingContextAudio {
 }
 
 impl RecordingContextAudio {
+    /// The WAV file's path.
     pub fn path(&self) -> &Path {
         &self.file
     }
 
+    /// The samples the file holds.
     pub fn samples(&self) -> u64 {
         self.samples
     }
@@ -65,7 +75,7 @@ impl RecordingCapture {
                 let result = samples
                     .iter()
                     .skip(overlap)
-                    .try_for_each(|sample| self.writer.write_sample(to_pcm16(*sample)));
+                    .try_for_each(|sample| self.writer.write_sample(f32_to_i16(*sample)));
                 if result.is_ok() {
                     self.samples = self.samples.max(end);
                     Some(self)
@@ -97,13 +107,12 @@ impl RecordingCapture {
     }
 }
 
-fn to_pcm16(sample: f32) -> i16 {
-    (sample.clamp(-1.0, 1.0) * 32767.0) as i16
-}
-
+/// An utterance's audio, at most 30 seconds of 16 kHz mono PCM16.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ContextAudio {
+    /// The session sample the audio starts at.
     pub start_sample: u64,
+    /// The audio's samples.
     pub pcm: Vec<i16>,
 }
 
@@ -134,7 +143,7 @@ impl Capture {
         let mut fresh = samples.skip(overlap).peekable();
         audio
             .pcm
-            .extend(fresh.by_ref().take(remaining).map(to_pcm16));
+            .extend(fresh.by_ref().take(remaining).map(f32_to_i16));
         if fresh.peek().is_some() {
             self.truncate();
         }

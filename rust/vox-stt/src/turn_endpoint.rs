@@ -1,6 +1,9 @@
-use std::time::Duration;
-
-use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
+//! Smart Turn endpointing: whether a pause in speech ends the turn.
+//!
+//! [`TurnEndpoint`] scores each pause's audio with Smart Turn and combines
+//! that score with the session's [`PauseHistory`] into a resume risk. A risk
+//! at or below the calibrated maximum releases the turn; a higher one holds
+//! it.
 
 use crate::{
     endpoint_calibration::{risk, MAX_RESUME_RISK},
@@ -10,16 +13,25 @@ use crate::{
 #[cfg(feature = "turn-replay")]
 use crate::turn_replay::{PauseOutcome, PauseTrace};
 
+mod pause_score;
+
+use pause_score::PauseScore;
+
 const MAX_SCORE_TAIL: u64 = SAMPLE_RATE as u64 / 5;
-const SCORE_DEADLINE: Duration = Duration::from_secs(3);
+/// The reported endpoint probability at which a turn is complete.
 pub const ENDPOINT_COMPLETION_THRESHOLD: f32 = 1.0 - MAX_RESUME_RISK;
 
+/// A pause's endpoint decision: release the turn, or hold it open.
 #[derive(Clone, Copy)]
 pub(crate) struct EndpointVerdict {
+    /// The probability that the turn is complete: one minus the resume risk.
     pub probability: f32,
+    /// Whether the turn ends now.
     pub release: bool,
 }
 
+/// What the session has seen so far that bears on whether a pause ends the
+/// turn: earlier pauses the speaker resumed after, and the voiced audio.
 #[derive(Default)]
 pub(crate) struct PauseHistory {
     resumed_pauses: u32,
@@ -59,6 +71,9 @@ impl PauseHistory {
     }
 }
 
+/// The audio to score for a pause: from speech start, ending at most 200 ms
+/// after speech end and no later than `cursor`, and no longer than Smart Turn
+/// accepts.
 pub(crate) fn score_audio_span(
     speech_start: u64,
     speech_end: u64,
@@ -69,6 +84,7 @@ pub(crate) fn score_audio_span(
     start..end
 }
 
+/// Scores pauses and turns their scores into verdicts.
 pub(crate) struct TurnEndpoint {
     model: SmartTurn,
     score: Option<PauseScore>,
@@ -79,79 +95,6 @@ enum Scoring {
     Background,
     #[cfg(feature = "turn-replay")]
     SynchronousReplay,
-}
-
-struct PauseScore {
-    acoustic: AcousticScore,
-    reported_hold: bool,
-    #[cfg(feature = "turn-replay")]
-    trace: Option<PauseTrace>,
-}
-
-enum AcousticScore {
-    Pending(PendingScore),
-    Ready(f32),
-}
-
-struct PendingScore {
-    worker: JoinHandle<()>,
-    receiver: oneshot::Receiver<Result<f32>>,
-    #[cfg(feature = "turn-replay")]
-    trace: Option<PauseTrace>,
-}
-
-impl Drop for PendingScore {
-    fn drop(&mut self) {
-        self.worker.abort();
-        #[cfg(feature = "turn-replay")]
-        if let Some(trace) = &self.trace {
-            trace.detector_cancelled();
-        }
-    }
-}
-
-impl PauseScore {
-    fn acoustic_score(
-        &mut self,
-        #[cfg(feature = "turn-replay")] cursor: u64,
-        #[cfg(feature = "turn-replay")] pause_samples: u64,
-    ) -> Result<Option<f32>> {
-        let pending = match &mut self.acoustic {
-            AcousticScore::Ready(probability) => return Ok(Some(*probability)),
-            AcousticScore::Pending(pending) => pending,
-        };
-        let probability = match pending.receiver.try_recv() {
-            Ok(result) => result?,
-            Err(oneshot::error::TryRecvError::Empty) => return Ok(None),
-            Err(oneshot::error::TryRecvError::Closed) => {
-                return Err(Error::Model("Smart Turn scoring stopped".into()))
-            }
-        };
-        #[cfg(feature = "turn-replay")]
-        {
-            pending.trace = None;
-            if let Some(trace) = &self.trace {
-                trace.score_seen(cursor, pause_samples);
-            }
-        }
-        self.acoustic = AcousticScore::Ready(probability);
-        Ok(Some(probability))
-    }
-
-    fn decide(&mut self, resume_risk: f32, can_release: bool) -> Option<EndpointVerdict> {
-        let release = resume_risk <= MAX_RESUME_RISK;
-        if release {
-            if !can_release {
-                return None;
-            }
-        } else if std::mem::replace(&mut self.reported_hold, true) {
-            return None;
-        }
-        Some(EndpointVerdict {
-            probability: 1.0 - resume_risk,
-            release,
-        })
-    }
 }
 
 impl TurnEndpoint {
@@ -171,6 +114,7 @@ impl TurnEndpoint {
         }
     }
 
+    /// Starts scoring a new pause's `audio`, replacing any earlier pause.
     pub(crate) fn start(
         &mut self,
         audio: Vec<f32>,
@@ -179,86 +123,25 @@ impl TurnEndpoint {
         #[cfg(feature = "turn-replay")] request_pause_samples: u64,
     ) -> Result<()> {
         self.score = Some(match self.scoring {
-            Scoring::Background => self.score_in_background(
+            Scoring::Background => PauseScore::in_background(
+                &self.model,
                 audio,
                 #[cfg(feature = "turn-replay")]
                 trace,
             ),
             #[cfg(feature = "turn-replay")]
-            Scoring::SynchronousReplay => {
-                self.score_synchronously(&audio, trace, request_cursor, request_pause_samples)?
-            }
+            Scoring::SynchronousReplay => PauseScore::synchronously(
+                &self.model,
+                &audio,
+                trace,
+                request_cursor,
+                request_pause_samples,
+            )?,
         });
         Ok(())
     }
 
-    #[cfg(feature = "turn-replay")]
-    fn score_synchronously(
-        &self,
-        audio: &[f32],
-        trace: Option<PauseTrace>,
-        request_cursor: u64,
-        request_pause_samples: u64,
-    ) -> Result<PauseScore> {
-        if let Some(trace) = &trace {
-            trace.detector_started();
-        }
-        let probability = self.model.score(audio)?;
-        if let Some(trace) = &trace {
-            trace.detector_finished();
-            trace.score_ready(probability);
-            trace.score_seen(request_cursor, request_pause_samples);
-        }
-        Ok(PauseScore {
-            acoustic: AcousticScore::Ready(probability),
-            reported_hold: false,
-            trace,
-        })
-    }
-
-    fn score_in_background(
-        &self,
-        audio: Vec<f32>,
-        #[cfg(feature = "turn-replay")] trace: Option<PauseTrace>,
-    ) -> PauseScore {
-        let model = self.model.clone();
-        let (sender, receiver) = oneshot::channel();
-        #[cfg(feature = "turn-replay")]
-        let scoring_trace = trace.clone();
-        let worker = tokio::spawn(async move {
-            let result = timeout(
-                SCORE_DEADLINE,
-                model.score_owned(
-                    audio,
-                    #[cfg(feature = "turn-replay")]
-                    scoring_trace.clone(),
-                ),
-            )
-            .await
-            .unwrap_or_else(|_| {
-                Err(Error::Model(
-                    "Smart Turn exceeded its scoring deadline".into(),
-                ))
-            });
-            #[cfg(feature = "turn-replay")]
-            if let (Some(trace), Ok(probability)) = (&scoring_trace, &result) {
-                trace.score_ready(*probability);
-            }
-            let _ = sender.send(result);
-        });
-        PauseScore {
-            acoustic: AcousticScore::Pending(PendingScore {
-                worker,
-                receiver,
-                #[cfg(feature = "turn-replay")]
-                trace: trace.clone(),
-            }),
-            reported_hold: false,
-            #[cfg(feature = "turn-replay")]
-            trace,
-        }
-    }
-
+    /// Forgets the current pause because speech resumed.
     pub(crate) fn resume(&mut self) {
         self.score = None;
     }
@@ -290,6 +173,9 @@ impl TurnEndpoint {
         }
     }
 
+    /// The current pause's verdict, or `None` while its score is pending or
+    /// there is nothing new to report. Fails if no pause was started or
+    /// scoring failed.
     pub(crate) fn poll(
         &mut self,
         history: &PauseHistory,
@@ -317,78 +203,5 @@ impl TurnEndpoint {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn score_keeps_observed_turn_context_without_counting_a_long_pause_as_an_acoustic_cue() {
-        let start = 2_000;
-        let end = 34_000;
-        assert_eq!(
-            score_audio_span(start, end, end + 1_600),
-            start..end + 1_600
-        );
-        assert_eq!(
-            score_audio_span(start, end, end + 6_400),
-            start..end + 3_200
-        );
-        let long_end = 12 * u64::from(SAMPLE_RATE);
-        let score_end = long_end + 3_200;
-        assert_eq!(
-            score_audio_span(start, long_end, long_end + 8_000),
-            score_end - crate::smart_turn::AUDIO_LIMIT as u64..score_end,
-        );
-    }
-
-    #[tokio::test]
-    async fn one_acoustic_score_can_first_hold_then_release_only_when_decode_is_ready() {
-        let (sender, receiver) = oneshot::channel();
-        let mut pause = PauseScore {
-            acoustic: AcousticScore::Pending(PendingScore {
-                worker: tokio::spawn(std::future::pending()),
-                receiver,
-                #[cfg(feature = "turn-replay")]
-                trace: None,
-            }),
-            reported_hold: false,
-            #[cfg(feature = "turn-replay")]
-            trace: None,
-        };
-        let score = |pause: &mut PauseScore| {
-            pause
-                .acoustic_score(
-                    #[cfg(feature = "turn-replay")]
-                    6_400,
-                    #[cfg(feature = "turn-replay")]
-                    6_400,
-                )
-                .unwrap()
-        };
-        assert_eq!(score(&mut pause), None);
-        sender.send(Ok(0.8)).unwrap();
-        assert_eq!(score(&mut pause), Some(0.8));
-        let high_risk = (1.0 + MAX_RESUME_RISK) / 2.0;
-        let hold = pause.decide(high_risk, false).unwrap();
-        assert!(!hold.release);
-        assert_eq!(hold.probability, 1.0 - high_risk);
-        assert!(pause.decide(high_risk, true).is_none());
-        assert!(pause.decide(MAX_RESUME_RISK, false).is_none());
-        assert_eq!(score(&mut pause), Some(0.8));
-        let commit = pause.decide(MAX_RESUME_RISK, true).unwrap();
-        assert!(commit.release);
-        assert_eq!(commit.probability, ENDPOINT_COMPLETION_THRESHOLD);
-    }
-
-    #[test]
-    fn pause_history_excludes_overlap_from_finalized_voiced_audio() {
-        let mut history = PauseHistory::default();
-        history.observe_voice(100, 1_000);
-        history.observe_voice(500, 1_300);
-        history.observe_resumption(4_000);
-        history.observe_voice(5_300, 6_300);
-        history.observe_voice(5_300, 6_000);
-        assert_eq!(history.voiced_samples, 2_200);
-        assert_eq!(history.resumed_pauses, 1);
-        assert_eq!(history.resumed_pause_samples, 4_000);
-    }
-}
+#[path = "turn_endpoint_tests.rs"]
+mod tests;

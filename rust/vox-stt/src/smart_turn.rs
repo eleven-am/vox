@@ -1,3 +1,6 @@
+//! Smart Turn, the acoustic end-of-turn model, run with ONNX Runtime on the
+//! CPU.
+
 use std::{fs, path::Path, sync::Arc};
 
 use brisvox_inference::mel::{WhisperLogMel, FEATURES, FRAMES, N_MELS, WINDOW_SAMPLES};
@@ -13,8 +16,10 @@ use tokio::task::AbortHandle;
 
 use crate::{Error, Result};
 
+/// The SHA-256 digest of the Smart Turn model file Vox accepts.
 pub const MODEL_SHA256: &str = "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f";
 pub(crate) const AUDIO_LIMIT: usize = WINDOW_SAMPLES;
+/// The Smart Turn model's own completion threshold on its score.
 pub const COMPLETE_THRESHOLD: f32 = 0.5;
 
 struct AbortQueuedScore(AbortHandle);
@@ -25,6 +30,8 @@ impl Drop for AbortQueuedScore {
     }
 }
 
+/// The Smart Turn end-of-turn model, scored on the CPU one pause at a time.
+/// Clones share it.
 #[derive(Clone)]
 pub struct SmartTurn(Arc<Mutex<Scorer>>);
 
@@ -36,6 +43,8 @@ struct Scorer {
 }
 
 impl SmartTurn {
+    /// Loads the model from `path`, failing if its digest is not
+    /// [`MODEL_SHA256`].
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = fs::read(path).map_err(Error::Resource)?;
         if format!("{:x}", Sha256::digest(&bytes)) != MODEL_SHA256 {
@@ -83,6 +92,7 @@ impl SmartTurn {
         score.await.map_err(model_error)?
     }
 
+    /// Scores silence once so the first real pause is not slowed by setup.
     pub async fn warm(&self) -> Result<()> {
         self.score_owned(
             Vec::new(),
@@ -93,16 +103,21 @@ impl SmartTurn {
         Ok(())
     }
 
+    /// The probability that `audio` ends a complete turn, blocking the
+    /// calling thread.
     #[cfg(feature = "turn-replay")]
     pub fn score(&self, audio: &[f32]) -> Result<f32> {
         self.0.blocking_lock().score(audio)
     }
 
+    /// The number of log-mel features the model takes.
     #[cfg(feature = "turn-replay")]
     pub fn feature_count() -> usize {
         FEATURES
     }
 
+    /// Scores precomputed log-mel `features`, to compare against a reference
+    /// implementation's feature extraction.
     #[cfg(feature = "turn-replay")]
     pub fn score_reference_features(&self, features: &[f32]) -> Result<f32> {
         completion_probability(&mut self.0.blocking_lock().session, features)

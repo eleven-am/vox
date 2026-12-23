@@ -48,7 +48,7 @@ impl Partial {
         let samples: Vec<_> = self
             .samples
             .iter()
-            .map(|sample| f32::from(*sample) / 32768.0)
+            .map(|sample| vox_runtime::pcm::i16_to_f32(*sample))
             .collect();
         let audio = if self.rate == SAMPLE_RATE {
             samples

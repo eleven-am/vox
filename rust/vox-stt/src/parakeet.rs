@@ -1,3 +1,5 @@
+//! Parakeet recognition on its CUDA worker process.
+
 use std::{io, sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
@@ -15,16 +17,23 @@ use crate::{Config, Error, Result};
 
 const DECODE_DEADLINE: Duration = Duration::from_secs(20);
 
+/// Parakeet's transcript of one window, with token offsets and durations in
+/// samples from the window's start.
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct Recognition {
+    /// The window's transcript.
     pub text: String,
+    /// The transcript's tokens.
     pub tokens: Vec<String>,
+    /// Each token's start in samples from the window's start.
     pub offsets: Vec<u32>,
+    /// Each token's length in samples, or empty when the worker gave none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub durations: Vec<u32>,
 }
 
 impl Recognition {
+    /// Drops the token durations unless every token ends inside the window.
     fn validate_token_durations(&mut self, samples: usize) {
         if self.durations.len() != self.offsets.len()
             || self
@@ -38,6 +47,7 @@ impl Recognition {
     }
 }
 
+/// The resident Parakeet worker, restarted once after an interruption.
 pub(crate) struct CudaWorker {
     connection: Arc<Mutex<Connection>>,
     ready: watch::Sender<bool>,
@@ -53,6 +63,7 @@ struct Connection {
 }
 
 impl CudaWorker {
+    /// Starts the worker and waits until it is ready.
     pub async fn start(config: &Config) -> Result<Self> {
         let presence = WorkerPresence::default();
         let worker = start_worker(config, &presence).await?;
@@ -69,14 +80,18 @@ impl CudaWorker {
         })
     }
 
+    /// A view of whether the worker is ready, false while it restarts.
     pub fn readiness(&self) -> DecoderReadiness {
         DecoderReadiness(self.ready.subscribe())
     }
 
+    /// The worker process's residency report.
     pub fn presence(&self) -> WorkerPresence {
         self.presence.clone()
     }
 
+    /// Recognizes one window of 16 kHz audio, restarting the worker once if
+    /// it was interrupted.
     pub fn recognize(
         &self,
         audio: Arc<Vec<f32>>,
@@ -94,14 +109,17 @@ impl CudaWorker {
     }
 }
 
+/// Whether the Parakeet worker is ready to decode.
 #[derive(Clone)]
 pub(crate) struct DecoderReadiness(watch::Receiver<bool>);
 
 impl DecoderReadiness {
+    /// Whether the worker is ready now.
     pub fn is_ready(&self) -> bool {
         *self.0.borrow()
     }
 
+    /// Waits until the worker is ready; fails if it never will be.
     pub async fn wait_until_ready(mut self) -> Result<()> {
         self.0
             .wait_for(|ready| *ready)
@@ -199,6 +217,8 @@ impl Drop for Connection {
         }
     }
 }
+
+/// Whether the tokens and their offsets agree and stay inside the window.
 fn valid_result(result: &Recognition, samples: usize) -> bool {
     result.tokens.len() == result.offsets.len()
         && result.offsets.windows(2).all(|pair| pair[0] <= pair[1])
@@ -208,216 +228,12 @@ fn valid_result(result: &Recognition, samples: usize) -> bool {
             .is_none_or(|last| *last as usize <= samples)
 }
 
-#[path = "parakeet_runtime.rs"]
-mod runtime;
+mod engine;
+mod worker;
 
 #[doc(hidden)]
-pub use runtime::run_cuda_worker;
+pub use self::worker::run_cuda_worker;
 
 #[cfg(all(test, unix))]
-mod tests {
-    use std::fs;
-
-    use super::*;
-    use crate::{
-        scheduler::{Scheduler, Work},
-        Limits,
-    };
-
-    #[test]
-    fn invalid_optional_token_duration_preserves_the_transcript() {
-        let mut result = Recognition {
-            text: "hello".into(),
-            tokens: vec!["hello".into()],
-            offsets: vec![320],
-            durations: vec![640],
-        };
-        result.validate_token_durations(800);
-        assert!(result.durations.is_empty());
-        assert!(valid_result(&result, 800));
-        assert_eq!(result.text, "hello");
-    }
-
-    #[tokio::test]
-    async fn successful_decode_rearms_restart_without_allowing_a_crash_loop() {
-        let directory = tempfile::tempdir().unwrap();
-        let script = directory.path().join("decoder");
-        fs::write(
-            &script,
-            r#"
-set -eu
-starts=0
-if [ -f "$1/starts" ]; then
-    read -r starts < "$1/starts"
-fi
-starts=$((starts + 1))
-printf '%s\n' "$starts" > "$1/starts"
-if [ "$starts" = 2 ]; then
-    while [ ! -e "$1/allow-recovery" ]; do
-        sleep 0.02
-    done
-fi
-printf '%s\n' 'vox: cuda startup complete' >&2
-printf '%s\n' '{"status":"ready"}'
-dd bs=1 count=8 of="$1/request" 2>/dev/null
-case "$starts" in
-    1)
-        mv "$1/request" "$1/interrupted-live"
-        ;;
-    2)
-        cmp "$1/request" "$1/interrupted-live"
-        printf '{"status":"output","output":{"text":"worker %s","tokens":[],"offsets":[]}}\n' "$starts"
-        dd bs=1 count=8 of="$1/interrupted-recording" 2>/dev/null
-        ;;
-    3)
-        cmp "$1/request" "$1/interrupted-recording"
-        for request in 1 2; do
-            printf '{"status":"output","output":{"text":"worker %s request %s","tokens":[],"offsets":[]}}\n' "$starts" "$request"
-            dd bs=1 count=8 of=/dev/null 2>/dev/null
-        done
-        ;;
-esac
-exit 1
-"#,
-        )
-        .unwrap();
-        let config = Config {
-            cuda_worker: "/bin/sh".into(),
-            cuda_device: 0,
-            parakeet_directory: script,
-            silero_model: directory.path().into(),
-            cuda_warmup_wav: directory.path().into(),
-            limits: Limits::default(),
-        };
-        let gpu = vox_runtime::Gpu::start().unwrap();
-        let worker = gpu
-            .prepare(vox_runtime::Engine::Recognition, async move {
-                CudaWorker::start(&config).await
-            })
-            .unwrap()
-            .unwrap();
-        let ready = worker.readiness();
-        let directory_path = directory.path();
-        let mut readiness = ready.0.clone();
-        let scheduler = Scheduler::start_with_readiness(
-            gpu,
-            Limits::default(),
-            Some(ready.clone()),
-            move |audio| worker.recognize(audio),
-        );
-        let mut admission = scheduler.admit(Work::Live).unwrap();
-        let (first, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                admission.decode_live_final(
-                    vec![0.1],
-                    #[cfg(feature = "turn-replay")]
-                    None
-                ),
-                async {
-                    readiness.wait_for(|ready| !*ready).await.unwrap();
-                    assert!(scheduler.load().available);
-                    fs::write(directory_path.join("allow-recovery"), []).unwrap();
-                }
-            )
-        })
-        .await
-        .unwrap();
-        assert_eq!(first.unwrap().text, "worker 2");
-        assert!(ready.is_ready());
-        let mut recording = scheduler.admit(Work::Recording).unwrap();
-        let recovered = timeout(
-            Duration::from_secs(5),
-            recording.decode_recording(vec![0.2]),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(recovered.text, "worker 3 request 1");
-        drop(recording);
-        let second = timeout(
-            Duration::from_secs(5),
-            admission.decode_live_final(
-                vec![0.3],
-                #[cfg(feature = "turn-replay")]
-                None,
-            ),
-        )
-        .await
-        .unwrap();
-        assert_eq!(second.unwrap().text, "worker 3 request 2");
-        let third = timeout(
-            Duration::from_secs(5),
-            admission.decode_live_final(
-                vec![0.4],
-                #[cfg(feature = "turn-replay")]
-                None,
-            ),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(third, Err(Error::Model(_))));
-        assert!(!ready.is_ready());
-        assert_eq!(
-            fs::read_to_string(directory_path.join("starts")).unwrap(),
-            "4\n"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_rejected_window_fails_one_decode_and_keeps_the_worker() {
-        let directory = tempfile::tempdir().unwrap();
-        let script = directory.path().join("decoder");
-        fs::write(
-            &script,
-            r#"
-set -eu
-printf 'start\n' >> "$1/starts"
-printf '%s\n' 'vox: cuda startup complete' >&2
-printf '%s\n' '{"status":"ready"}'
-while dd bs=1 count=8 of="$1/request" 2>/dev/null && [ -s "$1/request" ]; do
-    printf '%s\n' '{"status":"rejected","reason":"out-of-range timestamp"}'
-done
-"#,
-        )
-        .unwrap();
-        let config = Config {
-            cuda_worker: "/bin/sh".into(),
-            cuda_device: 0,
-            parakeet_directory: script,
-            silero_model: directory.path().into(),
-            cuda_warmup_wav: directory.path().into(),
-            limits: Limits::default(),
-        };
-        let gpu = vox_runtime::Gpu::start().unwrap();
-        let worker = gpu
-            .prepare(vox_runtime::Engine::Recognition, async move {
-                CudaWorker::start(&config).await
-            })
-            .unwrap()
-            .unwrap();
-        let ready = worker.readiness();
-        let scheduler = Scheduler::start_with_readiness(
-            gpu,
-            Limits::default(),
-            Some(ready.clone()),
-            move |audio| worker.recognize(audio),
-        );
-
-        for _ in 0..2 {
-            let mut recording = scheduler.admit(Work::Recording).unwrap();
-            let result = timeout(
-                Duration::from_secs(5),
-                recording.decode_recording(vec![0.2]),
-            )
-            .await
-            .unwrap();
-            assert!(matches!(result, Err(Error::Rejected(_))), "{result:?}");
-            assert!(ready.is_ready());
-            assert!(scheduler.load().available);
-        }
-        assert_eq!(
-            fs::read_to_string(directory.path().join("starts")).unwrap(),
-            "start\n"
-        );
-    }
-}
+#[path = "parakeet_tests.rs"]
+mod tests;

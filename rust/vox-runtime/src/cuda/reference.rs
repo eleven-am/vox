@@ -15,6 +15,7 @@ const MAX_TEXT_BYTES: usize = 180 * 64;
 pub const MAX_REFERENCE_BYTES: usize = 1024 * 1024;
 /// Longest reference Chatterbox conditions on, matching its decoder's ten-second conditioning window.
 pub const MAX_REFERENCE_SECONDS: usize = 10;
+/// Most reference samples accepted: [`MAX_REFERENCE_SECONDS`] at 48 kHz.
 pub const MAX_REFERENCE_SAMPLES: usize = MAX_REFERENCE_SECONDS * 48_000;
 
 /// Accepted range of [`GenerationParams::max_new_tokens`], as in Python Vox.
@@ -27,8 +28,10 @@ pub const REPETITION_PENALTY: RangeInclusive<f64> = 0.01..=10.0;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GenerationParams {
+    /// Most speech tokens to generate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_new_tokens: Option<u32>,
+    /// Penalty applied to repeated speech tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repetition_penalty: Option<f64>,
 }
@@ -59,14 +62,22 @@ struct Header {
     generation: GenerationParams,
 }
 
+/// A decoded reference-voice synthesis request.
 pub struct ReferenceRequest {
+    /// The text to speak.
     pub text: String,
+    /// The speaking rate, 0.5 to 2.0.
     pub speed: f32,
+    /// The reference audio's rate in Hz.
     pub sample_rate: u32,
+    /// The reference audio.
     pub samples: Vec<f32>,
+    /// Speech-token generation settings.
     pub generation: GenerationParams,
 }
 
+/// Checks that `samples` is 1 to 10 seconds of finite, audible audio within
+/// `[-1.0, 1.0]` at 8 to 48 kHz.
 pub fn validate_reference(rate: u32, samples: &[f32]) -> io::Result<()> {
     if !valid_length(rate, samples.len())
         || samples
@@ -99,6 +110,8 @@ fn validate_header(header: &Header) -> io::Result<()> {
     Ok(())
 }
 
+/// Encodes a request as a JSON header line followed by the samples as
+/// little-endian `f32`. Fails if the header is invalid.
 pub fn encode_reference_request(
     text: String,
     speed: f32,
@@ -120,6 +133,8 @@ pub fn encode_reference_request(
     Ok(payload)
 }
 
+/// Reads one request written by [`encode_reference_request`], or `None` at
+/// end of input. Fails if the request is truncated, oversized or invalid.
 pub fn read_reference_request(reader: &mut impl BufRead) -> io::Result<Option<ReferenceRequest>> {
     let mut line = Vec::new();
     if (&mut *reader)

@@ -345,7 +345,7 @@ pub(super) fn encode_wave(samples: &[f32], sample_rate: u32) -> io::Result<Vec<u
     };
     for sample in samples {
         writer
-            .write_sample((sample * gain * 32768.0).clamp(-32768.0, 32767.0) as i16)
+            .write_sample(vox_runtime::pcm::f32_to_i16_lossless(sample * gain))
             .map_err(io::Error::other)?;
     }
     writer.finalize().map_err(io::Error::other)?;

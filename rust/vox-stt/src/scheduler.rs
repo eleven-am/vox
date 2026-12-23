@@ -1,18 +1,25 @@
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+//! Admission and GPU scheduling for every Parakeet decode.
+//!
+//! The scheduler bounds live sessions, recordings and spoken-prefix requests
+//! with their own slots, and queues each decode on the shared GPU at its
+//! work's priority. An [`Admission`] is one admitted request's handle for
+//! decoding (`admission`).
 
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore, TryAcquireError};
-use vox_runtime::{Class, Engine, Gpu, Outcome};
+mod admission;
+
+use std::{future::Future, pin::Pin, sync::Arc};
+
+use tokio::sync::{watch, Semaphore, TryAcquireError};
+use vox_runtime::{Class, Engine, Gpu};
 
 use crate::{
     parakeet::{DecoderReadiness, Recognition},
-    Error, Limits, Result, MAX_WINDOW_SAMPLES,
+    Error, Limits, Result,
 };
 
-#[cfg(feature = "turn-replay")]
-use crate::turn_replay::PauseTrace;
+pub(crate) use self::admission::Admission;
 
-const DECODER_RECOVERY_WAIT: Duration = Duration::from_secs(8);
-
+/// The kind of request a slot is admitted for.
 #[derive(Clone, Copy)]
 pub(crate) enum Work {
     Live,
@@ -29,14 +36,22 @@ impl Work {
     }
 }
 
+/// Recognition capacity and GPU queue state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Load {
+    /// Live sessions admitted.
     pub live_sessions: usize,
+    /// Recordings admitted.
     pub recordings: usize,
+    /// Spoken-prefix requests admitted, at most one.
     pub spoken_prefixes: usize,
+    /// Decode windows waiting on the GPU queue.
     pub pending_windows: usize,
+    /// Samples in the waiting windows.
     pub pending_samples: usize,
+    /// Samples being decoded now.
     pub decoding_samples: usize,
+    /// Whether the GPU is available and the scheduler open.
     pub available: bool,
 }
 
@@ -56,6 +71,7 @@ pub(crate) struct Scheduler {
 }
 
 impl Scheduler {
+    /// A scheduler on `gpu` that decodes with `decode`, for tests.
     #[cfg(test)]
     pub fn start_on<F, D>(gpu: Gpu, limits: Limits, decode: D) -> Arc<Self>
     where
@@ -65,6 +81,8 @@ impl Scheduler {
         Self::start_with_readiness(gpu, limits, None, decode)
     }
 
+    /// Starts a scheduler that decodes with `decode` and, when a worker
+    /// restart interrupts a decode, waits for `readiness` to retry it once.
     pub fn start_with_readiness<F, D>(
         gpu: Gpu,
         limits: Limits,
@@ -88,6 +106,7 @@ impl Scheduler {
         })
     }
 
+    /// The current admission and queue load.
     pub fn load(&self) -> Load {
         let load = self.gpu.load(Engine::Recognition);
         Load {
@@ -101,6 +120,10 @@ impl Scheduler {
         }
     }
 
+    /// Admits a request of kind `work`.
+    ///
+    /// Fails with [`Error::Busy`] when its slots are full, or for a spoken
+    /// prefix while the GPU has other work, and with [`Error::Closed`] once closed.
     pub fn admit(self: &Arc<Self>, work: Work) -> Result<Admission> {
         if *self.closed.borrow() {
             return Err(Error::Closed);
@@ -119,13 +142,10 @@ impl Scheduler {
                 TryAcquireError::NoPermits => Error::Busy,
                 TryAcquireError::Closed => Error::Closed,
             })?;
-        Ok(Admission {
-            scheduler: Arc::clone(self),
-            slot: Arc::new(slot),
-            work,
-        })
+        Ok(Admission::new(Arc::clone(self), slot, work))
     }
 
+    /// Closes the scheduler: new admissions and queued decodes fail with [`Error::Closed`].
     pub fn close(&self) {
         self.closed.send_replace(true);
         self.decode.lock().unwrap().take();
@@ -147,6 +167,8 @@ impl Scheduler {
             .any(|engine| self.gpu.load(engine).pending_jobs > 0)
     }
 
+    /// A scheduler on its own GPU lane that decodes with the synchronous
+    /// decoder `initialize` returns, for tests.
     #[cfg(test)]
     pub fn start<D>(limits: Limits, initialize: impl FnOnce() -> Result<D>) -> Result<Arc<Self>>
     where
@@ -161,306 +183,6 @@ impl Scheduler {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct Admission {
-    scheduler: Arc<Scheduler>,
-    slot: Arc<OwnedSemaphorePermit>,
-    work: Work,
-}
-
-impl Admission {
-    pub async fn decode_live_final(
-        &mut self,
-        audio: Vec<f32>,
-        #[cfg(feature = "turn-replay")] trace: Option<PauseTrace>,
-    ) -> Result<Recognition> {
-        self.decode_with_recovery(
-            audio,
-            Class::LiveFinal,
-            #[cfg(feature = "turn-replay")]
-            trace,
-        )
-        .await
-    }
-
-    async fn decode_with_recovery(
-        &mut self,
-        audio: Vec<f32>,
-        class: Class,
-        #[cfg(feature = "turn-replay")] trace: Option<PauseTrace>,
-    ) -> Result<Recognition> {
-        let audio = Arc::new(audio);
-        let result = self
-            .decode_inner(
-                Arc::clone(&audio),
-                class,
-                #[cfg(feature = "turn-replay")]
-                trace.clone(),
-            )
-            .await;
-        if !matches!(&result, Err(Error::WorkerInterrupted(_))) {
-            return result;
-        }
-        let Some(readiness) = self.scheduler.readiness.clone() else {
-            return result;
-        };
-        match tokio::time::timeout(DECODER_RECOVERY_WAIT, readiness.wait_until_ready()).await {
-            Ok(Ok(())) => {
-                self.decode_inner(
-                    audio,
-                    class,
-                    #[cfg(feature = "turn-replay")]
-                    trace,
-                )
-                .await
-            }
-            _ => result,
-        }
-    }
-
-    pub fn closed(&self) -> watch::Receiver<bool> {
-        self.scheduler.closed.subscribe()
-    }
-
-    pub fn hold_slot(&self) -> Arc<OwnedSemaphorePermit> {
-        Arc::clone(&self.slot)
-    }
-
-    pub async fn decode(&mut self, audio: Vec<f32>) -> Result<Recognition> {
-        self.decode_inner(
-            Arc::new(audio),
-            self.work.class(),
-            #[cfg(feature = "turn-replay")]
-            None,
-        )
-        .await
-    }
-
-    pub(crate) async fn decode_recording(&mut self, audio: Vec<f32>) -> Result<Recognition> {
-        self.decode_with_recovery(
-            audio,
-            Class::Background,
-            #[cfg(feature = "turn-replay")]
-            None,
-        )
-        .await
-    }
-
-    pub(crate) async fn decode_evidence(&mut self, audio: Vec<f32>) -> Result<Recognition> {
-        self.decode_inner(
-            Arc::new(audio),
-            Class::Background,
-            #[cfg(feature = "turn-replay")]
-            None,
-        )
-        .await
-    }
-
-    async fn decode_inner(
-        &mut self,
-        audio: Arc<Vec<f32>>,
-        class: Class,
-        #[cfg(feature = "turn-replay")] trace: Option<PauseTrace>,
-    ) -> Result<Recognition> {
-        if audio.is_empty() || audio.len() > MAX_WINDOW_SAMPLES {
-            return Err(Error::InvalidAudio("invalid inference window length"));
-        }
-        let units = audio.len();
-        let optional = matches!(self.work, Work::SpokenPrefix);
-        let slot = Arc::clone(&self.slot);
-        let scheduler = Arc::downgrade(&self.scheduler);
-        self.scheduler
-            .gpu
-            .run_with_outcome(Engine::Recognition, class, units, async move {
-                let _slot = slot;
-                let Some(scheduler) = scheduler.upgrade() else {
-                    return Outcome::success(Err(Error::Closed));
-                };
-                if optional && scheduler.decoder_work_waiting() {
-                    return Outcome::success(Err(Error::Busy));
-                }
-                let decode = scheduler.decode.lock().unwrap().clone();
-                let Some(decode) = decode else {
-                    return Outcome::success(Err(Error::Closed));
-                };
-                #[cfg(feature = "turn-replay")]
-                if let Some(trace) = &trace {
-                    trace.parakeet_started();
-                }
-                let result = decode(audio).await;
-                #[cfg(feature = "turn-replay")]
-                if let Some(trace) = &trace {
-                    trace.parakeet_finished();
-                }
-                if matches!(&result, Err(Error::Model(_) | Error::Closed)) {
-                    Outcome::then(result, move || scheduler.close())
-                } else {
-                    Outcome::success(result)
-                }
-            })
-            .await?
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use std::{sync::mpsc, time::Duration};
-    use tokio::{
-        sync::oneshot,
-        task,
-        time::{sleep, timeout},
-    };
-
-    use super::*;
-
-    fn recognized(audio: &[f32]) -> Result<Recognition> {
-        Ok(Recognition {
-            text: audio[0].to_string(),
-            tokens: Vec::new(),
-            offsets: Vec::new(),
-            durations: Vec::new(),
-        })
-    }
-
-    async fn wait_until(mut predicate: impl FnMut() -> bool) {
-        timeout(Duration::from_secs(3), async {
-            while !predicate() {
-                sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn spoken_prefix_skips_a_busy_gpu_and_has_only_one_admission() {
-        let gpu = Gpu::start().unwrap();
-        let scheduler = Scheduler::start_on(gpu.clone(), Limits::default(), |audio| async move {
-            recognized(&audio)
-        });
-        let mut prefix = scheduler.admit(Work::SpokenPrefix).unwrap();
-        assert!(matches!(
-            scheduler.admit(Work::SpokenPrefix),
-            Err(Error::Busy)
-        ));
-        assert_eq!(prefix.decode(vec![0.25]).await.unwrap().text, "0.25");
-        drop(prefix);
-        let (ready, running) = oneshot::channel();
-        let (release, wait) = oneshot::channel();
-        let reply = task::spawn(async move {
-            gpu.run(Engine::Synthesis, Class::ReplyOpening, 1, async {
-                ready.send(()).unwrap();
-                wait.await.unwrap();
-            })
-            .await
-            .unwrap();
-        });
-        running.await.unwrap();
-        assert!(matches!(
-            scheduler.admit(Work::SpokenPrefix),
-            Err(Error::Busy)
-        ));
-        release.send(()).unwrap();
-        reply.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn live_finals_run_before_waiting_recordings_without_starving_them() {
-        let limits = Limits {
-            recordings: 2,
-            live_sessions: 4,
-            ..Limits::default()
-        };
-        let (blocked, started) = oneshot::channel();
-        let (release, resume) = mpsc::channel();
-        let (report, mut reports) = tokio::sync::mpsc::unbounded_channel();
-        let scheduler = Scheduler::start(limits, move || {
-            let mut first = Some(blocked);
-            Ok(move |audio: &[f32]| {
-                if let Some(first) = first.take() {
-                    first.send(()).unwrap();
-                    resume.recv_timeout(Duration::from_secs(3)).unwrap();
-                }
-                report.send(audio[0] as u32).unwrap();
-                recognized(audio)
-            })
-        })
-        .unwrap();
-        let mut jobs = Vec::new();
-        let mut first = scheduler.admit(Work::Recording).unwrap();
-        jobs.push(task::spawn(async move { first.decode(vec![0.0]).await }));
-        timeout(Duration::from_secs(3), started)
-            .await
-            .unwrap()
-            .unwrap();
-        for (index, work) in [
-            Work::Recording,
-            Work::Live,
-            Work::Live,
-            Work::Live,
-            Work::Live,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let mut admission = scheduler.admit(work).unwrap();
-            jobs.push(task::spawn(async move {
-                admission.decode(vec![(index + 1) as f32]).await
-            }));
-            wait_until(|| scheduler.load().pending_windows == index + 1).await;
-        }
-        assert!(matches!(scheduler.admit(Work::Live), Err(Error::Busy)));
-        release.send(()).unwrap();
-        for expected in [0, 2, 3, 4, 1, 5] {
-            assert_eq!(
-                timeout(Duration::from_secs(3), reports.recv())
-                    .await
-                    .unwrap(),
-                Some(expected)
-            );
-        }
-        for job in jobs {
-            job.await.unwrap().unwrap();
-        }
-        assert_eq!(scheduler.load().pending_samples, 0);
-    }
-
-    #[tokio::test]
-    async fn cancelling_queued_work_frees_it_but_running_work_keeps_its_slot() {
-        let limits = Limits {
-            recordings: 1,
-            live_sessions: 1,
-            ..Limits::default()
-        };
-        let (blocked, started) = oneshot::channel();
-        let (release, resume) = mpsc::channel();
-        let scheduler = Scheduler::start(limits, move || {
-            let mut first = Some(blocked);
-            Ok(move |audio: &[f32]| {
-                first.take().unwrap().send(()).unwrap();
-                resume.recv_timeout(Duration::from_secs(3)).unwrap();
-                recognized(audio)
-            })
-        })
-        .unwrap();
-        let mut recording = scheduler.admit(Work::Recording).unwrap();
-        let active = task::spawn(async move { recording.decode(vec![0.0; 5]).await });
-        timeout(Duration::from_secs(3), started)
-            .await
-            .unwrap()
-            .unwrap();
-        let mut live = scheduler.admit(Work::Live).unwrap();
-        let queued = task::spawn(async move { live.decode(vec![0.0; 3]).await });
-        wait_until(|| scheduler.load().pending_samples == 3).await;
-        queued.abort();
-        active.abort();
-        assert!(queued.await.unwrap_err().is_cancelled());
-        assert!(active.await.unwrap_err().is_cancelled());
-        assert_eq!(scheduler.load().pending_samples, 0);
-        assert_eq!(scheduler.load().decoding_samples, 5);
-        assert!(scheduler.admit(Work::Live).is_ok());
-        assert!(matches!(scheduler.admit(Work::Recording), Err(Error::Busy)));
-        release.send(()).unwrap();
-        wait_until(|| scheduler.load().recordings == 0).await;
-    }
-}
+#[path = "scheduler_tests.rs"]
+mod tests;
