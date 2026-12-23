@@ -9,8 +9,28 @@ use crate::{speech, streaming, Vox};
 use wire::streaming_service_server::{StreamingService, StreamingServiceServer};
 use wire::{stream_input::Msg as Input, stream_output::Msg as Output};
 
+const MAX_GRPC_FRAME: usize = vox_stt::MAX_LIVE_ENCODED_BYTES + 4096;
+
 pub(super) fn service(vox: Arc<Vox>, key: Option<String>) -> StreamingServiceServer<Service> {
-    StreamingServiceServer::new(Service { vox, key }).max_decoding_message_size(512 * 1024)
+    StreamingServiceServer::new(Service { vox, key }).max_decoding_message_size(MAX_GRPC_FRAME)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prost::Message;
+
+    #[test]
+    fn maximum_encoded_payload_fits_the_transport_with_protobuf_overhead() {
+        let frame = wire::StreamInput {
+            msg: Some(Input::EncodedAudio(wire::EncodedAudioFrame {
+                data: vec![0; vox_stt::MAX_LIVE_ENCODED_BYTES],
+                format: "webm".into(),
+            })),
+        };
+        assert!(frame.encoded_len() > vox_stt::MAX_LIVE_ENCODED_BYTES);
+        assert!(frame.encoded_len() <= MAX_GRPC_FRAME);
+    }
 }
 
 pub(super) struct Service {
@@ -64,9 +84,11 @@ async fn drive(
     let (mut input, mut output) = streaming::Config {
         sample_rate: config.sample_rate,
         model: config.model,
-        _language: config.language,
+        language: config.language,
         temperature: config.temperature,
         partials: config.partials,
+        partial_window_ms: config.partial_window_ms,
+        partial_stride_ms: config.partial_stride_ms,
         include_word_timestamps: config.include_word_timestamps,
         speech_context: config.speech_context,
     }
@@ -78,23 +100,32 @@ async fn drive(
             .await
             .map_err(|_| speech::Error::Internal)?
         {
-            match message.msg {
-                Some(Input::Audio(audio)) => input.pcm(&audio.pcm16, audio.sample_rate).await?,
+            let result = match message.msg {
+                Some(Input::Audio(audio)) => input.pcm(&audio.pcm16, audio.sample_rate).await,
                 Some(Input::EndOfStream(_)) => break,
                 Some(Input::Config(_)) => {
-                    return Err(speech::Error::Invalid("Stream is already configured"))
+                    Err(speech::Error::Invalid("Stream is already configured"))
                 }
                 Some(Input::OpusFrame(frame)) => {
                     input
                         .opus(&frame.data, frame.sample_rate, frame.channels)
-                        .await?
+                        .await
                 }
-                Some(Input::EncodedAudio(_)) => {
-                    return Err(speech::Error::Invalid(
-                        "This stream accepts PCM16 and Opus packets, not encoded containers",
-                    ));
-                }
+                Some(Input::EncodedAudio(frame)) => input.encoded(&frame.data, &frame.format).await,
                 None => continue,
+            };
+            match result {
+                Ok(()) => (),
+                Err(error @ speech::Error::Invalid(_)) => {
+                    send(
+                        events,
+                        streaming::Event::Error {
+                            message: error.message(),
+                        },
+                    )
+                    .await?;
+                }
+                Err(error) => return Err(error),
             }
         }
         input.finish().await
@@ -121,24 +152,31 @@ async fn send(
         streaming::Event::SpeechStopped { timestamp_ms } => {
             Output::SpeechStopped(wire::StreamSpeechStopped { timestamp_ms })
         }
-        streaming::Event::Transcript {
-            text,
-            is_partial,
-            start_ms,
-            end_ms,
-            audio_duration_ms,
-            processing_duration_ms,
-            model,
-        } => Output::Transcript(wire::StreamTranscriptResult {
-            text,
-            is_partial,
-            start_ms,
-            end_ms,
-            audio_duration_ms,
-            processing_duration_ms,
-            model: model.into(),
-            ..Default::default()
-        }),
+        streaming::Event::Transcript(transcript) => {
+            Output::Transcript(wire::StreamTranscriptResult {
+                text: transcript.text,
+                is_partial: transcript.is_partial,
+                start_ms: transcript.start_ms,
+                end_ms: transcript.end_ms,
+                audio_duration_ms: transcript.audio_duration_ms,
+                processing_duration_ms: transcript.processing_duration_ms,
+                model: transcript.model.into(),
+                words: transcript
+                    .words
+                    .into_iter()
+                    .map(|word| word.into_wire())
+                    .collect(),
+                segments: transcript
+                    .segments
+                    .into_iter()
+                    .map(|segment| segment.timing.into_wire())
+                    .collect(),
+                entities: transcript.entities.into_iter().map(Into::into).collect(),
+                topics: transcript.topics,
+                speech_context: transcript.speech_context,
+                eou_probability: None,
+            })
+        }
         streaming::Event::Error { message } => Output::Error(wire::StreamErrorMessage {
             message: message.into(),
         }),

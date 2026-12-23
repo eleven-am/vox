@@ -220,7 +220,7 @@ fn to_event(event: ControlEvent, id: &str) -> Output {
         ControlEvent::Conversation(event) => {
             Output::Conversation(wire::ConverseServerMessage { msg: Some(event) })
         }
-        ControlEvent::SessionConfigured(session, _) => {
+        ControlEvent::SessionConfigured { session, .. } => {
             Output::Conversation(wire::ConverseServerMessage {
                 msg: Some(wire::converse_server_message::Msg::SessionCreated(session)),
             })

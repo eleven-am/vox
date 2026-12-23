@@ -1,0 +1,367 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Vox",
+    "version": "0.1.0",
+    "description": "Rust Vox HTTP API. API keys are required when configured; voice management requires a key and configured storage. Bundled models vary by deployment. WebSocket protocols are listed separately in x-websocket-paths."
+  },
+  "security": [{"bearer": []}, {"headerKey": []}, {"queryKey": []}],
+  "x-websocket-paths": {
+    "/v1/socket": "PondSocket signaling and conversation control",
+    "/v1/audio/stream": "Realtime PCM16 transcription",
+    "/v1/audio/transcriptions/stream": "Long-form recording upload and transcription",
+    "/v1/audio/speech/stream": "Long-form speech synthesis"
+  },
+  "paths": {
+    "/health": {"get": {"operationId": "health", "security": [], "responses": {"200": {"$ref": "#/components/responses/Health"}}}},
+    "/healthz": {"get": {"operationId": "healthz", "security": [], "responses": {"200": {"$ref": "#/components/responses/Health"}}}},
+    "/v1/health": {"get": {"operationId": "versionedHealth", "security": [], "responses": {"200": {"$ref": "#/components/responses/Health"}}}},
+    "/readyz": {"get": {
+      "operationId": "readiness",
+      "security": [],
+      "responses": {
+        "200": {"$ref": "#/components/responses/Health"},
+        "503": {"description": "A default engine is unavailable", "content": {"application/json": {"schema": {
+          "type": "object", "required": ["status", "unhealthy_models"],
+          "properties": {"status": {"const": "unavailable"}, "unhealthy_models": {"$ref": "#/components/schemas/StringList"}}
+        }}}}
+      }
+    }},
+    "/v1/audio/transcriptions": {"post": {
+      "operationId": "createTranscription",
+      "summary": "Transcribe an audio recording",
+      "requestBody": {"required": true, "content": {"multipart/form-data": {"schema": {"$ref": "#/components/schemas/RecordingUpload"}}}},
+      "responses": {
+        "200": {"description": "Transcript in the requested format", "content": {
+          "application/json": {"schema": {"anyOf": [{"$ref": "#/components/schemas/VerboseTranscript"}, {"$ref": "#/components/schemas/Transcript"}]}},
+          "text/plain": {"schema": {"type": "string"}}
+        }},
+        "404": {"$ref": "#/components/responses/Error"},
+        "default": {"$ref": "#/components/responses/Error"}
+      }
+    }},
+    "/v1/audio/speech": {"post": {
+      "operationId": "createSpeech",
+      "summary": "Generate audio from text",
+      "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SpeechRequest"}}}},
+      "responses": {
+        "200": {"description": "Audio in the requested format", "content": {
+          "audio/wav": {"schema": {"$ref": "#/components/schemas/Binary"}},
+          "audio/mpeg": {"schema": {"$ref": "#/components/schemas/Binary"}},
+          "audio/L16": {"schema": {"$ref": "#/components/schemas/Binary"}},
+          "audio/flac": {"schema": {"$ref": "#/components/schemas/Binary"}},
+          "audio/opus": {"schema": {"$ref": "#/components/schemas/Binary"}}
+        }},
+        "404": {"$ref": "#/components/responses/Error"},
+        "default": {"$ref": "#/components/responses/Error"}
+      }
+    }},
+    "/v1/audio/voices": {
+      "get": {
+        "operationId": "listVoices",
+        "parameters": [{"in": "query", "name": "model", "schema": {"type": "string"}}],
+        "responses": {"200": {"description": "Available voices", "content": {"application/json": {"schema": {
+          "type": "object", "required": ["voices"], "properties": {"voices": {"type": "array", "items": {"$ref": "#/components/schemas/Voice"}}}
+        }}}}, "404": {"$ref": "#/components/responses/Error"}, "default": {"$ref": "#/components/responses/Error"}}
+      },
+      "post": {
+        "operationId": "createVoice",
+        "description": "Requires configured voice storage and explicit consent.",
+        "requestBody": {"required": true, "content": {"multipart/form-data": {"schema": {
+          "type": "object", "required": ["name", "audio_sample", "consent_attested"], "additionalProperties": false,
+          "properties": {
+            "name": {"type": "string"},
+            "audio_sample": {"$ref": "#/components/schemas/Binary", "description": "Reference WAV or supported encoded audio, 1–30 seconds and at most 8 MiB."},
+            "consent_attested": {"type": "boolean", "const": true},
+            "language": {"type": "string"},
+            "gender": {"type": "string"},
+            "reference_text": {"type": "string", "description": "Stored with the reference; the Chatterbox engine does not condition on this field."}
+          }
+        }}}},
+        "responses": {"200": {"description": "Stored voice", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreatedVoice"}}}}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/v1/audio/voices/{id}": {
+      "parameters": [{"$ref": "#/components/parameters/VoiceId"}],
+      "delete": {
+        "operationId": "deleteVoice",
+        "responses": {"200": {"description": "Deleted voice", "content": {"application/json": {"schema": {
+          "type": "object", "required": ["id", "deleted"], "properties": {"id": {"type": "string"}, "deleted": {"const": true}}
+        }}}}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/v1/audio/voices/{id}/reference": {
+      "parameters": [{"$ref": "#/components/parameters/VoiceId"}],
+      "get": {
+        "operationId": "getVoiceReference",
+        "responses": {"200": {"description": "Private reference WAV", "content": {"audio/wav": {"schema": {"$ref": "#/components/schemas/Binary"}}}}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/v1/models": {"get": {
+      "operationId": "listModels",
+      "responses": {"200": {"description": "Configured models", "content": {"application/json": {"schema": {
+        "type": "object", "required": ["models"], "properties": {"models": {"type": "array", "items": {"$ref": "#/components/schemas/Model"}}}
+      }}}}, "default": {"$ref": "#/components/responses/Error"}}
+    }},
+    "/v1/models/{name}": {
+      "parameters": [{"$ref": "#/components/parameters/ModelName"}],
+      "get": {
+        "operationId": "showModel",
+        "responses": {"200": {"description": "Model and installed assets", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ModelDetail"}}}}, "default": {"$ref": "#/components/responses/Error"}}
+      },
+      "delete": {
+        "operationId": "deleteModel",
+        "description": "Bundled models cannot be deleted.",
+        "responses": {"409": {"$ref": "#/components/responses/Error"}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/v1/models/pull": {"post": {
+      "operationId": "pullModel",
+      "description": "Bundled deployments do not install models at request time.",
+      "requestBody": {"required": true, "content": {"application/json": {"schema": {
+        "type": "object", "required": ["name"], "properties": {"name": {"type": "string"}, "variant": {"type": "string", "description": "Accepted for compatibility; no model is installed."}}
+      }}}},
+      "responses": {"200": {"description": "One NDJSON terminal error record with status and error", "content": {"application/x-ndjson": {"schema": {"type": "string"}}}}, "default": {"$ref": "#/components/responses/Error"}}
+    }},
+    "/v1/models/loaded": {"get": {
+      "operationId": "listLoadedModels",
+      "responses": {"200": {"description": "Currently resident workers", "content": {"application/json": {"schema": {
+        "type": "object", "required": ["models"], "properties": {"models": {"type": "array", "items": {"$ref": "#/components/schemas/LoadedModel"}}}
+      }}}}, "default": {"$ref": "#/components/responses/Error"}}
+    }},
+    "/v1/models/unload_idle": {"post": {
+      "operationId": "unloadIdleModels",
+      "description": "Idle Chatterbox can be unloaded. Parakeet and Kokoro stay warm.",
+      "responses": {"200": {"description": "Models unloaded and resulting memory snapshot", "content": {"application/json": {"schema": {
+        "type": "object", "required": ["unloaded", "memory"], "properties": {
+          "unloaded": {"$ref": "#/components/schemas/StringList"}, "memory": {"$ref": "#/components/schemas/Memory"}
+        }
+      }}}}, "default": {"$ref": "#/components/responses/Error"}}
+    }},
+    "/v1/models/{name}/trim": {
+      "parameters": [{"$ref": "#/components/parameters/ModelName"}],
+      "post": {"operationId": "trimModel", "description": "A nonresident model is already a no-op. Resident Rust workers do not expose cache trimming.", "responses": {
+        "200": {"description": "No resident worker needed trimming", "content": {"application/json": {"schema": {
+          "type": "object", "required": ["status"], "properties": {"status": {"const": "success"}}
+        }}}},
+        "400": {"$ref": "#/components/responses/Error"}, "default": {"$ref": "#/components/responses/Error"}
+      }}
+    },
+    "/v1/system/memory": {"get": {
+      "operationId": "getMemory",
+      "responses": {"200": {"description": "Process memory and GPU headroom", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Memory"}}}}, "default": {"$ref": "#/components/responses/Error"}}
+    }},
+    "/v1/system/trim": {"post": {
+      "operationId": "trimSystem",
+      "description": "Trims eligible idle models without unloading weights. No bundled Rust worker currently supports this, so trimmed is empty.",
+      "requestBody": {"required": true, "content": {"application/json": {"schema": {
+        "type": "object", "properties": {"min_idle_seconds": {"type": "integer", "default": 0}}
+      }}}},
+      "responses": {
+        "200": {"description": "Trimmed models and memory snapshot", "content": {"application/json": {"schema": {
+          "type": "object", "required": ["trimmed", "memory"], "properties": {
+            "trimmed": {"$ref": "#/components/schemas/StringList", "maxItems": 0},
+            "memory": {"$ref": "#/components/schemas/Memory"}
+          }
+        }}}},
+        "default": {"$ref": "#/components/responses/Error"}
+      }
+    }},
+    "/v1/rtc/sessions": {"post": {
+      "operationId": "createRtcSession",
+      "description": "Create a session to attach through PondSocket. This request alone does not start media.",
+      "requestBody": {"content": {"application/json": {"schema": {
+        "type": "object", "properties": {"browser_events": {"type": ["boolean", "null"]}}
+      }}}},
+      "responses": {"200": {"description": "Session bootstrap", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RtcSession"}}}}, "default": {"$ref": "#/components/responses/Error"}}
+    }}
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": {"type": "http", "scheme": "bearer"},
+      "headerKey": {"type": "apiKey", "in": "header", "name": "x-api-key"},
+      "queryKey": {"type": "apiKey", "in": "query", "name": "api_key"}
+    },
+    "parameters": {
+      "ModelName": {"in": "path", "name": "name", "required": true, "schema": {"type": "string"}},
+      "VoiceId": {"in": "path", "name": "id", "required": true, "schema": {"type": "string"}}
+    },
+    "responses": {
+      "Health": {"description": "Healthy", "content": {"application/json": {"schema": {
+        "type": "object", "required": ["status"], "properties": {"status": {"const": "ok"}}
+      }}}},
+      "Error": {"description": "Request failed", "content": {"application/json": {"schema": {
+        "type": "object", "required": ["detail"], "properties": {"detail": {"type": "string"}}
+      }}}}
+    },
+    "schemas": {
+      "Binary": {"type": "string", "format": "binary"},
+      "StringList": {"type": "array", "items": {"type": "string"}},
+      "NullableBytes": {"type": ["integer", "null"], "minimum": 0},
+      "RecordingUpload": {
+        "type": "object",
+        "required": ["file"],
+        "additionalProperties": false,
+        "properties": {
+          "file": {"$ref": "#/components/schemas/Binary", "description": "Audio recording. The server applies its configured upload limit."},
+          "model": {"type": "string", "default": ""},
+          "language": {"type": "string", "description": "Optional language hint, not a detected language."},
+          "response_format": {"enum": ["json", "text", "verbose_json"], "default": "json"},
+          "speech_context": {"type": "boolean", "default": false, "description": "Requires a JSON response. Analysis is bounded to five minutes of audio and 50 seconds of processing; an unavailable analysis does not discard the transcript."},
+          "temperature": {"type": "number", "default": 0, "description": "Accepted without changing the Parakeet decode."},
+          "stream": {"type": "boolean", "const": false},
+          "timestamp_granularities[]": {"type": "array", "items": {"enum": ["segment", "word"]}, "description": "Applies only to verbose_json. If omitted, returns segment timestamps."},
+          "timestamp_granularities": {"type": "string", "description": "Also accepts the timestamp choices as a comma-separated scalar or JSON array string."}
+        }
+      },
+      "Transcript": {
+        "type": "object", "required": ["text"],
+        "properties": {"text": {"type": "string"}, "speech_context": {"$ref": "#/components/schemas/SpeechContext"}}
+      },
+      "SpeechContext": {
+        "type": "object", "required": ["schema_version", "status"],
+        "properties": {
+          "schema_version": {"const": 2}, "status": {"enum": ["complete", "partial", "failed"]},
+          "emotions": {"$ref": "#/components/schemas/ContextTrack"}, "vocal": {"$ref": "#/components/schemas/ContextTrack"},
+          "sounds": {"type": "array", "items": {"allOf": [
+            {"$ref": "#/components/schemas/ContextSpan"},
+            {"required": ["score"]}
+          ]}},
+          "unavailable": {"type": "array", "items": {"enum": ["speaker", "sounds"]}}
+        },
+        "description": "Optional speech-context v2 payload. A failed status does not invalidate the transcript."
+      },
+      "ContextTrack": {"type": "array", "items": {"$ref": "#/components/schemas/ContextSpan"}},
+      "ContextSpan": {
+        "type": "object", "required": ["label", "start_ms", "end_ms"],
+        "properties": {"label": {"type": "string"}, "start_ms": {"type": "integer"}, "end_ms": {"type": "integer"}, "score": {"type": "number"}}
+      },
+      "VerboseTranscript": {
+        "allOf": [
+          {"$ref": "#/components/schemas/Transcript"},
+          {
+            "type": "object", "required": ["model", "language", "duration", "processing_ms"],
+            "properties": {
+              "model": {"type": "string"}, "language": {"type": ["string", "null"]},
+              "duration": {"type": "number", "minimum": 0, "description": "Seconds"},
+              "processing_ms": {"type": "integer"},
+              "segments": {"type": "array", "items": {"$ref": "#/components/schemas/VerboseSegment"}},
+              "words": {"type": "array", "items": {"$ref": "#/components/schemas/VerboseWord"}},
+              "entities": {"type": "array", "items": {"$ref": "#/components/schemas/Entity"}},
+              "topics": {"$ref": "#/components/schemas/StringList"}
+            }
+          }
+        ]
+      },
+      "VerboseSegment": {
+        "type": "object",
+        "required": ["id", "seek", "start", "end", "text", "tokens", "temperature", "avg_logprob", "compression_ratio", "no_speech_prob"],
+        "properties": {
+          "id": {"type": "integer"}, "seek": {"type": "integer", "description": "Milliseconds"},
+          "start": {"type": "number", "description": "Seconds"}, "end": {"type": "number", "description": "Seconds"},
+          "text": {"type": "string"}, "tokens": {"type": "array", "maxItems": 0, "items": {"type": "integer"}},
+          "temperature": {"const": 0}, "avg_logprob": {"const": 0}, "compression_ratio": {"const": 0}, "no_speech_prob": {"const": 0}
+        }
+      },
+      "VerboseWord": {
+        "type": "object", "required": ["word", "start", "end"],
+        "properties": {"word": {"type": "string"}, "start": {"type": "number", "description": "Seconds"}, "end": {"type": "number", "description": "Seconds"}}
+      },
+      "Entity": {
+        "type": "object", "required": ["type", "text", "start_char", "end_char"],
+        "properties": {"type": {"type": "string"}, "text": {"type": "string"}, "start_char": {"type": "integer"}, "end_char": {"type": "integer"}}
+      },
+      "SpeechRequest": {
+        "type": "object", "required": ["input"], "additionalProperties": false,
+        "properties": {
+          "input": {"type": "string"},
+          "model": {"type": "string", "default": ""},
+          "voice": {"anyOf": [
+            {"type": ["string", "null"]},
+            {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}, "additionalProperties": false}
+          ]},
+          "language": {"type": ["string", "null"]},
+          "speed": {"type": ["number", "null"], "default": 1, "description": "Use 0.5–2.0; a nonpositive value selects the default."},
+          "response_format": {"enum": ["wav", "pcm", "mp3", "flac", "opus", null], "default": "wav"},
+          "stream": {"type": ["boolean", "null"], "default": false},
+          "stream_format": {"enum": ["audio", null]},
+          "params": {"type": "object", "maxProperties": 0}
+        }
+      },
+      "Voice": {
+        "type": "object", "required": ["id", "name", "language", "gender", "description", "is_cloned"],
+        "properties": {
+          "id": {"type": "string"}, "name": {"type": "string"}, "language": {"type": ["string", "null"]}, "gender": {"type": ["string", "null"]},
+          "description": {"type": ["string", "null"]}, "is_cloned": {"type": "boolean"}, "model": {"type": "string"}
+        }
+      },
+      "CreatedVoice": {
+        "type": "object", "required": ["id", "name", "language", "gender", "is_cloned", "created_at"],
+        "properties": {
+          "id": {"type": "string"}, "name": {"type": "string"}, "language": {"type": ["string", "null"]}, "gender": {"type": ["string", "null"]},
+          "is_cloned": {"type": "boolean"}, "created_at": {"type": "integer"}
+        }
+      },
+      "Model": {
+        "type": "object", "required": ["name", "type", "format", "architecture", "size_bytes", "description"],
+        "properties": {
+          "name": {"type": "string"}, "type": {"enum": ["stt", "tts"]}, "format": {"const": "onnx"},
+          "architecture": {"type": "string"}, "size_bytes": {"type": "integer"}, "description": {"type": "string"}
+        }
+      },
+      "ModelDetail": {
+        "type": "object", "required": ["name", "config", "layers"],
+        "properties": {
+          "name": {"type": "string"}, "config": {"type": "object", "additionalProperties": {"type": "string"}},
+          "layers": {"type": "array", "items": {
+            "type": "object", "required": ["media_type", "digest", "size", "filename"],
+            "properties": {"media_type": {"type": "string"}, "digest": {"type": "string"}, "size": {"type": "integer"}, "filename": {"type": "string"}}
+          }}
+        }
+      },
+      "LoadedModel": {
+        "type": "object", "required": ["name", "tag", "type", "device", "vram_bytes", "loaded_at", "last_used", "ref_count"],
+        "properties": {
+          "name": {"type": "string"}, "tag": {"type": "string"}, "type": {"enum": ["stt", "tts"]}, "device": {"type": "string"},
+          "vram_bytes": {"$ref": "#/components/schemas/NullableBytes"}, "loaded_at": {"type": "number"}, "last_used": {"type": "number"}, "ref_count": {"type": "integer"}
+        }
+      },
+      "Memory": {
+        "type": "object",
+        "required": ["device", "process", "idle_trim_seconds", "estimated_loaded_vram_bytes", "active_model_count", "models"],
+        "properties": {
+          "device": {"type": "object", "required": ["device", "free_bytes", "total_bytes", "torch_allocated_bytes", "torch_reserved_bytes"], "properties": {
+            "device": {"type": "string"}, "free_bytes": {"$ref": "#/components/schemas/NullableBytes"},
+            "total_bytes": {"$ref": "#/components/schemas/NullableBytes"}, "torch_allocated_bytes": {"$ref": "#/components/schemas/NullableBytes"},
+            "torch_reserved_bytes": {"$ref": "#/components/schemas/NullableBytes"}
+          }},
+          "process": {"type": "object", "required": ["rss_bytes", "peak_rss_bytes", "cgroup_current_bytes", "cgroup_peak_bytes", "cgroup_limit_bytes"], "properties": {
+            "rss_bytes": {"$ref": "#/components/schemas/NullableBytes"}, "peak_rss_bytes": {"$ref": "#/components/schemas/NullableBytes"},
+            "cgroup_current_bytes": {"$ref": "#/components/schemas/NullableBytes"}, "cgroup_peak_bytes": {"$ref": "#/components/schemas/NullableBytes"},
+            "cgroup_limit_bytes": {"$ref": "#/components/schemas/NullableBytes"}
+          }},
+          "idle_trim_seconds": {"const": 0, "description": "Automatic cache trimming is disabled. Chatterbox idle unload is separate."}, "estimated_loaded_vram_bytes": {"$ref": "#/components/schemas/NullableBytes"},
+          "active_model_count": {"type": "integer"}, "models": {"type": "array", "items": {"allOf": [
+            {"$ref": "#/components/schemas/LoadedModel"},
+            {"type": "object", "required": ["is_evictable", "is_trimmable", "backend_memory"], "properties": {
+              "is_evictable": {"type": "boolean"}, "is_trimmable": {"type": "boolean"},
+              "backend_memory": {"type": "object", "required": ["rss_bytes", "peak_rss_bytes"], "properties": {
+                "rss_bytes": {"$ref": "#/components/schemas/NullableBytes"}, "peak_rss_bytes": {"$ref": "#/components/schemas/NullableBytes"}
+              }}
+            }}
+          ]}}
+        }
+      },
+      "RtcSession": {
+        "type": "object", "required": ["session_id", "expires_at", "attach_ttl_seconds", "ice_servers"],
+        "properties": {
+          "session_id": {"type": "string"}, "expires_at": {"type": "string"}, "attach_ttl_seconds": {"type": "integer"},
+          "ice_servers": {"type": "array", "items": {
+            "type": "object", "required": ["urls"],
+            "properties": {"urls": {"$ref": "#/components/schemas/StringList"}, "username": {"type": "string"}, "credential": {"type": "string"}}
+          }}
+        }
+      }
+    }
+  }
+}

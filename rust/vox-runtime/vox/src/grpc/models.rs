@@ -52,7 +52,7 @@ impl ModelService for Service {
             .models()
             .map(|model| wire::ModelInfo {
                 name: model.name.into(),
-                r#type: model.kind.into(),
+                r#type: model.kind.as_str().into(),
                 format: model.format.into(),
                 architecture: model.architecture.into(),
                 size_bytes: i64::try_from(model.size_bytes).unwrap_or(i64::MAX),
@@ -67,12 +67,28 @@ impl ModelService for Service {
         request: Request<wire::ShowRequest>,
     ) -> Result<Response<wire::ShowResponse>, Status> {
         let request = self.authorized(request)?;
-        if self.vox.bundled_model(&request.name).is_none() {
-            return Err(Status::not_found("Model is not installed"));
-        }
-        Err(Status::unimplemented(
-            "Bundled model manifests are not served",
-        ))
+        let detail = self
+            .vox
+            .model_detail(&request.name)
+            .ok_or_else(|| Status::not_found("Model is not installed"))?;
+        Ok(Response::new(wire::ShowResponse {
+            name: detail.name.into(),
+            config: detail
+                .config
+                .into_iter()
+                .map(|(key, value)| (key.into(), value.into()))
+                .collect(),
+            layers: detail
+                .layers
+                .iter()
+                .map(|layer| wire::LayerInfo {
+                    media_type: layer.media_type.clone(),
+                    digest: layer.digest.clone(),
+                    size: i64::try_from(layer.size).unwrap_or(i64::MAX),
+                    filename: layer.filename.into(),
+                })
+                .collect(),
+        }))
     }
 
     async fn delete(

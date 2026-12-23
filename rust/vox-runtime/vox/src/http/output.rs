@@ -17,6 +17,18 @@ const SAMPLE_RATE: u32 = 24_000;
 const MAX_FILE_BYTES: u32 = 256 * 1024 * 1024;
 const PACKET_BYTES: usize = 8192;
 const PACKET_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MP3_ENCODER_ARGS: &[&str] = &[
+    "-c:a",
+    "libmp3lame",
+    "-b:a",
+    "128k",
+    "-write_xing",
+    "0",
+    "-id3v2_version",
+    "0",
+    "-f",
+    "mp3",
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Format {
@@ -64,16 +76,7 @@ impl Format {
     fn encoder_args(self) -> Option<&'static [&'static str]> {
         match self {
             Self::Wav | Self::Pcm => None,
-            Self::Mp3 => Some(&[
-                "-c:a",
-                "libmp3lame",
-                "-b:a",
-                "128k",
-                "-write_xing",
-                "0",
-                "-f",
-                "mp3",
-            ]),
+            Self::Mp3 => Some(MP3_ENCODER_ARGS),
             Self::Flac => Some(&["-c:a", "flac", "-f", "flac"]),
             Self::Opus => Some(&["-c:a", "libopus", "-f", "ogg"]),
         }
@@ -106,14 +109,8 @@ fn pcm_packets(mut synthesis: Synthesis) -> impl Stream<Item = Result<Bytes, Err
         loop {
             match synthesis.next_event().await.map_err(Error::from)? {
                 Some(Event::Audio(audio)) if audio.sample_rate == SAMPLE_RATE => {
-                    if audio.samples.is_empty() || audio.samples.iter().any(|sample| !sample.is_finite()) {
-                        Err(Error::Internal)?;
-                    }
                     sample_count += audio.samples.len() as u64;
-                    let pcm = audio.samples.into_iter().flat_map(|sample| {
-                        ((sample * 32767.0).clamp(-32768.0, 32767.0) as i16).to_le_bytes()
-                    }).collect::<Vec<_>>();
-                    yield Bytes::from(pcm);
+                    yield pcm16_bytes(pcm16_samples(audio.samples)?);
                 }
                 Some(Event::SpanStarted { .. } | Event::SpanSized { .. }) => (),
                 Some(Event::Completed { samples }) if samples > 0 && samples == sample_count => break,
@@ -121,6 +118,19 @@ fn pcm_packets(mut synthesis: Synthesis) -> impl Stream<Item = Result<Bytes, Err
             }
         }
     }
+}
+
+pub(super) fn pcm16_samples(samples: Vec<f32>) -> Result<impl Iterator<Item = i16>, Error> {
+    if samples.is_empty() || samples.iter().any(|sample| !sample.is_finite()) {
+        return Err(Error::Internal);
+    }
+    Ok(samples
+        .into_iter()
+        .map(|sample| (sample.clamp(-1.0, 1.0) * 32767.0) as i16))
+}
+
+pub(super) fn pcm16_bytes(samples: impl Iterator<Item = i16>) -> Bytes {
+    Bytes::from(samples.flat_map(i16::to_le_bytes).collect::<Vec<_>>())
 }
 
 fn encoded_packets(
@@ -181,6 +191,12 @@ fn encoded_packets(
             Err(io::Error::other("Speech encoding failed"))?;
         }
     })
+}
+
+pub(super) fn encode_mp3(
+    pcm: impl Stream<Item = io::Result<Bytes>> + Send,
+) -> Result<impl Stream<Item = io::Result<Bytes>> + Send, ApiError> {
+    encoded_packets(pcm, MP3_ENCODER_ARGS)
 }
 
 async fn feed_encoder(
@@ -284,6 +300,16 @@ mod tests {
     use axum::body::to_bytes;
     use std::sync::Arc;
     use tokio::sync::Semaphore;
+
+    #[test]
+    fn speech_pcm_uses_python_symmetric_clipping_and_rejects_nonfinite_audio() {
+        let samples = pcm16_samples(vec![-2.0, -0.5, 0.0, 0.5, 2.0]).unwrap();
+        assert_eq!(
+            samples.collect::<Vec<_>>(),
+            [-32767, -16383, 0, 16383, 32767]
+        );
+        assert!(pcm16_samples(vec![f32::NAN]).is_err());
+    }
 
     #[tokio::test]
     async fn incremental_wav_uses_python_unknown_length_header_before_pcm() {

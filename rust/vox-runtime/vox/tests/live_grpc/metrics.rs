@@ -851,8 +851,7 @@ async fn isolated_opening_evidence(
             channels: 1,
         },
         model.clone(),
-        false,
-        false,
+        vox_stt::ConversationOptions::default(),
     )?;
     let control = input.evidence_control();
     let start = Instant::now();

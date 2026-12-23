@@ -1,9 +1,11 @@
+use std::sync::Arc;
+
 use vox_tts::{
     Capabilities, Chatterbox, Error, Kokoro, ReferenceVoice, Request, Synthesis, TextInput, Tts,
     Usage, Voice,
 };
 
-use crate::{grpc::wire::ConversationResponseOutput, voices};
+use crate::{grpc::wire::ConversationResponseOutput, models::Kind, voices, Vox};
 
 const CHATTERBOX_VOICE: &str = "configured";
 
@@ -11,6 +13,36 @@ pub(crate) struct SynthesisModels {
     kokoro: Tts<Kokoro>,
     chatterbox: Option<(Tts<Chatterbox>, Option<ReferenceVoice>)>,
     voices: Option<voices::Store>,
+}
+
+impl Vox {
+    pub(crate) async fn list_voices(
+        &self,
+        model: Option<&str>,
+    ) -> Result<Vec<voices::Metadata>, voices::Error> {
+        let model = model
+            .filter(|name| !name.is_empty())
+            .map(|name| self.select_requested_model(name, Kind::Tts))
+            .transpose()
+            .map_err(voices::Error::ModelSelection)?;
+        self.tts.list_voices(model).await
+    }
+
+    pub(crate) async fn narration_voice(
+        &self,
+        model: &str,
+        voice: &str,
+        language: &str,
+        speed: f32,
+    ) -> Result<NarrationVoice<'_>, crate::speech::Error> {
+        let model = self
+            .select_requested_model(model, Kind::Tts)
+            .map_err(crate::speech::Error::ModelSelection)?;
+        Ok(self
+            .tts
+            .narration_voice(model, voice, language, speed)
+            .await?)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,10 +61,6 @@ impl SessionVoice {
     pub(crate) fn name(&self) -> &str {
         &self.voice
     }
-
-    pub(crate) fn language(&self) -> &str {
-        &self.language
-    }
 }
 
 pub(crate) struct OpenedReply {
@@ -40,6 +68,19 @@ pub(crate) struct OpenedReply {
     pub sample_rate: u32,
     pub input: TextInput,
     pub audio: Synthesis,
+}
+
+pub(crate) struct NarrationVoice<'a> {
+    engine: SynthesisEngine<'a>,
+    request: Arc<Request>,
+    pub model: String,
+    pub chunk_chars: usize,
+}
+
+impl NarrationVoice<'_> {
+    pub(crate) fn synthesize(&self, text: String) -> vox_tts::Result<Synthesis> {
+        self.engine.from_shared_text(self.request.clone(), text)
+    }
 }
 
 impl SynthesisModels {
@@ -64,6 +105,10 @@ impl SynthesisModels {
         &self.kokoro
     }
 
+    pub(crate) fn chatterbox(&self) -> Option<&Tts<Chatterbox>> {
+        self.chatterbox.as_ref().map(|(engine, _)| engine)
+    }
+
     pub(crate) fn configured_models(&self) -> impl Iterator<Item = &Capabilities> {
         std::iter::once(self.kokoro.capabilities()).chain(
             self.chatterbox
@@ -72,18 +117,15 @@ impl SynthesisModels {
         )
     }
 
-    pub(crate) async fn list_voices(
+    async fn list_voices(
         &self,
         requested: Option<&str>,
     ) -> Result<Vec<voices::Metadata>, voices::Error> {
-        let requested = requested.map(crate::models::canonical_name);
-        let mut matched = requested.is_none();
         let mut voices = Vec::new();
         for model in self
             .configured_models()
             .filter(|model| requested.is_none_or(|name| name == model.model))
         {
-            matched = true;
             voices.extend(model.presets.iter().map(|preset| {
                 voices::Metadata::available(
                     preset.id,
@@ -97,9 +139,6 @@ impl SynthesisModels {
                 self.append_reference_voices(model.model, &mut voices)
                     .await?;
             }
-        }
-        if !matched {
-            return Err(voices::Error::Invalid("Unknown synthesis model"));
         }
         Ok(voices)
     }
@@ -141,9 +180,7 @@ impl SynthesisModels {
         voice: &str,
         language: &str,
     ) -> vox_tts::Result<SessionVoice> {
-        let selected = self
-            .catalog()
-            .select(Model::Kokoro, model, voice, language)?;
+        let selected = self.select_voice(model, voice, language)?;
         if selected.model == Model::Chatterbox {
             self.chatterbox_reference(&selected.voice).await?;
         }
@@ -154,12 +191,44 @@ impl SynthesisModels {
         self.catalog().model_name(voice.model).map(str::to_owned)
     }
 
+    fn select_voice(
+        &self,
+        model: &str,
+        voice: &str,
+        language: &str,
+    ) -> vox_tts::Result<SessionVoice> {
+        self.catalog().select(Model::Kokoro, model, voice, language)
+    }
+
+    async fn narration_voice(
+        &self,
+        model: &str,
+        voice: &str,
+        language: &str,
+        speed: f32,
+    ) -> vox_tts::Result<NarrationVoice<'_>> {
+        let selected = self.select_voice(model, voice, language)?;
+        let model = self.session_model(&selected)?;
+        let chunk_chars = match selected.model {
+            Model::Kokoro => 250,
+            Model::Chatterbox => 200,
+        };
+        let (engine, request) = self.resolve_engine(selected, Usage::Article, speed).await?;
+        engine.validate(&request)?;
+        Ok(NarrationVoice {
+            engine,
+            request: Arc::new(request),
+            model,
+            chunk_chars,
+        })
+    }
+
     pub(crate) async fn open_reply(
         &self,
         default: &SessionVoice,
-        output: Option<ConversationResponseOutput>,
+        output: ConversationResponseOutput,
     ) -> vox_tts::Result<OpenedReply> {
-        let (selected, effective) = self.catalog().reply(default, output.unwrap_or_default())?;
+        let (selected, effective) = self.catalog().reply(default, output)?;
         let speed = effective.speed.unwrap_or(1.0);
         let sample_rate = self.catalog().capabilities(selected.model)?.sample_rate;
         let (input, audio) = self
@@ -183,11 +252,9 @@ impl SynthesisModels {
         speed: f32,
         text: String,
     ) -> vox_tts::Result<Synthesis> {
-        let selected = self
-            .catalog()
-            .select(Model::Kokoro, model, voice, language)?;
-        self.with_voice(selected, Usage::Article, speed, |tts, request| {
-            tts.from_text(request, text)
+        let selected = self.select_voice(model, voice, language)?;
+        self.with_voice(selected, Usage::Article, speed, |engine, request| {
+            engine.from_text(request, text)
         })
         .await
     }
@@ -199,6 +266,16 @@ impl SynthesisModels {
         speed: f32,
         open: impl FnOnce(SynthesisEngine<'_>, Request) -> vox_tts::Result<T>,
     ) -> vox_tts::Result<T> {
+        let (engine, request) = self.resolve_engine(selected, usage, speed).await?;
+        open(engine, request)
+    }
+
+    async fn resolve_engine(
+        &self,
+        selected: SessionVoice,
+        usage: Usage,
+        speed: f32,
+    ) -> vox_tts::Result<(SynthesisEngine<'_>, Request)> {
         let (engine, voice) = match selected.model {
             Model::Kokoro => (
                 SynthesisEngine::Kokoro(&self.kokoro),
@@ -215,7 +292,7 @@ impl SynthesisModels {
                 )
             }
         };
-        open(
+        Ok((
             engine,
             Request {
                 usage,
@@ -223,7 +300,7 @@ impl SynthesisModels {
                 speed,
                 language: Some(selected.language),
             },
-        )
+        ))
     }
 
     async fn chatterbox_reference(&self, voice: &str) -> vox_tts::Result<ReferenceVoice> {
@@ -260,6 +337,18 @@ enum SynthesisEngine<'a> {
 }
 
 impl SynthesisEngine<'_> {
+    fn from_shared_text(&self, request: Arc<Request>, text: String) -> vox_tts::Result<Synthesis> {
+        match self {
+            Self::Kokoro(tts) => tts.from_shared_text(request, text),
+            Self::Chatterbox(tts) => tts.from_shared_text(request, text),
+        }
+    }
+    fn validate(&self, request: &Request) -> vox_tts::Result<()> {
+        match self {
+            Self::Kokoro(tts) => tts.validate(request),
+            Self::Chatterbox(tts) => tts.validate(request),
+        }
+    }
     fn open(self, request: Request) -> vox_tts::Result<(TextInput, Synthesis)> {
         match self {
             Self::Kokoro(tts) => tts.open(request),
@@ -267,7 +356,7 @@ impl SynthesisEngine<'_> {
         }
     }
 
-    fn from_text(self, request: Request, text: String) -> vox_tts::Result<Synthesis> {
+    fn from_text(&self, request: Request, text: String) -> vox_tts::Result<Synthesis> {
         match self {
             Self::Kokoro(tts) => tts.from_text(request, text),
             Self::Chatterbox(tts) => tts.from_text(request, text),
@@ -292,7 +381,7 @@ impl VoiceCatalog<'_> {
         {
             return Err(Error::Unsupported("synthesis parameters are not supported"));
         }
-        let model = crate::models::canonical_name(output.model.as_deref().unwrap_or_default());
+        let model = output.model.as_deref().unwrap_or_default();
         let same_model = model.is_empty() || model == self.model_name(default.model)?;
         let voice = output
             .voice
@@ -309,7 +398,7 @@ impl VoiceCatalog<'_> {
             voice: Some(selected.voice.clone()),
             language: Some(selected.language.clone()),
             speed: Some(output.speed.unwrap_or(1.0)),
-            params: None,
+            params: Some(prost_types::Struct::default()),
         };
         Ok((selected, effective))
     }
@@ -321,7 +410,7 @@ impl VoiceCatalog<'_> {
         voice: &str,
         language: &str,
     ) -> vox_tts::Result<SessionVoice> {
-        let model = match crate::models::canonical_name(model) {
+        let model = match model {
             "" => default,
             name if name == self.kokoro.model => Model::Kokoro,
             vox_tts::CHATTERBOX_MODEL => Model::Chatterbox,

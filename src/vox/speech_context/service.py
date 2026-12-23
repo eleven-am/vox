@@ -134,6 +134,7 @@ class SpeechContextService:
         audio_path: Path,
         *,
         timeline_offset_ms: int = 0,
+        track_timeout: float | None = None,
     ) -> SpeechContext:
         try:
             audio_bytes = audio_path.stat().st_size
@@ -143,6 +144,7 @@ class SpeechContextService:
             self._analyze_wave_path_sync,
             audio_path,
             timeline_offset_ms,
+            track_timeout if track_timeout is not None else self._timeout,
             audio_bytes=audio_bytes,
         )
 
@@ -257,17 +259,18 @@ class SpeechContextService:
             audio_path = Path(directory) / "input.wav"
             self._write_wave(audio_path, chunks)
             run.ensure_active()
-            return self._analyze_wave_path_sync(audio_path, timeline_offset_ms, run)
+            return self._analyze_wave_path_sync(audio_path, timeline_offset_ms, self._timeout, run)
 
     def _analyze_wave_path_sync(
         self,
         audio_path: Path,
         timeline_offset_ms: int,
+        track_timeout: float,
         run: _AnalysisRun,
     ) -> SpeechContext:
         run.ensure_active()
         futures = {
-            key: self._track_executor.submit(self._request_track, spec, audio_path, run)
+            key: self._track_executor.submit(self._request_track, spec, audio_path, track_timeout, run)
             for key, spec in RUNTIME_SPECS.items()
         }
         results: dict[str, dict[str, Any] | None] = {}
@@ -314,6 +317,7 @@ class SpeechContextService:
         self,
         spec: RuntimeSpec,
         audio_path: Path,
+        track_timeout: float,
         run: _AnalysisRun,
     ) -> dict[str, Any]:
         run.ensure_active()
@@ -324,7 +328,7 @@ class SpeechContextService:
         started_at = time.perf_counter()
         response = host.request(
             {"op": "analyze_compact", "audio_path": str(audio_path)},
-            timeout=self._timeout,
+            timeout=track_timeout,
         )
         result = response.get("result")
         if not isinstance(result, dict):

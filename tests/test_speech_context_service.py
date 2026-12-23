@@ -22,10 +22,12 @@ class _Host:
         self.alive = True
         self.calls = 0
         self.frames: list[int] = []
+        self.deadlines: list[float] = []
 
     def request(self, payload: dict, *, timeout: float) -> dict:
         assert payload["op"] == "analyze_compact"
         assert timeout > 0
+        self.deadlines.append(timeout)
         self.calls += 1
         with wave.open(payload["audio_path"], "rb") as handle:
             self.frames.append(handle.getnframes())
@@ -304,6 +306,31 @@ async def test_service_analyzes_existing_wave_without_owning_the_file(tmp_path: 
     assert context.sounds is not None
     assert context.sounds[0].start_ms == 900
     await service.close()
+
+
+@pytest.mark.asyncio
+async def test_recording_wave_track_deadline_leaves_the_default_deadline_unchanged(tmp_path: Path):
+    audio_path = tmp_path / "input.wav"
+    with wave.open(str(audio_path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16_000)
+        handle.writeframes(b"\0\0" * 16_000)
+    hosts = {}
+
+    def factory(spec: RuntimeSpec) -> _Host:
+        host = _Host(spec)
+        hosts[spec.key] = host
+        return host
+
+    service = SpeechContextService(timeout=8, host_factory=factory)
+    try:
+        assert (await service.analyze_wave_path(audio_path, track_timeout=45)).status == "complete"
+        assert (await service.analyze_wave_path(audio_path)).status == "complete"
+        assert len(hosts) == 2
+        assert all(host.deadlines == [45, 8] for host in hosts.values())
+    finally:
+        await service.close()
 
 
 @pytest.mark.asyncio

@@ -1,6 +1,10 @@
 mod models;
+mod narration;
+mod openapi;
 mod output;
+mod policy;
 mod realtime;
+mod recording_stream;
 mod transcription;
 mod voices;
 
@@ -19,6 +23,7 @@ use tokio::{sync::Semaphore, time::timeout};
 
 use crate::{auth, speech, Vox};
 use output::Format;
+pub use policy::with_request_policy;
 
 pub const DEFAULT_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
 const MAX_UPLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
@@ -54,7 +59,7 @@ pub fn router(vox: Arc<Vox>, key: Option<String>, upload_bytes: usize) -> io::Re
     };
     Ok(routes(app.uploads.body_limit())
         .layer(middleware::from_fn_with_state(key.clone(), authenticate))
-        .merge(voices::routes(key))
+        .merge(voices::routes(key, app.uploads.byte_limit()))
         .merge(probes())
         .with_state(app))
 }
@@ -84,8 +89,14 @@ async fn readiness(State(app): State<App>) -> impl IntoResponse {
 
 fn routes(upload_body_limit: usize) -> Router<App> {
     Router::new()
+        .merge(openapi::routes())
         .merge(models::routes())
         .route("/v1/audio/stream", get(realtime::upgrade))
+        .route("/v1/audio/speech/stream", get(narration::upgrade))
+        .route(
+            "/v1/audio/transcriptions/stream",
+            get(recording_stream::upgrade),
+        )
         .route(
             "/v1/audio/transcriptions",
             post(transcription::transcribe).layer(DefaultBodyLimit::max(upload_body_limit)),
@@ -240,6 +251,7 @@ impl From<speech::Error> for ApiError {
     fn from(error: speech::Error) -> Self {
         match error {
             speech::Error::Invalid(reason) => Self::invalid(reason),
+            speech::Error::ModelSelection(error) => error.into(),
             speech::Error::Busy => {
                 Self::new(StatusCode::TOO_MANY_REQUESTS, "Speech capacity is full")
             }
@@ -249,6 +261,16 @@ impl From<speech::Error> for ApiError {
             speech::Error::Internal => {
                 Self::new(StatusCode::INTERNAL_SERVER_ERROR, "Speech request failed")
             }
+        }
+    }
+}
+
+impl From<crate::models::SelectionError> for ApiError {
+    fn from(error: crate::models::SelectionError) -> Self {
+        use crate::models::SelectionError;
+        match error {
+            SelectionError::Missing => Self::new(StatusCode::NOT_FOUND, error.message()),
+            SelectionError::WrongKind(_) => Self::invalid(error.message()),
         }
     }
 }

@@ -13,6 +13,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use vox::grpc::wire::{
     self, conversation_service_client::ConversationServiceClient,
     converse_client_message::Msg as Client, converse_server_message::Msg as Server,
+    synthesis_service_client::SynthesisServiceClient,
 };
 use vox::{ChatterboxVoice, Vox};
 use vox_tts::{read_reference_wav, CHATTERBOX_MODEL};
@@ -34,6 +35,30 @@ async fn chatterbox_voices_persist_and_resolve_across_http_and_live_grpc() {
     );
     let private = tempfile::tempdir().unwrap();
     let storage = private.path().join("voices");
+    let snapshot = private.path().join("python-voices");
+    let legacy_id = "a123b456";
+    let source = snapshot.join(legacy_id);
+    tokio::fs::create_dir_all(&source).await.unwrap();
+    tokio::fs::write(
+        source.join("metadata.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "id": legacy_id, "name": "Imported voice", "language": "en-gb", "gender": "female",
+            "description": "Custom cloned voice", "created_at": 1760000000
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let original_reference = tokio::fs::read(&paths[0]).await.unwrap();
+    tokio::fs::write(source.join("reference.wav"), &original_reference)
+        .await
+        .unwrap();
+    assert_eq!(
+        vox::import_python_voices(&snapshot, &storage, true)
+            .await
+            .unwrap(),
+        1
+    );
     let server = ServerInstance::start(&assets, &storage, &paths[0]).await;
     let models = curl(&format!("{}/models", server.http), true, &[]).await;
     assert_eq!(models.code, 200);
@@ -70,7 +95,41 @@ async fn chatterbox_voices_persist_and_resolve_across_http_and_live_grpc() {
         assert_eq!(response.code, expected);
     }
     let first = create(&server.http, &paths[0], "First").await;
-    let second = create(&server.http, &paths[1], "Second").await;
+    let encoded = private.path().join("encoded-reference.flac");
+    assert!(Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(&paths[1])
+        .args(["-c:a", "flac"])
+        .arg(&encoded)
+        .status()
+        .await
+        .unwrap()
+        .success());
+    let audio_field = format!("audio_sample=@{};type=audio/flac", encoded.display());
+    let second = curl(
+        &format!("{}/audio/voices", server.http),
+        true,
+        &[
+            "-F",
+            "name=Second",
+            "-F",
+            &audio_field,
+            "-F",
+            "consent_attested=true",
+            "-F",
+            "language=en-gb",
+            "-F",
+            "gender=female",
+            "-F",
+            "reference_text=An authorized test sample.",
+        ],
+    )
+    .await;
+    assert_eq!(second.code, 200);
+    let created: Value = serde_json::from_slice(&second.body).unwrap();
+    assert_eq!(created["language"], "en-gb");
+    assert_eq!(created["gender"], "female");
+    let second = created["id"].as_str().unwrap().to_owned();
     assert_ne!(first, second);
     server.stop().await;
 
@@ -84,17 +143,39 @@ async fn chatterbox_voices_persist_and_resolve_across_http_and_live_grpc() {
     assert_eq!(listing.code, 200);
     let listing: Value = serde_json::from_slice(&listing.body).unwrap();
     let listed = listing["voices"].as_array().unwrap();
-    assert_eq!(listed.len(), 3);
+    assert_eq!(listed.len(), 4);
     assert!(listed.iter().all(|voice| voice.get("model").is_none()
         && voice.get("gender").is_some()
         && voice.get("description").is_some()
         && voice.get("created_at").is_none()));
     assert!(listed.iter().any(|entry| entry["id"] == "configured"));
+    let imported = listed
+        .iter()
+        .find(|entry| entry["id"] == legacy_id)
+        .unwrap();
+    assert_eq!(imported["language"], "en-gb");
+    assert_eq!(imported["gender"], "female");
+    assert_eq!(imported["description"], "Custom cloned voice");
+    let imported_reference = curl(
+        &format!("{}/audio/voices/{legacy_id}/reference", server.http),
+        true,
+        &[],
+    )
+    .await;
+    assert_wav(&imported_reference);
+    assert_eq!(imported_reference.body, original_reference);
     let download = format!("{}/audio/voices/{first}/reference", server.http);
     assert_eq!(curl(&download, false, &[]).await.code, 401);
     let saved = curl(&download, true, &[]).await;
     assert_wav(&saved);
     assert_eq!(saved.body, tokio::fs::read(&paths[0]).await.unwrap());
+    let encoded_reference = curl(
+        &format!("{}/audio/voices/{second}/reference", server.http),
+        true,
+        &[],
+    )
+    .await;
+    assert_wav(&encoded_reference);
     for id in [&first, &second] {
         assert!(listed
             .iter()
@@ -116,6 +197,17 @@ async fn chatterbox_voices_persist_and_resolve_across_http_and_live_grpc() {
     assert_wav(&first_http);
     assert_wav(&second_http);
     assert_ne!(first_http.body, second_http.body);
+    let unload_url = format!("{}/models/unload_idle", server.http);
+    let unload = curl(&unload_url, true, &["-X", "POST"]).await;
+    assert_eq!(unload.code, 200);
+    let unloaded: Value = serde_json::from_slice(&unload.body).unwrap();
+    assert_eq!(unloaded["unloaded"], serde_json::json!([CHATTERBOX_MODEL]));
+    assert_eq!(unloaded["memory"]["idle_trim_seconds"], 0);
+    assert!(!unloaded["memory"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|model| model["name"] == "chatterbox-tts-turbo"));
     let slower = speech_at_speed(
         &server.http,
         CHATTERBOX_MODEL,
@@ -147,16 +239,15 @@ async fn chatterbox_voices_persist_and_resolve_across_http_and_live_grpc() {
     let mut call = LiveCall::open(server.grpc.clone(), &first).await;
     let first_audio = call.render("one", None).await.unwrap();
     let audio = call.render("two", Some(second.clone())).await.unwrap();
+    let imported_audio = call
+        .render("imported", Some(legacy_id.into()))
+        .await
+        .unwrap();
     assert!(!first_audio.is_empty() && !audio.is_empty());
+    assert!(!imported_audio.is_empty());
     assert_ne!(first_audio, audio);
 
-    let deleted = curl(
-        &format!("{}/audio/voices/{first}", server.http),
-        true,
-        &["-X", "DELETE"],
-    )
-    .await;
-    assert_eq!(deleted.code, 200);
+    verify_grpc_voice_deletion(&server, &assets, &first).await;
     assert_eq!(curl(&download, true, &[]).await.code, 404);
     let rejected = speech(
         &server.http,
@@ -169,8 +260,78 @@ async fn chatterbox_voices_persist_and_resolve_across_http_and_live_grpc() {
         call.render("deleted", None).await.unwrap_err(),
         "command_invalid"
     );
+    let deleted = curl(
+        &format!("{}/audio/voices/{second}", server.http),
+        true,
+        &["-X", "DELETE"],
+    )
+    .await;
+    assert_eq!(deleted.code, 200);
+    let deleted: Value = serde_json::from_slice(&deleted.body).unwrap();
+    assert_eq!(deleted, serde_json::json!({"id": second, "deleted": true}));
     drop(call);
     server.stop().await;
+}
+
+async fn verify_grpc_voice_deletion(server: &ServerInstance, assets: &Path, id: &str) {
+    let grpc = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", grpc.local_addr().unwrap());
+    let turn = vox_stt::SmartTurn::load(&assets.join("smart-turn.onnx")).unwrap();
+    let keyless = tokio::spawn(vox::grpc::serve_listener(
+        server.vox.clone(),
+        turn,
+        grpc,
+        None,
+    ));
+    let mut unconfigured = SynthesisServiceClient::connect(address).await.unwrap();
+    let request = wire::DeleteVoiceRequest { id: id.into() };
+    let rejected = unconfigured.delete_voice(request.clone()).await;
+    keyless.abort();
+    let _ = keyless.await;
+    assert_eq!(rejected.unwrap_err().code(), tonic::Code::Unavailable);
+
+    let mut keyed = SynthesisServiceClient::connect(server.grpc.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        keyed
+            .delete_voice(request.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unauthenticated
+    );
+    let with_key = |request| {
+        let mut request = tonic::Request::new(request);
+        request.metadata_mut().insert(
+            "authorization",
+            KEY.split_once(": ").unwrap().1.parse().unwrap(),
+        );
+        request
+    };
+    assert_eq!(
+        keyed
+            .delete_voice(with_key(wire::DeleteVoiceRequest::default()))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    let deleted = keyed
+        .delete_voice(with_key(request.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(deleted.id, id);
+    assert!(deleted.deleted);
+    assert_eq!(
+        keyed
+            .delete_voice(with_key(request))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::NotFound
+    );
 }
 
 struct ServerInstance {

@@ -18,7 +18,11 @@ async def run(protocol):
             request = json.loads(line)
             path = Path(request["path"])
             offset = request["offset_ms"]
-            result = await service.analyze_wave_path(path, timeline_offset_ms=offset)
+            result = await service.analyze_wave_path(
+                path,
+                timeline_offset_ms=offset,
+                track_timeout=45 if request.get("recording") is True else None,
+            )
             print(json.dumps(speech_context_payload(result)), file=protocol, flush=True)
     finally:
         await service.close()

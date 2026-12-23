@@ -8,7 +8,10 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use super::{ApiError, App};
-use crate::models::{self, Model};
+use crate::{
+    models::{self, Model},
+    system,
+};
 
 pub(super) fn routes() -> Router<App> {
     model_routes().merge(system_routes())
@@ -27,9 +30,10 @@ fn model_routes() -> Router<App> {
 }
 
 fn system_routes() -> Router<App> {
-    Router::new()
-        .route("/v1/system/memory", get(memory))
-        .route("/v1/system/trim", post(trim_idle))
+    Router::new().route("/v1/system/memory", get(memory)).route(
+        "/v1/system/trim",
+        post(trim_idle).layer(DefaultBodyLimit::max(4096)),
+    )
 }
 
 #[derive(Serialize)]
@@ -61,11 +65,12 @@ async fn pull(request: Result<Json<PullRequest>, JsonRejection>) -> Result<Respo
     Ok(([(header::CONTENT_TYPE, "application/x-ndjson")], line).into_response())
 }
 
-async fn show(State(app): State<App>, Path(name): Path<String>) -> ApiError {
-    if app.vox.bundled_model(&name).is_none() {
-        return ApiError::new(StatusCode::NOT_FOUND, "Model is not installed");
-    }
-    unsupported("Bundled model manifests are not served")
+async fn show(State(app): State<App>, Path(name): Path<String>) -> Result<Response, ApiError> {
+    let detail = app
+        .vox
+        .model_detail(&name)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Model is not installed"))?;
+    Ok(Json(detail).into_response())
 }
 
 async fn remove(State(app): State<App>, Path(name): Path<String>) -> ApiError {
@@ -75,34 +80,52 @@ async fn remove(State(app): State<App>, Path(name): Path<String>) -> ApiError {
     ApiError::new(StatusCode::CONFLICT, "Bundled models cannot be deleted")
 }
 
-async fn loaded() -> ApiError {
-    unsupported("Loaded-model accounting is not available")
+async fn loaded(State(app): State<App>) -> Json<system::LoadedModels> {
+    Json(app.vox.loaded_models())
 }
 
-async fn memory() -> ApiError {
-    unsupported("Per-model memory measurements are not available")
+async fn memory(State(app): State<App>) -> Json<system::MemoryStatus> {
+    Json(app.vox.memory_status().await)
 }
 
-async fn trim_idle() -> ApiError {
-    unsupported("Explicit memory trimming is not available")
+#[derive(Deserialize)]
+struct TrimIdleBody {
+    #[serde(default, rename = "min_idle_seconds")]
+    _min_idle_seconds: i64,
 }
 
-async fn unload_idle() -> ApiError {
-    unsupported("Explicit idle-model eviction is not available")
+async fn trim_idle(
+    State(app): State<App>,
+    request: Result<Json<TrimIdleBody>, JsonRejection>,
+) -> Result<Json<system::TrimmedModels>, ApiError> {
+    let Json(_) = request.map_err(|error| {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::too_large()
+        } else {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Expected JSON with an integer min_idle_seconds",
+            )
+        }
+    })?;
+    Ok(Json(app.vox.trim_idle_models().await))
 }
 
-async fn trim(State(app): State<App>, Path(name): Path<String>) -> ApiError {
+async fn unload_idle(State(app): State<App>) -> Result<Json<system::UnloadedModels>, ApiError> {
+    Ok(Json(app.vox.unload_idle_models().await?))
+}
+
+async fn trim(
+    State(app): State<App>,
+    Path(name): Path<String>,
+) -> Result<Json<system::TrimmedModel>, ApiError> {
     let Some(name) = name.strip_suffix("/trim") else {
-        return ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed");
+        return Err(ApiError::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "Method not allowed",
+        ));
     };
-    if app.vox.bundled_model(name).is_none() {
-        return ApiError::new(StatusCode::NOT_FOUND, "Model is not installed");
-    }
-    unsupported("Explicit memory trimming is not available")
-}
-
-fn unsupported(reason: &'static str) -> ApiError {
-    ApiError::new(StatusCode::NOT_IMPLEMENTED, reason)
+    Ok(Json(app.vox.trim_model(name)?))
 }
 
 #[cfg(test)]

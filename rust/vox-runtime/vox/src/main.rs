@@ -29,6 +29,11 @@ async fn main() -> ExitCode {
 async fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
+        [operation, source, destination, consent] if operation == "import-python-voices" && consent == "--consent-attested" => {
+            let count = vox::import_python_voices(Path::new(source), Path::new(destination), true).await?;
+            println!("Imported {count} saved voices.");
+            Ok(())
+        }
         [operation, parakeet, warmup, silero, kokoro] if operation == "check-models" => {
             let vox = start_models(parakeet, warmup, silero, kokoro, None, None)?;
             println!("Parakeet and {} ready", vox.kokoro().capabilities().model);
@@ -56,7 +61,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 )
             }).await
         }
-        _ => Err("Usage: vox check-models <parakeet-dir> <warmup-wav> <silero-onnx> <kokoro-dir>\n       vox serve <parakeet-dir> <warmup-wav> <silero-onnx> <kokoro-dir> <smart-turn-onnx> <listen-address>\n       vox serve-bundled <listen-address>".into()),
+        _ => Err("Usage: vox check-models <parakeet-dir> <warmup-wav> <silero-onnx> <kokoro-dir>\n       vox serve <parakeet-dir> <warmup-wav> <silero-onnx> <kokoro-dir> <smart-turn-onnx> <listen-address>\n       vox serve-bundled <listen-address>\n       vox import-python-voices <snapshot-voices-dir> <rust-voice-dir> --consent-attested".into()),
     }
 }
 
@@ -82,6 +87,19 @@ async fn serve(
         Err(error) => return Err(error.into()),
     };
     let key = (!key.trim().is_empty()).then(|| key.trim().to_owned());
+    let annotation = match (
+        env::var_os("VOX_ANNOTATION_PYTHON"),
+        env::var_os("VOX_ANNOTATION_BRIDGE"),
+    ) {
+        (Some(python), Some(bridge)) => Some((python, bridge)),
+        (None, None) => None,
+        _ => {
+            return Err(
+                "VOX_ANNOTATION_PYTHON and VOX_ANNOTATION_BRIDGE must be configured together"
+                    .into(),
+            )
+        }
+    };
     if env::var_os("VOX_VOICE_DIRECTORY").is_some() && key.is_none() {
         return Err("VOX_API_KEY is required for voice storage".into());
     }
@@ -99,12 +117,26 @@ async fn serve(
         vox.configure_speech_context(python.into(), bridge.into())
             .await?;
     }
+    if let Some((python, bridge)) = annotation {
+        vox.configure_annotation(python.into(), bridge.into()).await?;
+    }
     let vox = Arc::new(vox);
     let rtc = vox::rtc::Rtc::from_env(vox.clone(), smart_turn.clone())?;
-    let app = vox::http::router(vox.clone(), key.clone(), upload_limit)?
-        .merge(rtc.router(key.clone()).await?);
+    let app = vox::http::with_request_policy(
+        vox::http::router(vox.clone(), key.clone(), upload_limit)?
+            .merge(rtc.router(key.clone()).await?),
+        &env::var("VOX_CORS_ORIGINS").unwrap_or_default(),
+    )?;
     let grpc = async {
-        vox::grpc::serve_with_rtc(vox.clone(), smart_turn, rtc, grpc_listener, key).await?;
+        vox::grpc::serve_with_rtc_upload_limit(
+            vox.clone(),
+            smart_turn,
+            rtc,
+            grpc_listener,
+            key,
+            upload_limit,
+        )
+        .await?;
         Ok::<(), Box<dyn Error>>(())
     };
     let http = async {

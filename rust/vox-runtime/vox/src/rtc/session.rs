@@ -68,6 +68,7 @@ struct Session {
     output: mpsc::Sender<ControlEvent>,
     browser_events: bool,
     speech_context: bool,
+    word_timestamps: bool,
     media: bool,
     peer: Option<Peer>,
     connected: bool,
@@ -108,6 +109,7 @@ impl Session {
             output,
             browser_events,
             speech_context: false,
+            word_timestamps: false,
             media,
             peer: None,
             connected: false,
@@ -231,6 +233,7 @@ impl Session {
 
     fn open_conversation(&mut self, mut update: wire::ConversationSessionUpdate) {
         self.speech_context = update.speech_context;
+        self.word_timestamps = update.include_word_timestamps;
         let playout = self.media.then(|| {
             let playout: Arc<dyn conversation::OutputPlayout> = self.playout.clone();
             playout
@@ -409,10 +412,11 @@ impl Session {
     async fn conversation_event(&mut self, event: Event) -> Result<(), Status> {
         if let Event::SessionCreated(session) = event {
             return self
-                .publish(ControlEvent::SessionConfigured(
+                .publish(ControlEvent::SessionConfigured {
                     session,
-                    self.speech_context,
-                ))
+                    speech_context: self.speech_context,
+                    word_timestamps: self.word_timestamps,
+                })
                 .await;
         }
         if !self.media {
@@ -496,8 +500,6 @@ fn browser_settings(
     if update.turn_profile == "browser_default" && update.turn_detector == "livekit" {
         update.turn_detector = "smart-turn".into();
     }
-    update.stt_model = crate::models::canonical_name(&update.stt_model).into();
-    update.tts_model = crate::models::canonical_name(&update.tts_model).into();
     update
 }
 
@@ -541,7 +543,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn existing_browser_bootstrap_maps_to_the_supported_engines() {
+    fn browser_bootstrap_normalizes_media_settings_without_rewriting_model_requests() {
         let update = browser_settings(wire::ConversationSessionUpdate {
             stt_model: "parakeet-stt-onnx:tdt-0.6b-v3".into(),
             tts_model: "kokoro-tts-onnx:v1.0".into(),
@@ -551,8 +553,8 @@ mod tests {
             turn_previews: true,
             ..Default::default()
         });
-        assert_eq!(update.stt_model, crate::speech::PARAKEET_MODEL);
-        assert_eq!(update.tts_model, "kokoro-tts:v1.0");
+        assert_eq!(update.stt_model, "parakeet-stt-onnx:tdt-0.6b-v3");
+        assert_eq!(update.tts_model, "kokoro-tts-onnx:v1.0");
         assert_eq!(update.turn_detector, "smart-turn");
         assert_eq!(update.turn_profile, "browser_default");
         assert_eq!(update.voice, "af_heart");

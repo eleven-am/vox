@@ -1,6 +1,7 @@
 mod audio;
 mod models;
 mod realtime;
+mod reflection;
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
@@ -13,7 +14,7 @@ use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{transport::Server, Request, Response, Status, Streaming};
 use vox_stt::SmartTurn;
 
-use crate::{auth, conversation, Vox};
+use crate::{auth, conversation, models::SelectionError, Vox};
 
 pub mod wire {
     tonic::include_proto!("vox");
@@ -27,13 +28,57 @@ use wire::{
 
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
+pub(crate) fn model_selection_status(error: SelectionError) -> Status {
+    match error {
+        SelectionError::Missing => Status::not_found(error.message()),
+        SelectionError::WrongKind(_) => Status::invalid_argument(error.message()),
+    }
+}
+
+pub(crate) fn struct_json(value: prost_types::Struct) -> serde_json::Value {
+    serde_json::Value::Object(
+        value
+            .fields
+            .into_iter()
+            .map(|(key, value)| (key, value_json(value)))
+            .collect(),
+    )
+}
+
+fn value_json(value: prost_types::Value) -> serde_json::Value {
+    use prost_types::value::Kind;
+    match value.kind {
+        Some(Kind::StringValue(value)) => serde_json::Value::String(value),
+        Some(Kind::NumberValue(value))
+            if value.fract() == 0.0 && value >= 0.0 && value <= u32::MAX as f64 =>
+        {
+            serde_json::Value::Number((value as u32).into())
+        }
+        Some(Kind::NumberValue(value)) => serde_json::json!(value),
+        Some(Kind::BoolValue(value)) => serde_json::Value::Bool(value),
+        Some(Kind::StructValue(value)) => struct_json(value),
+        Some(Kind::ListValue(value)) => {
+            serde_json::Value::Array(value.values.into_iter().map(value_json).collect())
+        }
+        _ => serde_json::Value::Null,
+    }
+}
+
 pub async fn serve(
     vox: Arc<Vox>,
     smart_turn: SmartTurn,
     listen: SocketAddr,
     key: Option<String>,
 ) -> Result<(), tonic::transport::Error> {
-    services(vox, smart_turn, key).serve(listen).await
+    services(
+        vox,
+        smart_turn,
+        key,
+        None,
+        crate::http::DEFAULT_UPLOAD_BYTES,
+    )
+    .serve(listen)
+    .await
 }
 
 pub async fn serve_listener(
@@ -42,9 +87,15 @@ pub async fn serve_listener(
     listener: TcpListener,
     key: Option<String>,
 ) -> Result<(), tonic::transport::Error> {
-    services(vox, smart_turn, key)
-        .serve_with_incoming(TcpListenerStream::new(listener))
-        .await
+    services(
+        vox,
+        smart_turn,
+        key,
+        None,
+        crate::http::DEFAULT_UPLOAD_BYTES,
+    )
+    .serve_with_incoming(TcpListenerStream::new(listener))
+    .await
 }
 
 pub async fn serve_with_rtc(
@@ -54,8 +105,26 @@ pub async fn serve_with_rtc(
     listener: TcpListener,
     key: Option<String>,
 ) -> Result<(), tonic::transport::Error> {
-    services(vox, smart_turn, key.clone())
-        .add_service(rtc.grpc(key))
+    serve_with_rtc_upload_limit(
+        vox,
+        smart_turn,
+        rtc,
+        listener,
+        key,
+        crate::http::DEFAULT_UPLOAD_BYTES,
+    )
+    .await
+}
+
+pub async fn serve_with_rtc_upload_limit(
+    vox: Arc<Vox>,
+    smart_turn: SmartTurn,
+    rtc: Arc<crate::rtc::Rtc>,
+    listener: TcpListener,
+    key: Option<String>,
+    upload_bytes: usize,
+) -> Result<(), tonic::transport::Error> {
+    services(vox, smart_turn, key, Some(rtc), upload_bytes)
         .serve_with_incoming(TcpListenerStream::new(listener))
         .await
 }
@@ -64,14 +133,19 @@ fn services(
     vox: Arc<Vox>,
     smart_turn: SmartTurn,
     key: Option<String>,
+    rtc: Option<Arc<crate::rtc::Rtc>>,
+    upload_bytes: usize,
 ) -> tonic::transport::server::Router {
+    let rtc = rtc.map(|rtc| rtc.grpc(key.clone()));
     Server::builder()
+        .add_service(reflection::service(rtc.is_some()))
         .add_service(service(vox.clone(), smart_turn, key.clone()))
-        .add_service(audio::health_service(key.clone()))
+        .add_service(audio::health_service(vox.clone(), key.clone()))
         .add_service(models::service(vox.clone(), key.clone()))
         .add_service(audio::synthesis_service(vox.clone(), key.clone()))
         .add_service(realtime::service(vox.clone(), key.clone()))
-        .add_service(audio::transcription_service(vox, key))
+        .add_service(audio::transcription_service(vox, key, upload_bytes))
+        .add_optional_service(rtc)
 }
 
 fn service(

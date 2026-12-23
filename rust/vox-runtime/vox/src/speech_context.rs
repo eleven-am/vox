@@ -6,18 +6,18 @@ use std::{
     time::Duration,
 };
 
-use serde::{de::DeserializeOwned, Deserialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::{oneshot, watch, Mutex, Semaphore},
     time::{timeout, Instant},
 };
-use vox_stt::{ContextAudio, SAMPLE_RATE};
+use vox_stt::{ContextAudio, RecordingContextAudio, SAMPLE_RATE};
 
 const STARTUP_DEADLINE: Duration = Duration::from_secs(30);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(12);
-const LIVE_CONTEXT_BUDGET: Duration = Duration::from_millis(750);
+const RECORDING_DEADLINE: Duration = Duration::from_secs(50);
 const MAX_REPLY_BYTES: u64 = 128 * 1024;
 const MAX_LABEL_BYTES: usize = 96;
 
@@ -60,23 +60,40 @@ impl Analyzer {
     }
 
     pub(crate) fn submit_live(self: &Arc<Self>, audio: Option<ContextAudio>) -> Pending {
-        self.submit(audio, LIVE_CONTEXT_BUDGET)
+        self.submit(audio, crate::speech::LIVE_METADATA_BUDGET)
     }
 
     pub(crate) async fn analyze_recording(
         self: &Arc<Self>,
-        audio: Option<ContextAudio>,
+        audio: Option<RecordingContextAudio>,
     ) -> Context {
-        let mut pending = self.submit(audio, self.request_deadline);
+        let mut pending = self.submit_analysis(
+            audio.map(AnalysisAudio::Recording),
+            RECORDING_DEADLINE,
+            RECORDING_DEADLINE,
+        );
         Pending::ready(Some(&mut pending)).await
     }
 
     fn submit(self: &Arc<Self>, audio: Option<ContextAudio>, budget: Duration) -> Pending {
+        self.submit_analysis(
+            audio.map(AnalysisAudio::Live),
+            budget,
+            self.request_deadline,
+        )
+    }
+
+    fn submit_analysis(
+        self: &Arc<Self>,
+        audio: Option<AnalysisAudio>,
+        budget: Duration,
+        request_deadline: Duration,
+    ) -> Pending {
         let (sender, receiver) = oneshot::channel();
         if let (Some(audio), Ok(slot)) = (audio, self.slot.clone().try_acquire_owned()) {
             let analyzer = Arc::clone(self);
             tokio::spawn(async move {
-                let context = analyzer.analyze(audio).await;
+                let context = analyzer.analyze(audio, request_deadline).await;
                 drop(slot);
                 let _ = sender.send(context);
             });
@@ -87,35 +104,52 @@ impl Analyzer {
         }
     }
 
-    async fn analyze(&self, audio: ContextAudio) -> Context {
+    async fn analyze(&self, audio: AnalysisAudio, request_deadline: Duration) -> Context {
         let mut closed = self.closed.subscribe();
         let result = tokio::select! {
             biased;
             _ = closed.wait_for(|closed| *closed) => return Context::failed(),
-            result = self.request(audio) => result,
+            result = self.request(audio, request_deadline) => result,
         };
         result.unwrap_or_else(|_| Context::failed())
     }
 
-    async fn request(&self, audio: ContextAudio) -> io::Result<Context> {
-        let offset_ms = audio.start_sample.saturating_mul(1000) / u64::from(SAMPLE_RATE);
-        let end_ms = (audio.start_sample + audio.pcm.len() as u64)
+    async fn request(
+        &self,
+        audio: AnalysisAudio,
+        request_deadline: Duration,
+    ) -> io::Result<Context> {
+        let recording_deadline = matches!(&audio, AnalysisAudio::Recording(_))
+            .then(|| Instant::now() + request_deadline);
+        let (start, samples) = audio.sample_span();
+        let offset_ms = start.saturating_mul(1000) / u64::from(SAMPLE_RATE);
+        let end_ms = start
+            .saturating_add(samples)
             .saturating_mul(1000)
             .div_ceil(u64::from(SAMPLE_RATE));
-        let file = tokio::task::spawn_blocking(move || write_audio(&audio.pcm))
-            .await
-            .map_err(io::Error::other)??;
+        let file = audio.prepare().await?;
         let mut process = self.process.lock().await;
         if *self.closed.borrow() {
             return Err(io::Error::other("speech context analyzer is closed"));
         }
         if process.is_none() {
-            *process = Some(Bridge::start(&self.python, &self.script).await?);
+            let start = Bridge::start(&self.python, &self.script);
+            let bridge = if let Some(deadline) = recording_deadline {
+                tokio::time::timeout_at(deadline, start)
+                    .await
+                    .map_err(io::Error::other)??
+            } else {
+                start.await?
+            };
+            *process = Some(bridge);
         }
         let bridge = process.as_mut().unwrap();
+        let remaining = recording_deadline.map_or(request_deadline, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
         let result = timeout(
-            self.request_deadline,
-            bridge.analyze(file.path(), offset_ms),
+            remaining,
+            bridge.analyze(file.path(), offset_ms, file.is_recording()),
         )
         .await;
         match result {
@@ -128,6 +162,48 @@ impl Analyzer {
                 ))
             }
         }
+    }
+}
+
+enum AnalysisAudio {
+    Live(ContextAudio),
+    Recording(RecordingContextAudio),
+}
+
+enum AnalysisFile {
+    Live(tempfile::NamedTempFile),
+    Recording(RecordingContextAudio),
+}
+
+impl AnalysisAudio {
+    fn sample_span(&self) -> (u64, u64) {
+        match self {
+            Self::Live(audio) => (audio.start_sample, audio.pcm.len() as u64),
+            Self::Recording(audio) => (0, audio.samples()),
+        }
+    }
+
+    async fn prepare(self) -> io::Result<AnalysisFile> {
+        match self {
+            Self::Live(audio) => tokio::task::spawn_blocking(move || write_audio(&audio.pcm))
+                .await
+                .map_err(io::Error::other)?
+                .map(AnalysisFile::Live),
+            Self::Recording(audio) => Ok(AnalysisFile::Recording(audio)),
+        }
+    }
+}
+
+impl AnalysisFile {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Live(file) => file.path(),
+            Self::Recording(file) => file.path(),
+        }
+    }
+
+    fn is_recording(&self) -> bool {
+        matches!(self, Self::Recording(_))
     }
 }
 
@@ -148,17 +224,17 @@ fn write_audio(pcm: &[i16]) -> io::Result<tempfile::NamedTempFile> {
     Ok(file)
 }
 
-struct Bridge {
+pub(crate) struct Bridge {
     child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
 }
 
 impl Bridge {
-    async fn start(python: &Path, script: &Path) -> io::Result<Self> {
+    pub(crate) async fn start(python: &Path, script: &Path) -> io::Result<Self> {
         let root = script
             .parent()
-            .ok_or_else(|| io::Error::other("invalid speech context worker path"))?;
+            .ok_or_else(|| io::Error::other("invalid analysis worker path"))?;
         let mut child = Command::new(python)
             .arg(script)
             .env_clear()
@@ -194,15 +270,28 @@ impl Bridge {
             Ok(Ok(Ready { ready: true })) => Ok(bridge),
             _ => {
                 bridge.stop().await;
-                Err(io::Error::other("speech context analyzers did not prewarm"))
+                Err(io::Error::other("analysis worker did not become ready"))
             }
         }
     }
 
-    async fn analyze(&mut self, path: &Path, offset_ms: u64) -> io::Result<Context> {
-        let mut request =
-            serde_json::to_vec(&serde_json::json!({"path": path, "offset_ms": offset_ms}))
-                .map_err(io::Error::other)?;
+    async fn analyze(
+        &mut self,
+        path: &Path,
+        offset_ms: u64,
+        recording: bool,
+    ) -> io::Result<Context> {
+        self.request(
+            &serde_json::json!({"path": path, "offset_ms": offset_ms, "recording": recording}),
+        )
+        .await
+    }
+
+    pub(crate) async fn request<T: DeserializeOwned>(
+        &mut self,
+        request: &impl Serialize,
+    ) -> io::Result<T> {
+        let mut request = serde_json::to_vec(request).map_err(io::Error::other)?;
         request.push(b'\n');
         self.input.write_all(&request).await?;
         self.receive().await
@@ -216,13 +305,13 @@ impl Bridge {
             .await?;
         if line.len() as u64 > MAX_REPLY_BYTES || line.last() != Some(&b'\n') {
             return Err(io::Error::other(
-                "speech context reply is incomplete or too large",
+                "analysis worker reply is incomplete or too large",
             ));
         }
         serde_json::from_slice(&line).map_err(io::Error::other)
     }
 
-    async fn stop(&mut self) {
+    pub(crate) async fn stop(&mut self) {
         let _ = self.child.start_kill();
         let _ = timeout(Duration::from_secs(2), self.child.wait()).await;
     }
@@ -412,38 +501,10 @@ fn list(values: impl Iterator<Item = prost_types::Value>) -> prost_types::Value 
     ))
 }
 
-pub(crate) fn wire_json(context: prost_types::Struct) -> serde_json::Value {
-    serde_json::Value::Object(
-        context
-            .fields
-            .into_iter()
-            .map(|(key, value)| (key, json_value(value)))
-            .collect(),
-    )
-}
-
-fn json_value(value: prost_types::Value) -> serde_json::Value {
-    use prost_types::value::Kind;
-    match value.kind {
-        Some(Kind::StringValue(value)) => serde_json::Value::String(value),
-        Some(Kind::NumberValue(value))
-            if value.fract() == 0.0 && value >= 0.0 && value <= u32::MAX as f64 =>
-        {
-            serde_json::Value::Number((value as u32).into())
-        }
-        Some(Kind::NumberValue(value)) => serde_json::json!(value),
-        Some(Kind::BoolValue(value)) => serde_json::Value::Bool(value),
-        Some(Kind::StructValue(value)) => wire_json(value),
-        Some(Kind::ListValue(value)) => {
-            serde_json::Value::Array(value.values.into_iter().map(json_value).collect())
-        }
-        _ => serde_json::Value::Null,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::grpc::struct_json;
     use serde_json::json;
 
     #[cfg(target_os = "linux")]
@@ -484,13 +545,15 @@ mod tests {
         )
         .await
         .unwrap();
-        let context = analyzer
-            .analyze_recording(Some(ContextAudio {
+        let mut pending = analyzer.submit(
+            Some(ContextAudio {
                 start_sample: u64::from(SAMPLE_RATE),
                 pcm,
-            }))
-            .await;
-        let payload = wire_json(context.into_wire());
+            }),
+            REQUEST_DEADLINE,
+        );
+        let context = Pending::ready(Some(&mut pending)).await;
+        let payload = struct_json(context.into_wire());
         assert_eq!(payload["status"], "complete", "{payload}");
         assert_eq!(payload["schema_version"], 2);
         for field in ["emotions", "vocal", "sounds"] {
@@ -509,7 +572,7 @@ mod tests {
         let context: Context = serde_json::from_value(payload.clone()).unwrap();
         assert!(context.valid(1000, 1500));
         assert!(!context.valid(1100, 1500));
-        assert_eq!(wire_json(context.into_wire()), payload);
+        assert_eq!(struct_json(context.into_wire()), payload);
         let mut malformed = payload;
         malformed["status"] = json!("complete");
         let context: Context = serde_json::from_value(malformed).unwrap();
@@ -530,7 +593,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            wire_json(delivered.into_wire()),
+            struct_json(delivered.into_wire()),
             json!({
                 "schema_version": 2, "status": "failed", "unavailable": ["speaker", "sounds"]
             })
@@ -618,7 +681,7 @@ IFS= read -r line
             Status::Failed
         ));
         assert!(matches!(
-            analyzer.analyze_recording(audio()).await.status,
+            analyzer.analyze_recording(None).await.status,
             Status::Failed
         ));
     }

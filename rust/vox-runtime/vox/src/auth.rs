@@ -1,5 +1,10 @@
 use subtle::ConstantTimeEq;
 
+pub(crate) fn voice_access_key(key: Option<&str>) -> Result<&str, &'static str> {
+    key.and_then(nonempty)
+        .ok_or("Voice management requires VOX_API_KEY")
+}
+
 pub(crate) fn allowed_http(
     key: Option<&str>,
     headers: &axum::http::HeaderMap,
@@ -55,4 +60,17 @@ fn bearer_token(raw: &str) -> Option<&str> {
 fn nonempty(raw: &str) -> Option<&str> {
     let normalized = raw.trim();
     (!normalized.is_empty()).then_some(normalized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_management_requires_a_nonblank_configured_key() {
+        assert!(voice_access_key(None).is_err());
+        assert!(voice_access_key(Some("")).is_err());
+        assert!(voice_access_key(Some(" \t ")).is_err());
+        assert_eq!(voice_access_key(Some(" key ")), Ok("key"));
+    }
 }

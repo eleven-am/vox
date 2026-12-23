@@ -3248,6 +3248,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tonic-reflection"
+version = "0.14.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7eb4700e220803efd45baf3babaa1958c79adc9e0fe6fbd4422f9188d1e57d26"
+dependencies = [
+ "prost",
+ "prost-types",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+]
+
+[[package]]
 name = "tower"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3483,6 +3497,7 @@ dependencies = [
  "prost-types",
  "rtc",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha1 0.10.7",
@@ -3496,6 +3511,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "tonic-reflection",
  "tower",
  "tower-http",
  "uuid",
@@ -3521,6 +3537,7 @@ name = "vox-stt"
 version = "0.1.0"
 dependencies = [
  "brisvox-inference",
+ "hound",
  "ort",
  "serde",
  "sha2 0.10.9",

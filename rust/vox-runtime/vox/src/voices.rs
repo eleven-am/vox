@@ -9,15 +9,24 @@ use std::{
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
+use vox_stt::SAMPLE_RATE;
 use vox_tts::{decode_reference_wav, ReferenceVoice, CHATTERBOX_MODEL};
 
 const MAX_VOICES: i64 = 128;
 const MAX_NAME_CHARS: usize = 100;
 const MAX_STORE_OPERATIONS: usize = 4;
+const MAX_STORED_REFERENCE_BYTES: u64 = 512 * 1024 * 1024;
+pub(crate) const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_METADATA_BYTES: usize = 1024;
+
+mod legacy;
+
+pub use legacy::import_python_voices;
 
 #[derive(Debug)]
 pub(crate) enum Error {
     Invalid(&'static str),
+    ModelSelection(crate::models::SelectionError),
     Missing,
     Full,
     Busy,
@@ -28,13 +37,98 @@ pub(crate) struct Metadata {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) model: &'static str,
-    pub(crate) language: &'static str,
+    pub(crate) language: Option<String>,
+    pub(crate) gender: Option<String>,
+    pub(crate) description: Option<String>,
     pub(crate) is_cloned: bool,
 }
 
 pub(crate) struct Registration {
     pub(crate) voice: Metadata,
     pub(crate) created_at: i64,
+}
+
+pub(crate) struct NewVoice {
+    pub(crate) name: String,
+    pub(crate) audio: Vec<u8>,
+    pub(crate) language: Option<String>,
+    pub(crate) gender: Option<String>,
+    pub(crate) reference_text: Option<String>,
+}
+
+struct VoiceReference {
+    source: Vec<u8>,
+    prepared: Option<Vec<u8>>,
+}
+
+impl VoiceReference {
+    async fn prepare(audio: Vec<u8>, decoders: &Arc<Semaphore>) -> Result<Self, Error> {
+        if audio.is_empty() || audio.len() > MAX_SOURCE_BYTES {
+            return Err(Error::Invalid(
+                "Voice audio must be nonempty and at most 8 MiB",
+            ));
+        }
+        let slot = Arc::new(
+            decoders
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| Error::Busy)?,
+        );
+        if audio.starts_with(b"RIFF") && audio.get(8..12) == Some(b"WAVE") {
+            return tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                let prepared = legacy::prepare_reference(&audio).map_err(invalid_reference)?;
+                let prepared = (prepared != audio).then_some(prepared);
+                Ok(Self {
+                    source: audio,
+                    prepared,
+                })
+            })
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        }
+        let samples = tokio::time::timeout(
+            Duration::from_secs(15),
+            vox_stt::decode_audio_chunk(
+                &audio,
+                slot.clone(),
+                None,
+                SAMPLE_RATE as usize * legacy::MAX_SOURCE_SECONDS as usize,
+            ),
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?
+        .map_err(|error| match error {
+            vox_stt::Error::InvalidAudio(_) => {
+                Error::Invalid("Expected a supported voice reference of 1–30 seconds")
+            }
+            vox_stt::Error::RecordingDecode(error)
+                if error.kind() == io::ErrorKind::InvalidData =>
+            {
+                Error::Invalid("Expected a supported voice reference of 1–30 seconds")
+            }
+            _ => Error::Unavailable,
+        })?;
+        drop(audio);
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let prepared =
+                legacy::prepare_samples(&samples, SAMPLE_RATE).map_err(invalid_reference)?;
+            let source = legacy::encode_wave(&samples, SAMPLE_RATE).map_err(invalid_reference)?;
+            let prepared = (prepared != source).then_some(prepared);
+            Ok(Self { source, prepared })
+        })
+        .await
+        .map_err(|_| Error::Unavailable)?
+    }
+
+    fn len(&self) -> u64 {
+        (self.source.len() + self.prepared.as_ref().map_or(0, Vec::len)) as u64
+    }
+}
+
+fn invalid_reference(_: io::Error) -> Error {
+    Error::Invalid("Expected 1–30 seconds of clear, audible reference audio without heavy clipping")
 }
 
 impl Metadata {
@@ -49,17 +143,27 @@ impl Metadata {
             id: id.into(),
             name: name.into(),
             model,
-            language,
+            language: Some(language.into()),
+            gender: None,
+            description: None,
             is_cloned,
         }
     }
 
-    fn stored(id: String, name: String) -> Self {
+    fn stored(
+        id: String,
+        name: String,
+        language: Option<String>,
+        gender: Option<String>,
+        description: Option<String>,
+    ) -> Self {
         Self {
             id,
             name,
             model: CHATTERBOX_MODEL,
-            language: "en",
+            language,
+            gender,
+            description,
             is_cloned: true,
         }
     }
@@ -71,6 +175,7 @@ pub(crate) struct Store(Arc<Database>);
 struct Database {
     connection: Mutex<Connection>,
     operations: Arc<Semaphore>,
+    decoders: Arc<Semaphore>,
 }
 
 impl Store {
@@ -108,7 +213,7 @@ impl Store {
                 "Voice database must be a private regular file",
             ));
         }
-        let connection = Connection::open_with_flags(
+        let mut connection = Connection::open_with_flags(
             database,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
@@ -117,24 +222,56 @@ impl Store {
             .busy_timeout(Duration::from_millis(250))
             .map_err(io::Error::other)?;
         connection
-            .execute_batch(
-                "PRAGMA secure_delete = ON;
-                 CREATE TABLE IF NOT EXISTS voices (
+            .execute_batch("PRAGMA secure_delete = ON;")
+            .map_err(io::Error::other)?;
+        let schema = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io::Error::other)?;
+        let version: u32 = schema
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(io::Error::other)?;
+        if version > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Unknown voice store schema",
+            ));
+        }
+        if version == 0 {
+            schema
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS voices (
                      id TEXT PRIMARY KEY NOT NULL,
                      name TEXT NOT NULL,
                      created_at INTEGER NOT NULL,
                      wav BLOB NOT NULL
-                 );",
-            )
-            .map_err(io::Error::other)?;
+                 );
+                 ALTER TABLE voices ADD COLUMN language TEXT DEFAULT 'en';
+                 ALTER TABLE voices ADD COLUMN gender TEXT;
+                 ALTER TABLE voices ADD COLUMN description TEXT;
+                 ALTER TABLE voices ADD COLUMN reference_text TEXT;
+                 ALTER TABLE voices ADD COLUMN prepared_wav BLOB;
+                 PRAGMA user_version = 1;",
+                )
+                .map_err(io::Error::other)?;
+        }
+        schema.commit().map_err(io::Error::other)?;
         Ok(Self(Arc::new(Database {
             connection: Mutex::new(connection),
             operations: Arc::new(Semaphore::new(MAX_STORE_OPERATIONS)),
+            decoders: Arc::new(Semaphore::new(1)),
         })))
     }
 
-    pub(crate) async fn register(&self, name: String, wav: Vec<u8>) -> Result<Registration, Error> {
-        if name.trim().is_empty()
+    pub(crate) async fn register(&self, request: NewVoice) -> Result<Registration, Error> {
+        let NewVoice {
+            name,
+            audio,
+            language,
+            gender,
+            reference_text,
+        } = request;
+        let name = name.trim().to_owned();
+        if name.is_empty()
             || name.chars().count() > MAX_NAME_CHARS
             || name.chars().any(char::is_control)
         {
@@ -142,8 +279,12 @@ impl Store {
                 "Voice name must be 1–100 printable characters",
             ));
         }
+        let language = voice_metadata(language)?;
+        let gender = voice_metadata(gender)?;
+        let reference_text = voice_metadata(reference_text)?;
+        let reference = VoiceReference::prepare(audio, &self.0.decoders).await?;
+        let description = "Custom cloned voice";
         self.run(move |connection| {
-            decode(&wav)?;
             let created_at = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(|_| Error::Unavailable)?
@@ -151,19 +292,14 @@ impl Store {
             let id = format!("voice_{}", Uuid::new_v4().simple());
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let count = transaction.query_row("SELECT COUNT(*) FROM voices", [], |row| {
-                row.get::<_, i64>(0)
-            })?;
-            if count >= MAX_VOICES {
-                return Err(Error::Full);
-            }
+            require_capacity(&transaction, reference.len())?;
             transaction.execute(
-                "INSERT INTO voices (id, name, created_at, wav) VALUES (?1, ?2, ?3, ?4)",
-                params![id, name, created_at, wav],
+                "INSERT INTO voices (id, name, created_at, wav, language, gender, description, reference_text, prepared_wav) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![id, name, created_at, reference.source, language, gender, description, reference_text, reference.prepared],
             )?;
             transaction.commit()?;
             Ok(Registration {
-                voice: Metadata::stored(id, name),
+                voice: Metadata::stored(id, name, language, gender, Some(description.into())),
                 created_at,
             })
         })
@@ -172,17 +308,27 @@ impl Store {
 
     pub(crate) async fn list(&self) -> Result<Vec<Metadata>, Error> {
         self.run(|connection| {
-            let mut query =
-                connection.prepare("SELECT id, name FROM voices ORDER BY created_at, id")?;
-            let rows = query.query_map([], |row| Ok(Metadata::stored(row.get(0)?, row.get(1)?)))?;
+            let mut query = connection.prepare("SELECT id, name, language, gender, description FROM voices ORDER BY created_at, id")?;
+            let rows = query.query_map([], |row| Ok(Metadata::stored(row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
         .await
     }
 
     pub(crate) async fn reference(&self, id: &str) -> Result<ReferenceVoice, Error> {
-        let wav = self.reference_wav(id).await?;
-        decode(&wav).map_err(|_| Error::Unavailable)
+        let id = voice_id(id)?;
+        self.run(move |connection| {
+            let wav: Vec<u8> = connection
+                .query_row(
+                    "SELECT coalesce(prepared_wav, wav) FROM voices WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or(Error::Missing)?;
+            decode(&wav).map_err(|_| Error::Unavailable)
+        })
+        .await
     }
 
     pub(crate) async fn reference_wav(&self, id: &str) -> Result<Vec<u8>, Error> {
@@ -199,6 +345,9 @@ impl Store {
     }
 
     pub(crate) async fn delete(&self, id: &str) -> Result<(), Error> {
+        if id.is_empty() {
+            return Err(Error::Invalid("Voice ID is required"));
+        }
         let id = voice_id(id)?;
         self.run(move |connection| {
             match connection.execute("DELETE FROM voices WHERE id = ?1", [id])? {
@@ -229,17 +378,51 @@ impl Store {
     }
 }
 
+fn voice_metadata(value: Option<String>) -> Result<Option<String>, Error> {
+    if value
+        .as_ref()
+        .is_some_and(|value| value.len() > MAX_METADATA_BYTES || value.contains('\0'))
+    {
+        return Err(Error::Invalid(
+            "Voice metadata exceeds its limit or contains a NUL byte",
+        ));
+    }
+    Ok(value.filter(|value| !value.is_empty()))
+}
+
 fn voice_id(id: &str) -> Result<String, Error> {
     valid_id(id).then(|| id.to_owned()).ok_or(Error::Missing)
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
-    id.strip_prefix("voice_").is_some_and(|suffix| {
-        suffix.len() == 32
-            && suffix
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    })
+    legacy_id(id)
+        || id
+            .strip_prefix("voice_")
+            .is_some_and(|suffix| hex_id(suffix, 32))
+}
+
+fn legacy_id(id: &str) -> bool {
+    hex_id(id, 8)
+}
+
+fn hex_id(id: &str, digits: usize) -> bool {
+    id.len() == digits
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn require_capacity(connection: &Connection, additional_bytes: u64) -> Result<(), Error> {
+    let (count, stored) = connection.query_row(
+        "SELECT count(*), coalesce(sum(length(wav) + coalesce(length(prepared_wav), 0)), 0) FROM voices",
+        [],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    )?;
+    let stored = u64::try_from(stored).map_err(|_| Error::Unavailable)?;
+    if count >= MAX_VOICES || stored.saturating_add(additional_bytes) > MAX_STORED_REFERENCE_BYTES {
+        return Err(Error::Full);
+    }
+    Ok(())
 }
 
 fn decode(wav: &[u8]) -> Result<ReferenceVoice, Error> {
@@ -277,18 +460,28 @@ mod tests {
         bytes.into_inner()
     }
 
+    fn new_voice(name: &str, audio: Vec<u8>) -> NewVoice {
+        NewVoice {
+            name: name.into(),
+            audio,
+            language: None,
+            gender: None,
+            reference_text: None,
+        }
+    }
+
     #[tokio::test]
     async fn references_persist_independently_and_delete_revokes_future_lookups() {
         let directory = tempfile::tempdir().unwrap();
         let storage = directory.path().join("store");
         let store = Store::open(&storage).unwrap();
         let a = store
-            .register("First".into(), wav(300, 16_000))
+            .register(new_voice("First", wav(300, 16_000)))
             .await
             .unwrap()
             .voice;
         let b = store
-            .register("Second".into(), wav(600, 16_000))
+            .register(new_voice("Second", wav(600, 16_000)))
             .await
             .unwrap()
             .voice;
@@ -306,6 +499,10 @@ mod tests {
         store.delete(&a.id).await.unwrap();
         assert!(matches!(store.reference(&a.id).await, Err(Error::Missing)));
         assert!(matches!(store.delete(&a.id).await, Err(Error::Missing)));
+        assert!(matches!(
+            store.delete("").await,
+            Err(Error::Invalid("Voice ID is required"))
+        ));
         assert_eq!(store.list().await.unwrap()[0].id, b.id);
         assert_eq!(reference.samples[0], 300.0 / 32768.0);
     }
@@ -347,18 +544,95 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(&directory.path().join("store")).unwrap();
         for sample in [
-            vec![0; vox_tts::MAX_REFERENCE_BYTES + 1],
+            vec![0; MAX_SOURCE_BYTES + 1],
             wav(0, 16_000),
             wav(300, 8_000),
-            wav(300, 48_001),
-            b"bad wav".to_vec(),
+            wav(300, 30 * 16_000 + 1),
+            b"RIFF\x00\x00\x00\x00WAVE".to_vec(),
         ] {
             assert!(matches!(
-                store.register("Rejected".into(), sample).await,
+                store.register(new_voice("Rejected", sample)).await,
                 Err(Error::Invalid(_))
             ));
         }
         assert!(store.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn longer_voice_keeps_download_and_metadata_separate_from_synthesis_excerpt() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store")).unwrap();
+        let original = wav(800, 30 * 16_000);
+        assert!(original.len() > vox_tts::MAX_REFERENCE_BYTES);
+        let registration = store
+            .register(NewVoice {
+                name: "  Named reference  ".into(),
+                audio: original.clone(),
+                language: Some("fr".into()),
+                gender: Some("female".into()),
+                reference_text: Some("Reference phrase.".into()),
+            })
+            .await
+            .unwrap();
+        let id = registration.voice.id;
+        assert_eq!(registration.voice.name, "Named reference");
+        assert_eq!(store.reference_wav(&id).await.unwrap(), original);
+        assert_eq!(
+            store.reference(&id).await.unwrap().samples.len(),
+            3 * 16_000
+        );
+        let listed = store.list().await.unwrap();
+        assert_eq!(listed[0].language.as_deref(), Some("fr"));
+        assert_eq!(listed[0].gender.as_deref(), Some("female"));
+        assert_eq!(
+            listed[0].description.as_deref(),
+            Some("Custom cloned voice")
+        );
+        let stored: String = store
+            .run(move |db| {
+                Ok(db.query_row(
+                    "SELECT reference_text FROM voices WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored, "Reference phrase.");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn encoded_registration_stores_a_valid_wav_and_a_voice_excerpt() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store")).unwrap();
+        let input = directory.path().join("fixture.wav");
+        fs::write(&input, wav(800, 4 * 16_000)).unwrap();
+        let encoded = tokio::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-i"])
+            .arg(input)
+            .args(["-f", "flac", "pipe:1"])
+            .output()
+            .await
+            .unwrap();
+        assert!(encoded.status.success());
+        let voice = store
+            .register(new_voice("Encoded reference", encoded.stdout))
+            .await
+            .unwrap();
+        let reference = store.reference_wav(&voice.voice.id).await.unwrap();
+        let decoded = hound::WavReader::new(Cursor::new(reference)).unwrap();
+        assert_eq!(decoded.spec().sample_rate, SAMPLE_RATE);
+        assert_eq!(decoded.duration(), 4 * SAMPLE_RATE);
+        assert_eq!(
+            store
+                .reference(&voice.voice.id)
+                .await
+                .unwrap()
+                .samples
+                .len(),
+            3 * SAMPLE_RATE as usize
+        );
     }
 
     #[tokio::test]

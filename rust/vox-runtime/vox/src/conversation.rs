@@ -2,7 +2,13 @@ mod response;
 mod settings;
 pub(crate) mod spoken_history;
 
-use std::{collections::HashSet, future::pending, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    future::{pending, Future},
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
 
 use tokio::{
     sync::mpsc,
@@ -15,15 +21,20 @@ use vox_stt::{
     SmartTurn, TranscriptSegment, SAMPLE_RATE,
 };
 
-use crate::{speech_context, Vox};
+use crate::{
+    models::Kind,
+    speech::{timestamps::Word, LiveMetadata, LIVE_METADATA_BUDGET},
+    speech_context, Vox,
+};
 
 use self::{
     response::{EarlyEvidence, Identity, Output, Response, ResponseEvent},
     settings::Settings,
     spoken_history::{PendingResolution, Resolution, Snapshot},
 };
-use crate::grpc::wire::{
-    self, converse_client_message::Msg as Command, converse_server_message::Msg as Event,
+use crate::grpc::{
+    model_selection_status,
+    wire::{self, converse_client_message::Msg as Command, converse_server_message::Msg as Event},
 };
 use crate::synthesis::SessionVoice;
 
@@ -38,6 +49,7 @@ pub(crate) trait OutputPlayout: Send + Sync {
     fn clear_and_snapshot(&self, response: &str) -> Option<Snapshot>;
 }
 const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;
+const MAX_TIMED_WORDS: usize = 4096;
 const MAX_GENERATIONS: usize = 4096;
 const OUTPUT_DEADLINE: Duration = Duration::from_secs(2);
 
@@ -70,9 +82,14 @@ pub(crate) async fn run(
     output: Sink,
     playout: Option<Arc<dyn OutputPlayout>>,
 ) -> Result<(), Status> {
+    vox.select_requested_model(&update.stt_model, Kind::Stt)
+        .map_err(model_selection_status)?;
+    let tts_model = vox
+        .select_requested_model(&update.tts_model, Kind::Tts)
+        .map_err(model_selection_status)?;
     let voice = vox
         .tts
-        .session_voice(&update.tts_model, &update.voice, &update.language)
+        .session_voice(tts_model, &update.voice, &update.language)
         .await
         .map_err(|error| match error {
             vox_tts::Error::Busy => Status::resource_exhausted(error.to_string()),
@@ -80,7 +97,7 @@ pub(crate) async fn run(
             _ => Status::invalid_argument(error.to_string()),
         })?;
     let settings = Settings::from_update(update).map_err(Status::invalid_argument)?;
-    if settings.speech_context && vox.speech_context.is_none() {
+    if settings.recognition.capture_context && vox.speech_context.is_none() {
         return Err(Status::failed_precondition(
             "Speech context analyzers are not configured",
         ));
@@ -93,8 +110,7 @@ pub(crate) async fn run(
                 channels: 1,
             },
             model,
-            settings.turn_previews,
-            settings.speech_context,
+            settings.recognition,
         )
         .map_err(|error| match error {
             vox_stt::Error::Busy => Status::resource_exhausted(error.to_string()),
@@ -108,7 +124,7 @@ pub(crate) async fn run(
         Event::SessionCreated(wire::ConversationSessionCreated {
             turn_profile: settings.turn_profile.clone(),
             policy: Some(settings.policy()),
-            turn_previews: settings.turn_previews,
+            turn_previews: settings.recognition.turn_previews,
             turn_detector: settings::TURN_DETECTOR.into(),
             stt_model: crate::speech::PARAKEET_MODEL.into(),
             tts_model: vox
@@ -116,7 +132,7 @@ pub(crate) async fn run(
                 .session_model(&voice)
                 .map_err(|error| Status::unavailable(error.to_string()))?,
             voice: voice.name().into(),
-            language: voice.language().into(),
+            language: settings.language.clone(),
             sample_rate: settings.sample_rate,
             vad_backend: settings::VAD.into(),
         }),
@@ -154,7 +170,7 @@ struct Session {
     state: State,
     response: Option<Response>,
     spoken: Option<PendingResolution>,
-    pending_transcript: Option<ContextualTranscript>,
+    pending_transcript: Option<PendingTranscript>,
     generations: HashSet<String>,
     next_candidate: u64,
     turn: TurnText,
@@ -209,8 +225,10 @@ impl Session {
                     self.spoken.take();
                     self.emit(Event::ResponseSpokenText(spoken)).await?;
                 }
-                context = speech_context::Pending::ready(self.pending_transcript.as_mut().map(|turn| &mut turn.analysis)) => {
-                    self.publish_contextual_transcript(context).await?;
+                metadata = PendingTranscript::ready(self.pending_transcript.as_mut()) => {
+                    if let Some(transcript) = self.pending_transcript.take() {
+                        self.publish_final_transcript(transcript.finish(metadata)).await?;
+                    }
                 }
                 _ = wait_for_response_playout(next_audio, playout.as_deref(), drain_response.as_ref()), if deadline.is_none() && drain_done => self.finish_response().await?,
                 event = receive_audio(next_audio, &mut tts), if deadline.is_none() && !drain_done => if let Some(event) = event { self.audio(event).await?; },
@@ -309,7 +327,19 @@ impl Session {
                 )
                 .await;
         }
-        let reply = self.vox.tts.open_reply(&self.voice, command.output).await;
+        let mut output = command.output.unwrap_or_default();
+        if let Some(model) = &mut output.model {
+            match self.vox.select_requested_model(model, Kind::Tts) {
+                Ok(selected) if selected != model.as_str() => *model = selected.into(),
+                Ok(_) => (),
+                Err(error) => {
+                    return self
+                        .error("command_invalid", error.message(), generation)
+                        .await
+                }
+            }
+        }
+        let reply = self.vox.tts.open_reply(&self.voice, output).await;
         let response = match reply.and_then(|reply| {
             Response::start(
                 reply,
@@ -546,6 +576,7 @@ impl Session {
             }
             LiveEvent::TurnPreview { id, segment } => self.offer_preview(id, segment).await,
             LiveEvent::Transcript(segment) => self.turn.append(segment),
+            LiveEvent::StreamPartial { .. } => Ok(()),
             LiveEvent::ContextAudio(audio) => {
                 self.turn.context_audio = Some(audio);
                 Ok(())
@@ -693,41 +724,43 @@ impl Session {
         self.flush_spoken_history().await?;
         let final_text = wire::ConversationTranscriptDone {
             transcript: turn.text,
+            language: self.settings.language.clone(),
+            words: turn.words.into_iter().map(Word::into_wire).collect(),
             start_ms: milliseconds(turn.first_sample.unwrap_or(end_sample)),
             end_ms: milliseconds(end_sample),
             eou_probability: turn.probability,
             preview_id: turn.preview.map(|preview| preview.id),
             ..Default::default()
         };
-        if self.settings.speech_context {
-            if self.pending_transcript.is_some() {
-                self.publish_contextual_transcript(speech_context::Context::failed())
-                    .await?;
-            }
+        let capture_context = self.settings.recognition.capture_context;
+        if let Some(older) = self.pending_transcript.take() {
+            let transcript = older.into_unenriched();
+            self.publish_final_transcript(transcript).await?;
+        }
+        let context = if capture_context {
             let analyzer = self.vox.speech_context.as_ref().ok_or_else(|| {
                 Status::failed_precondition("Speech context analyzers are not configured")
             })?;
-            let analysis = analyzer.submit_live(turn.context_audio);
-            self.pending_transcript = Some(ContextualTranscript {
-                final_text,
-                analysis,
-            });
-            Ok(())
+            Some(analyzer.submit_live(turn.context_audio))
         } else {
-            self.emit(Event::TranscriptDone(final_text)).await?;
-            self.transition(State::Thinking).await
+            None
+        };
+        if self.vox.annotation.is_none() && context.is_none() {
+            return self.publish_final_transcript(final_text).await;
         }
+        self.pending_transcript = Some(PendingTranscript::new(
+            self.vox.clone(),
+            final_text,
+            context,
+            capture_context,
+        ));
+        Ok(())
     }
 
-    async fn publish_contextual_transcript(
+    async fn publish_final_transcript(
         &mut self,
-        context: speech_context::Context,
+        final_text: wire::ConversationTranscriptDone,
     ) -> Result<(), Status> {
-        let Some(ContextualTranscript { mut final_text, .. }) = self.pending_transcript.take()
-        else {
-            return Ok(());
-        };
-        final_text.speech_context = Some(context.into_wire());
         self.emit(Event::TranscriptDone(final_text)).await?;
         if !self.turn.is_in_progress() && self.response.is_none() {
             self.transition(State::Thinking).await?;
@@ -1032,6 +1065,7 @@ impl Drop for AudioFeed {
 #[derive(Default)]
 struct TurnText {
     text: String,
+    words: Vec<Word>,
     speech_start: Option<u64>,
     first_sample: Option<u64>,
     probability: Option<f32>,
@@ -1040,9 +1074,57 @@ struct TurnText {
     context_audio: Option<vox_stt::ContextAudio>,
 }
 
-struct ContextualTranscript {
+struct PendingTranscript {
     final_text: wire::ConversationTranscriptDone,
-    analysis: speech_context::Pending,
+    capture_context: bool,
+    analysis: Pin<Box<dyn Future<Output = LiveMetadata> + Send>>,
+}
+
+impl PendingTranscript {
+    fn new(
+        vox: Arc<Vox>,
+        final_text: wire::ConversationTranscriptDone,
+        context: Option<speech_context::Pending>,
+        capture_context: bool,
+    ) -> Self {
+        let text = final_text.transcript.clone();
+        let language = final_text.language.clone();
+        let deadline = Instant::now() + LIVE_METADATA_BUDGET;
+        let analysis = Box::pin(async move {
+            vox.live_metadata(&text, &language, context, capture_context, deadline)
+                .await
+        });
+        Self {
+            final_text,
+            capture_context,
+            analysis,
+        }
+    }
+
+    async fn ready(transcript: Option<&mut Self>) -> LiveMetadata {
+        let Some(transcript) = transcript else {
+            return pending().await;
+        };
+        transcript.analysis.as_mut().await
+    }
+
+    fn into_unenriched(self) -> wire::ConversationTranscriptDone {
+        let metadata = LiveMetadata::unavailable(self.capture_context);
+        self.finish(metadata)
+    }
+
+    fn finish(self, metadata: LiveMetadata) -> wire::ConversationTranscriptDone {
+        let mut transcript = self.final_text;
+        transcript.entities = metadata
+            .annotation
+            .entities
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        transcript.topics = metadata.annotation.topics;
+        transcript.speech_context = metadata.context;
+        transcript
+    }
 }
 #[derive(Clone, Copy)]
 struct TurnPreview {
@@ -1071,11 +1153,22 @@ impl TurnText {
         if self.text.len() + text.len() + 1 > MAX_TRANSCRIPT_BYTES {
             return Err(Status::resource_exhausted("turn transcript limit exceeded"));
         }
+        if self.words.len().saturating_add(segment.words.len()) > MAX_TIMED_WORDS {
+            return Err(Status::resource_exhausted(
+                "turn word timestamp limit exceeded",
+            ));
+        }
         if !self.text.is_empty() {
             self.text.push(' ');
         }
         self.first_sample.get_or_insert(segment.start_sample);
         self.text.push_str(text);
+        self.words.extend(
+            segment
+                .words
+                .into_iter()
+                .map(|word| Word::from_samples(word, 0)),
+        );
         Ok(())
     }
 }
@@ -1148,6 +1241,27 @@ fn milliseconds(sample: u64) -> u32 {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn taking_an_older_pending_final_does_not_wait_for_annotation_or_invent_it() {
+        for capture_context in [false, true] {
+            let transcript = PendingTranscript {
+                final_text: wire::ConversationTranscriptDone {
+                    transcript: "Keep the original turn.".into(),
+                    language: "en".into(),
+                    preview_id: Some(5),
+                    ..Default::default()
+                },
+                capture_context,
+                analysis: Box::pin(async { panic!("discarded analysis must not be polled") }),
+            }
+            .into_unenriched();
+            assert_eq!(transcript.transcript, "Keep the original turn.");
+            assert_eq!(transcript.preview_id, Some(5));
+            assert!(transcript.entities.is_empty() && transcript.topics.is_empty());
+            assert_eq!(transcript.speech_context.map(crate::grpc::struct_json), capture_context.then(|| serde_json::json!({"schema_version":2,"status":"failed","unavailable":["speaker","sounds"]})));
+        }
+    }
+
     #[test]
     fn supersede_clears_old_generation_before_cancellation_and_does_not_invent_playout() {
         let old = Identity {
@@ -1177,11 +1291,46 @@ mod tests {
                 text: text.into(),
                 start_sample: start,
                 end_sample: end,
+                words: vec![vox_stt::TranscriptWord {
+                    text: text.trim().into(),
+                    start_sample: start,
+                    end_sample: end,
+                }],
             })
             .unwrap();
         }
         assert_eq!(turn.text, "first second");
         assert_eq!(turn.first_sample, Some(120));
+        let words: Vec<_> = turn.words.into_iter().map(Word::into_wire).collect();
+        assert_eq!(words.len(), 2);
+        assert_eq!(
+            (words[0].word.as_str(), words[0].start_ms, words[0].end_ms),
+            ("first", 7, 12)
+        );
+        assert_eq!(
+            (words[1].word.as_str(), words[1].start_ms, words[1].end_ms),
+            ("second", 13, 14)
+        );
+    }
+
+    #[test]
+    fn oversized_word_timings_fail_before_changing_turn_text() {
+        let word = vox_stt::TranscriptWord {
+            text: "word".into(),
+            start_sample: 0,
+            end_sample: 320,
+        };
+        let mut turn = TurnText::default();
+        let error = turn
+            .append(TranscriptSegment {
+                text: "word".into(),
+                start_sample: 0,
+                end_sample: 320,
+                words: vec![word; MAX_TIMED_WORDS + 1],
+            })
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+        assert!(turn.text.is_empty() && turn.words.is_empty());
     }
 
     #[test]

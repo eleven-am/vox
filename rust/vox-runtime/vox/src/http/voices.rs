@@ -12,13 +12,12 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::{sync::Semaphore, time::timeout};
-use vox_tts::MAX_REFERENCE_BYTES;
 
 use super::{check_key, ApiError, App};
-use crate::voices::{Error, Metadata, Store};
+use crate::voices::{Error, Metadata, NewVoice, Store, MAX_SOURCE_BYTES};
 
-const FIELD_BYTES: usize = 1024;
-const BODY_BYTES: usize = MAX_REFERENCE_BYTES + 16 * 1024;
+const FIELD_BYTES: usize = crate::voices::MAX_METADATA_BYTES;
+const MULTIPART_OVERHEAD_BYTES: usize = 16 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
@@ -27,7 +26,8 @@ struct Access {
     operations: Arc<Semaphore>,
 }
 
-pub(super) fn routes(key: Option<Arc<str>>) -> Router<App> {
+pub(super) fn routes(key: Option<Arc<str>>, upload_bytes: usize) -> Router<App> {
+    let body_bytes = MAX_SOURCE_BYTES.min(upload_bytes) + MULTIPART_OVERHEAD_BYTES;
     let access = Access {
         key,
         operations: Arc::new(Semaphore::new(4)),
@@ -42,7 +42,7 @@ pub(super) fn routes(key: Option<Arc<str>>) -> Router<App> {
                 ))
                 .merge(
                     axum::routing::post(create)
-                        .layer(DefaultBodyLimit::max(BODY_BYTES))
+                        .layer(DefaultBodyLimit::max(body_bytes))
                         .layer(middleware::from_fn_with_state(access.clone(), authorize)),
                 ),
         )
@@ -61,12 +61,8 @@ async fn authorize(
     request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    let key = access.key.as_deref().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Voice management requires VOX_API_KEY",
-        )
-    })?;
+    let key = crate::auth::voice_access_key(access.key.as_deref())
+        .map_err(|message| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?;
     check_key(Some(key), &request)?;
     let _operation = access.operations.try_acquire().map_err(|_| {
         ApiError::new(
@@ -91,9 +87,9 @@ struct ListedVoices {
 struct ListedVoice {
     id: String,
     name: String,
-    language: &'static str,
-    gender: Option<&'static str>,
-    description: Option<&'static str>,
+    language: Option<String>,
+    gender: Option<String>,
+    description: Option<String>,
     is_cloned: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<&'static str>,
@@ -105,8 +101,8 @@ impl ListedVoice {
             id: voice.id,
             name: voice.name,
             language: voice.language,
-            gender: None,
-            description: None,
+            gender: voice.gender,
+            description: voice.description,
             is_cloned: voice.is_cloned,
             model: include_model.then_some(voice.model),
         }
@@ -121,7 +117,6 @@ async fn list(
     let requested = query.model.as_deref().filter(|model| !model.is_empty());
     let voices = app
         .vox
-        .tts
         .list_voices(requested)
         .await?
         .into_iter()
@@ -134,8 +129,8 @@ async fn list(
 struct CreatedVoice {
     id: String,
     name: String,
-    language: &'static str,
-    gender: Option<&'static str>,
+    language: Option<String>,
+    gender: Option<String>,
     is_cloned: bool,
     created_at: i64,
 }
@@ -146,16 +141,18 @@ async fn create(
 ) -> Result<Json<CreatedVoice>, ApiError> {
     let store = store(&app)?;
     let form = form.map_err(|_| ApiError::invalid("Expected multipart/form-data"))?;
-    let voice = timeout(REQUEST_TIMEOUT, read_registration(form))
-        .await
-        .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "Voice upload timed out"))??;
-    let crate::voices::Registration { voice, created_at } =
-        store.register(voice.name, voice.wav).await?;
+    let voice = timeout(
+        REQUEST_TIMEOUT,
+        read_registration(form, MAX_SOURCE_BYTES.min(app.uploads.byte_limit())),
+    )
+    .await
+    .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "Voice upload timed out"))??;
+    let crate::voices::Registration { voice, created_at } = store.register(voice).await?;
     Ok(Json(CreatedVoice {
         id: voice.id,
         name: voice.name,
         language: voice.language,
-        gender: None,
+        gender: voice.gender,
         is_cloned: voice.is_cloned,
         created_at,
     }))
@@ -198,19 +195,20 @@ fn store(app: &App) -> Result<&Store, ApiError> {
     })
 }
 
-struct Registration {
-    name: String,
-    wav: Vec<u8>,
-}
-
-async fn read_registration(mut form: Multipart) -> Result<Registration, ApiError> {
+async fn read_registration(mut form: Multipart, audio_bytes: usize) -> Result<NewVoice, ApiError> {
     let mut name = None;
-    let mut wav = None;
+    let mut audio = None;
+    let mut language = None;
+    let mut gender = None;
+    let mut reference_text = None;
     let mut consent = false;
     while let Some(mut field) = form.next_field().await.map_err(multipart_error)? {
         let limit = match field.name() {
-            Some("audio_sample") if wav.is_none() => MAX_REFERENCE_BYTES,
+            Some("audio_sample") if audio.is_none() => audio_bytes,
             Some("name") if name.is_none() => FIELD_BYTES,
+            Some("language") if language.is_none() => FIELD_BYTES,
+            Some("gender") if gender.is_none() => FIELD_BYTES,
+            Some("reference_text") if reference_text.is_none() => FIELD_BYTES,
             Some("consent_attested") if !consent => FIELD_BYTES,
             _ => {
                 return Err(ApiError::invalid(
@@ -226,13 +224,11 @@ async fn read_registration(mut form: Multipart) -> Result<Registration, ApiError
             bytes.extend_from_slice(&chunk);
         }
         match field.name() {
-            Some("audio_sample") => wav = Some(bytes),
-            Some("name") => {
-                name = Some(
-                    String::from_utf8(bytes)
-                        .map_err(|_| ApiError::invalid("Voice name must be UTF-8"))?,
-                )
-            }
+            Some("audio_sample") => audio = Some(bytes),
+            Some("name") => name = Some(voice_field(bytes)?),
+            Some("language") => language = Some(voice_field(bytes)?),
+            Some("gender") => gender = Some(voice_field(bytes)?),
+            Some("reference_text") => reference_text = Some(voice_field(bytes)?),
             _ if bytes == b"true" => consent = true,
             _ => {
                 return Err(ApiError::invalid(
@@ -246,10 +242,17 @@ async fn read_registration(mut form: Multipart) -> Result<Registration, ApiError
             "Explicit consent_attested=true is required",
         ));
     }
-    Ok(Registration {
+    Ok(NewVoice {
         name: name.ok_or_else(|| ApiError::invalid("Voice name is required"))?,
-        wav: wav.ok_or_else(|| ApiError::invalid("An audio_sample WAV is required"))?,
+        audio: audio.ok_or_else(|| ApiError::invalid("An audio_sample is required"))?,
+        language,
+        gender,
+        reference_text,
     })
+}
+
+fn voice_field(bytes: Vec<u8>) -> Result<String, ApiError> {
+    String::from_utf8(bytes).map_err(|_| ApiError::invalid("Voice fields must be UTF-8"))
 }
 
 fn multipart_error(error: axum::extract::multipart::MultipartError) -> ApiError {
@@ -264,6 +267,7 @@ impl From<Error> for ApiError {
     fn from(error: Error) -> Self {
         match error {
             Error::Invalid(reason) => Self::invalid(reason),
+            Error::ModelSelection(error) => error.into(),
             Error::Missing => Self::new(StatusCode::NOT_FOUND, "Unknown voice ID"),
             Error::Full => Self::new(StatusCode::CONFLICT, "The voice store is full"),
             Error::Busy => Self::new(StatusCode::TOO_MANY_REQUESTS, "Voice storage is busy"),
@@ -272,5 +276,63 @@ impl From<Error> for ApiError {
                 "Voice storage is unavailable",
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, extract::FromRequest};
+
+    fn field(name: &str, value: &str) -> String {
+        format!("--vox\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+    }
+
+    async fn multipart(fields: &[(&str, &str)]) -> Multipart {
+        let body = fields
+            .iter()
+            .map(|(name, value)| field(name, value))
+            .collect::<String>();
+        let request = axum::http::Request::builder()
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=vox")
+            .body(Body::from(format!("{body}--vox--\r\n")))
+            .unwrap();
+        Multipart::from_request(request, &()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn registration_accepts_python_metadata_only_with_consent() {
+        let fields = [
+            ("name", "Reference"),
+            ("audio_sample", "encoded"),
+            ("language", "en-gb"),
+            ("gender", "female"),
+            ("reference_text", "A test phrase."),
+            ("consent_attested", "true"),
+        ];
+        let voice = read_registration(multipart(&fields).await, 7)
+            .await
+            .unwrap();
+        assert_eq!(voice.audio, b"encoded");
+        assert_eq!(voice.language.as_deref(), Some("en-gb"));
+        assert_eq!(voice.gender.as_deref(), Some("female"));
+        assert_eq!(voice.reference_text.as_deref(), Some("A test phrase."));
+        let error = read_registration(multipart(&fields[..5]).await, 7)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        let error = read_registration(multipart(&fields).await, 6)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.status, StatusCode::PAYLOAD_TOO_LARGE);
+        let mut duplicate = fields.to_vec();
+        duplicate.push(("language", "fr"));
+        let error = read_registration(multipart(&duplicate).await, 7)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
     }
 }

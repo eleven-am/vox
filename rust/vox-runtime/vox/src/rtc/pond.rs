@@ -2,7 +2,7 @@ use std::{collections::HashMap, io, sync::Arc, time::Duration};
 
 use axum::{
     extract::{DefaultBodyLimit, State, WebSocketUpgrade},
-    http::{header, HeaderMap, StatusCode, Uri},
+    http::{HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -21,7 +21,6 @@ use tokio::{
     time::timeout,
 };
 use tonic::{Code, Status};
-use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use super::{protocol, Call, Control, ControlCommand, ControlEvent, Rtc};
 use crate::auth;
@@ -72,52 +71,15 @@ pub(super) async fn router(rtc: Arc<Rtc>, key: Option<String>) -> io::Result<Rou
         pond,
         key,
     };
-    let router = Router::new()
+    Ok(Router::new()
         .route(
             "/v1/rtc/sessions",
             post(create).layer(DefaultBodyLimit::max(4096)),
         )
         .route("/v1/socket", get(upgrade))
-        .with_state(app);
-    match cors()? {
-        Some(cors) => Ok(router.layer(cors)),
-        None => Ok(router),
-    }
+        .with_state(app))
 }
 
-fn cors() -> io::Result<Option<CorsLayer>> {
-    let raw = std::env::var("VOX_CORS_ORIGINS").unwrap_or_default();
-    let origins = raw
-        .split(',')
-        .map(str::trim)
-        .filter(|origin| !origin.is_empty())
-        .map(|origin| origin.parse::<axum::http::HeaderValue>())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| io::Error::other("Invalid VOX_CORS_ORIGINS"))?;
-    if origins.is_empty() {
-        return Ok(None);
-    }
-    let allowed = if origins.iter().any(|origin| origin == "*") {
-        AllowOrigin::any()
-    } else {
-        AllowOrigin::list(origins)
-    };
-    Ok(Some(
-        CorsLayer::new()
-            .allow_origin(allowed)
-            .allow_methods([
-                axum::http::Method::GET,
-                axum::http::Method::POST,
-                axum::http::Method::OPTIONS,
-            ])
-            .allow_headers([
-                header::AUTHORIZATION,
-                header::CONTENT_TYPE,
-                axum::http::HeaderName::from_static("x-api-key"),
-                axum::http::HeaderName::from_static("x-request-id"),
-            ]),
-    ))
-}
 #[derive(Deserialize)]
 struct BootstrapRequest {
     browser_events: Option<bool>,

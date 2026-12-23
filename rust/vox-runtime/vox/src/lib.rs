@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod annotation;
 mod auth;
 mod conversation;
 pub mod grpc;
@@ -20,11 +21,16 @@ use vox_stt::Stt;
 use vox_tts::{Chatterbox, ChatterboxConfig, Kokoro, KokoroConfig, ReferenceVoice, Tts};
 
 use synthesis::SynthesisModels;
+pub use voices::import_python_voices;
 
 pub struct Vox {
     pub stt: Stt,
     tts: SynthesisModels,
+    catalog: models::Catalog,
+    cuda_device: u32,
+    memory_probe: tokio::sync::Mutex<()>,
     speech_context: Option<std::sync::Arc<speech_context::Analyzer>>,
+    annotation: Option<std::sync::Arc<annotation::Analyzer>>,
 }
 
 pub struct ChatterboxVoice {
@@ -38,6 +44,7 @@ pub enum StartError {
     Recognition(vox_stt::Error),
     Kokoro(vox_tts::Error),
     Chatterbox(vox_tts::Error),
+    Assets(std::io::Error),
     Voices(std::io::Error),
     MissingChatterbox,
     DeviceMismatch,
@@ -50,6 +57,7 @@ impl fmt::Display for StartError {
             Self::Recognition(error) => write!(formatter, "Parakeet startup: {error}"),
             Self::Kokoro(error) => write!(formatter, "Kokoro startup: {error}"),
             Self::Chatterbox(error) => write!(formatter, "Chatterbox configuration: {error}"),
+            Self::Assets(error) => write!(formatter, "Model assets: {error}"),
             Self::Voices(error) => write!(formatter, "Voice storage: {error}"),
             Self::MissingChatterbox => formatter.write_str("Voice storage requires Chatterbox"),
             Self::DeviceMismatch => {
@@ -86,6 +94,15 @@ impl Vox {
         {
             return Err(StartError::DeviceMismatch);
         }
+        let cuda_device = stt.cuda_device;
+        let catalog = models::Catalog::from_configuration(
+            &stt.parakeet_directory,
+            &kokoro.model_directory,
+            chatterbox
+                .as_ref()
+                .map(|voice| voice.config.model_directory.as_path()),
+        )
+        .map_err(StartError::Assets)?;
         let voices = voice_directory
             .map(voices::Store::open)
             .transpose()
@@ -104,7 +121,11 @@ impl Vox {
         Ok(Self {
             stt,
             tts: SynthesisModels::new(kokoro, chatterbox, voices),
+            catalog,
+            cuda_device,
+            memory_probe: tokio::sync::Mutex::new(()),
             speech_context: None,
+            annotation: None,
         })
     }
 
@@ -127,5 +148,17 @@ impl Vox {
         if let Some(analyzer) = &self.speech_context {
             analyzer.shutdown().await;
         }
+        if let Some(analyzer) = &self.annotation {
+            analyzer.shutdown().await;
+        }
+    }
+
+    pub async fn configure_annotation(
+        &mut self,
+        python: std::path::PathBuf,
+        script: std::path::PathBuf,
+    ) -> std::io::Result<()> {
+        self.annotation = Some(annotation::Analyzer::start(python, script).await?);
+        Ok(())
     }
 }

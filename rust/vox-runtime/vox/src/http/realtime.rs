@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade},
         State,
     },
     response::Response,
@@ -20,7 +20,7 @@ pub(super) async fn upgrade(State(app): State<App>, ws: WebSocketUpgrade) -> Res
         .max_frame_size(MAX_FRAME)
         .on_upgrade(move |mut ws| async move {
             if let Err(error) = run(&mut ws, app.vox).await {
-                let _ = send(
+                let _ = send_json(
                     &mut ws,
                     streaming::Event::Error {
                         message: error.message(),
@@ -28,6 +28,7 @@ pub(super) async fn upgrade(State(app): State<App>, ws: WebSocketUpgrade) -> Res
                 )
                 .await;
             }
+            close_audio_stream(&mut ws).await;
         })
 }
 
@@ -43,8 +44,9 @@ async fn run(ws: &mut WebSocket, vox: Arc<Vox>) -> Result<(), speech::Error> {
     let ClientCommand::Config(config) = frame else {
         return Err(speech::Error::Invalid("Send stream config first"));
     };
+    let rate = config.pcm_rate();
     let (mut input, mut output) = config.open(&vox)?;
-    send(ws, streaming::Event::Ready).await?;
+    send_json(ws, streaming::Event::Ready).await?;
     let (frames, mut packets) = mpsc::channel::<axum::body::Bytes>(2);
     let feed = async {
         while let Some(pcm) = packets.recv().await {
@@ -70,22 +72,29 @@ async fn run(ws: &mut WebSocket, vox: Arc<Vox>) -> Result<(), speech::Error> {
                 permit = reserve, if pending.is_some() => {
                     permit?.send(pending.take().unwrap());
                 },
-                frame = ws.recv(), if frames.is_some() && pending.is_none() => match frame {
-                    Some(Ok(Message::Binary(data))) => {
-                        pending = Some(data);
+                frame = ws.recv(), if pending.is_none() => match frame {
+                    Some(Ok(Message::Binary(data))) if frames.is_some() => {
+                        match streaming::validate_pcm_frame(rate, 0, data.len()) {
+                            Ok(_) if !data.is_empty() => pending = Some(data),
+                            Ok(_) => (),
+                            Err(error) => {
+                                send_json(ws, streaming::Event::Error { message: error.message() }).await?;
+                            }
+                        }
                     }
-                    Some(Ok(Message::Text(text))) => match serde_json::from_str::<ClientCommand>(&text) {
+                    Some(Ok(Message::Text(text))) if frames.is_some() => match serde_json::from_str::<ClientCommand>(&text) {
                         Ok(ClientCommand::End) => { frames.take(); },
                         _ => {
-                            send(ws, streaming::Event::Error { message: "Invalid stream command" }).await?;
+                            send_json(ws, streaming::Event::Error { message: "Invalid stream command" }).await?;
                         }
                     },
+                    Some(Ok(Message::Text(_) | Message::Binary(_))) => {}
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                     _ => return Err(speech::Error::Unavailable),
                 },
                 event = output.next() => match event? {
-                    Some(event) => send(ws, event).await?,
-                    None => return send(ws, streaming::Event::Done).await,
+                    Some(event) => send_json(ws, event).await?,
+                    None => return send_json(ws, streaming::Event::Done).await,
                 },
             }
         }
@@ -101,12 +110,39 @@ enum ClientCommand {
     End,
 }
 
-async fn send(ws: &mut WebSocket, event: streaming::Event) -> Result<(), speech::Error> {
+pub(super) async fn send_json(
+    ws: &mut WebSocket,
+    event: impl serde::Serialize,
+) -> Result<(), speech::Error> {
     let payload = serde_json::to_string(&event).map_err(|_| speech::Error::Internal)?;
-    timeout(IO_TIMEOUT, ws.send(Message::Text(payload.into())))
+    send_message(ws, Message::Text(payload.into())).await
+}
+
+pub(super) async fn send_message(
+    ws: &mut WebSocket,
+    message: Message,
+) -> Result<(), speech::Error> {
+    timeout(IO_TIMEOUT, ws.send(message))
         .await
         .map_err(|_| speech::Error::Unavailable)?
         .map_err(|_| speech::Error::Unavailable)
+}
+
+pub(super) async fn close_audio_stream(ws: &mut WebSocket) {
+    let close = Message::Close(Some(CloseFrame {
+        code: close_code::NORMAL,
+        reason: "".into(),
+    }));
+    if send_message(ws, close).await.is_ok() {
+        let _ = timeout(IO_TIMEOUT, async {
+            while let Some(Ok(message)) = ws.recv().await {
+                if matches!(message, Message::Close(_)) {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
 }
 
 #[cfg(test)]
@@ -120,7 +156,7 @@ mod tests {
             r#"{"type":"config","sample_rate":48000,"language":"en","partials":false,"partial_stride_ms":700}"#,
         ).unwrap();
         assert!(matches!(config, ClientCommand::Config(settings)
-            if settings.sample_rate == 48_000 && settings._language == "en" && !settings.partials));
+            if settings.sample_rate == 48_000 && settings.language == "en" && !settings.partials));
         assert!(matches!(
             serde_json::from_str::<ClientCommand>(r#"{"type":"end"}"#).unwrap(),
             ClientCommand::End

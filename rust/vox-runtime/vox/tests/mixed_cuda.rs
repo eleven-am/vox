@@ -284,6 +284,7 @@ async fn final_text(stream: &mut tonic::Streaming<wire::ConverseServerMessage>) 
         match next_reply(stream).await {
             Reply::TranscriptDone(event) => {
                 assert!(event.preview_id.is_none(), "previews are opt-in");
+                assert!(event.words.is_empty(), "word timestamps are opt-in");
                 return event.transcript;
             }
             Reply::TurnPreview(_) | Reply::TurnPreviewRevoked(_) => {

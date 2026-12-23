@@ -1,35 +1,28 @@
-use vox_stt::SAMPLE_RATE;
+use vox_stt::{ConversationOptions, SAMPLE_RATE};
 
 use crate::grpc::wire::{ConversationSessionUpdate, ConversationTurnPolicy};
-use crate::speech::PARAKEET_MODEL;
 
 pub(super) const VAD: &str = "silero";
 pub(super) const TURN_DETECTOR: &str = "smart-turn";
 pub(super) struct Settings {
     pub sample_rate: u32,
+    pub language: String,
     pub allow_interruptions: bool,
     pub partial_interrupts: bool,
     pub turn_profile: String,
-    pub turn_previews: bool,
-    pub speech_context: bool,
+    pub recognition: ConversationOptions,
 }
 
 impl Settings {
     pub fn from_update(update: ConversationSessionUpdate) -> Result<Self, &'static str> {
-        if !allowed(
-            crate::models::canonical_name(&update.stt_model),
-            PARAKEET_MODEL,
-        ) || !allowed(&update.vad_backend, VAD)
+        if !allowed(&update.vad_backend, VAD)
             || !allowed(&update.turn_detector, TURN_DETECTOR)
             || !matches!(
                 update.turn_profile.as_str(),
                 "" | "default" | "browser_default"
             )
         {
-            return Err("unsupported recognition model, detector, or profile");
-        }
-        if update.include_word_timestamps {
-            return Err("word timestamps are unavailable for this conversation service");
+            return Err("unsupported detector or profile");
         }
         let sample_rate = if update.sample_rate == 0 {
             SAMPLE_RATE
@@ -58,10 +51,18 @@ impl Settings {
         }
         Ok(Self {
             sample_rate,
+            language: if update.language.is_empty() {
+                "en".into()
+            } else {
+                update.language
+            },
             allow_interruptions: policy.allow_interrupt_while_speaking.unwrap_or(true),
             partial_interrupts: policy.partial_interrupts.unwrap_or(true),
-            turn_previews: update.turn_previews,
-            speech_context: update.speech_context,
+            recognition: ConversationOptions {
+                turn_previews: update.turn_previews,
+                capture_context: update.speech_context,
+                word_timestamps: update.include_word_timestamps,
+            },
             turn_profile: if update.turn_profile.is_empty() {
                 "default".into()
             } else {
@@ -86,6 +87,18 @@ fn allowed(value: &str, expected: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversation_language_uses_the_configured_hint_or_english_default() {
+        let defaults = Settings::from_update(ConversationSessionUpdate::default()).unwrap();
+        assert_eq!(defaults.language, "en");
+        let configured = Settings::from_update(ConversationSessionUpdate {
+            language: "en-gb".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(configured.language, "en-gb");
+    }
 
     #[test]
     fn conversation_policy_does_not_advertise_a_silence_commit_delay() {
