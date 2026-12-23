@@ -20,10 +20,9 @@ use tokio::{
     sync::{mpsc, Mutex},
     time::timeout,
 };
-use tonic::{Code, Status};
 
-use super::{protocol, Call, Control, ControlCommand, ControlEvent, Rtc};
-use crate::auth;
+use super::{protocol, recoverable_code, Call, Control, ControlCommand, ControlEvent, Rtc};
+use crate::{auth, conversation::Error};
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -92,14 +91,14 @@ async fn create(
     body: Option<Json<BootstrapRequest>>,
 ) -> Response {
     if !auth::allowed_http(app.key.as_deref(), &headers, &uri) {
-        return api_error(Status::unauthenticated("missing or invalid API key"));
+        return unauthorized();
     }
     let session = match app.rtc.registry.create(
         Control::PondSocket,
         body.and_then(|body| body.browser_events),
     ) {
         Ok(session) => session,
-        Err(error) => return api_error(error),
+        Err(error) => return api_error(http_status(&error), error.message()),
     };
     let ice_servers: Vec<_> = session
         .ice_servers
@@ -126,11 +125,16 @@ async fn upgrade(
     websocket: WebSocketUpgrade,
 ) -> Response {
     if !auth::allowed_http(app.key.as_deref(), &headers, &uri) {
-        return api_error(Status::unauthenticated("missing or invalid API key"));
+        return unauthorized();
     }
     let (websocket, permit) = match configure_websocket_upgrade(websocket, &app.endpoint) {
         Ok(configured) => configured,
-        Err(_) => return api_error(Status::resource_exhausted("Too many control connections")),
+        Err(_) => {
+            return api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many control connections",
+            )
+        }
     };
     websocket.on_upgrade(move |socket| {
         handle_socket_with_permit(
@@ -145,23 +149,25 @@ async fn upgrade(
     })
 }
 
-fn status(code: Code) -> StatusCode {
-    match code {
-        Code::Unauthenticated => StatusCode::UNAUTHORIZED,
-        Code::NotFound => StatusCode::NOT_FOUND,
-        Code::FailedPrecondition | Code::AlreadyExists => StatusCode::CONFLICT,
-        Code::ResourceExhausted => StatusCode::TOO_MANY_REQUESTS,
-        Code::InvalidArgument => StatusCode::BAD_REQUEST,
-        _ => StatusCode::SERVICE_UNAVAILABLE,
+/// The HTTP status a bootstrap or join failure is reported with.
+fn http_status(error: &Error) -> StatusCode {
+    match error {
+        Error::Invalid(_) => StatusCode::BAD_REQUEST,
+        Error::NotFound(_) => StatusCode::NOT_FOUND,
+        Error::Conflict(_) => StatusCode::CONFLICT,
+        Error::Busy(_) => StatusCode::TOO_MANY_REQUESTS,
+        Error::Deadline(_) | Error::Closed(_) | Error::Unavailable(_) | Error::Internal(_) => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
     }
 }
 
-fn api_error(error: Status) -> Response {
-    (
-        status(error.code()),
-        Json(json!({"detail":error.message()})),
-    )
-        .into_response()
+fn unauthorized() -> Response {
+    api_error(StatusCode::UNAUTHORIZED, "missing or invalid API key")
+}
+
+fn api_error(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({"detail":message}))).into_response()
 }
 
 fn pond_error(error: pondsocket::PondError) -> io::Error {
@@ -231,7 +237,7 @@ impl JoinHandler for Join {
             Err(error) => {
                 drop(calls);
                 return ctx
-                    .decline(status(error.code()).as_u16(), error.message())
+                    .decline(http_status(&error).as_u16(), error.message())
                     .await;
             }
         };
@@ -334,7 +340,7 @@ impl EventHandler for Receive {
             .get(&ctx.channel.name)
             .filter(|call| call.user == ctx.user.id)
             .map(|call| call.commands.clone());
-        let result: Result<(), Status> = match commands {
+        let result: Result<(), Error> = match commands {
             Some(commands) => match protocol::browser_command(
                 &ctx.event.event,
                 ctx.event.payload.clone(),
@@ -342,18 +348,18 @@ impl EventHandler for Receive {
             ) {
                 Ok(command) => match timeout(SEND_TIMEOUT, commands.send(command)).await {
                     Ok(Ok(())) => return Ok(()),
-                    Ok(Err(_)) => Err(Status::failed_precondition("Control session is closed")),
-                    Err(_) => Err(Status::resource_exhausted("Control session queue stalled")),
+                    Ok(Err(_)) => Err(Error::Closed("Control session is closed".into())),
+                    Err(_) => Err(Error::Busy("Control session queue stalled".into())),
                 },
                 Err(error) => Err(error),
             },
-            None => Err(Status::not_found("Control session is not attached")),
+            None => Err(Error::NotFound("Control session is not attached".into())),
         };
         let error = result.unwrap_err();
         ctx.reply(
             "error",
             json!({
-                "code":"command_invalid", "message":error.message(), "recoverable":true,
+                "code":recoverable_code(&error), "message":error.message(), "recoverable":true,
             }),
         )
         .await

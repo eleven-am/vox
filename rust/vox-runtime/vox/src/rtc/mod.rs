@@ -12,12 +12,11 @@ mod session;
 use std::{io, net::SocketAddr, sync::Arc};
 
 use tokio::sync::mpsc;
-use tonic::Status;
 use vox_stt::SmartTurn;
 use webrtc::peer_connection::RTCIceCandidateInit;
 
 use self::{protocol::ApplicationEvent, registry::Registry};
-use crate::{grpc::wire, Vox};
+use crate::{conversation::Error, grpc::wire, Vox};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Control {
@@ -80,12 +79,12 @@ impl ControlCommand {
 }
 
 impl ControlEvent {
-    /// A signaling error for `generation`: `command_invalid` when the session
-    /// keeps running, `session_failed` when it ends.
-    fn error(error: Status, recoverable: bool, generation: Option<u64>) -> Self {
+    /// A signaling error for `generation`: `session_failed` when the session
+    /// ends, otherwise the [`recoverable_code`] of what went wrong.
+    fn error(error: Error, recoverable: bool, generation: Option<u64>) -> Self {
         Self::Error {
             code: if recoverable {
-                "command_invalid"
+                recoverable_code(&error)
             } else {
                 "session_failed"
             },
@@ -93,6 +92,17 @@ impl ControlEvent {
             recoverable,
             generation,
         }
+    }
+}
+
+/// The code of a failed control command that leaves the session running:
+/// `command_invalid` when the client must correct its request, and
+/// `command_failed` when the server could not carry out a valid one.
+fn recoverable_code(error: &Error) -> &'static str {
+    if error.client_correctable() {
+        "command_invalid"
+    } else {
+        "command_failed"
     }
 }
 
@@ -128,7 +138,7 @@ impl Rtc {
         wire::rtc_service_server::RtcServiceServer::new(grpc::Service::new(self.clone(), key))
     }
 
-    fn attach(self: &Arc<Self>, id: &str, control: Control) -> Result<Call, Status> {
+    fn attach(self: &Arc<Self>, id: &str, control: Control) -> Result<Call, Error> {
         Ok(self.start(id, self.registry.attach(id, control)?))
     }
 

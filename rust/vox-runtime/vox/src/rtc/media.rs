@@ -10,7 +10,6 @@ use tokio::{
     sync::{mpsc, Notify},
     time::{interval, MissedTickBehavior},
 };
-use tonic::Status;
 use webrtc::media_stream::{
     track_local::{static_rtp::TrackLocalStaticRTP, TrackLocal},
     track_remote::{TrackRemote, TrackRemoteEvent},
@@ -20,7 +19,7 @@ use super::echo::EchoCancellerSession;
 use crate::{
     conversation::{
         spoken_history::{History, Snapshot},
-        OutputPlayout,
+        Error, OutputPlayout,
     },
     grpc::wire::{self, converse_client_message::Msg as Command},
 };
@@ -64,10 +63,10 @@ impl Playout {
         }
     }
 
-    pub(super) fn enqueue(&self, audio: wire::ConversationAudioDelta) -> Result<(), Status> {
+    pub(super) fn enqueue(&self, audio: wire::ConversationAudioDelta) -> Result<(), Error> {
         if audio.sample_rate != RATE || audio.audio.len() % 2 != 0 {
-            return Err(Status::invalid_argument(
-                "RTC playout requires 48 kHz mono PCM",
+            return Err(Error::Invalid(
+                "RTC playout requires 48 kHz mono PCM".into(),
             ));
         }
         let samples = audio
@@ -77,12 +76,12 @@ impl Playout {
         let mut queue = self
             .state
             .lock()
-            .map_err(|_| Status::internal("RTC playout unavailable"))?;
+            .map_err(|_| Error::Internal("RTC playout unavailable".into()))?;
         if queue.response.as_deref() != Some(audio.response_id.as_str()) {
             return Ok(());
         }
         if samples.len() > MAX_SAMPLES - queue.frames.len() {
-            return Err(Status::resource_exhausted("RTC playout queue is full"));
+            return Err(Error::Busy("RTC playout queue is full".into()));
         }
         queue.frames.extend(samples);
         queue.sequence = queue.sequence.max(audio.sequence);
@@ -106,7 +105,7 @@ impl Playout {
         }
     }
 
-    fn frame(&self) -> Result<Frame, Status> {
+    fn frame(&self) -> Result<Frame, Error> {
         let mut frame = Frame {
             pcm: [0; FRAME],
             from_response: None,
@@ -115,7 +114,7 @@ impl Playout {
         let mut queue = self
             .state
             .lock()
-            .map_err(|_| Status::internal("RTC playout unavailable"))?;
+            .map_err(|_| Error::Internal("RTC playout unavailable".into()))?;
         if queue.suspended.is_none() && !queue.frames.is_empty() {
             frame.from_response = queue.response.clone();
             queue.awaiting_send = true;
@@ -130,11 +129,11 @@ impl Playout {
         Ok(frame)
     }
 
-    fn sent(&self, frame: &Frame) -> Result<(), Status> {
+    fn sent(&self, frame: &Frame) -> Result<(), Error> {
         let mut queue = self
             .state
             .lock()
-            .map_err(|_| Status::internal("RTC playout unavailable"))?;
+            .map_err(|_| Error::Internal("RTC playout unavailable".into()))?;
         if let (Some(response), Some(sent)) = (&queue.response, &frame.from_response) {
             if Arc::ptr_eq(response, sent) {
                 if let Some(history) = &mut queue.history {
@@ -219,7 +218,7 @@ pub(super) async fn send_audio(
     ssrc: u32,
     payload_type: u8,
     echo: Arc<EchoCancellerSession>,
-) -> Result<(), Status> {
+) -> Result<(), Error> {
     let mut encoder = Encoder::new(RATE, Channels::Mono, Application::Voip).map_err(codec_error)?;
     let mut tick = interval(Duration::from_millis(20));
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -242,8 +241,8 @@ pub(super) async fn send_audio(
         };
         tokio::time::timeout(Duration::from_secs(2), track.write_rtp(packet))
             .await
-            .map_err(|_| Status::deadline_exceeded("RTC audio sender stalled"))?
-            .map_err(|_| Status::unavailable("RTC audio sender closed"))?;
+            .map_err(|_| Error::Deadline("RTC audio sender stalled".into()))?
+            .map_err(|_| Error::Unavailable("RTC audio sender closed".into()))?;
         playout.sent(&frame)?;
         echo.remember_playout(&frame.pcm)?;
         sequence = sequence.wrapping_add(1);
@@ -255,7 +254,7 @@ pub(super) async fn receive_audio(
     track: Arc<dyn TrackRemote>,
     input: mpsc::Sender<Command>,
     echo: Arc<EchoCancellerSession>,
-) -> Result<(), Status> {
+) -> Result<(), Error> {
     let mut decoder = Decoder::new(RATE, Channels::Mono).map_err(codec_error)?;
     let mut samples = [0i16; 5760];
     let mut next_timestamp = None;
@@ -263,7 +262,7 @@ pub(super) async fn receive_audio(
         let packet = match event {
             TrackRemoteEvent::OnRtpPacket(packet) => packet,
             TrackRemoteEvent::OnEnded | TrackRemoteEvent::OnError => {
-                return Err(Status::unavailable("RTC microphone track ended"));
+                return Err(Error::Unavailable("RTC microphone track ended".into()));
             }
             _ => continue,
         };
@@ -285,10 +284,10 @@ pub(super) async fn receive_audio(
         let pcm16 = cleaned.into_iter().flat_map(i16::to_le_bytes).collect();
         append_pcm(&input, pcm16).await?;
     }
-    Err(Status::unavailable("RTC microphone track closed"))
+    Err(Error::Unavailable("RTC microphone track closed".into()))
 }
 
-async fn append_pcm(input: &mpsc::Sender<Command>, pcm16: Vec<u8>) -> Result<(), Status> {
+async fn append_pcm(input: &mpsc::Sender<Command>, pcm16: Vec<u8>) -> Result<(), Error> {
     tokio::time::timeout(
         Duration::from_secs(2),
         input.send(Command::AudioAppend(wire::ConversationAudioAppend {
@@ -297,12 +296,12 @@ async fn append_pcm(input: &mpsc::Sender<Command>, pcm16: Vec<u8>) -> Result<(),
         })),
     )
     .await
-    .map_err(|_| Status::resource_exhausted("RTC microphone queue stalled"))?
-    .map_err(|_| Status::cancelled("RTC session ended"))
+    .map_err(|_| Error::Busy("RTC microphone queue stalled".into()))?
+    .map_err(|_| Error::Closed("RTC session ended".into()))
 }
 
-fn codec_error(_: opus::Error) -> Status {
-    Status::internal("RTC Opus codec failed")
+fn codec_error(_: opus::Error) -> Error {
+    Error::Internal("RTC Opus codec failed".into())
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 use rtc::sdp::description::{media::MediaDescription, session::SessionDescription};
-use tonic::Status;
 use webrtc::peer_connection::{RTCIceCandidateInit, RTCSessionDescription};
+
+use crate::conversation::Error;
 
 const ICE_UFRAG: &str = "ice-ufrag";
 const ICE_PASSWORD: &str = "ice-pwd";
@@ -14,7 +15,7 @@ pub(super) struct BundleTransport {
 impl BundleTransport {
     pub(super) fn remote_offer(
         offer: RTCSessionDescription,
-    ) -> Result<(RTCSessionDescription, Option<Self>), Status> {
+    ) -> Result<(RTCSessionDescription, Option<Self>), Error> {
         let mut description = parse(&offer)?;
         let mut groups = bundle_groups(&description);
         let Some(members) = groups.next().filter(|_| groups.next().is_none()) else {
@@ -33,10 +34,10 @@ impl BundleTransport {
                     && has_transport(section)
                     && section.attribute("bundle-only").is_none()
             })
-            .ok_or_else(|| Status::invalid_argument("Invalid initial BUNDLE transport tag"))?;
+            .ok_or_else(|| Error::Invalid("Invalid initial BUNDLE transport tag".into()))?;
         let (Some(ufrag), Some(password)) = credentials(&description, tagged) else {
-            return Err(Status::invalid_argument(
-                "Missing ICE credentials on BUNDLE transport",
+            return Err(Error::Invalid(
+                "Missing ICE credentials on BUNDLE transport".into(),
             ));
         };
         if transport_sections(&description)
@@ -50,13 +51,11 @@ impl BundleTransport {
             .is_some_and(|first| std::ptr::eq(first, tagged))
             || tagged.attribute("inactive").is_some()
         {
-            return Err(Status::invalid_argument(
-                "Independent ICE credentials require the first active media section as the BUNDLE tag",
-            ));
+            return Err(Error::Invalid("Independent ICE credentials require the first active media section as the BUNDLE tag".into()));
         }
         if transport_sections(&description).any(|section| !member(section, &members)) {
-            return Err(Status::invalid_argument(
-                "RTC does not support independent media transports outside the BUNDLE group",
+            return Err(Error::Invalid(
+                "RTC does not support independent media transports outside the BUNDLE group".into(),
             ));
         }
         let mut credentials_by_ufrag = std::collections::BTreeMap::new();
@@ -68,8 +67,8 @@ impl BundleTransport {
                 .insert(ufrag, password)
                 .is_some_and(|existing| existing != password)
         }) {
-            return Err(Status::invalid_argument(
-                "Invalid initial BUNDLE ICE credentials",
+            return Err(Error::Invalid(
+                "Invalid initial BUNDLE ICE credentials".into(),
             ));
         }
         let transport = Self {
@@ -95,8 +94,8 @@ impl BundleTransport {
                 .attribute(ICE_PASSWORD)
                 .is_some_and(|value| value.as_str() != password)
         {
-            return Err(Status::invalid_argument(
-                "Conflicting session-level BUNDLE ICE credentials",
+            return Err(Error::Invalid(
+                "Conflicting session-level BUNDLE ICE credentials".into(),
             ));
         }
         let member_ids: Vec<_> = members.into_iter().map(str::to_owned).collect();
@@ -117,18 +116,18 @@ impl BundleTransport {
             });
         }
         let offer = RTCSessionDescription::offer(description.marshal())
-            .map_err(|_| Status::invalid_argument("Invalid BUNDLE SDP offer"))?;
+            .map_err(|_| Error::Invalid("Invalid BUNDLE SDP offer".into()))?;
         Ok((offer, Some(transport)))
     }
 
-    pub(super) fn verify_answer(&self, answer: &RTCSessionDescription) -> Result<(), Status> {
+    pub(super) fn verify_answer(&self, answer: &RTCSessionDescription) -> Result<(), Error> {
         if bundle_groups(&parse(answer)?)
             .next()
             .and_then(|mut group| group.next())
             != Some(self.tag.as_str())
         {
-            return Err(Status::invalid_argument(
-                "RTC answer selected a different BUNDLE transport",
+            return Err(Error::Invalid(
+                "RTC answer selected a different BUNDLE transport".into(),
             ));
         }
         Ok(())
@@ -161,10 +160,10 @@ impl BundleTransport {
     }
 }
 
-fn parse(description: &RTCSessionDescription) -> Result<SessionDescription, Status> {
+fn parse(description: &RTCSessionDescription) -> Result<SessionDescription, Error> {
     description
         .unmarshal()
-        .map_err(|_| Status::invalid_argument("Invalid RTC SDP"))
+        .map_err(|_| Error::Invalid("Invalid RTC SDP".into()))
 }
 
 fn bundle_groups(

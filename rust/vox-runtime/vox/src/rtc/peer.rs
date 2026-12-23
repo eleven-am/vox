@@ -16,7 +16,6 @@ use rtc::{
     },
 };
 use tokio::sync::mpsc;
-use tonic::Status;
 use uuid::Uuid;
 use webrtc::{
     data_channel::DataChannel,
@@ -34,7 +33,7 @@ use webrtc::{
 };
 
 use super::{bundle::BundleTransport, media::RATE};
-use crate::grpc::wire;
+use crate::{conversation::Error, grpc::wire};
 
 pub(super) enum PeerEvent {
     Candidate {
@@ -79,12 +78,12 @@ impl Peer {
         ice: Vec<wire::RtcIceServer>,
         udp: SocketAddr,
         events: mpsc::Sender<PeerEvent>,
-    ) -> Result<(Self, wire::RtcSessionDescription), Status> {
+    ) -> Result<(Self, wire::RtcSessionDescription), Error> {
         if offer.r#type != "offer" || offer.sdp.is_empty() || offer.sdp.len() > 64 * 1024 {
-            return Err(Status::invalid_argument("RTC requires a bounded SDP offer"));
+            return Err(Error::Invalid("RTC requires a bounded SDP offer".into()));
         }
         let offer = RTCSessionDescription::offer(offer.sdp)
-            .map_err(|_| Status::invalid_argument("Invalid RTC SDP offer"))?;
+            .map_err(|_| Error::Invalid("Invalid RTC SDP offer".into()))?;
         let (offer, bundle_transport) = BundleTransport::remote_offer(offer)?;
         let mut engine = MediaEngine::default();
         engine
@@ -156,7 +155,7 @@ impl Peer {
         };
         let accepted = tokio::time::timeout(Duration::from_secs(2), peer.accept(offer))
             .await
-            .unwrap_or_else(|_| Err(Status::deadline_exceeded("RTC negotiation timed out")));
+            .unwrap_or_else(|_| Err(Error::Deadline("RTC negotiation timed out".into())));
         match accepted {
             Ok((answer, payload_type)) => {
                 peer.payload_type = payload_type;
@@ -172,7 +171,7 @@ impl Peer {
     async fn accept(
         &self,
         offer: RTCSessionDescription,
-    ) -> Result<(wire::RtcSessionDescription, u8), Status> {
+    ) -> Result<(wire::RtcSessionDescription, u8), Error> {
         self.connection
             .set_remote_description(offer)
             .await
@@ -203,7 +202,7 @@ impl Peer {
             .codecs
             .into_iter()
             .find(|codec| codec.rtp_codec.mime_type.eq_ignore_ascii_case("audio/opus"))
-            .ok_or_else(|| Status::invalid_argument("RTC offer must negotiate Opus audio"))?
+            .ok_or_else(|| Error::Invalid("RTC offer must negotiate Opus audio".into()))?
             .payload_type;
         Ok((
             wire::RtcSessionDescription {
@@ -217,7 +216,7 @@ impl Peer {
     pub(super) async fn add_candidate(
         &self,
         candidate: Option<RTCIceCandidateInit>,
-    ) -> Result<(), Status> {
+    ) -> Result<(), Error> {
         match candidate {
             Some(candidate)
                 if self
@@ -231,7 +230,7 @@ impl Peer {
                 .connection
                 .add_ice_candidate(candidate)
                 .await
-                .map_err(|_| Status::invalid_argument("Invalid remote RTC ICE candidate")),
+                .map_err(|_| Error::Invalid("Invalid remote RTC ICE candidate".into())),
             None => Ok(()),
         }
     }
@@ -352,7 +351,7 @@ impl PeerConnectionEventHandler for Handler {
     }
 }
 
-fn peer_error(stage: &'static str, error: webrtc::error::Error) -> Status {
+fn peer_error(stage: &'static str, error: webrtc::error::Error) -> Error {
     if std::env::var_os("VOX_RTC_TRACE_NEGOTIATION").is_some_and(|value| value == "1") {
         let debug = format!("{error:?}");
         let kind = debug.split(['(', ' ', '{']).next().unwrap_or_default();
@@ -366,7 +365,7 @@ fn peer_error(stage: &'static str, error: webrtc::error::Error) -> Status {
         };
         tracing::info!("VOX_RTC_NEGOTIATION stage={stage} error_kind={kind}");
     }
-    Status::unavailable("RTC peer operation failed")
+    Error::Unavailable("RTC peer operation failed".into())
 }
 
 fn opus() -> RTCRtpCodec {

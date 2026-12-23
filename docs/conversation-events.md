@@ -292,8 +292,14 @@ conversation commands sent before the session is configured get the same error,
 with the command's `generation_id`, and audio sent before then is dropped. gRPC
 `Converse`, as in Python, requires `session_update` as its first message and ends
 the call otherwise.
-`rtc.signaling_error` carries `code` (`command_invalid`, or `session_failed` when
-the session ends), `message`, `recoverable` and the negotiation `generation`.
+`rtc.signaling_error` carries `code`, `message`, `recoverable` and the
+negotiation `generation`. The code is `session_failed` when the session ends,
+`command_invalid` when the client must correct its request (a malformed offer
+or candidate, or a stale negotiation generation), and `command_failed` when
+the server could not carry out a valid one (peer setup, ICE configuration, a
+negotiation timeout or a full queue); the session stays open after either.
+A PondSocket control command the server cannot deliver to the session is
+answered with an `error` reply using the same two recoverable codes.
 Without a speech-context analyzer, a session that asks for speech context still
 opens; each final transcript then carries the failed payload with `speaker` and
 `sounds` unavailable, as Python does. An empty `response.delta` is rejected as
@@ -1119,6 +1125,7 @@ Error codes:
 | `response_already_active` | yes | `response.start` while another generation is running. Cancel or finish the active response first. |
 | `response_failed` | yes | TTS synthesis failed for the active response. That response is over; the session remains usable. |
 | `command_invalid` | yes | One malformed or inapplicable command payload. Fix the payload and continue. |
+| `command_failed` | yes | Rust Vox RTC control only: the server could not carry out a valid control command. Retry it or renegotiate; the session remains usable. |
 | `session_failed` | no | Unrecoverable session error. Close and recreate the conversation session. |
 
 `response_failed` is a Vox extension beyond the initial stabilization contract

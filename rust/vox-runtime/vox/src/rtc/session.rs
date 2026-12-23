@@ -6,7 +6,6 @@ use tokio::{
     task::JoinSet,
     time::{timeout, Instant},
 };
-use tonic::Status;
 use webrtc::{
     data_channel::{DataChannel, DataChannelEvent},
     peer_connection::RTCIceCandidateInit,
@@ -21,7 +20,7 @@ use super::{
     ControlCommand, ControlEvent, Rtc,
 };
 use crate::{
-    conversation,
+    conversation::{self, Error},
     grpc::wire::{
         self, converse_client_message::Msg as Command, converse_server_message::Msg as Event,
     },
@@ -87,7 +86,7 @@ struct Session {
     playout: Arc<Playout>,
     echo: Option<Arc<EchoCancellerSession>>,
     microphone: bool,
-    media_tasks: JoinSet<Result<(), Status>>,
+    media_tasks: JoinSet<Result<(), Error>>,
     rec: mpsc::Receiver<Command>,
     record: mpsc::Sender<Command>,
     conversation_input: Option<mpsc::Sender<Option<Command>>>,
@@ -140,7 +139,7 @@ impl Session {
     async fn drive(
         &mut self,
         commands: &mut mpsc::Receiver<ControlCommand>,
-    ) -> Result<String, Status> {
+    ) -> Result<String, Error> {
         if self.media {
             self.publish(ControlEvent::Attached).await?;
         }
@@ -154,7 +153,7 @@ impl Session {
                 _ = tokio::time::sleep_until(self.connect_until),
                     if (self.media && self.peer.is_some() && !self.connected)
                         || (!self.media && self.conversation_input.is_none()) => {
-                    return Err(Status::deadline_exceeded("RTC connection timed out"));
+                    return Err(Error::Deadline("RTC connection timed out".into()));
                 },
                 command = commands.recv(), if pending.is_none() => match command {
                     Some(ControlCommand::Close(reason)) => return Ok(if reason.is_empty() { "client_close".into() } else { reason }),
@@ -198,7 +197,7 @@ impl Session {
                 },
                 Some(event) = self.conversation_output.recv() => self.conversation_event(event).await?,
                 Some(result) = self.conversation_task.join_next(), if !self.conversation_task.is_empty() => {
-                    result.map_err(|_| Status::internal("RTC conversation task failed"))??;
+                    result.map_err(|_| Error::Internal("RTC conversation task failed".into()))??;
                     while let Ok(event) = self.conversation_output.try_recv() {
                         self.conversation_event(event).await?;
                     }
@@ -207,7 +206,7 @@ impl Session {
                 Some(result) = self.media_tasks.join_next(), if !self.media_tasks.is_empty() => {
                     match result {
                         Err(error) if error.is_cancelled() => (),
-                        Err(_) => return Err(Status::internal("RTC media task failed")),
+                        Err(_) => return Err(Error::Internal("RTC media task failed".into())),
                         Ok(result) => result?,
                     }
                 },
@@ -223,7 +222,7 @@ impl Session {
         }
     }
 
-    async fn command(&mut self, command: ControlCommand) -> Result<(), Status> {
+    async fn command(&mut self, command: ControlCommand) -> Result<(), Error> {
         match command {
             ControlCommand::Offer(offer) => self.offer(offer).await,
             ControlCommand::Candidate {
@@ -235,12 +234,12 @@ impl Session {
                 self.flush_browser_event().await
             }
             ControlCommand::ToBrowser(_) => {
-                Err(Status::invalid_argument("Invalid browser event name"))
+                Err(Error::Invalid("Invalid browser event name".into()))
             }
-            ControlCommand::Conversation(_) => {
-                Err(Status::internal("RTC conversation command was not routed"))
-            }
-            ControlCommand::Close(_) => Err(Status::internal("RTC close was not routed")),
+            ControlCommand::Conversation(_) => Err(Error::Internal(
+                "RTC conversation command was not routed".into(),
+            )),
+            ControlCommand::Close(_) => Err(Error::Internal("RTC close was not routed".into())),
         }
     }
 
@@ -284,22 +283,18 @@ impl Session {
         self.peer.as_ref().and_then(|peer| peer.generation)
     }
 
-    async fn offer(&mut self, offer: wire::RtcControlOffer) -> Result<(), Status> {
+    async fn offer(&mut self, offer: wire::RtcControlOffer) -> Result<(), Error> {
         let generation = offer.generation;
         match self.peer.as_ref() {
             None if !offer.restart => (),
             Some(peer) if offer.restart && generation.is_some() && generation > peer.generation => {
                 ()
             }
-            _ => {
-                return Err(Status::failed_precondition(
-                    "Invalid RTC negotiation generation",
-                ))
-            }
+            _ => return Err(Error::Conflict("Invalid RTC negotiation generation".into())),
         }
         let description = offer
             .offer
-            .ok_or_else(|| Status::invalid_argument("Missing RTC offer"))?;
+            .ok_or_else(|| Error::Invalid("Missing RTC offer".into()))?;
         let ice = self.rtc.registry.server_ice()?;
         let (callback, callbacks) = mpsc::channel(128);
         let (peer, answer) =
@@ -346,12 +341,12 @@ impl Session {
         &mut self,
         candidate: Option<RTCIceCandidateInit>,
         generation: Option<u64>,
-    ) -> Result<(), Status> {
+    ) -> Result<(), Error> {
         if candidate
             .as_ref()
             .is_some_and(|candidate| candidate.candidate.len() > 4096)
         {
-            return Err(Status::invalid_argument("RTC ICE candidate is too large"));
+            return Err(Error::Invalid("RTC ICE candidate is too large".into()));
         }
         if let Some(peer) = self.peer.as_ref() {
             if peer.generation == generation {
@@ -362,15 +357,13 @@ impl Session {
             }
         }
         if self.remote_candidates.len() >= MAX_PENDING_CANDIDATES {
-            return Err(Status::resource_exhausted(
-                "Too many pending RTC ICE candidates",
-            ));
+            return Err(Error::Busy("Too many pending RTC ICE candidates".into()));
         }
         self.remote_candidates.push((generation, candidate));
         Ok(())
     }
 
-    async fn peer_event(&mut self, event: PeerEvent) -> Result<Option<&'static str>, Status> {
+    async fn peer_event(&mut self, event: PeerEvent) -> Result<Option<&'static str>, Error> {
         let Some(peer) = &self.peer else {
             return Ok(None);
         };
@@ -388,7 +381,7 @@ impl Session {
         let echo = self
             .echo
             .as_ref()
-            .ok_or_else(|| Status::internal("RTC peer audio was not initialized"))?;
+            .ok_or_else(|| Error::Internal("RTC peer audio was not initialized".into()))?;
         match event {
             PeerEvent::Connected { .. } if !self.connected => {
                 self.connected = true;
@@ -438,7 +431,7 @@ impl Session {
         Ok(None)
     }
 
-    async fn conversation_event(&mut self, event: Event) -> Result<(), Status> {
+    async fn conversation_event(&mut self, event: Event) -> Result<(), Error> {
         if let Event::SessionCreated(session) = event {
             return self
                 .publish(ControlEvent::SessionConfigured {
@@ -462,7 +455,7 @@ impl Session {
         }
     }
 
-    async fn publish_conversation(&self, event: Event) -> Result<(), Status> {
+    async fn publish_conversation(&self, event: Event) -> Result<(), Error> {
         if self.browser_events {
             if let Some(event) = protocol::native_event(&event, &self.id) {
                 if let Some(channel) = &self.data {
@@ -473,24 +466,22 @@ impl Session {
         self.publish(ControlEvent::Conversation(event)).await
     }
 
-    fn queue_browser_event(&mut self, event: &ApplicationEvent) -> Result<(), Status> {
+    fn queue_browser_event(&mut self, event: &ApplicationEvent) -> Result<(), Error> {
         let payload = json!(event).to_string();
         if payload.len() > BROWSER_MESSAGE_BYTES {
-            return Err(Status::resource_exhausted("Browser event is too large"));
+            return Err(Error::Invalid("Browser event is too large".into()));
         }
         if self.pending_browser.len() >= MAX_QUEUED_BROWSER_EVENTS
             || self.pending_browser_bytes + payload.len() > MAX_QUEUED_BROWSER_BYTES
         {
-            return Err(Status::resource_exhausted(
-                "Too many pending browser events",
-            ));
+            return Err(Error::Busy("Too many pending browser events".into()));
         }
         self.pending_browser_bytes += payload.len();
         self.pending_browser.push_back(payload);
         Ok(())
     }
 
-    async fn flush_browser_event(&mut self) -> Result<(), Status> {
+    async fn flush_browser_event(&mut self) -> Result<(), Error> {
         let Some(channel) = &self.data else {
             return Ok(());
         };
@@ -504,19 +495,20 @@ impl Session {
         Ok(())
     }
 
-    async fn publish(&self, event: ControlEvent) -> Result<(), Status> {
+    async fn publish(&self, event: ControlEvent) -> Result<(), Error> {
         send(&self.output, event).await
     }
 }
 
 async fn reserve_conversation(
     input: Option<&mpsc::Sender<Option<Command>>>,
-) -> Result<mpsc::Permit<'_, Option<Command>>, Status> {
-    let input = input.ok_or_else(|| Status::internal("RTC conversation input unavailable"))?;
+) -> Result<mpsc::Permit<'_, Option<Command>>, Error> {
+    let input =
+        input.ok_or_else(|| Error::Internal("RTC conversation input unavailable".into()))?;
     input
         .reserve()
         .await
-        .map_err(|_| Status::cancelled("RTC conversation closed"))
+        .map_err(|_| Error::Closed("RTC conversation closed".into()))
 }
 
 /// Sets the audio rate of the browser's microphone track, leaving model and
@@ -528,11 +520,11 @@ fn browser_settings(
     update
 }
 
-async fn send<T>(output: &mpsc::Sender<T>, event: T) -> Result<(), Status> {
+async fn send<T>(output: &mpsc::Sender<T>, event: T) -> Result<(), Error> {
     timeout(IO_TIMEOUT, output.send(event))
         .await
-        .map_err(|_| Status::resource_exhausted("RTC session queue stalled"))?
-        .map_err(|_| Status::cancelled("RTC session closed"))
+        .map_err(|_| Error::Busy("RTC session queue stalled".into()))?
+        .map_err(|_| Error::Closed("RTC session closed".into()))
 }
 
 enum BrowserChannelEvent {
@@ -544,7 +536,7 @@ enum BrowserChannelEvent {
 async fn receive_browser(
     channel: Arc<dyn DataChannel>,
     output: mpsc::Sender<BrowserChannelEvent>,
-) -> Result<(), Status> {
+) -> Result<(), Error> {
     while let Some(event) = channel.poll().await {
         match event {
             DataChannelEvent::OnOpen => send(&output, BrowserChannelEvent::Open).await?,

@@ -1,9 +1,9 @@
 use std::sync::Mutex;
 
 use sonora::{config::EchoCanceller, AudioProcessing, Config, StreamConfig};
-use tonic::Status;
 
 use super::media::RATE;
+use crate::conversation::Error;
 
 const DSP_FRAME: usize = RATE as usize / 100;
 
@@ -27,7 +27,7 @@ impl EchoCancellerSession {
         }
     }
 
-    pub(super) fn remember_playout(&self, samples: &[i16]) -> Result<(), Status> {
+    pub(super) fn remember_playout(&self, samples: &[i16]) -> Result<(), Error> {
         let mut processing = self.processing.lock().map_err(|_| unavailable())?;
         let mut unused = [0; DSP_FRAME];
         for frame in samples.chunks(DSP_FRAME) {
@@ -38,7 +38,7 @@ impl EchoCancellerSession {
         Ok(())
     }
 
-    pub(super) fn clean_mic(&self, samples: &[i16]) -> Result<Vec<i16>, Status> {
+    pub(super) fn clean_mic(&self, samples: &[i16]) -> Result<Vec<i16>, Error> {
         let mut processing = self.processing.lock().map_err(|_| unavailable())?;
         let mut clean = Vec::with_capacity(samples.len());
         let mut output = [0; DSP_FRAME];
@@ -60,6 +60,6 @@ impl EchoCancellerSession {
     }
 }
 
-fn unavailable() -> Status {
-    Status::internal("RTC acoustic echo processing failed")
+fn unavailable() -> Error {
+    Error::Internal("RTC acoustic echo processing failed".into())
 }

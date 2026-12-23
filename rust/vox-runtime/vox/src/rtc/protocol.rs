@@ -1,10 +1,10 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use tonic::Status;
 use webrtc::peer_connection::RTCIceCandidateInit;
 
 use super::{ControlCommand, ControlEvent};
+use crate::conversation::Error;
 use crate::grpc::wire::{
     self, converse_client_message::Msg as Command, converse_server_message::Msg as Event,
 };
@@ -13,7 +13,7 @@ pub(super) fn browser_command(
     name: &str,
     payload: Value,
     media: bool,
-) -> Result<ControlCommand, Status> {
+) -> Result<ControlCommand, Error> {
     if !payload.is_object() {
         return Err(invalid("Expected an object payload"));
     }
@@ -68,7 +68,7 @@ pub(super) fn browser_command(
     }
 }
 
-fn conversation_command(name: &str, payload: Value, media: bool) -> Result<Command, Status> {
+fn conversation_command(name: &str, payload: Value, media: bool) -> Result<Command, Error> {
     match name {
         "session.update" => Ok(Command::SessionUpdate(Session::decode(payload)?.into())),
         "input_audio_buffer.append" if !media => {
@@ -190,7 +190,7 @@ struct Session {
 }
 
 impl Session {
-    fn decode(payload: Value) -> Result<Self, Status> {
+    fn decode(payload: Value) -> Result<Self, Error> {
         let Value::Object(mut fields) = payload else {
             return Err(invalid("Expected an object payload"));
         };
@@ -339,14 +339,14 @@ impl<'a> Reply<'a> {
         self.nested.into_iter().chain([self.root])
     }
 
-    fn generation_id(&self) -> Result<String, Status> {
+    fn generation_id(&self) -> Result<String, Error> {
         let value = self.envelopes().find_map(|payload| {
             reply_id(payload, "generation_id", "generationId").filter(|value| !value.is_null())
         });
         Ok(reply_string(value)?.trim().to_owned())
     }
 
-    fn supersedes_generation_id(&self) -> Result<String, Status> {
+    fn supersedes_generation_id(&self) -> Result<String, Error> {
         let value = [Some(self.root), self.nested]
             .into_iter()
             .flatten()
@@ -360,7 +360,7 @@ impl<'a> Reply<'a> {
         reply_string(value)
     }
 
-    fn text(&self, keys: [&str; 2]) -> Result<String, Status> {
+    fn text(&self, keys: [&str; 2]) -> Result<String, Error> {
         let value = self.envelopes().find_map(|payload| {
             keys.into_iter()
                 .find_map(|key| payload.get(key).filter(|value| !value.is_null()))
@@ -368,7 +368,7 @@ impl<'a> Reply<'a> {
         reply_string(value)
     }
 
-    fn allow_interruptions(&self) -> Result<Option<bool>, Status> {
+    fn allow_interruptions(&self) -> Result<Option<bool>, Error> {
         match self
             .envelopes()
             .find_map(|payload| payload.get("allow_interruptions"))
@@ -382,7 +382,7 @@ impl<'a> Reply<'a> {
         }
     }
 
-    fn output(&self) -> Result<Option<wire::ConversationResponseOutput>, Status> {
+    fn output(&self) -> Result<Option<wire::ConversationResponseOutput>, Error> {
         self.envelopes()
             .find_map(|payload| payload.get("output"))
             .filter(|value| !value.is_null())
@@ -395,7 +395,7 @@ fn reply_id<'a>(payload: &'a Value, canonical: &str, alias: &str) -> Option<&'a 
     payload.get(canonical).or_else(|| payload.get(alias))
 }
 
-fn reply_string(value: Option<&Value>) -> Result<String, Status> {
+fn reply_string(value: Option<&Value>) -> Result<String, Error> {
     match value {
         None | Some(Value::Null) => Ok(String::new()),
         Some(Value::String(value)) => Ok(value.clone()),
@@ -415,7 +415,7 @@ struct Output {
 }
 
 impl Output {
-    fn wire(self) -> Result<wire::ConversationResponseOutput, Status> {
+    fn wire(self) -> Result<wire::ConversationResponseOutput, Error> {
         let params = self
             .params
             .map(|params| {
@@ -433,12 +433,12 @@ impl Output {
     }
 }
 
-fn parse<T: serde::de::DeserializeOwned>(payload: Value) -> Result<T, Status> {
+fn parse<T: serde::de::DeserializeOwned>(payload: Value) -> Result<T, Error> {
     serde_json::from_value(payload).map_err(|_| invalid("Invalid conversation payload"))
 }
 
-fn invalid(message: &'static str) -> Status {
-    Status::invalid_argument(message)
+fn invalid(message: &'static str) -> Error {
+    Error::Invalid(message.into())
 }
 
 pub(super) fn outgoing(event: ControlEvent, id: &str) -> (&'static str, Value) {
@@ -888,7 +888,7 @@ mod tests {
             json!({"turn_policy":{"partial_interrupts":"no"},"policy":{"partial_interrupts":false}}),
         ] {
             let result = browser_command("session.update", payload, true);
-            assert!(matches!(result, Err(error) if error.code() == tonic::Code::InvalidArgument));
+            assert!(matches!(result, Err(Error::Invalid(_))));
         }
     }
 
@@ -1010,7 +1010,7 @@ mod tests {
     #[test]
     fn signaling_errors_carry_a_vox_code_and_the_negotiation_generation() {
         let (name, payload) = outgoing(
-            ControlEvent::error(Status::invalid_argument("Missing RTC offer"), true, Some(3)),
+            ControlEvent::error(Error::Invalid("Missing RTC offer".into()), true, Some(3)),
             "s1",
         );
         assert_eq!(name, "rtc.signaling_error");
@@ -1019,10 +1019,34 @@ mod tests {
             json!({"code":"command_invalid","message":"Missing RTC offer","recoverable":true,"generation":3,"session_id":"s1"})
         );
         let (_, payload) = outgoing(
-            ControlEvent::error(Status::internal("peer failed"), false, None),
+            ControlEvent::error(Error::Internal("peer failed".into()), false, None),
             "s1",
         );
         assert_eq!(payload["code"], "session_failed");
         assert_eq!(payload["recoverable"], false);
+    }
+
+    #[test]
+    fn recoverable_signaling_errors_name_who_must_act() {
+        for error in [
+            Error::Invalid("Missing RTC offer".into()),
+            Error::Conflict("Invalid RTC negotiation generation".into()),
+        ] {
+            let (_, payload) = outgoing(ControlEvent::error(error, true, Some(2)), "s1");
+            assert_eq!(payload["code"], "command_invalid");
+        }
+        for error in [
+            Error::Unavailable("RTC peer operation failed".into()),
+            Error::Deadline("RTC negotiation timed out".into()),
+            Error::Internal("TURN credentials are not configured".into()),
+            Error::Busy("Too many pending browser events".into()),
+        ] {
+            let (_, payload) = outgoing(ControlEvent::error(error, true, Some(2)), "s1");
+            assert_eq!(
+                (payload["code"].as_str(), payload["recoverable"].as_bool()),
+                (Some("command_failed"), Some(true)),
+                "{payload}"
+            );
+        }
     }
 }

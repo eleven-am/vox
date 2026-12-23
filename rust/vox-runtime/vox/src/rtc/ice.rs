@@ -3,9 +3,8 @@ use std::env;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
-use tonic::Status;
 
-use crate::grpc::wire;
+use crate::{conversation::Error, grpc::wire};
 
 #[derive(Default)]
 pub(super) struct Ice {
@@ -69,11 +68,11 @@ impl Ice {
         })
     }
 
-    pub(super) fn browser(&self, now: u64) -> Result<Vec<wire::RtcIceServer>, Status> {
+    pub(super) fn browser(&self, now: u64) -> Result<Vec<wire::RtcIceServer>, Error> {
         self.servers(now, &self.stun, &self.turn)
     }
 
-    pub(super) fn server(&self, now: u64) -> Result<Vec<wire::RtcIceServer>, Status> {
+    pub(super) fn server(&self, now: u64) -> Result<Vec<wire::RtcIceServer>, Error> {
         self.servers(
             now,
             self.server_stun.as_deref().unwrap_or(&self.stun),
@@ -86,7 +85,7 @@ impl Ice {
         now: u64,
         stun: &[String],
         turn: &[String],
-    ) -> Result<Vec<wire::RtcIceServer>, Status> {
+    ) -> Result<Vec<wire::RtcIceServer>, Error> {
         let mut servers = Vec::new();
         if !stun.is_empty() {
             servers.push(wire::RtcIceServer {
@@ -102,15 +101,17 @@ impl Ice {
                 }) => (username.clone(), credential.clone()),
                 Some(TurnAuth::Shared { secret, ttl }) => {
                     let username = now.saturating_add(*ttl).to_string();
-                    let mut mac = Hmac::<Sha1>::new_from_slice(secret.as_bytes())
-                        .map_err(|_| Status::internal("invalid TURN credential configuration"))?;
+                    let mut mac =
+                        Hmac::<Sha1>::new_from_slice(secret.as_bytes()).map_err(|_| {
+                            Error::Internal("invalid TURN credential configuration".into())
+                        })?;
                     mac.update(username.as_bytes());
                     let credential = STANDARD.encode(mac.finalize().into_bytes());
                     (username, credential)
                 }
                 None => {
-                    return Err(Status::failed_precondition(
-                        "TURN credentials are not configured",
+                    return Err(Error::Internal(
+                        "TURN credentials are not configured".into(),
                     ))
                 }
             };

@@ -6,11 +6,10 @@ use std::{
 
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::sync::OwnedSemaphorePermit;
-use tonic::Status;
 use uuid::Uuid;
 
 use super::{ice::Ice, Control};
-use crate::grpc::wire;
+use crate::{conversation::Error, grpc::wire};
 
 const ATTACH_TTL: Duration = Duration::from_secs(120);
 const MAX_PENDING: usize = 64;
@@ -46,22 +45,20 @@ impl Registry {
         &self,
         control: Control,
         browser_events: Option<bool>,
-    ) -> Result<wire::RtcSessionBootstrap, Status> {
+    ) -> Result<wire::RtcSessionBootstrap, Error> {
         let expires_at = OffsetDateTime::from(SystemTime::now() + ATTACH_TTL)
             .format(&Rfc3339)
-            .map_err(|_| Status::internal("could not construct session expiry"))?;
+            .map_err(|_| Error::Internal("could not construct session expiry".into()))?;
         let session_id = format!("rtc_{}", Uuid::new_v4().simple());
         let ice_servers = self.ice.browser(unix_time()?)?;
         let mut pending = self
             .pending
             .lock()
-            .map_err(|_| Status::internal("RTC registry unavailable"))?;
+            .map_err(|_| Error::Internal("RTC registry unavailable".into()))?;
         let now = Instant::now();
         pending.retain(|_, candidate| now < candidate.expires);
         if pending.len() >= MAX_PENDING {
-            return Err(Status::resource_exhausted(
-                "Too many unattached RTC sessions",
-            ));
+            return Err(Error::Busy("Too many unattached RTC sessions".into()));
         }
         pending.insert(
             session_id.clone(),
@@ -79,18 +76,18 @@ impl Registry {
         })
     }
 
-    pub(super) fn attach(&self, id: &str, control: Control) -> Result<Attachment, Status> {
+    pub(super) fn attach(&self, id: &str, control: Control) -> Result<Attachment, Error> {
         let mut pending = self
             .pending
             .lock()
-            .map_err(|_| Status::internal("RTC registry unavailable"))?;
+            .map_err(|_| Error::Internal("RTC registry unavailable".into()))?;
         pending.retain(|_, candidate| Instant::now() < candidate.expires);
         let session = pending.get(id).ok_or_else(|| {
-            Status::not_found("RTC session expired, not found, or already attached")
+            Error::NotFound("RTC session expired, not found, or already attached".into())
         })?;
         if session.control != control {
-            return Err(Status::failed_precondition(
-                "RTC control transport does not match",
+            return Err(Error::Conflict(
+                "RTC control transport does not match".into(),
             ));
         }
         let browser_events = session.browser_events;
@@ -98,7 +95,7 @@ impl Registry {
             .attached
             .clone()
             .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("RTC call limit reached"))?;
+            .map_err(|_| Error::Busy("RTC call limit reached".into()))?;
         pending.remove(id);
         Ok(Attachment {
             permit,
@@ -107,12 +104,12 @@ impl Registry {
         })
     }
 
-    pub(super) fn attach_pcm(&self) -> Result<Attachment, Status> {
+    pub(super) fn attach_pcm(&self) -> Result<Attachment, Error> {
         let permit = self
             .attached
             .clone()
             .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("Conversation call limit reached"))?;
+            .map_err(|_| Error::Busy("Conversation call limit reached".into()))?;
         Ok(Attachment {
             permit,
             browser_events: false,
@@ -120,16 +117,16 @@ impl Registry {
         })
     }
 
-    pub(super) fn server_ice(&self) -> Result<Vec<wire::RtcIceServer>, Status> {
+    pub(super) fn server_ice(&self) -> Result<Vec<wire::RtcIceServer>, Error> {
         self.ice.server(unix_time()?)
     }
 }
 
-fn unix_time() -> Result<u64, Status> {
+fn unix_time() -> Result<u64, Error> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|value| value.as_secs())
-        .map_err(|_| Status::internal("invalid system clock"))
+        .map_err(|_| Error::Internal("invalid system clock".into()))
 }
 
 #[cfg(test)]
@@ -140,25 +137,17 @@ mod tests {
     fn only_the_creating_transport_can_attach_and_it_can_attach_once() {
         let registry = Registry::new(Ice::default());
         let session = registry.create(Control::PondSocket, Some(false)).unwrap();
-        assert_eq!(
-            registry
-                .attach(&session.session_id, Control::Grpc)
-                .err()
-                .unwrap()
-                .code(),
-            tonic::Code::FailedPrecondition
-        );
+        assert!(matches!(
+            registry.attach(&session.session_id, Control::Grpc),
+            Err(Error::Conflict(_))
+        ));
         let attached = registry
             .attach(&session.session_id, Control::PondSocket)
             .unwrap();
         assert!(!attached.browser_events);
-        assert_eq!(
-            registry
-                .attach(&session.session_id, Control::PondSocket)
-                .err()
-                .unwrap()
-                .code(),
-            tonic::Code::NotFound
-        );
+        assert!(matches!(
+            registry.attach(&session.session_id, Control::PondSocket),
+            Err(Error::NotFound(_))
+        ));
     }
 }
