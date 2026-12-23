@@ -287,14 +287,17 @@ identical endpoint decisions.
 
 A `session.update` that names an unknown model, voice, profile or detector is
 answered with a recoverable `error` (`command_invalid`); the session stays open
-and waits for a corrected `session.update`. Conversation commands sent before the
-session is configured get the same error, with the command's `generation_id`.
+and waits for a corrected `session.update`. On WebSocket and RTC sessions,
+conversation commands sent before the session is configured get the same error,
+with the command's `generation_id`, and audio sent before then is dropped. gRPC
+`Converse`, as in Python, requires `session_update` as its first message and ends
+the call otherwise.
 `rtc.signaling_error` carries `code` (`command_invalid`, or `session_failed` when
 the session ends), `message`, `recoverable` and the negotiation `generation`.
 Without a speech-context analyzer, a session that asks for speech context still
 opens; each final transcript then carries the failed payload with `speaker` and
-`sounds` unavailable, as Python does. Empty `response.delta` commands are
-accepted, and a burst of deltas is queued without loss up to the 64 KiB reply
+`sounds` unavailable, as Python does. An empty `response.delta` is rejected as
+in Python, and a burst of deltas is queued without loss up to the 64 KiB reply
 limit. An attached RTC session waits for the client's offer without a deadline;
 the 30-second connection deadline starts at each offer.
 
@@ -468,8 +471,9 @@ Use `turn_profile` on `session.update` / `session_update`:
 }
 ```
 
-The returned `session.created` / `session_created` event includes both the
-resolved `turn_profile` and the fully resolved `turn_policy`.
+The returned `session.created` / `session_created` event includes the
+canonical `turn_profile` name and a `turn_policy` carrying only the interruption
+switches the runtime applies; the numeric policy is accepted but not applied.
 
 Recommended usage:
 
@@ -520,11 +524,11 @@ Vox may begin TTS before `response.commit` when text reaches a good chunk bounda
   "type": "response.start",
   "generation_id": "gen-42",
   "output": {
-    "model": "qwen3-tts:0.6b-clone",
-    "voice": "samantha",
-    "language": "fr",
+    "model": "chatterbox-tts-turbo:0.1.7",
+    "voice": "reference",
+    "language": "en",
     "speed": 0.9,
-    "params": {"temperature": 0.7}
+    "params": {"max_new_tokens": 512, "repetition_penalty": 1.3}
   }
 }
 ```
@@ -543,7 +547,10 @@ on `session.created` and final transcripts is the configured conversation
 language (default `en`), not a language detected from the audio or overridden
 for an individual reply.
 
-Rust rejects nonempty synthesis `params`. When a Rust reply selects a different
+Rust accepts Python's Chatterbox Turbo `params`: `max_new_tokens` (integer,
+1–4096, default 1024) and `repetition_penalty` (number, 0.01–10, default 1.2).
+Any other key, or any key for Kokoro, is rejected; the effective output echoes
+the values that were set. When a Rust reply selects a different
 TTS model, omitted voice and language use that model's defaults rather than the
 session's voice and language. The effective output reports the selected TTS
 language; for Chatterbox Turbo it is `en`.

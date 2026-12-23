@@ -564,7 +564,6 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(&directory.path().join("store")).unwrap();
         let original = wav(800, 30 * 16_000);
-        assert!(original.len() > vox_tts::MAX_REFERENCE_BYTES);
         let registration = store
             .register(NewVoice {
                 name: "  Named reference  ".into(),
@@ -580,7 +579,7 @@ mod tests {
         assert_eq!(store.reference_wav(&id).await.unwrap(), original);
         assert_eq!(
             store.reference(&id).await.unwrap().samples.len(),
-            3 * 16_000
+            10 * 16_000
         );
         let listed = store.list().await.unwrap();
         assert_eq!(listed[0].language.as_deref(), Some("fr"));
@@ -632,7 +631,7 @@ mod tests {
                 .unwrap()
                 .samples
                 .len(),
-            3 * SAMPLE_RATE as usize
+            4 * SAMPLE_RATE as usize
         );
     }
 

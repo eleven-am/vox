@@ -302,10 +302,6 @@ fn validate_reference(reference: &crate::ReferenceVoice) -> Result<()> {
             .samples
             .iter()
             .any(|sample| !sample.is_finite() || sample.abs() > 1.0)
-        || reference
-            .transcript
-            .as_ref()
-            .is_some_and(|text| !valid_input(text))
     {
         return Err(Error::Invalid("invalid reference voice"));
     }

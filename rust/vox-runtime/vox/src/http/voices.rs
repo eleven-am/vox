@@ -210,11 +210,11 @@ async fn read_registration(mut form: Multipart, audio_bytes: usize) -> Result<Ne
             Some("gender") if gender.is_none() => FIELD_BYTES,
             Some("reference_text") if reference_text.is_none() => FIELD_BYTES,
             Some("consent_attested") if !consent => FIELD_BYTES,
-            _ => {
-                return Err(ApiError::invalid(
-                    "Unsupported or duplicate voice upload field",
-                ))
-            }
+            Some(
+                "audio_sample" | "name" | "language" | "gender" | "reference_text"
+                | "consent_attested",
+            ) => return Err(ApiError::invalid("Duplicate voice upload field")),
+            _ => continue,
         };
         let mut bytes = Vec::new();
         while let Some(chunk) = field.chunk().await.map_err(multipart_error)? {
@@ -327,6 +327,9 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(error.status, StatusCode::PAYLOAD_TOO_LARGE);
+        let mut extra = fields.to_vec();
+        extra.push(("description", "ignored like Python's form handling"));
+        assert!(read_registration(multipart(&extra).await, 7).await.is_ok());
         let mut duplicate = fields.to_vec();
         duplicate.push(("language", "fr"));
         let error = read_registration(multipart(&duplicate).await, 7)

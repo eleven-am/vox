@@ -152,12 +152,16 @@ impl Session {
             tokio::select! {
                 _ = self.output.closed() => return Ok("transport_closed".into()),
                 _ = tokio::time::sleep_until(self.connect_until),
-                    if self.media && self.peer.is_some() && !self.connected => {
+                    if (self.media && self.peer.is_some() && !self.connected)
+                        || (!self.media && self.conversation_input.is_none()) => {
                     return Err(Status::deadline_exceeded("RTC connection timed out"));
                 },
                 command = commands.recv(), if pending.is_none() => match command {
                     Some(ControlCommand::Close(reason)) => return Ok(if reason.is_empty() { "client_close".into() } else { reason }),
                     Some(ControlCommand::Conversation(Command::SessionUpdate(update))) if input.is_none() => self.open_conversation(update),
+                    Some(ControlCommand::Conversation(Command::SessionUpdate(update))) if input.is_some() => {
+                        pending = Some(Command::SessionUpdate(self.session_update(update)));
+                    }
                     Some(ControlCommand::Conversation(command)) if input.is_some() => pending = Some(command),
                     Some(ControlCommand::Conversation(command)) => {
                         let generation = conversation::command_generation(&command);
@@ -240,16 +244,27 @@ impl Session {
         }
     }
 
-    fn open_conversation(&mut self, mut update: wire::ConversationSessionUpdate) {
+    /// Records the flags `session.configured` reports for this update and
+    /// fixes the audio rate a media session's microphone track delivers.
+    fn session_update(
+        &mut self,
+        update: wire::ConversationSessionUpdate,
+    ) -> wire::ConversationSessionUpdate {
         self.speech_context = update.speech_context;
         self.word_timestamps = update.include_word_timestamps;
+        if self.media {
+            browser_settings(update)
+        } else {
+            update
+        }
+    }
+
+    fn open_conversation(&mut self, update: wire::ConversationSessionUpdate) {
+        let update = self.session_update(update);
         let playout = self.media.then(|| {
             let playout: Arc<dyn conversation::OutputPlayout> = self.playout.clone();
             playout
         });
-        if self.media {
-            update = browser_settings(update);
-        }
         let (input, commands) = mpsc::channel(8);
         let (output, events) = mpsc::channel(8);
         self.conversation_input = Some(input);
@@ -504,6 +519,8 @@ async fn reserve_conversation(
         .map_err(|_| Status::cancelled("RTC conversation closed"))
 }
 
+/// Sets the audio rate of the browser's microphone track, leaving model and
+/// turn requests as the client sent them.
 fn browser_settings(
     mut update: wire::ConversationSessionUpdate,
 ) -> wire::ConversationSessionUpdate {

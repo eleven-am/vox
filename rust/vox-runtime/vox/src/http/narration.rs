@@ -165,11 +165,8 @@ async fn run(ws: &mut WebSocket, app: &App) -> Result<(), Error> {
     let Ok(Command::Config(config)) = serde_json::from_str(&config) else {
         return Err(Error::Invalid("Invalid stream config"));
     };
-    if config.params.is_some_and(|params| !params.is_empty()) {
-        return Err(Error::Invalid(
-            "Synthesis parameters are not supported by this engine",
-        ));
-    }
+    let generation = crate::synthesis::generation_params(config.params.unwrap_or_default())
+        .map_err(speech::Error::from)?;
     let _slot = app
         .speech_responses
         .try_acquire()
@@ -183,6 +180,7 @@ async fn run(ws: &mut WebSocket, app: &App) -> Result<(), Error> {
             config.voice.as_deref().unwrap_or_default(),
             config.language.as_deref().unwrap_or_default(),
             speed,
+            generation,
         )
         .await?;
     let chunk_chars = match config.chunk_chars {

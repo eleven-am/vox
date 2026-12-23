@@ -153,13 +153,6 @@ fn configured_chatterbox(
     models: &Path,
     voice_storage: bool,
 ) -> Result<Option<ChatterboxVoice>, vox_tts::Error> {
-    if env::var_os("VOX_POCKET_REFERENCE_WAV").is_some()
-        && env::var_os("VOX_CHATTERBOX_REFERENCE_WAV").is_none()
-    {
-        return Err(vox_tts::Error::Invalid(
-            "set VOX_CHATTERBOX_REFERENCE_WAV to select a Chatterbox reference",
-        ));
-    }
     let reference = env::var_os("VOX_CHATTERBOX_REFERENCE_WAV")
         .map(|path| read_reference_wav(Path::new(&path)))
         .transpose()?;
@@ -178,7 +171,7 @@ fn configured_chatterbox(
         config.minimum_free_ram_mib = value;
     }
     if let Some(value) = chatterbox_setting("VOX_CHATTERBOX_IDLE_SECONDS")? {
-        config.idle_timeout = std::time::Duration::from_secs(value);
+        config.idle_timeout = (value > 0).then(|| std::time::Duration::from_secs(value));
     }
     Ok(Some(ChatterboxVoice { config, reference }))
 }

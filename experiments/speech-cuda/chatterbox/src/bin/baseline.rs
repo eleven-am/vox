@@ -13,9 +13,7 @@ async fn main() -> Result<()> {
     require_gpu()?;
     let args: Vec<_> = env::args_os().skip(1).map(PathBuf::from).collect();
     let [arm, models, _reference, output] = args.as_slice() else {
-        return Err(
-            "usage: baseline kokoro <model-dir> <reference-wav> <output-dir>".into(),
-        );
+        return Err("usage: baseline kokoro <model-dir> <reference-wav> <output-dir>".into());
     };
     std::fs::create_dir_all(output)?;
     let gpu = Gpu::start()?;
@@ -61,6 +59,7 @@ async fn benchmark<A: Synthesizer>(
             usage: Usage::Reply,
             speed: 1.0,
             language: Some("en".into()),
+            generation: Default::default(),
         };
         let output_audio = tts.from_text(request, text.into())?;
         let (first, full, samples) =

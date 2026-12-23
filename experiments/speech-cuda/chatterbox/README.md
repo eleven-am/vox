@@ -16,7 +16,7 @@ used by the Rust Vox bundle.
 
 Use an isolated GPU allocation with one visible NVIDIA GPU; don't run beside
 changing GPU workloads if comparing memory. Use the same consented mono
-PCM16 WAV (1–3 seconds, up to 512 KiB) for Chatterbox.
+PCM16 WAV (1–10 seconds, up to 1 MiB) for Chatterbox.
 Kokoro uses its built-in `af_heart` voice.
 
 ```sh

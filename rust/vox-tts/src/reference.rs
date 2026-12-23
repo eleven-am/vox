@@ -19,7 +19,7 @@ pub fn read_reference_wav(path: &Path) -> Result<ReferenceVoice> {
 
 pub fn decode_reference_wav(wav: &[u8]) -> Result<ReferenceVoice> {
     const INVALID_WAV: &str =
-        "Expected a mono PCM16 WAV with 1–3 seconds of audible audio at 8–48 kHz";
+        "Expected a mono PCM16 WAV with 1–10 seconds of audible audio at 8–48 kHz";
     if wav.len() > MAX_REFERENCE_BYTES {
         return Err(Error::Invalid("Voice reference WAV exceeds 512 KiB"));
     }
@@ -42,6 +42,5 @@ pub fn decode_reference_wav(wav: &[u8]) -> Result<ReferenceVoice> {
     Ok(ReferenceVoice {
         samples: Arc::from(samples),
         sample_rate: spec.sample_rate,
-        transcript: None,
     })
 }

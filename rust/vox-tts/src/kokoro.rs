@@ -283,6 +283,11 @@ impl Synthesizer for Kokoro {
     }
 
     fn validate(&self, request: &Request) -> Result<()> {
+        if !request.generation.is_default() {
+            return Err(Error::Unsupported(
+                "Kokoro does not accept synthesis parameters",
+            ));
+        }
         speaker(request).map(|_| ())
     }
 
@@ -541,6 +546,7 @@ mod tests {
             voice: Voice::Default,
             speed: 1.0,
             language: None,
+            generation: Default::default(),
         };
         assert_eq!(speaker(&request).unwrap(), (3, "en-us"));
         request.voice = Voice::Preset("bf_emma".into());

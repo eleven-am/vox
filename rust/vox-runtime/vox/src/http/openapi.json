@@ -68,7 +68,7 @@
         "operationId": "createVoice",
         "description": "Requires configured voice storage and explicit consent.",
         "requestBody": {"required": true, "content": {"multipart/form-data": {"schema": {
-          "type": "object", "required": ["name", "audio_sample", "consent_attested"], "additionalProperties": false,
+          "type": "object", "required": ["name", "audio_sample", "consent_attested"],
           "properties": {
             "name": {"type": "string"},
             "audio_sample": {"$ref": "#/components/schemas/Binary", "description": "Reference WAV or supported encoded audio, 1–30 seconds and at most 8 MiB."},
@@ -201,7 +201,6 @@
       "RecordingUpload": {
         "type": "object",
         "required": ["file"],
-        "additionalProperties": false,
         "properties": {
           "file": {"$ref": "#/components/schemas/Binary", "description": "Audio recording. The server applies its configured upload limit."},
           "model": {"type": "string", "default": ""},
@@ -272,7 +271,7 @@
         "properties": {"type": {"type": "string"}, "text": {"type": "string"}, "start_char": {"type": "integer"}, "end_char": {"type": "integer"}}
       },
       "SpeechRequest": {
-        "type": "object", "required": ["input"], "additionalProperties": false,
+        "type": "object", "required": ["input"],
         "properties": {
           "input": {"type": "string"},
           "model": {"type": "string", "default": ""},
@@ -285,7 +284,7 @@
           "response_format": {"enum": ["wav", "pcm", "mp3", "flac", "opus", null], "default": "wav"},
           "stream": {"type": ["boolean", "null"], "default": false},
           "stream_format": {"enum": ["audio", null]},
-          "params": {"type": "object", "maxProperties": 0}
+          "params": {"type": "object", "additionalProperties": false, "description": "Chatterbox generation settings; Kokoro accepts none.", "properties": {"max_new_tokens": {"type": "integer", "minimum": 1, "maximum": 4096, "default": 1024}, "repetition_penalty": {"type": "number", "minimum": 0.01, "maximum": 10, "default": 1.2}}}
         }
       },
       "Voice": {

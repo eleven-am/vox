@@ -4,8 +4,8 @@
 //! Turn. It accepts Python Vox's configuration vocabulary for compatibility:
 //! every Python turn profile and alias, the LiveKit detector names and the
 //! numeric turn policy. Those choices do not change endpointing; the
-//! `session.created` reply reports the detector, profile and policy values
-//! actually in effect.
+//! `session.created` reply echoes the canonical profile name and reports only
+//! the interruption switches the runtime applies.
 
 use vox_stt::{ConversationOptions, SAMPLE_RATE};
 

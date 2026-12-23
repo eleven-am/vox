@@ -416,15 +416,18 @@ struct Output {
 
 impl Output {
     fn wire(self) -> Result<wire::ConversationResponseOutput, Status> {
-        if self.params.is_some_and(|params| !params.is_empty()) {
-            return Err(invalid("Synthesis parameters are not supported"));
-        }
+        let params = self
+            .params
+            .map(crate::synthesis::generation_params)
+            .transpose()
+            .map_err(|error| invalid(crate::speech::Error::from(error).message()))?
+            .map(crate::synthesis::generation_struct);
         Ok(wire::ConversationResponseOutput {
             model: self.model,
             voice: self.voice,
             language: self.language,
             speed: self.speed,
-            params: None,
+            params,
         })
     }
 }

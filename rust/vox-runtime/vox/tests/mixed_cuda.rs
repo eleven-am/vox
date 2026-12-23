@@ -491,6 +491,7 @@ async fn synthesize(vox: &Vox, usage: Usage, text: String) -> Duration {
                 voice: Voice::Default,
                 speed: 1.0,
                 language: None,
+                generation: Default::default(),
             },
             text,
         )

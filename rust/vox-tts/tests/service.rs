@@ -62,6 +62,7 @@ fn request() -> Request {
         voice: Voice::Default,
         speed: 1.0,
         language: None,
+        generation: Default::default(),
     }
 }
 

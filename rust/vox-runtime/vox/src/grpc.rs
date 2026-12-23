@@ -36,13 +36,18 @@ pub(crate) fn model_selection_status(error: SelectionError) -> Status {
 }
 
 pub(crate) fn struct_json(value: prost_types::Struct) -> serde_json::Value {
-    serde_json::Value::Object(
-        value
-            .fields
-            .into_iter()
-            .map(|(key, value)| (key, value_json(value)))
-            .collect(),
-    )
+    serde_json::Value::Object(struct_json_map(value))
+}
+
+/// Converts a protobuf `Struct` into the equivalent JSON object.
+pub(crate) fn struct_json_map(
+    value: prost_types::Struct,
+) -> serde_json::Map<String, serde_json::Value> {
+    value
+        .fields
+        .into_iter()
+        .map(|(key, value)| (key, value_json(value)))
+        .collect()
 }
 
 fn value_json(value: prost_types::Value) -> serde_json::Value {

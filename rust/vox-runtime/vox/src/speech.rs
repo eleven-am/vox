@@ -4,7 +4,7 @@ use std::{
 };
 
 use serde::Serialize;
-use vox_tts::Synthesis;
+use vox_tts::{GenerationParams, Synthesis};
 
 use crate::{
     annotation::Annotation,
@@ -100,6 +100,7 @@ pub(crate) struct SpeechRequest {
     pub voice: String,
     pub speed: f32,
     pub language: String,
+    pub generation: GenerationParams,
 }
 
 pub(crate) struct TranscriptParts {
@@ -290,7 +291,14 @@ impl Vox {
             .select_requested_model(&req.model, Kind::Tts)
             .map_err(Error::ModelSelection)?;
         self.tts
-            .from_article(model, &req.voice, &req.language, req.speed, req.input)
+            .from_article(
+                model,
+                &req.voice,
+                &req.language,
+                req.speed,
+                req.generation,
+                req.input,
+            )
             .await
             .map_err(Error::from)
     }

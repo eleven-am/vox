@@ -14,6 +14,7 @@ pub use kokoro::{run_kokoro_worker, Kokoro, KokoroConfig, KOKORO_MODEL};
 pub use reference::{decode_reference_wav, read_reference_wav, MAX_REFERENCE_BYTES};
 pub use service::{Load, Synthesis, TextInput, Tts};
 pub use text::narration_chunks;
+pub use vox_runtime::cuda::reference::GenerationParams;
 
 #[derive(Debug)]
 pub enum Error {
@@ -83,7 +84,6 @@ pub enum Voice {
 pub struct ReferenceVoice {
     pub samples: Arc<[f32]>,
     pub sample_rate: u32,
-    pub transcript: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -108,6 +108,8 @@ pub struct Request {
     pub voice: Voice,
     pub speed: f32,
     pub language: Option<String>,
+    /// Speech-token generation settings; only Chatterbox accepts overrides.
+    pub generation: GenerationParams,
 }
 
 #[derive(Debug)]

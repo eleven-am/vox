@@ -1,5 +1,5 @@
 use std::{
-    env, fs,
+    env,
     io::{self, Cursor, Read, Write},
     path::Path,
     process::{Command, ExitCode, Stdio},
@@ -11,7 +11,7 @@ use vox_chatterbox_worker::{CudaChatterbox, Result, SAMPLE_RATE, load_cuda};
 use vox_runtime::cuda::{
     MAX_SYNTHESIS_SECONDS, Reply, STARTUP_MARKER,
     model_assets::{CHATTERBOX_MANIFEST, manifest_assets},
-    reference::{ReferenceRequest, read_reference_request},
+    reference::{GenerationParams, ReferenceRequest, read_reference_request},
     require_gpu, write_reply,
 };
 
@@ -53,14 +53,17 @@ fn run(output: &mut impl Write) -> Result<()> {
     let mut input = io::stdin().lock();
     let mut voice = None;
     while let Some(request) = read_reference_request(&mut input)? {
-        let Some(pcm) = synthesize(&mut engine, &mut voice, request)? else {
-            write_reply(
-                output,
-                &Reply::<usize>::Rejected {
-                    reason: "Chatterbox exceeded the phrase audio limit".into(),
-                },
-            )?;
-            continue;
+        let pcm = match synthesize(&mut engine, &mut voice, request)? {
+            Phrase::Audio(pcm) => pcm,
+            Phrase::Rejected(reason) => {
+                write_reply(
+                    output,
+                    &Reply::<usize>::Rejected {
+                        reason: reason.into(),
+                    },
+                )?;
+                continue;
+            }
         };
         write_reply(
             output,
@@ -74,12 +77,34 @@ fn run(output: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
+/// Applies the request's generation overrides to the engine defaults.
+fn generate_options(generation: GenerationParams) -> Result<GenerateOptions> {
+    let mut options = GenerateOptions::default();
+    if let Some(tokens) = generation.max_new_tokens {
+        options.max_new_tokens = tokens.try_into()?;
+    }
+    if let Some(penalty) = generation.repetition_penalty {
+        options.repetition_penalty = (penalty as f32).try_into()?;
+    }
+    Ok(options)
+}
+
 fn verify_assets(directory: &Path) -> Result<()> {
     for asset in manifest_assets(CHATTERBOX_MANIFEST) {
         asset.verify(directory)?;
     }
     Ok(())
 }
+
+/// The result of one phrase the worker can keep serving after.
+enum Phrase {
+    /// Little-endian f32 PCM at the model rate.
+    Audio(Vec<u8>),
+    /// The phrase produced no usable speech; the reason is sent to Vox.
+    Rejected(&'static str),
+}
+
+const OVER_LIMIT: &str = "Chatterbox exceeded the phrase audio limit";
 
 struct CachedVoice {
     rate: u32,
@@ -91,32 +116,36 @@ fn synthesize(
     engine: &mut CudaChatterbox,
     voice: &mut Option<CachedVoice>,
     request: ReferenceRequest,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Phrase> {
     let ReferenceRequest {
         text,
         speed,
         sample_rate,
         samples,
+        generation,
     } = request;
+    let options = generate_options(generation)?;
     let conditioning = voice_conditioning(engine, voice, sample_rate, samples)?;
-    let audio = engine.generate_with_voice(&text, conditioning, GenerateOptions::default())?;
+    let audio = engine.generate_with_voice(&text, conditioning, options)?;
     if audio.is_empty()
         || audio.iter().any(|sample| !sample.is_finite())
         || !audio.iter().any(|sample| sample.abs() > 0.0001)
     {
-        return Err("Chatterbox produced empty, silent, or nonfinite PCM".into());
+        return Ok(Phrase::Rejected(
+            "Chatterbox produced empty, silent, or nonfinite PCM",
+        ));
     }
     if audio.len() > MAX_SAMPLES {
-        return Ok(None);
+        return Ok(Phrase::Rejected(OVER_LIMIT));
     }
     let pcm = audio
         .into_iter()
         .flat_map(|sample| sample.to_le_bytes())
         .collect::<Vec<_>>();
     if speed == 1.0 {
-        return Ok(Some(pcm));
+        return Ok(Phrase::Audio(pcm));
     }
-    adjust_tempo(&pcm, speed)
+    Ok(adjust_tempo(&pcm, speed)?.map_or(Phrase::Rejected(OVER_LIMIT), Phrase::Audio))
 }
 
 fn voice_conditioning<'a>(

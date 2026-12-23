@@ -232,7 +232,7 @@ impl Response {
 
     /// Queues reply text for synthesis.
     ///
-    /// An empty delta is accepted and has no effect. Deltas are queued without
+    /// An empty delta is rejected, as in Python Vox. Deltas are queued without
     /// waiting, so a burst of text is never dropped; the 64 KiB response text
     /// limit bounds the queue.
     pub fn delta(&mut self, text: String) -> Result<(), &'static str> {
@@ -240,7 +240,7 @@ impl Response {
             return Err("expected a response delta of at most 4 KiB before commit");
         }
         if text.is_empty() {
-            return Ok(());
+            return Err("response.delta requires 'delta' text");
         }
         if self.generated.len() + text.len() > 65536 {
             return Err("response text limit exceeded");
@@ -585,13 +585,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_burst_of_deltas_is_queued_in_order_and_empty_deltas_are_accepted() {
+    async fn a_burst_of_deltas_is_queued_in_order_and_empty_deltas_are_rejected() {
         let mut response = response_with_text("");
         let (text, mut queued) = mpsc::unbounded_channel();
         response.text = Some(text);
         for index in 0..200 {
             response.delta(format!("word{index} ")).unwrap();
-            response.delta(String::new()).unwrap();
+            assert!(response.delta(String::new()).is_err());
         }
         for index in 0..200 {
             assert_eq!(queued.recv().await.unwrap(), format!("word{index} "));

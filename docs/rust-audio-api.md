@@ -52,9 +52,10 @@ live work can still run, though startup competes for the same hardware.
 the minimum measured free memory before startup (defaults 6144 and 3072 MiB).
 These are conservative admission floors, not peak measurements or hard memory
 caps. Chatterbox refuses startup if it cannot measure sufficient headroom.
-After `VOX_CHATTERBOX_IDLE_SECONDS` without pending phrases (default 60),
-Vox stops its worker and the next request reloads it. Parakeet and Kokoro
-remain warm. The Linux `measure_bundled_vox` workflow reports compressed
+After `VOX_CHATTERBOX_IDLE_SECONDS` without pending phrases (default 300,
+Python's model TTL; at most 3600), Vox stops its worker and the next request
+reloads it. Set it to `0` to keep Chatterbox warm: Vox starts loading it at
+startup and never unloads it for idleness. Parakeet and Kokoro remain warm. The Linux `measure_bundled_vox` workflow reports compressed
 per-layer sizes without publishing the image.
 
 `GET /v1/health`, `/health`, and `/healthz` report process liveness.
@@ -268,7 +269,8 @@ such as FLAC, MP3 or M4A. It must contain 1–30 seconds of audible audio and
 fit within 8 MiB. Upload only a recording you have permission to use for synthesis.
 Vox preserves supported WAV uploads and canonicalizes other formats to mono
 16 kHz WAV for downloads. Chatterbox uses only a separate excerpt of at most
-three seconds; it does not condition on the stored reference text. The registry
+ten seconds, the loudest window of the upload; it accepts and stores the reference
+text but does not condition on it. The registry
 holds up to 128 voices.
 
 ```sh
@@ -301,7 +303,7 @@ vox import-python-voices /snapshot/voices /rust-voices --consent-attested
 ```
 
 The importer preserves the short IDs, original WAV downloads, and metadata.
-For Chatterbox it prepares a mono PCM16 excerpt of up to three seconds from
+For Chatterbox it prepares a mono PCM16 excerpt of up to ten seconds from
 each supported reference. It accepts WAVs of 1–30 seconds at 8–48 kHz, with
 up to eight channels. A bad input or conflicting ID rolls back the batch;
 rerunning an identical snapshot does not duplicate rows. Run it before

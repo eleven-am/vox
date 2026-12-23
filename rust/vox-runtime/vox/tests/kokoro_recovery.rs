@@ -41,6 +41,7 @@ exit 23
         voice: Voice::Default,
         speed: 1.0,
         language: None,
+        generation: Default::default(),
     };
 
     assert!(matches!(
@@ -192,6 +193,7 @@ fn reply_request() -> Request {
         voice: Voice::Default,
         speed: 1.0,
         language: None,
+        generation: Default::default(),
     }
 }
 

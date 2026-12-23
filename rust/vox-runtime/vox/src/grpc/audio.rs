@@ -170,14 +170,10 @@ impl SynthesisService for Audio {
         request: Request<wire::SynthesizeRequest>,
     ) -> Result<Response<Self::SynthesizeStream>, Status> {
         let request = self.authorized(request)?;
-        if request
-            .params
-            .is_some_and(|params| !params.fields.is_empty())
-        {
-            return Err(Status::invalid_argument(
-                "Synthesis parameters are not supported by this engine",
-            ));
-        }
+        let generation = crate::synthesis::generation_params(crate::grpc::struct_json_map(
+            request.params.unwrap_or_default(),
+        ))
+        .map_err(|error| speech_status(speech::Error::from(error)))?;
         let mut synthesis = self
             .vox
             .generate_speech(speech::SpeechRequest {
@@ -186,6 +182,7 @@ impl SynthesisService for Audio {
                 voice: request.voice,
                 speed: speech::synthesis_speed(request.speed),
                 language: request.language,
+                generation,
             })
             .await
             .map_err(speech_status)?;

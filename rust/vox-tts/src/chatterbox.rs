@@ -8,7 +8,7 @@ use tokio::{
 use vox_runtime::cuda::{
     headroom::{available_ram_mib, available_vram_mib},
     recovery::{Failure, RestartBudget},
-    reference::{encode_reference_request, validate_reference},
+    reference::{encode_reference_request, validate_reference, GenerationParams},
     ResidentWorker, Worker, WorkerPresence, MAX_SYNTHESIS_SECONDS,
 };
 
@@ -31,7 +31,8 @@ pub struct ChatterboxConfig {
     pub cuda_device: u32,
     pub minimum_free_vram_mib: u64,
     pub minimum_free_ram_mib: u64,
-    pub idle_timeout: Duration,
+    /// How long an idle worker stays loaded; `None` keeps it loaded.
+    pub idle_timeout: Option<Duration>,
 }
 
 pub struct Chatterbox {
@@ -56,11 +57,18 @@ struct ChatterboxWorker {
 pub struct ChatterboxPhrase {
     text: String,
     speed: f32,
+    generation: GenerationParams,
     reference: ReferenceVoice,
     worker_lease: Arc<()>,
 }
 
 impl Chatterbox {
+    /// Creates the Chatterbox adapter without loading its worker.
+    ///
+    /// The worker loads on first use and unloads after `idle_timeout`. With no
+    /// idle timeout the worker is kept warm: loading starts in the background at
+    /// once and the worker is never unloaded for idleness. A failed background
+    /// load is retried by the next request, which reports the failure.
     pub fn new(config: ChatterboxConfig) -> Result<Self> {
         if config.cuda_worker.as_os_str().is_empty()
             || config.model_directory.as_os_str().is_empty()
@@ -71,7 +79,9 @@ impl Chatterbox {
         }
         if config.minimum_free_vram_mib == 0
             || config.minimum_free_ram_mib == 0
-            || !(Duration::from_secs(1)..=Duration::from_secs(3600)).contains(&config.idle_timeout)
+            || config.idle_timeout.is_some_and(|idle| {
+                !(Duration::from_secs(1)..=Duration::from_secs(3600)).contains(&idle)
+            })
         {
             return Err(Error::Invalid(
                 "Chatterbox needs positive memory and bounded idle limits",
@@ -80,6 +90,7 @@ impl Chatterbox {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| Error::Invalid("Chatterbox requires a Tokio runtime"))?;
         let presence = WorkerPresence::default();
+        let keep_warm = config.idle_timeout.is_none();
         let worker = Arc::new(Mutex::new(ChatterboxWorker {
             config,
             process: None,
@@ -91,6 +102,10 @@ impl Chatterbox {
             #[cfg(test)]
             fake_headroom: false,
         }));
+        if keep_warm {
+            let worker = Arc::clone(&worker);
+            runtime.spawn(async move { worker.lock().await.ensure_started().await });
+        }
         let (activity, idle) = watch::channel(None);
         let reaper = runtime.spawn(reap_idle(Arc::downgrade(&worker), idle));
         Ok(Self {
@@ -139,8 +154,13 @@ impl ChatterboxConfig {
             cuda_device,
             minimum_free_vram_mib: 6 * 1024,
             minimum_free_ram_mib: 3 * 1024,
-            idle_timeout: Duration::from_secs(60),
+            idle_timeout: Some(Duration::from_secs(300)),
         }
+    }
+
+    /// When a worker last used now becomes idle enough to unload, if ever.
+    fn idle_deadline(&self) -> Option<Instant> {
+        self.idle_timeout.map(|idle| Instant::now() + idle)
     }
 }
 
@@ -172,7 +192,7 @@ async fn reap_idle(
                         continue;
                     }
                     if Arc::strong_count(&worker.phrase_leases) > 1 {
-                        let retry = Instant::now() + worker.config.idle_timeout;
+                        let Some(retry) = worker.config.idle_deadline() else { return };
                         drop(worker);
                         tokio::select! {
                             changed = activity.changed() => if changed.is_err() { return },
@@ -214,15 +234,15 @@ impl Synthesizer for Chatterbox {
                 "Chatterbox Turbo supports English text only",
             ));
         }
-        let reference = reference_voice(request)?;
-        if reference.transcript.is_some() {
-            return Err(Error::Unsupported(
-                "Chatterbox Turbo does not accept a reference transcript",
+        if !request.generation.is_valid() {
+            return Err(Error::Invalid(
+                "Chatterbox accepts max_new_tokens of 1–4096 and repetition_penalty of 0.01–10",
             ));
         }
+        let reference = reference_voice(request)?;
         validate_reference(reference.sample_rate, &reference.samples).map_err(|_| {
             Error::Invalid(
-                "Chatterbox Turbo requires 1–3 seconds of audible reference audio at 8–48 kHz",
+                "Chatterbox Turbo requires 1–10 seconds of audible reference audio at 8–48 kHz",
             )
         })
     }
@@ -236,11 +256,11 @@ impl Synthesizer for Chatterbox {
         let reference = reference_voice(&request)?;
         let mut worker = self.worker.lock().await;
         worker.ensure_started().await?;
-        self.activity
-            .send_replace(Some(Instant::now() + worker.config.idle_timeout));
+        self.activity.send_replace(worker.config.idle_deadline());
         Ok(vec![ChatterboxPhrase {
             text,
             speed: request.speed,
+            generation: request.generation,
             reference: reference.clone(),
             worker_lease: Arc::clone(&worker.phrase_leases),
         }])
@@ -253,12 +273,12 @@ impl Synthesizer for Chatterbox {
             phrase.speed,
             phrase.reference.sample_rate,
             &phrase.reference.samples,
+            phrase.generation,
         )
         .map_err(model_error)?;
         let mut worker = self.worker.try_lock().map_err(|_| Error::Busy)?;
         let result = worker.synthesize(&payload).await;
-        self.activity
-            .send_replace(Some(Instant::now() + worker.config.idle_timeout));
+        self.activity.send_replace(worker.config.idle_deadline());
         result
     }
 }
@@ -455,7 +475,7 @@ done
         .unwrap();
         fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
         let mut config = ChatterboxConfig::new(worker, directory.path().into(), 0);
-        config.idle_timeout = Duration::from_secs(3);
+        config.idle_timeout = Some(Duration::from_secs(3));
         let chatterbox = Chatterbox::new(config).unwrap();
         chatterbox.worker.lock().await.fake_headroom = true;
         let gpu = vox_runtime::Gpu::start().unwrap();
@@ -465,10 +485,10 @@ done
             voice: Voice::Reference(ReferenceVoice {
                 samples: Arc::from(vec![0.1; 16_000]),
                 sample_rate: 16_000,
-                transcript: None,
             }),
             speed: 1.0,
             language: Some("en".into()),
+            generation: Default::default(),
         };
         let first = tts
             .from_text(request.clone(), "First request.".into())

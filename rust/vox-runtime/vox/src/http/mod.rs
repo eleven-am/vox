@@ -162,7 +162,7 @@ struct SpeechBody {
     #[serde(rename = "stream")]
     _stream: Option<bool>,
     #[serde(default)]
-    params: std::collections::BTreeMap<String, serde_json::Value>,
+    params: serde_json::Map<String, serde_json::Value>,
 }
 
 impl SpeechBody {
@@ -173,11 +173,8 @@ impl SpeechBody {
             ));
         }
         let format = Format::parse(self.response_format.as_deref())?;
-        if !self.params.is_empty() {
-            return Err(ApiError::invalid(
-                "Synthesis parameters are not supported by this engine",
-            ));
-        }
+        let generation = crate::synthesis::generation_params(self.params)
+            .map_err(|error| ApiError::from(speech::Error::from(error)))?;
         let voice = match self.voice {
             None => String::new(),
             Some(SpeechVoice::Name(name)) => name,
@@ -193,6 +190,7 @@ impl SpeechBody {
                 voice,
                 speed: speech::synthesis_speed(self.speed.unwrap_or_default()),
                 language: self.language.unwrap_or_default(),
+                generation,
             },
             format,
         ))

@@ -1,13 +1,53 @@
-use std::io::{self, BufRead, Read};
+//! Wire protocol for reference-voice synthesis requests sent to the
+//! Chatterbox worker, and the limits both sides enforce.
+
+use std::{
+    io::{self, BufRead, Read},
+    ops::RangeInclusive,
+};
 
 use serde::{Deserialize, Serialize};
 
 const MAX_HEADER_BYTES: u64 = 80 * 1024;
 const MAX_TEXT_BYTES: usize = 180 * 64;
 
-pub const MAX_REFERENCE_BYTES: usize = 512 * 1024;
-pub const MAX_REFERENCE_SECONDS: usize = 3;
+/// Largest reference WAV accepted for Chatterbox: ten seconds of 48 kHz PCM16 and its header.
+pub const MAX_REFERENCE_BYTES: usize = 1024 * 1024;
+/// Longest reference Chatterbox conditions on, matching its decoder's ten-second conditioning window.
+pub const MAX_REFERENCE_SECONDS: usize = 10;
 pub const MAX_REFERENCE_SAMPLES: usize = MAX_REFERENCE_SECONDS * 48_000;
+
+/// Accepted range of [`GenerationParams::max_new_tokens`], as in Python Vox.
+pub const MAX_NEW_TOKENS: RangeInclusive<u32> = 1..=4096;
+/// Accepted range of [`GenerationParams::repetition_penalty`], as in Python Vox.
+pub const REPETITION_PENALTY: RangeInclusive<f64> = 0.01..=10.0;
+
+/// Optional Chatterbox speech-token generation settings; an unset field uses
+/// the engine default (1024 tokens, penalty 1.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenerationParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_new_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repetition_penalty: Option<f64>,
+}
+
+impl GenerationParams {
+    /// Whether no setting is overridden.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether every set field lies in its accepted range.
+    pub fn is_valid(&self) -> bool {
+        self.max_new_tokens
+            .is_none_or(|tokens| MAX_NEW_TOKENS.contains(&tokens))
+            && self
+                .repetition_penalty
+                .is_none_or(|penalty| REPETITION_PENALTY.contains(&penalty))
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 struct Header {
@@ -15,6 +55,8 @@ struct Header {
     speed: f32,
     sample_rate: u32,
     sample_count: usize,
+    #[serde(default, flatten)]
+    generation: GenerationParams,
 }
 
 pub struct ReferenceRequest {
@@ -22,6 +64,7 @@ pub struct ReferenceRequest {
     pub speed: f32,
     pub sample_rate: u32,
     pub samples: Vec<f32>,
+    pub generation: GenerationParams,
 }
 
 pub fn validate_reference(rate: u32, samples: &[f32]) -> io::Result<()> {
@@ -32,7 +75,7 @@ pub fn validate_reference(rate: u32, samples: &[f32]) -> io::Result<()> {
         || !samples.iter().any(|sample| sample.abs() > 0.0001)
     {
         return Err(io::Error::other(
-            "expected 1–3 seconds of finite, audible reference audio at 8–48 kHz",
+            "expected 1–10 seconds of finite, audible reference audio at 8–48 kHz",
         ));
     }
     Ok(())
@@ -49,6 +92,7 @@ fn validate_header(header: &Header) -> io::Result<()> {
         || header.text.contains('\0')
         || !(0.5..=2.0).contains(&header.speed)
         || !valid_length(header.sample_rate, header.sample_count)
+        || !header.generation.is_valid()
     {
         return Err(io::Error::other("invalid reference synthesis request"));
     }
@@ -60,12 +104,14 @@ pub fn encode_reference_request(
     speed: f32,
     sample_rate: u32,
     samples: &[f32],
+    generation: GenerationParams,
 ) -> io::Result<Vec<u8>> {
     let header = Header {
         text,
         speed,
         sample_rate,
         sample_count: samples.len(),
+        generation,
     };
     validate_header(&header)?;
     let mut payload = serde_json::to_vec(&header).map_err(io::Error::other)?;
@@ -102,6 +148,7 @@ pub fn read_reference_request(reader: &mut impl BufRead) -> io::Result<Option<Re
         speed: header.speed,
         sample_rate: header.sample_rate,
         samples,
+        generation: header.generation,
     }))
 }
 
@@ -112,14 +159,25 @@ mod tests {
     #[test]
     fn reference_protocol_preserves_two_framed_requests_and_rejects_truncation() {
         let samples = vec![0.1; 16_000];
-        let payload =
-            encode_reference_request("First sentence.".into(), 1.0, 16_000, &samples).unwrap();
+        let payload = encode_reference_request(
+            "First sentence.".into(),
+            1.0,
+            16_000,
+            &samples,
+            GenerationParams {
+                max_new_tokens: Some(512),
+                repetition_penalty: None,
+            },
+        )
+        .unwrap();
         let twice = [payload.as_slice(), payload.as_slice()].concat();
         let mut reader = twice.as_slice();
         for _ in 0..2 {
             let request = read_reference_request(&mut reader).unwrap().unwrap();
             assert_eq!(request.text, "First sentence.");
             assert_eq!(request.samples, samples);
+            assert_eq!(request.generation.max_new_tokens, Some(512));
+            assert_eq!(request.generation.repetition_penalty, None);
         }
         assert!(read_reference_request(&mut reader).unwrap().is_none());
         assert!(read_reference_request(&mut &payload[..payload.len() - 1]).is_err());
@@ -129,5 +187,33 @@ mod tests {
     fn invalid_length_is_rejected_before_reading_the_pcm() {
         let mut reader = &b"{\"text\":\"Hi!\",\"speed\":1.0,\"sample_rate\":16000,\"sample_count\":1000000000}\n"[..];
         assert!(read_reference_request(&mut reader).is_err());
+    }
+
+    #[test]
+    fn generation_settings_outside_python_ranges_are_rejected() {
+        for generation in [
+            GenerationParams {
+                max_new_tokens: Some(0),
+                repetition_penalty: None,
+            },
+            GenerationParams {
+                max_new_tokens: Some(4097),
+                repetition_penalty: None,
+            },
+            GenerationParams {
+                max_new_tokens: None,
+                repetition_penalty: Some(10.5),
+            },
+        ] {
+            assert!(!generation.is_valid());
+            assert!(encode_reference_request(
+                "Hi.".into(),
+                1.0,
+                16_000,
+                &[0.1; 16_000],
+                generation
+            )
+            .is_err());
+        }
     }
 }

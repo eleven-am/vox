@@ -405,8 +405,8 @@ mod tests {
             },
         )
         .unwrap();
-        for value in (0..5 * 16_000).map(|index| {
-            if (16_000..64_000).contains(&index) {
+        for value in (0..15 * 16_000).map(|index| {
+            if (3 * 16_000..13 * 16_000).contains(&index) {
                 sample
             } else {
                 0.0
@@ -450,7 +450,7 @@ mod tests {
         );
         assert_eq!(store.reference_wav("a123b456").await.unwrap(), wav);
         let reference = store.reference("a123b456").await.unwrap();
-        assert_eq!(reference.samples.len(), 48_000);
+        assert_eq!(reference.samples.len(), 10 * 16_000);
         assert!(reference.samples.iter().all(|sample| *sample == 0.25));
         store.delete("a123b456").await.unwrap();
         assert!(matches!(

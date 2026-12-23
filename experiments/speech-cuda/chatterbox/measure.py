@@ -171,10 +171,10 @@ def validate_reference(path):
             reference.getnchannels() == 1
             and reference.getsampwidth() == 2
             and 8000 <= rate <= 48000
-            and rate <= reference.getnframes() <= 3 * rate
-            and path.stat().st_size <= 512 * 1024
+            and rate <= reference.getnframes() <= 10 * rate
+            and path.stat().st_size <= 1024 * 1024
         ):
-            raise ValueError("the shared reference must be a mono PCM16 WAV, 1–3 seconds at 8–48 kHz")
+            raise ValueError("the shared reference must be a mono PCM16 WAV, 1–10 seconds at 8–48 kHz")
 
 
 if __name__ == "__main__":
