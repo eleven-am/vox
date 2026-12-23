@@ -5,11 +5,13 @@
 //! `INFO`. `VOX_LOG_FORMAT` accepts `auto`, `plain`, `color` and `json`;
 //! `auto` picks `color` when stdout is a terminal and `plain` otherwise. As in
 //! Python, unrecognized values fall back to the defaults instead of failing.
-//! Lines go to stdout, and crates outside Vox are clamped to `WARNING`.
+//! Lines go to stdout, crates outside Vox are clamped to `WARNING`, and the
+//! values of credential query parameters are redacted from every line.
 
 #[cfg(test)]
 pub(crate) mod capture;
 mod line;
+mod redact;
 
 use std::{
     env,

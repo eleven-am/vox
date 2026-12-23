@@ -1,9 +1,10 @@
 mod audio;
+mod closing;
 mod models;
 mod realtime;
 mod reflection;
 
-use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use tokio::{
     net::TcpListener,
@@ -11,10 +12,11 @@ use tokio::{
     time::timeout,
 };
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
-use tonic::{transport::Server, Request, Response, Status, Streaming};
+use tonic::{transport::server::Router, transport::Server, Request, Response, Status, Streaming};
+use tower::layer::util::{Identity, Stack};
 use vox_stt::SmartTurn;
 
-use crate::{auth, conversation, models::SelectionError, Vox};
+use crate::{auth, conversation, models::SelectionError, shutdown::ShutdownSignal, Vox};
 
 pub mod wire {
     tonic::include_proto!("vox");
@@ -81,6 +83,7 @@ pub async fn serve(
         key,
         None,
         crate::http::DEFAULT_UPLOAD_BYTES,
+        ShutdownSignal::never(),
     )
     .serve(listen)
     .await
@@ -98,6 +101,7 @@ pub async fn serve_listener(
         key,
         None,
         crate::http::DEFAULT_UPLOAD_BYTES,
+        ShutdownSignal::never(),
     )
     .serve_with_incoming(TcpListenerStream::new(listener))
     .await
@@ -117,14 +121,15 @@ pub async fn serve_with_rtc(
         listener,
         key,
         crate::http::DEFAULT_UPLOAD_BYTES,
-        std::future::pending(),
+        ShutdownSignal::never(),
     )
     .await
 }
 
 /// Serves every gRPC service, including RTC, on `listener` with the given
-/// upload limit until `shutdown` resolves; then stops accepting connections
-/// and returns once in-flight calls finish.
+/// upload limit. Once `shutdown` fires the server stops accepting
+/// connections, response streams still open after the stream grace period
+/// end with `UNAVAILABLE`, and the call returns when the connections close.
 pub async fn serve_with_rtc_upload_limit(
     vox: Arc<Vox>,
     smart_turn: SmartTurn,
@@ -132,11 +137,18 @@ pub async fn serve_with_rtc_upload_limit(
     listener: TcpListener,
     key: Option<String>,
     upload_bytes: usize,
-    shutdown: impl Future<Output = ()>,
+    shutdown: ShutdownSignal,
 ) -> Result<(), tonic::transport::Error> {
-    services(vox, smart_turn, key, Some(rtc), upload_bytes)
-        .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
-        .await
+    services(
+        vox,
+        smart_turn,
+        key,
+        Some(rtc),
+        upload_bytes,
+        shutdown.clone(),
+    )
+    .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown.requested())
+    .await
 }
 
 fn services(
@@ -145,9 +157,24 @@ fn services(
     key: Option<String>,
     rtc: Option<Arc<crate::rtc::Rtc>>,
     upload_bytes: usize,
-) -> tonic::transport::server::Router {
+    shutdown: ShutdownSignal,
+) -> Router<
+    Stack<
+        tower::util::MapResponseLayer<
+            impl FnOnce(
+                    axum::http::Response<tonic::body::Body>,
+                ) -> axum::http::Response<tonic::body::Body>
+                + Clone
+                + Send
+                + Sync
+                + 'static,
+        >,
+        Identity,
+    >,
+> {
     let rtc = rtc.map(|rtc| rtc.grpc(key.clone()));
     Server::builder()
+        .layer(closing::close_streams(shutdown))
         .add_service(reflection::service(rtc.is_some()))
         .add_service(service(vox.clone(), smart_turn, key.clone()))
         .add_service(audio::health_service(vox.clone(), key.clone()))

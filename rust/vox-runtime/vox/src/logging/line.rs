@@ -16,7 +16,7 @@ use tracing::{
 };
 use tracing_subscriber::{layer::Context, registry::LookupSpan, Layer};
 
-use super::{Format, Settings};
+use super::{redact::redact_query_credentials, Format, Settings};
 
 const NO_REQUEST: &str = "-";
 const RESET: &str = "\x1b[0m";
@@ -65,9 +65,9 @@ where
         id: &span::Id,
         context: Context<'_, S>,
     ) {
-        let mut fields = Fields::default();
-        attributes.record(&mut fields);
-        if let (Some(rid), Some(span)) = (fields.rid, context.span(id)) {
+        let mut rid = SpanRequestId::default();
+        attributes.record(&mut rid);
+        if let (Some(rid), Some(span)) = (rid.0, context.span(id)) {
             span.extensions_mut().insert(RequestId(rid));
         }
     }
@@ -79,8 +79,8 @@ where
                 scope.find_map(|span| span.extensions().get::<RequestId>().map(|id| id.0.clone()))
             })
             .unwrap_or_else(|| NO_REQUEST.to_owned());
-        let mut fields = Fields::default();
-        event.record(&mut fields);
+        let mut text = EventText::default();
+        event.record(&mut text);
         let metadata = event.metadata();
         let line = render(
             self.settings.format,
@@ -88,10 +88,11 @@ where
                 ts: timestamp(OffsetDateTime::now_utc()),
                 level: level_name(*metadata.level()),
                 logger: metadata.target().replace("::", "."),
-                message: fields.text(),
+                message: text.message + &text.fields,
                 rid,
             },
         );
+        let line = redact_query_credentials(&line);
         if let Ok(mut output) = self.output.lock() {
             let _ = output.write_all(line.as_bytes());
         }
@@ -108,30 +109,36 @@ struct Record {
 }
 
 #[derive(Default)]
-struct Fields {
-    message: String,
-    extra: String,
-    rid: Option<String>,
-}
+struct SpanRequestId(Option<String>);
 
-impl Fields {
-    fn text(self) -> String {
-        self.message + &self.extra
-    }
-}
-
-impl Visit for Fields {
+impl Visit for SpanRequestId {
     fn record_str(&mut self, field: &Field, value: &str) {
         self.record_debug(field, &format_args!("{value}"));
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        match field.name() {
-            "message" => self.message = format!("{value:?}"),
-            "rid" => self.rid = Some(format!("{value:?}")),
-            name => {
-                let _ = write!(self.extra, " {name}={value:?}");
-            }
+        if field.name() == "rid" {
+            self.0 = Some(format!("{value:?}"));
+        }
+    }
+}
+
+#[derive(Default)]
+struct EventText {
+    message: String,
+    fields: String,
+}
+
+impl Visit for EventText {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.record_debug(field, &format_args!("{value}"));
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if field.name() == "message" {
+            self.message = format!("{value:?}");
+        } else {
+            let _ = write!(self.fields, " {}={value:?}", field.name());
         }
     }
 }

@@ -86,21 +86,28 @@ default rather than failing. A plain line reads
 `2026-12-23T10:15:00 INFO     vox.server.request [rid=4f1c2a9b7d3e] GET /v1/models -> 200 (2 ms)`;
 a JSON line has the keys `ts`, `level`, `logger`, `message` and `rid`.
 Timestamps are UTC. Libraries other than Vox log only warnings and errors.
+As in Python Vox, the values of `api_key`, `access_token`, `client_token`,
+`media_token` and `token` query parameters are replaced by `[REDACTED]` on
+every line.
 
 Every HTTP response, including errors, carries an `X-Request-ID` header. Vox
 keeps a caller's non-blank `X-Request-ID` (trimmed) and otherwise generates 12
 hex characters. The ID appears as `rid` on that request's log lines, and every
 request except the health probes logs one completion line with its method,
-path, status and duration. Query strings and credential headers are not
-logged. gRPC calls do not yet read `x-request-id` metadata or log a
-completion line.
+path, status and duration. A request whose handler panics also logs an error
+line `METHOD /path failed after N ms`; panicked and cancelled requests report
+status 500. Query strings and credential headers are not logged. gRPC calls
+do not yet read `x-request-id` metadata or log a completion line.
 
-On `SIGTERM` or `SIGINT` both listeners stop accepting connections, and
+On `SIGTERM` or `SIGINT` both listeners stop accepting connections and
 in-flight HTTP requests and gRPC calls get 30 seconds to finish (Python Vox's
-default shutdown timeout). Connections still open then are dropped. Vox then
-stops its model workers and exits with status 0. WebSocket sessions are not
-part of the drain: they end without a close frame when the process exits, and
-long gRPC streams (`Converse`, RTC signaling) end at the deadline.
+default shutdown timeout). gRPC response streams still open 5 seconds after
+the signal (Python's gRPC grace) end with `UNAVAILABLE`, which also ends
+`Converse` and RTC signaling streams. A second signal stops waiting at once.
+Vox then stops admitting work to its models and exits with status 0. Requests
+still running at that point are cut off when the process exits. WebSocket
+sessions are not part of the drain and end without a close frame when the
+process exits.
 
 ## Discover the API
 

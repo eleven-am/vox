@@ -127,7 +127,7 @@ async fn serve(settings: Serve) -> Result<(), Box<dyn Error>> {
         &env::var("VOX_CORS_ORIGINS").unwrap_or_default(),
     )?;
     let shutdown = vox::shutdown::Shutdown::new();
-    let signal = vox::shutdown::termination_signal()?;
+    let signals = vox::shutdown::termination_signals()?;
     let grpc = async {
         if let Some(listener) = grpc_listener {
             tracing::info!("Serving gRPC on {}", listener.local_addr()?);
@@ -138,7 +138,7 @@ async fn serve(settings: Serve) -> Result<(), Box<dyn Error>> {
                 listener,
                 key,
                 upload_limit,
-                shutdown.requested(),
+                shutdown.signal(),
             )
             .await?;
         }
@@ -147,13 +147,13 @@ async fn serve(settings: Serve) -> Result<(), Box<dyn Error>> {
     let http = async {
         tracing::info!("Serving HTTP on {}", http_listener.local_addr()?);
         axum::serve(http_listener, app)
-            .with_graceful_shutdown(shutdown.requested())
+            .with_graceful_shutdown(shutdown.signal().requested())
             .await?;
         Ok::<(), Box<dyn Error>>(())
     };
     let servers = async { tokio::try_join!(grpc, http).map(|_| ()) };
     let result = shutdown
-        .run(servers, signal, vox::shutdown::DRAIN_DEADLINE)
+        .run(servers, signals, vox::shutdown::DRAIN_DEADLINE)
         .await
         .unwrap_or(Ok(()));
     vox.shutdown().await;

@@ -5,18 +5,20 @@
 //! blank one is replaced by 12 hex characters of a UUIDv4. The ID is echoed on
 //! every response, recorded as the `rid` field of a `request` span around the
 //! handler, and every path except the health probes logs one `INFO` line
-//! `METHOD /path -> STATUS (N ms)` under the `vox.server.request` logger.
-//! Header values and query strings are never logged.
+//! `METHOD /path -> STATUS (N ms)` under the `vox.server.request` logger. A
+//! request whose handler panics logs an `ERROR` line `METHOD /path failed
+//! after N ms`, and a panicked or cancelled request reports status 500, as
+//! Python does. Header values and query strings are never logged.
 
-use std::time::Instant;
+use std::{thread, time::Instant};
 
 use axum::{
     extract::Request,
-    http::{HeaderMap, HeaderName, HeaderValue},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     middleware::Next,
     response::Response,
 };
-use tracing::Instrument;
+use tracing::{Instrument, Span};
 
 /// The request ID header, accepted from callers and set on every response.
 pub(super) const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
@@ -24,27 +26,53 @@ pub(super) const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id"
 const QUIET_PATHS: [&str; 5] = ["/", "/health", "/healthz", "/readyz", "/v1/health"];
 
 /// Middleware that assigns the request ID, runs the request inside its span,
-/// echoes the ID on the response and logs the completed request.
+/// echoes the ID on the response and logs how the request ended.
 pub(super) async fn request_id(mut request: Request, next: Next) -> Response {
     let id = incoming(request.headers()).unwrap_or_else(generated);
     request.headers_mut().insert(REQUEST_ID, id.clone());
-    let method = request.method().clone();
-    let path = request.uri().path().to_owned();
-    let span = tracing::info_span!("request", rid = %String::from_utf8_lossy(id.as_bytes()));
-    let started = Instant::now();
-    let mut response = next.run(request).instrument(span.clone()).await;
-    if !QUIET_PATHS.contains(&path.as_str()) {
-        span.in_scope(|| {
-            tracing::info!(
-                target: "vox.server.request",
-                "{method} {path} -> {} ({} ms)",
-                response.status().as_u16(),
-                started.elapsed().as_millis()
-            )
-        });
-    }
+    let mut access = AccessLog {
+        method: request.method().clone(),
+        path: request.uri().path().to_owned(),
+        span: tracing::info_span!("request", rid = %String::from_utf8_lossy(id.as_bytes())),
+        started: Instant::now(),
+        status: None,
+    };
+    let mut response = next.run(request).instrument(access.span.clone()).await;
+    access.status = Some(response.status());
     response.headers_mut().insert(REQUEST_ID, id);
     response
+}
+
+/// One request's access log entry, written when the request ends: normally,
+/// by a panic, or by the request future being dropped.
+struct AccessLog {
+    method: Method,
+    path: String,
+    span: Span,
+    started: Instant,
+    status: Option<StatusCode>,
+}
+
+impl Drop for AccessLog {
+    fn drop(&mut self) {
+        let Self {
+            method,
+            path,
+            span,
+            started,
+            status,
+        } = self;
+        let elapsed = started.elapsed().as_millis();
+        let status = status.unwrap_or(StatusCode::INTERNAL_SERVER_ERROR).as_u16();
+        span.in_scope(|| {
+            if thread::panicking() {
+                tracing::error!(target: "vox.server.request", "{method} {path} failed after {elapsed} ms");
+            }
+            if !QUIET_PATHS.contains(&path.as_str()) {
+                tracing::info!(target: "vox.server.request", "{method} {path} -> {status} ({elapsed} ms)");
+            }
+        });
+    }
 }
 
 fn incoming(headers: &HeaderMap) -> Option<HeaderValue> {

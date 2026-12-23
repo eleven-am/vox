@@ -85,3 +85,19 @@ fn the_level_filters_vox_events_and_clamps_other_crates_to_warning() {
     assert!(lines[0].ends_with("vox debug"));
     assert!(lines[1].ends_with("third-party warning"));
 }
+
+#[test]
+fn json_lines_redact_query_credentials_and_keep_event_fields_named_rid() {
+    let lines = capture(LevelFilter::INFO, Format::Json, || {
+        tracing::info_span!("request", rid = "outer").in_scope(|| {
+            tracing::info!(target: "vox::http", rid = "field", "GET /x?api_key=secret");
+        });
+    });
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0]
+            .ends_with("\"message\":\"GET /x?api_key=[REDACTED] rid=field\",\"rid\":\"outer\"}"),
+        "{}",
+        lines[0]
+    );
+}

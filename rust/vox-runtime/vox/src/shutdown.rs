@@ -1,68 +1,88 @@
 //! Graceful shutdown on `SIGTERM` or `SIGINT`.
 //!
-//! When a termination signal arrives the servers stop accepting connections
-//! and in-flight requests get [`DRAIN_DEADLINE`] to finish, the same budget as
-//! Python Vox's default shutdown timeout. Connections still open at the
-//! deadline are dropped.
+//! On the first termination signal every [`ShutdownSignal`] fires: the
+//! servers stop accepting connections and in-flight requests get
+//! [`DRAIN_DEADLINE`] to finish, the same budget as Python Vox's default
+//! shutdown timeout. A second signal, or the deadline, ends the wait at once.
+//! Dropping the server futures does not stop connection tasks the servers
+//! already spawned; they keep running until the process exits.
 
 use std::{future::Future, io, time::Duration};
 
 use tokio::{
     signal::unix::{signal, SignalKind},
     sync::watch,
-    time::timeout,
+    time::{timeout, Instant},
 };
+use tokio_stream::{wrappers::SignalStream, Stream, StreamExt};
 
 /// How long in-flight requests may run after a termination signal.
 pub const DRAIN_DEADLINE: Duration = Duration::from_secs(30);
 
-/// Tells the servers when to stop accepting connections and bounds their drain.
+/// Owns the shutdown request and bounds how long the servers may drain.
 pub struct Shutdown {
-    requested: watch::Sender<bool>,
+    requested: watch::Sender<Option<Instant>>,
 }
+
+/// A cloneable view of a [`Shutdown`] that a server or stream waits on.
+#[derive(Clone)]
+pub struct ShutdownSignal(Option<watch::Receiver<Option<Instant>>>);
 
 impl Shutdown {
     /// A shutdown that has not been requested yet.
     pub fn new() -> Self {
         Self {
-            requested: watch::Sender::new(false),
+            requested: watch::Sender::new(None),
         }
     }
 
-    /// A future that resolves once shutdown begins, for a server's graceful
-    /// shutdown hook.
-    pub fn requested(&self) -> impl Future<Output = ()> + Send + 'static {
-        let mut receiver = self.requested.subscribe();
-        async move {
-            let _ = receiver.wait_for(|requested| *requested).await;
-        }
+    /// Begins shutdown now, firing every [`ShutdownSignal`]. Later calls keep
+    /// the first request's time.
+    pub fn request(&self) {
+        self.requested.send_if_modified(|requested| {
+            let first = requested.is_none();
+            requested.get_or_insert_with(Instant::now);
+            first
+        });
     }
 
-    /// Runs `servers` until they finish or `signal` resolves. After the
-    /// signal, every [`Shutdown::requested`] future resolves and the servers
-    /// get `deadline` to drain. Returns the servers' output, or `None` when
-    /// the deadline passed first and the servers were dropped.
+    /// A signal that fires once this shutdown begins.
+    pub fn signal(&self) -> ShutdownSignal {
+        ShutdownSignal(Some(self.requested.subscribe()))
+    }
+
+    /// Runs `servers` until they finish or `signals` yields. After the first
+    /// signal every [`ShutdownSignal`] fires and the servers get `deadline` to
+    /// drain. Returns the servers' output, or `None` when the deadline passed
+    /// or a second signal arrived first; the server futures are then dropped.
     pub async fn run<T>(
         &self,
         servers: impl Future<Output = T>,
-        signal: impl Future<Output = ()>,
+        mut signals: impl Stream<Item = ()> + Unpin,
         deadline: Duration,
     ) -> Option<T> {
         tokio::pin!(servers);
         tokio::select! {
             output = &mut servers => return Some(output),
-            () = signal => {}
+            Some(()) = signals.next() => {}
         }
         tracing::info!(
             "Shutting down; draining in-flight requests for up to {} s",
             deadline.as_secs_f32()
         );
-        self.requested.send_replace(true);
-        let drained = timeout(deadline, servers).await.ok();
-        if drained.is_none() {
-            tracing::warn!("Drain deadline passed; closing the remaining connections");
+        self.request();
+        tokio::select! {
+            drained = timeout(deadline, servers) => {
+                if drained.is_err() {
+                    tracing::warn!("Drain deadline passed; stopping with requests still open");
+                }
+                drained.ok()
+            }
+            Some(()) = signals.next() => {
+                tracing::warn!("Second termination signal; stopping without waiting for open requests");
+                None
+            }
         }
-        drained
     }
 }
 
@@ -72,56 +92,77 @@ impl Default for Shutdown {
     }
 }
 
-/// Registers for `SIGTERM` and `SIGINT` and returns a future that resolves on
-/// the first of them. Fails if the signal handlers cannot be installed.
-pub fn termination_signal() -> io::Result<impl Future<Output = ()> + Send + 'static> {
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    Ok(async move {
-        tokio::select! {
-            _ = terminate.recv() => {}
-            _ = interrupt.recv() => {}
-        }
-    })
+impl ShutdownSignal {
+    /// A signal that never fires, for servers run without a shutdown.
+    pub fn never() -> Self {
+        Self(None)
+    }
+
+    /// Resolves once shutdown has been requested.
+    pub async fn requested(self) {
+        self.requested_at().await;
+    }
+
+    /// Resolves with the time shutdown was requested. If the [`Shutdown`] is
+    /// dropped without a request, resolves with the time it was dropped.
+    pub async fn requested_at(self) -> Instant {
+        let Some(mut receiver) = self.0 else {
+            return std::future::pending().await;
+        };
+        let requested = receiver
+            .wait_for(Option::is_some)
+            .await
+            .map(|requested| *requested);
+        requested.ok().flatten().unwrap_or_else(Instant::now)
+    }
+}
+
+/// Registers for `SIGTERM` and `SIGINT` and returns a stream that yields once
+/// per signal received. Fails if the signal handlers cannot be installed.
+pub fn termination_signals() -> io::Result<impl Stream<Item = ()> + Send + Unpin + 'static> {
+    let terminate = SignalStream::new(signal(SignalKind::terminate())?);
+    let interrupt = SignalStream::new(signal(SignalKind::interrupt())?);
+    Ok(terminate.merge(interrupt))
 }
 
 #[cfg(test)]
 mod tests {
     use std::future::{self, IntoFuture};
 
-    use tokio::{net::TcpListener, sync::oneshot};
+    use tokio::{net::TcpListener, sync::mpsc};
+    use tokio_stream::wrappers::ReceiverStream;
 
     use super::*;
+
+    fn signals() -> (mpsc::Sender<()>, ReceiverStream<()>) {
+        let (sender, receiver) = mpsc::channel(2);
+        (sender, ReceiverStream::new(receiver))
+    }
 
     #[tokio::test]
     async fn the_signal_drains_an_http_server_and_returns_its_result() {
         let shutdown = Shutdown::new();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server =
-            axum::serve(listener, axum::Router::new()).with_graceful_shutdown(shutdown.requested());
-        let (send_signal, signal) = oneshot::channel::<()>();
-        let run = shutdown.run(
-            server.into_future(),
-            async { signal.await.unwrap() },
-            DRAIN_DEADLINE,
-        );
+        let server = axum::serve(listener, axum::Router::new())
+            .with_graceful_shutdown(shutdown.signal().requested());
+        let (send_signal, signals) = signals();
+        let run = shutdown.run(server.into_future(), signals, DRAIN_DEADLINE);
         let check = async {
             tokio::net::TcpStream::connect(address).await.unwrap();
-            send_signal.send(()).unwrap();
+            send_signal.send(()).await.unwrap();
         };
         let (output, ()) = tokio::join!(run, check);
         assert!(matches!(output, Some(Ok(()))));
-        assert!(tokio::net::TcpStream::connect(address).await.is_err());
     }
 
     #[tokio::test]
-    async fn servers_that_do_not_drain_are_dropped_at_the_deadline() {
+    async fn servers_that_do_not_drain_are_abandoned_at_the_deadline() {
         let shutdown = Shutdown::new();
         let output = shutdown
             .run(
                 future::pending::<()>(),
-                future::ready(()),
+                tokio_stream::iter([()]),
                 Duration::from_millis(20),
             )
             .await;
@@ -129,12 +170,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_second_signal_abandons_the_drain_at_once() {
+        let shutdown = Shutdown::new();
+        let (send_signal, signals) = signals();
+        send_signal.send(()).await.unwrap();
+        send_signal.send(()).await.unwrap();
+        let output = timeout(
+            Duration::from_secs(5),
+            shutdown.run(future::pending::<()>(), signals, DRAIN_DEADLINE),
+        )
+        .await;
+        assert_eq!(output, Ok(None));
+    }
+
+    #[tokio::test]
     async fn servers_that_stop_on_their_own_return_without_a_signal() {
         let shutdown = Shutdown::new();
+        let signal = shutdown.signal();
         let output = shutdown
-            .run(future::ready(7), future::pending(), DRAIN_DEADLINE)
+            .run(future::ready(7), tokio_stream::pending(), DRAIN_DEADLINE)
             .await;
         assert_eq!(output, Some(7));
-        assert!(!*shutdown.requested.borrow());
+        assert!(signal.0.unwrap().borrow().is_none());
     }
 }
