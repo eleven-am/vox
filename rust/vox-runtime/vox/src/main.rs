@@ -54,7 +54,14 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             vox.shutdown().await;
             Ok(())
         }
-        Command::Serve(args) => serve(args.resolve()?).await,
+        Command::Serve(args) => {
+            let listed_preload = match env::var("VOX_PRELOAD") {
+                Ok(value) => value,
+                Err(env::VarError::NotPresent) => String::new(),
+                Err(error) => return Err(error.into()),
+            };
+            serve(args.resolve(&listed_preload)?).await
+        }
     }
 }
 
@@ -116,8 +123,9 @@ async fn serve(settings: Serve) -> Result<(), Box<dyn Error>> {
             .await?;
     }
     for name in &settings.preload {
-        vox.preload(name)
-            .map_err(|reason| format!("Cannot preload {name}: {reason}"))?;
+        if let Err(reason) = vox.preload(name) {
+            tracing::warn!("Failed to preload {name}: {reason}");
+        }
     }
     let vox = Arc::new(vox);
     let rtc = vox::rtc::Rtc::from_env(vox.clone(), smart_turn.clone())?;

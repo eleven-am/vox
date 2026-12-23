@@ -86,11 +86,39 @@ pub struct ReferenceVoice {
     pub sample_rate: u32,
 }
 
+/// A preset voice an engine offers.
 #[derive(Clone, Debug)]
 pub struct VoiceInfo {
     pub id: &'static str,
+    /// Lowercase language tag of the voice, such as `en-gb` or `pt`.
     pub language: &'static str,
     pub gender: Option<&'static str>,
+}
+
+impl VoiceInfo {
+    /// The language this voice speaks for a requested language tag, or `None`
+    /// when the tag does not fit the voice.
+    ///
+    /// Tags are compared without regard to case or surrounding space. On an
+    /// English voice an empty tag or `en` keeps generic English (`en`) and any
+    /// other English tag, such as `en-us`, selects the voice's own dialect. A
+    /// voice in another language speaks its own language for an empty tag and
+    /// for that language with or without a region, such as `pt-br`.
+    pub fn language_for(&self, requested: &str) -> Option<&'static str> {
+        let requested = requested.trim().to_ascii_lowercase();
+        let primary = requested.split('-').next().unwrap_or_default();
+        if self.language.starts_with("en") {
+            match requested.as_str() {
+                "" | "en" => Some("en"),
+                _ if primary == "en" => Some(self.language),
+                _ => None,
+            }
+        } else if requested.is_empty() || requested == self.language || primary == self.language {
+            Some(self.language)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

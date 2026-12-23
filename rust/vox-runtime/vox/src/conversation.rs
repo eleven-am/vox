@@ -379,7 +379,7 @@ impl Session {
         self.emit(Event::ResponseCreated(wire::ConversationResponseCreated {
             response_id: response.id.response.clone(),
             generation_id: response.id.generation.clone(),
-            output: Some(response.output.clone()),
+            output: Some(response.output.clone().into()),
             supersedes_generation_id: command.supersedes_generation_id,
         }))
         .await?;

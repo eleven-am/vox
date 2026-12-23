@@ -5,8 +5,8 @@ use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 use vox_stt::{EvidenceRequest, EvidenceSource};
 use vox_tts::{Event, Pcm, Synthesis, TextInput};
 
-use crate::grpc::wire::{ConversationAudioDelta, ConversationResponseOutput};
-use crate::synthesis::OpenedReply;
+use crate::grpc::wire::ConversationAudioDelta;
+use crate::synthesis::{OpenedReply, ReplyOutput};
 
 const EVIDENCE_DEADLINE: Duration = Duration::from_millis(1000);
 const OPENING_RETRY_DEADLINE: Duration = Duration::from_millis(1200);
@@ -156,7 +156,7 @@ pub(super) enum EarlyEvidence {
 
 pub(super) struct Response {
     pub id: Identity,
-    pub output: ConversationResponseOutput,
+    pub output: ReplyOutput,
     pub interruptible: bool,
     pub candidate: Option<Candidate>,
     text: Option<mpsc::UnboundedSender<String>>,
@@ -558,7 +558,13 @@ mod tests {
                 response: "r1".into(),
                 generation: "g1".into(),
             },
-            output: ConversationResponseOutput::default(),
+            output: ReplyOutput {
+                model: "kokoro-tts:v1.0",
+                voice: "af_heart".into(),
+                language: "en".into(),
+                speed: 1.0,
+                generation: Default::default(),
+            },
             interruptible: true,
             candidate: None,
             text: None,

@@ -68,7 +68,9 @@ impl Chatterbox {
     /// The worker loads on first use and unloads after `idle_timeout`. With no
     /// idle timeout the worker is kept warm: loading starts in the background at
     /// once and the worker is never unloaded for idleness. A failed background
-    /// load is retried by the next request, which reports the failure.
+    /// load is logged and retried by the next request, which reports the
+    /// failure. Fails if a path is empty, a memory limit is zero or the idle
+    /// limit is under one second.
     pub fn new(config: ChatterboxConfig) -> Result<Self> {
         if config.cuda_worker.as_os_str().is_empty()
             || config.model_directory.as_os_str().is_empty()
@@ -79,12 +81,12 @@ impl Chatterbox {
         }
         if config.minimum_free_vram_mib == 0
             || config.minimum_free_ram_mib == 0
-            || config.idle_timeout.is_some_and(|idle| {
-                !(Duration::from_secs(1)..=Duration::from_secs(3600)).contains(&idle)
-            })
+            || config
+                .idle_timeout
+                .is_some_and(|idle| idle < Duration::from_secs(1))
         {
             return Err(Error::Invalid(
-                "Chatterbox needs positive memory and bounded idle limits",
+                "Chatterbox needs positive memory limits and an idle limit of at least one second",
             ));
         }
         let runtime = tokio::runtime::Handle::try_current()
@@ -119,14 +121,18 @@ impl Chatterbox {
     /// Starts loading the worker in the background, as a first request would.
     ///
     /// A loaded worker then follows the usual idle policy. A failed load is
-    /// retried by the next request, which reports the failure.
+    /// logged as a warning and retried by the next request, which reports the
+    /// failure.
     pub fn warm(&self) {
         let worker = Arc::clone(&self.worker);
         let activity = self.activity.clone();
         tokio::spawn(async move {
             let mut worker = worker.lock().await;
-            if worker.ensure_started().await.is_ok() {
-                activity.send_replace(worker.config.idle_deadline());
+            match worker.ensure_started().await {
+                Ok(()) => {
+                    activity.send_replace(worker.config.idle_deadline());
+                }
+                Err(error) => tracing::warn!("Failed to preload {CHATTERBOX_MODEL}: {error}"),
             }
         });
     }
@@ -181,8 +187,10 @@ impl ChatterboxConfig {
     }
 
     /// When a worker last used now becomes idle enough to unload, if ever.
+    /// An idle limit too long for the clock to represent never unloads it.
     fn idle_deadline(&self) -> Option<Instant> {
-        self.idle_timeout.map(|idle| Instant::now() + idle)
+        self.idle_timeout
+            .and_then(|idle| Instant::now().checked_add(idle))
     }
 }
 
@@ -468,6 +476,73 @@ mod tests {
             config.require_headroom(vram, ram - 1).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+    }
+
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                let mut message = Message::default();
+                event.record(&mut message);
+                self.0.lock().unwrap().push(message.0);
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Message(String);
+
+    impl tracing::field::Visit for Message {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_warm_load_is_logged_as_a_warning() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let warnings = Warnings::default();
+        let _logging =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
+        let directory = tempfile::tempdir().unwrap();
+        let config = ChatterboxConfig::new(
+            directory.path().join("missing-worker"),
+            directory.path().into(),
+            0,
+        );
+        let chatterbox = Chatterbox::new(config).unwrap();
+        chatterbox.worker.lock().await.fake_headroom = true;
+        chatterbox.warm();
+        timeout(Duration::from_secs(2), async {
+            while warnings.0.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let logged = warnings.0.lock().unwrap();
+        assert!(
+            logged[0].starts_with(&format!("Failed to preload {CHATTERBOX_MODEL}: ")),
+            "{logged:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_limits_beyond_an_hour_are_accepted() {
+        let mut config = ChatterboxConfig::new("worker".into(), "models".into(), 0);
+        config.idle_timeout = Some(Duration::from_secs(7200));
+        assert!(Chatterbox::new(config.clone()).is_ok());
+        config.idle_timeout = Some(Duration::from_secs(u64::MAX));
+        assert_eq!(config.idle_deadline(), None);
     }
 
     #[tokio::test]
