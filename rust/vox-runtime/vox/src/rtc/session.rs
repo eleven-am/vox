@@ -92,7 +92,7 @@ struct Session {
     record: mpsc::Sender<Command>,
     conversation_input: Option<mpsc::Sender<Option<Command>>>,
     conversation_output: mpsc::Receiver<Event>,
-    conversation_task: JoinSet<Result<(), Status>>,
+    conversation_task: JoinSet<Result<(), conversation::Error>>,
 }
 
 impl Session {

@@ -40,6 +40,22 @@ pub(crate) fn model_selection_status(error: SelectionError) -> Status {
     }
 }
 
+impl From<conversation::Error> for Status {
+    fn from(error: conversation::Error) -> Self {
+        let message = error.message();
+        match error {
+            conversation::Error::Invalid(_) => Status::invalid_argument(message),
+            conversation::Error::NotFound(_) => Status::not_found(message),
+            conversation::Error::Conflict(_) => Status::failed_precondition(message),
+            conversation::Error::Busy(_) => Status::resource_exhausted(message),
+            conversation::Error::Deadline(_) => Status::deadline_exceeded(message),
+            conversation::Error::Closed(_) => Status::cancelled(message),
+            conversation::Error::Unavailable(_) => Status::unavailable(message),
+            conversation::Error::Internal(_) => Status::internal(message),
+        }
+    }
+}
+
 pub(crate) fn struct_json(value: prost_types::Struct) -> serde_json::Value {
     serde_json::Value::Object(struct_json_map(value))
 }
@@ -247,8 +263,11 @@ impl ConversationService for Service {
                 }
                 Ok::<_, Status>(())
             };
-            let call =
-                conversation::run(vox, smart_turn, update, command_input, event_output, None);
+            let call = async {
+                conversation::run(vox, smart_turn, update, command_input, event_output, None)
+                    .await
+                    .map_err(Status::from)
+            };
             let handle = async {
                 let drive = async {
                     tokio::pin!(read);

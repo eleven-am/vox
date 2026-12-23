@@ -11,7 +11,9 @@ use vox_stt::{ConversationOptions, SAMPLE_RATE};
 
 use crate::grpc::wire::{ConversationSessionUpdate, ConversationTurnPolicy};
 
+/// The voice activity detector every conversation uses.
 pub(super) const VAD: &str = "silero";
+/// The end-of-turn detector every conversation uses.
 pub(super) const TURN_DETECTOR: &str = "smart-turn";
 const DEFAULT_PROFILE: &str = "default";
 const PROFILES: &[&str] = &[
@@ -32,6 +34,7 @@ const PROFILE_ALIASES: &[(&str, &str)] = &[
 const VAD_NAMES: &[&str] = &["silero", "silero-onnx"];
 const DETECTOR_NAMES: &[&str] = &[TURN_DETECTOR, "livekit", "livekit-eou", "eou"];
 
+/// The settings of one conversation.
 pub(super) struct Settings {
     pub sample_rate: u32,
     pub language: String,
