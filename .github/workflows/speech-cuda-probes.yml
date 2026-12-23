@@ -10,6 +10,7 @@ on:
       - parakeet-replay-v*
     paths:
       - experiments/speech-cuda/**
+      - rust/vox-chatterbox/**
       - rust/vox-runtime/src/cuda/*.sha256
       - .github/workflows/speech-cuda-probes.yml
   workflow_dispatch:
@@ -36,9 +37,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Check the benchmark report and evidence parser
-        run: python3 -B -m unittest discover -s experiments/speech-cuda/chatterbox -p test_measure.py
+        run: python3 -B -m unittest discover -s rust/vox-chatterbox -p test_measure.py
       - name: Build the standalone Linux image
-        run: docker build --platform linux/amd64 --tag vox-chatterbox:ci --file experiments/speech-cuda/chatterbox/Dockerfile .
+        run: docker build --platform linux/amd64 --tag vox-chatterbox:ci --file rust/vox-chatterbox/Dockerfile .
       - name: Reject a startup without NVIDIA CUDA
         run: |
           output="${RUNNER_TEMP}/chatterbox-no-gpu.log"

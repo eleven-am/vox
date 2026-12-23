@@ -19,7 +19,19 @@ not in the server or its HTTP, gRPC and WebRTC contracts:
 | `compatibility` | Same server and models, plus speech-context and text-annotation workers. Use this target for Readable and Ferret acceptance testing. |
 | `vox` / `release` | Runtime without the bundled model weights. Mount assets and run `vox serve --models <dir>`. |
 
-The [standalone CUDA probes](../experiments/speech-cuda/README.md)
+The runtime targets run as the non-root user `vox` (UID 10001) and start
+`vox serve --host 0.0.0.0`, so the container **requires `VOX_API_KEY`**;
+without it the server refuses to start. They expose HTTP on 11435 and gRPC
+on 9090, keep `VOX_HOME` (saved voices) in the volume `/home/vox/.vox`, and
+report container health from `GET /v1/health`. [rust/compose.yaml](../rust/compose.yaml)
+runs the `bundled` target with a GPU, both ports and a named volume:
+
+```sh
+VOX_API_KEY=… docker compose -f rust/compose.yaml up --build
+```
+
+The [Chatterbox worker](../rust/vox-chatterbox/README.md) builds in its own
+Cargo workspace. The [standalone CUDA probes](../experiments/speech-cuda/README.md)
 are not alternative serving builds. The [compatibility inventory](rust-python-compatibility.md)
 tracks the remaining cutover work.
 

@@ -1,9 +1,10 @@
-FROM rust:1.99-bookworm AS build
+FROM rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS build
 ARG SHERPA_ARCHIVE=sherpa-onnx-v2.0.3-cuda-12.x-cudnn-9.x-onnxruntime1.28.2-linux-x64-gpu.tar.bz2
 ARG SHERPA_SHA256=240afaa2788151d03be43da257c90c95400f298b8bc81e6934534cb97a25b483
 ENV SHERPA_ONNX_LIB_DIR=/opt/sherpa/lib
 ENV LD_LIBRARY_PATH=/opt/sherpa/lib
 ENV ORT_LIB_PATH=/opt/sherpa/lib ORT_PREFER_DYNAMIC_LINK=1 ORT_SKIP_DOWNLOAD=1
+ENV CARGO_BUILD_JOBS=4
 
 RUN apt-get update && apt-get install -y --no-install-recommends bzip2 cmake curl ca-certificates libprotobuf-dev libssl-dev pkg-config protobuf-compiler
 RUN mkdir -p /opt/sherpa && \
@@ -21,14 +22,14 @@ COPY src/vox/streaming/assets/silero_vad.onnx /work/src/vox/streaming/assets/sil
 RUN rustup component add rustfmt && cargo fmt --all --check && \
     cargo build --workspace --release --locked && cargo test --workspace --release --no-run --locked
 
-FROM rust:1.100-bookworm AS chatterbox-build
-ENV ORT_SKIP_DOWNLOAD=1
+FROM rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS chatterbox-build
+ENV ORT_SKIP_DOWNLOAD=1 CARGO_BUILD_JOBS=4
 WORKDIR /work
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates ffmpeg
 COPY rust/vox-runtime /work/rust/vox-runtime
 COPY rust/vox-tts /work/rust/vox-tts
-COPY experiments/speech-cuda/chatterbox /work/experiments/speech-cuda/chatterbox
-WORKDIR /work/experiments/speech-cuda/chatterbox
+COPY rust/vox-chatterbox /work/rust/vox-chatterbox
+WORKDIR /work/rust/vox-chatterbox
 RUN rustup component add rustfmt && cargo fmt --check && \
     cargo test --release --locked --no-default-features --bin vox-chatterbox-cuda-worker && \
     cargo test --release --locked --no-default-features --bin vox-chatterbox-cuda-worker -- --ignored && \
@@ -37,7 +38,7 @@ RUN rustup component add rustfmt && cargo fmt --check && \
 FROM debian:bookworm-slim AS chatterbox-runtime
 WORKDIR /work
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
-COPY experiments/speech-cuda/chatterbox/runtime.sh .
+COPY rust/vox-chatterbox/runtime.sh .
 RUN bash runtime.sh && \
     mkdir -p /runtime/ort /runtime/cudnn /licenses && \
     cp -P /opt/ort/lib/libonnxruntime.so* /opt/ort/lib/libonnxruntime_providers_shared.so /opt/ort/lib/libonnxruntime_providers_cuda.so /runtime/ort/ && \
@@ -50,6 +51,7 @@ FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04 AS test
 ENV SHERPA_ONNX_LIB_DIR=/opt/sherpa/lib
 ENV LD_LIBRARY_PATH=/opt/sherpa/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64
 ENV ORT_LIB_PATH=/opt/sherpa/lib ORT_PREFER_DYNAMIC_LINK=1 ORT_SKIP_DOWNLOAD=1
+ENV CARGO_BUILD_JOBS=4
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake ffmpeg ca-certificates util-linux espeak-ng libprotobuf-dev libssl-dev pkg-config protobuf-compiler
 COPY --from=build /opt/sherpa/lib/ /opt/sherpa/lib/
 COPY --from=build /work/rust/target/release/vox-stt-cuda-worker /usr/local/bin/vox-stt-cuda-worker
@@ -67,12 +69,22 @@ RUN cargo test --workspace --release --locked
 FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04 AS vox
 ENV LD_LIBRARY_PATH=/opt/sherpa/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates espeak-ng ffmpeg util-linux && \
-    rm -rf /var/lib/apt/lists/*
+ENV HOME=/home/vox VOX_HOME=/home/vox/.vox
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl espeak-ng ffmpeg util-linux && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd --gid 10001 vox && \
+    useradd --uid 10001 --gid vox --home-dir /home/vox --create-home --shell /usr/sbin/nologin vox && \
+    install -d -o vox -g vox -m 0700 /home/vox/.vox
 COPY --from=test /opt/sherpa/lib/ /opt/sherpa/lib/
 COPY --from=test /usr/local/bin/vox /usr/local/bin/vox-stt-cuda-worker /usr/local/bin/vox-kokoro-cuda-worker /usr/local/bin/
 COPY --from=test /usr/local/share/vox-stt/ /usr/local/share/vox-stt/
+VOLUME /home/vox/.vox
+EXPOSE 11435 9090
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
+    CMD ["curl", "--fail", "--silent", "--output", "/dev/null", "http://127.0.0.1:11435/v1/health"]
+USER vox
 ENTRYPOINT ["/usr/local/bin/vox"]
+CMD ["serve", "--host", "0.0.0.0"]
 
 FROM test AS live-grpc-binary
 RUN apt-get update && apt-get install -y --no-install-recommends jq && \
@@ -80,6 +92,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends jq && \
     install -m 755 "$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "mixed_cuda" and .executable != null) | .executable' /tmp/vox-test-build.json)" /usr/local/bin/vox-live-grpc-test
 
 FROM vox AS live-grpc-test
+USER root
 ENV PATH=/opt/vox-fixture-python/bin:$PATH
 ENV PYTHONDONTWRITEBYTECODE=1
 RUN apt-get update && apt-get install -y --no-install-recommends curl jq sox python3 python3-venv libsndfile1 && \
@@ -99,7 +112,7 @@ WORKDIR /work
 COPY experiments/speech-cuda/fetch-model.sh ./
 COPY rust/vox-runtime/src/cuda/parakeet.sha256 rust/vox-runtime/src/cuda/kokoro.sha256 ./
 COPY experiments/speech-cuda/turn-replay/fixtures.json ./
-COPY experiments/speech-cuda/chatterbox/fetch.sh ./chatterbox/
+COPY rust/vox-chatterbox/fetch.sh ./chatterbox/
 COPY rust/vox-runtime/src/cuda/chatterbox.sha256 ./chatterbox/model.sha256
 COPY rust/bundle/fetch.sh rust/bundle/THIRD_PARTY.md ./
 RUN bash fetch.sh
@@ -107,12 +120,11 @@ RUN bash fetch.sh
 FROM vox AS bundled
 LABEL org.opencontainers.image.source="https://github.com/eleven-am/vox"
 COPY --chmod=755 rust/bundle/chatterbox-worker.sh /usr/local/bin/vox-chatterbox-cuda-worker
-COPY --from=chatterbox-build /work/experiments/speech-cuda/chatterbox/target/release/vox-chatterbox-cuda-worker /opt/chatterbox/bin/
+COPY --from=chatterbox-build /work/rust/vox-chatterbox/target/release/vox-chatterbox-cuda-worker /opt/chatterbox/bin/
 COPY --from=chatterbox-runtime /runtime/ /opt/chatterbox/
 COPY --from=chatterbox-runtime /licenses/ /usr/local/share/vox/licenses/
 COPY --from=bundled-models /opt/vox/models/ /opt/vox/models/
 COPY --from=bundled-models /usr/local/share/vox/licenses/ /usr/local/share/vox/licenses/
-CMD ["serve"]
 
 FROM ghcr.io/astral-sh/uv:0.10.0 AS context-uv
 
@@ -142,7 +154,9 @@ RUN uv venv --python /usr/bin/python3 /opt/vox/context/annotation && \
     /opt/vox/context/annotation/bin/python -c 'from vox.core.ner import preload_model; assert preload_model()'
 
 FROM bundled AS compatibility
+USER root
 RUN apt-get update && apt-get install -y --no-install-recommends python3 libsndfile1 && rm -rf /var/lib/apt/lists/*
+USER vox
 COPY --from=compatibility-assets /opt/vox/context/ /opt/vox/context/
 ENV VOX_SPEECH_CONTEXT_PYTHON=/opt/vox/context/bridge/bin/python \
     VOX_SPEECH_CONTEXT_BRIDGE=/opt/vox/context/bridge.py \
@@ -167,6 +181,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends jq && \
     install -m 755 "$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "voices" and .executable != null) | .executable' /tmp/vox-voice-test.json)" /usr/local/bin/vox-voice-test
 
 FROM bundled AS voice-test
+USER root
 RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
 COPY --from=voice-test-binary /usr/local/bin/vox-voice-test /usr/local/bin/
 ENV VOX_HTTP_TEST_ASSETS=/opt/vox/models
@@ -180,6 +195,7 @@ RUN cargo test -p vox --test http_audio --release --no-run --locked --message-fo
     install -m 755 "$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "http_audio" and .executable != null) | .executable' /tmp/vox-http-audio-test.json)" /usr/local/bin/vox-http-audio-test
 
 FROM compatibility AS compatibility-test
+USER root
 RUN apt-get update && apt-get install -y --no-install-recommends curl python3-venv && \
     python3 -m venv /opt/vox-contract-python && \
     /opt/vox-contract-python/bin/pip install --no-cache-dir 'openai==2.15.0' 'websockets==16.0' && \

@@ -8,10 +8,8 @@
 !rust/vox-stt/**
 !rust/vox-tts/
 !rust/vox-tts/**
-!experiments/
-!experiments/speech-cuda/
-!experiments/speech-cuda/chatterbox/
-!experiments/speech-cuda/chatterbox/**
+!rust/vox-chatterbox/
+!rust/vox-chatterbox/**
 **/target/
 **/__pycache__/
 **/old/
