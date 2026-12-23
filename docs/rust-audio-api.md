@@ -5,6 +5,25 @@ HTTP and the existing live conversation gRPC service share one runtime and
 one CUDA scheduler. Recording transcription and HTTP narration use background
 admission; they do not get the live conversation slots. No cloud API is called.
 
+## Build and image selection
+
+`codex/rust-turn-replay` is the integration branch. The [Cargo workspace](../rust/Cargo.toml)
+builds one `vox` server with the STT and TTS crates and their worker binaries.
+Build on Linux with the [Rust Vox workflow](../.github/workflows/rust-stt.yml)
+and [Dockerfile](../rust/Dockerfile). The serving targets differ in packaging,
+not in the server or its HTTP, gRPC and WebRTC contracts:
+
+| Target | Use |
+| --- | --- |
+| `bundled` | Standard standalone image. Includes Parakeet, Kokoro, Chatterbox Turbo, Silero and Smart Turn. Use `serve-bundled`. |
+| `compatibility` | Same server and models, plus speech-context and text-annotation workers. Use this target for Readable and Ferret acceptance testing. |
+| `vox` / `release` | Runtime without the bundled model weights. Supply assets explicitly with `serve`. |
+
+Pocket has an implementation in the TTS crate but is not registered by the
+serving binary and is not included in the bundle. The [standalone CUDA probes](../experiments/speech-cuda/README.md)
+are not alternative serving builds. The [compatibility inventory](rust-python-compatibility.md)
+tracks the remaining cutover work.
+
 ## Start the server
 
 The existing `vox serve` and `vox serve-bundled` commands still take the gRPC
@@ -23,6 +42,9 @@ container replacement. Its parent must already exist; Vox creates the
 directory with mode 0700 and the SQLite database with mode 0600. Keep it
 outside the model bundle and use one Vox instance per local database. A
 configured `VOX_API_KEY` is required even if both listeners use loopback.
+The gRPC voice deletion RPC also requires a configured key when the gRPC
+listener is embedded without the HTTP router. An empty deletion ID is
+invalid; a missing saved voice is reported as not found.
 
 Chatterbox Turbo handles English text and loads its own CUDA worker on the
 first synthesis request. The worker starts outside the inference queue, so
@@ -43,19 +65,65 @@ inference. Optional Chatterbox does not affect readiness. See the
 [Python compatibility inventory](rust-python-compatibility.md) for what has
 and has not been verified against the Python server.
 
+## Discover the API
+
+Fetch `/openapi.json` with the usual API key for the [HTTP contract](../rust/vox-runtime/vox/src/http/openapi.json).
+The document lists WebSocket entry points separately; use the
+[conversation protocol](conversation-events.md) for signaling and event payloads.
+gRPC v1alpha reflection is available without an API key; discovering an RPC
+does not authorize calling it.
+
+The assembled HTTP server applies `VOX_CORS_ORIGINS` to both audio and RTC
+routes. An allowed browser origin can read the `x-request-id` response header,
+including on rejected requests.
+
 ## Discover models and voices
 
-`GET /v1/models` returns the configured Parakeet, Kokoro, and (if enabled)
-Chatterbox engines using the Vox model-list response shape. A missing size is
-reported as `0`; discovery does not start a GPU worker. `GET /v1/audio/voices`
-lists the Kokoro presets and, where configured, saved Chatterbox IDs and the
-mounted reference. Add `?model=<Vox model ID>` to list only that model's voices.
+`GET /v1/models` lists configured models and their installed asset sizes.
+`GET /v1/models/{name}` returns the model's config and layers, including the
+filename, pinned SHA-256 digest (`sha256-…`), and size of each worker asset.
+The gRPC model service uses the same catalog. Sizes describe files on disk,
+not RAM or VRAM, and discovery does not start a GPU worker. Startup rejects
+missing assets for configured models. Bundled models cannot be pulled or
+deleted at runtime.
+
+For recording transcription, speech synthesis, and filtered voice discovery, a
+model absent from the bundle returns HTTP `404` or gRPC `NOT_FOUND`. An installed
+model of the wrong type returns HTTP `400` or gRPC `INVALID_ARGUMENT`. Neither
+case falls back to the default model.
+
+Live conversation setup also validates both requested models against the
+bundle. An invalid per-response model override returns a recoverable
+`command_invalid` for the attempted generation. If that command tried to
+replace a reply, the active reply is left in place.
+
+`GET /v1/models/loaded` and gRPC `ListLoaded` enumerate live model workers rather
+than installed assets. `GET /v1/system/memory` reports device-wide free and total
+VRAM when the driver provides them, plus current and peak RSS for the server
+and each resident worker. Container memory is reported separately where
+available. It does not attribute GPU memory to individual workers:
+HTTP uses `null` for that measurement, and the existing gRPC number defaults to
+zero. This is not a measurement of zero VRAM use.
+
+`POST /v1/models/unload_idle` can release the Chatterbox worker without deleting
+weights or voice data. It skips work in use, and the next request can reload the
+worker. The default Parakeet and Kokoro workers stay warm. No bundled worker
+supports trimming allocations while retaining its weights. `idle_trim_seconds`
+is zero; the Chatterbox idle-unload timeout is a separate setting.
+`POST /v1/system/trim`
+with `{"min_idle_seconds":0}` returns an empty `trimmed` list and the memory
+snapshot. A named trim reports success only if that model is not resident;
+it rejects a resident model without stopping it.
+
+`GET /v1/audio/voices` lists the Kokoro presets and, where configured, saved
+Chatterbox IDs and the mounted reference. Add `?model=<Vox model ID>` to list
+only that model's voices.
 
 ## Transcribe a recording
 
 `POST /v1/audio/transcriptions` takes multipart `file` plus an optional
 `model` (defaults to `parakeet-stt:tdt-0.6b-v3`) and `response_format`
-(`json` or `text`). The default response is `{"text":"…"}`. Use the whole
+(`json`, `text`, or `verbose_json`). The default response is `{"text":"…"}`. Use the whole
 recording, including M4A or MP4 with a supported audio track. Vox stages the
 compressed upload into a private, seekable temporary file; the recording
 engine decodes and stitches it in bounded windows. It does not wait for live
@@ -66,11 +134,105 @@ Set `VOX_MAX_UPLOAD_BYTES` for the file-size limit (default 512 MiB; maximum
 upload deadline. Place the process temporary directory on a volume with
 adequate space. Uploads are removed when the request ends. A decode error
 does not return a partial transcript as success.
+If the Parakeet worker exits and can be restarted, Vox waits up to eight
+seconds for it to become ready and retries the current window once. Already
+committed text is not decoded or emitted again. This applies to recording
+uploads and the recording WebSocket; partial live scans do not retry.
+
+Unary gRPC `Transcribe` uses that configured limit up to 64 MiB per recording.
+It authenticates and admits at most two transcription-service requests before
+decoding their protobuf bodies. Audio is staged to disk before model work.
+Use HTTP multipart or the recording WebSocket for files above the unary cap.
 
 Parakeet uses automatic recognition even when a client supplies a language
-hint. Prompts, word timestamps, diarization, subtitle formats, `verbose_json`, and SSE
-transcription are not supported. `temperature=0` and `stream=false` are
-accepted defaults.
+hint. The verbose response and gRPC transcription report a supplied language
+hint; without one they do not claim a detected language. `verbose_json`
+includes segment timings by default. Request `word`, `segment`, or both with
+`timestamp_granularities[]`; gRPC recording transcription uses `word_timestamps`.
+Word bounds are derived from aligned token times and model token durations
+when available, not an independent acoustic measurement of word endings.
+As in Python Vox, the verbose segment's empty token list and zero confidence
+statistics are schema placeholders, not measurements.
+No extra inference runs for timestamps. As in Python's Parakeet adapter,
+recording requests accept finite `temperature` values without changing the
+decode. gRPC accepts an optional `format_hint` for the supported file containers;
+an empty hint and HTTP uploads use automatic detection. Prompts, diarization,
+subtitle formats, and SSE transcription are not supported.
+`stream=false` is the HTTP default.
+
+With the `compatibility` target, verbose HTTP recordings and gRPC transcription
+use Python Vox's entity and topic extraction. gRPC `Annotate` uses the same analyzer.
+It starts on first use, has one CPU request slot, and is separate from the
+live speech-context worker. If the analyzer is unavailable, busy, or over its
+text limit, a successful transcription still returns its text and timing
+without entity and topic results. Standalone `Annotate` reports errors explicitly.
+Annotation requests are limited to 64 KiB of text; regular JSON and text
+transcriptions do not use the annotation worker.
+
+Recording speech context uses the audio already decoded for transcription.
+It stages at most five minutes of mono PCM16 in a private temporary WAV and
+waits at most 50 seconds for analysis. An over-limit or unavailable analysis
+returns failed context tracks; it does not truncate the transcript.
+
+## Transcribe live audio
+
+Connect to `/v1/audio/stream` and send `config`. After `ready`, send binary
+mono PCM16 at the configured sample rate (default 16 kHz), then send `end`
+to flush the last transcript and receive `done`. gRPC `StreamTranscribe`
+also accepts raw Opus packets and separately decodable container frames in
+the same stream. A gRPC PCM frame can override the configured rate (8–48 kHz).
+An encoded frame is limited to 512 KiB and two seconds of decoded audio.
+
+Final transcripts are authoritative for each detected utterance.
+`partials` enables optional rolling decodes using background GPU admission:
+under backlog, Vox can skip a partial rather than delay a final. The
+`partial_window_ms` and `partial_stride_ms` defaults are 1500 and 700
+respectively, with each configurable from 250 to 10000 ms. Those values
+control provisional inference, not when a turn ends. Request
+`include_word_timestamps` for alignment and `speech_context` for the
+final v2 context payload. When context is requested but not available,
+the final contains failed context tracks without discarding the transcript.
+
+## Transcribe a recording over a WebSocket
+
+Connect to `/v1/audio/transcriptions/stream` with the same API key. Send a
+`config` message, wait for `ready`, and send audio as binary messages. The
+default is mono PCM16 at 16 kHz, with complete samples in every message.
+Set `input_format` to `wav`, `flac`, `mp3`,
+`ogg`, or `webm` to send encoded audio; each message must be independently
+decodable. Use the multipart route if you have one file that needs seeking
+or can't fit in one message.
+
+`chunk_ms` and `overlap_ms` control progress checkpoints and default to 30 and
+1 seconds. Parakeet still uses bounded internal inference windows; checkpoint
+windows end at the configured sample position, independent of message boundaries.
+Vox sends `progress` while receiving audio, with uploaded and processed
+durations in milliseconds. One message can advance several checkpoints and
+report their cumulative count. Send `{"type":"end"}` to receive one `done` message containing
+the full text, its segments, and requested `word_timestamps` or `speech_context`.
+The route shares recording admission and the configured upload byte limit
+with file transcription, bounds each message to 8 MiB and 120 seconds of
+decoded audio, and closes idle sessions. Like the live transcription and
+narration WebSockets, it sends a normal WebSocket close after its terminal
+`done` or `error` message. An `error` message still means the operation failed;
+the close code reports the transport shutdown, not the result.
+
+## Narrate over a WebSocket
+
+Connect to `/v1/audio/speech/stream` with the same API key. Send a `config`
+message with optional `model`, `voice`, `language`, `speed`, `chunk_chars` and
+`response_format` (`pcm16`, raw `opus`, or `mp3`). Wait for `ready`, send
+`text` messages, then send `end`. Vox starts synthesis after `end`, sends
+`audio_start` before binary audio, publishes `progress` as each text chunk
+completes, and sends `done` after the encoder flushes. Opus binary messages
+are individual 20 ms packets, not an Ogg stream. A disconnected client stops
+the narration and releases its response slot.
+
+The route buffers at most 1 MiB of text and uses the same bounded background
+synthesis queue as HTTP narration. `chunk_chars=0` keeps one progress unit;
+the engine still splits long text internally to fit its inference limits.
+For other caps, Rust prefers sentence, clause, and word boundaries without
+splitting graphemes. Exact chunk boundaries can differ from Python.
 
 ## Generate speech
 
@@ -97,11 +259,15 @@ and voice instructions are not.
 
 ## Chatterbox voice cloning
 
-`POST /v1/audio/voices` accepts multipart `name`, `audio_sample` and
-`consent_attested=true`. The sample must be a mono signed PCM16 WAV at
-8–48 kHz, with 1–3 seconds of audible audio and at most 512 KiB. Upload only
-a recording you have permission to use for synthesis. Vox stores the validated
-recording, not a separate model. The registry holds up to 128 voices.
+`POST /v1/audio/voices` accepts multipart `name`, `audio_sample`,
+`consent_attested=true` and optional `language`, `gender`, and `reference_text`.
+The sample can be a WAV at 8–48 kHz or another supported recording format
+such as FLAC, MP3 or M4A. It must contain 1–30 seconds of audible audio and
+fit within 8 MiB. Upload only a recording you have permission to use for synthesis.
+Vox preserves supported WAV uploads and canonicalizes other formats to mono
+16 kHz WAV for downloads. Chatterbox uses only a separate excerpt of at most
+three seconds; it does not condition on the stored reference text. The registry
+holds up to 128 voices.
 
 ```sh
 curl -H "Authorization: Bearer $VOX_API_KEY" \
@@ -119,9 +285,27 @@ call) cannot acquire it. Deletion does not erase past audio or backups.
 
 Pass `"model":"chatterbox-tts-turbo:0.1.7","voice":{"id":"voice_…"}` to HTTP speech.
 The same ID can be passed as a string to live gRPC in `voice` or to HTTP for
-Vox clients that use string IDs. The existing Rust SQLite voice database is
-reused as-is: saved names, IDs, and reference WAVs stay the same. This does
-not import a Python voice store. Omitting the model in HTTP selects Kokoro.
+Vox clients that use string IDs. Existing Rust SQLite databases are upgraded
+in place; saved IDs and reference WAVs stay the same. Omitting the model in
+HTTP selects Kokoro.
+
+To migrate Python saved voices before switching endpoints, use a **private,
+read-only snapshot** of the Python store's `voices/` directory and a separate
+Rust voice directory. Attest only if you have consent for every voice in the
+snapshot. The import needs no GPU and does not change the snapshot:
+
+```sh
+vox import-python-voices /snapshot/voices /rust-voices --consent-attested
+```
+
+The importer preserves the short IDs, original WAV downloads, and metadata.
+For Chatterbox it prepares a mono PCM16 excerpt of up to three seconds from
+each supported reference. It accepts WAVs of 1–30 seconds at 8–48 kHz, with
+up to eight channels. A bad input or conflicting ID rolls back the batch;
+rerunning an identical snapshot does not duplicate rows. Run it before
+starting the destination server, point `VOX_VOICE_DIRECTORY` at the destination,
+and verify representative voices before cutover. The same saved reference
+does not guarantee identical audio between Python and Rust engines.
 
 The HTTP speech voice object follows OpenAI's shape. Voice registration is
 a Vox extension that accepts an explicit consent attestation instead of
@@ -141,6 +325,11 @@ semantics. Configure `VOX_CORS_ORIGINS` for the cross-origin browser test, and
 `VOX_RTC_UDP_BIND` to choose a server bind address instead of automatic UDP
 addresses and ports. Keep the API key on the application's backend in deployed
 clients.
+
+Set `include_word_timestamps` on a conversation session to receive `words`
+on the completed transcript, in session-relative milliseconds. Vox uses
+the same Parakeet result that supplies the committed text. This does not
+run another decode or attach word timings to a preview. The default is off.
 
 For an isolated speaker check, use `examples/rtc-browser-client.html` with
 **Smart Turn (Rust)**. Check that speaker playback completes without mic speech,
@@ -199,8 +388,11 @@ for fmt in ("mp3", "wav", "pcm"):
 Run the ignored Linux `http_audio` test with `VOX_HTTP_TEST_ASSETS`,
 `VOX_HTTP_TEST_SILERO`, and `VOX_CUDA_TEST_BIN_DIR` pointed at the bundled
 assets, Silero file and CUDA workers. Make the OpenAI SDK available to `python3`
-and put `ffmpeg` and `curl` on PATH. The test exercises both listeners in one
-process, including an SDK file upload, HTTP speech, and a gRPC turn with reply audio.
+and put `ffmpeg` and `curl` on PATH. The test keeps a gRPC call open during
+the SDK file upload and HTTP synthesis. It checks the reference transcript,
+complete reply audio, and return of recording, call, and synthesis capacity
+after disconnect. This checks concurrent service use, not simultaneous GPU
+kernels or audible browser playout.
 The `compatibility-test` Docker target packages this test with public fixtures.
 Run the ordinary Linux workspace tests for HTTP parsing, authentication,
 encoder response headers, and cancellation before the isolated GPU test.

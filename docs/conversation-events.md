@@ -410,8 +410,12 @@ accepts these explicit compatibility fields:
 - `vad` for `vad_backend`
 - `eou_model` for `turn_detector`
 
-When both canonical and compatibility fields are present, the canonical field
-wins. gRPC uses the canonical protobuf fields only.
+A nonempty canonical string wins over its compatibility alias. On Rust,
+`null` and empty strings fall through, and malformed canonical model or
+selector types are rejected. For models, a nested compatibility value is
+preferred to the flat dotted spelling. A `turn_policy` object wins over a
+`policy` object; the two are not merged. Only an object-valued `session` is
+treated as an envelope. gRPC uses the canonical protobuf fields only.
 
 ## Turn Profiles
 
@@ -519,6 +523,16 @@ selection for the entire response, and returns the effective object in
 adapter-specific parameter validation belongs to the selected TTS adapter.
 Changing response output does not renegotiate WebRTC.
 
+The effective response output includes `params` even when empty. The language
+on `session.created` and final transcripts is the configured conversation
+language (default `en`), not a language detected from the audio or overridden
+for an individual reply.
+
+Rust rejects nonempty synthesis `params`. When a Rust reply selects a different
+TTS model, omitted voice and language use that model's defaults rather than the
+session's voice and language. The effective output reports the selected TTS
+language; for Chatterbox Turbo it is `en`.
+
 ### Generation Correlation
 
 `response.start`, `response.delta`, `response.commit`, and `response.cancel`
@@ -544,6 +558,13 @@ instead of fire-and-forget.
 
 Commands without `generation_id` behave exactly as before, and events then omit
 the field (gRPC: empty string).
+
+For PondSocket reply commands, look in the nested `response` object before
+the root. Null text or generation values fall through. Within each object,
+`generation_id` takes precedence over `generationId`. An explicit nested
+`output: null` means no override, and `allow_interruptions: null` means false;
+neither takes its value from the root. Use root-level
+`supersedes_generation_id` for replacement lineage.
 
 ### Atomic assistant supersession
 

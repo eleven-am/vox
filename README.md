@@ -432,10 +432,11 @@ The gRPC voice APIs use the same stored voice data as HTTP. Creating or deleting
 at the accompanying `sample_rate`; encoded response formats belong to the HTTP
 speech endpoint.
 
-HTTP audio uploads and gRPC messages are limited to 536870912 bytes by default.
-Set `VOX_MAX_UPLOAD_BYTES` to a positive byte count to change both limits. An
-oversized HTTP upload returns `413`; an oversized gRPC message is rejected by
-the gRPC transport.
+Python Vox defaults to 512 MiB for HTTP uploads and gRPC messages;
+`VOX_MAX_UPLOAD_BYTES` changes both limits. Rust Vox uses the configured
+limit for HTTP recordings and the lower of that limit or 64 MiB for unary
+gRPC audio. Streaming gRPC uses separate per-frame limits. See the
+[Rust audio API](docs/rust-audio-api.md) for limits and alternatives.
 
 ## Adding a model
 
