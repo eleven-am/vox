@@ -35,7 +35,7 @@ transports. There is no API for issuing keys.
 
 On `serve-bundled`, set `VOX_VOICE_DIRECTORY` to enable stored Chatterbox
 voices, or `VOX_CHATTERBOX_REFERENCE_WAV` to mount a consented default as
-`configured`. The bundled model is selectable only when a reference or voice
+`reference`, the same ID Python uses. The bundled model is selectable only when a reference or voice
 storage is configured. The bundle never contains a speaker reference.
 The directory must live on a private persistent volume for voices to survive
 container replacement. Its parent must already exist; Vox creates the
@@ -84,8 +84,10 @@ including on rejected requests.
 filename, pinned SHA-256 digest (`sha256-…`), and size of each worker asset.
 The gRPC model service uses the same catalog. Sizes describe files on disk,
 not RAM or VRAM, and discovery does not start a GPU worker. Startup rejects
-missing assets for configured models. Bundled models cannot be pulled or
-deleted at runtime.
+missing assets for configured models. Bundled models cannot be deleted at
+runtime. Pulling a bundled model name or alias returns a single
+`{"status":"success"}` record, as Python does for a model already present; an
+unknown name returns 404.
 
 For recording transcription, speech synthesis, and filtered voice discovery, a
 model absent from the bundle returns HTTP `404` or gRPC `NOT_FOUND`. An installed
@@ -112,8 +114,9 @@ supports trimming allocations while retaining its weights. `idle_trim_seconds`
 is zero; the Chatterbox idle-unload timeout is a separate setting.
 `POST /v1/system/trim`
 with `{"min_idle_seconds":0}` returns an empty `trimmed` list and the memory
-snapshot. A named trim reports success only if that model is not resident;
-it rejects a resident model without stopping it.
+snapshot. A named trim reports success only if that model is bundled and not
+resident; it rejects a resident model without stopping it and returns 404 for
+a model the bundle does not hold.
 
 `GET /v1/audio/voices` lists the Kokoro presets and, where configured, saved
 Chatterbox IDs and the mounted reference. Add `?model=<Vox model ID>` to list
@@ -240,7 +243,7 @@ splitting graphemes. Exact chunk boundaries can differ from Python.
 `speed`, `language`, and `response_format`. The defaults are
 `kokoro-tts:v1.0`, `af_heart`, speed 1, and WAV. Use model
 and voice IDs from Vox, not OpenAI model IDs. Select
-`chatterbox-tts-turbo:0.1.7` with voice `configured` when a default
+`chatterbox-tts-turbo:0.1.7` with voice `reference` when a default
 reference is mounted; omitting the voice selects that same reference.
 Stored voices may instead be selected by ID, as described below.
 The speed range is 0.5–2.0.

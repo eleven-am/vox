@@ -22,6 +22,17 @@ const SMALL_FIELD_BYTES: usize = 1024;
 const MULTIPART_OVERHEAD_BYTES: usize = 64 * 1024;
 const MAX_UPLOADS: usize = 2;
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+const KNOWN_FIELDS: &[&str] = &[
+    "file",
+    "model",
+    "response_format",
+    "language",
+    "timestamp_granularities",
+    "timestamp_granularities[]",
+    "speech_context",
+    "temperature",
+    "stream",
+];
 
 #[derive(Clone)]
 pub(super) struct Uploads {
@@ -52,7 +63,10 @@ pub(super) async fn transcribe(
 ) -> Result<Response, ApiError> {
     let form =
         form.map_err(|_| ApiError::invalid("Expected multipart/form-data with an audio file"))?;
-    let slot = app.uploads.slots.try_acquire().map_err(|_| Error::Busy)?;
+    let slot = timeout(UPLOAD_TIMEOUT, app.uploads.slots.acquire())
+        .await
+        .map_err(|_| Error::Busy)?
+        .map_err(|_| Error::Busy)?;
     let upload = timeout(UPLOAD_TIMEOUT, read_upload(form, app.uploads.byte_limit()))
         .await
         .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "Audio upload timed out"))??;
@@ -272,11 +286,10 @@ async fn read_upload(mut form: Multipart, limit: usize) -> Result<AudioUpload, A
                     ));
                 }
             }
-            _ => {
-                return Err(ApiError::invalid(
-                    "Unsupported or duplicate transcription field",
-                ))
+            Some(name) if KNOWN_FIELDS.contains(&name) => {
+                return Err(ApiError::invalid("Duplicate transcription field"))
             }
+            _ => (),
         }
     }
     let file = file.ok_or_else(|| ApiError::invalid("An audio file is required"))?;
@@ -393,6 +406,25 @@ mod tests {
         let oversized = read_upload(multipart(FILE).await, 4).await.err().unwrap();
         assert_eq!(oversized.status, StatusCode::PAYLOAD_TOO_LARGE);
         let duplicate = format!("{FILE}{FILE}");
+        let error = read_upload(multipart(&duplicate).await, 5)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn openai_fields_this_engine_does_not_use_are_ignored_but_duplicates_are_not() {
+        let parts = format!(
+            "{FILE}--vox\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nVox\r\n\
+            --vox\r\nContent-Disposition: form-data; name=\"include[]\"\r\n\r\nlogprobs\r\n\
+            --vox\r\nContent-Disposition: form-data; name=\"chunking_strategy\"\r\n\r\nauto\r\n"
+        );
+        let upload = read_upload(multipart(&parts).await, 5).await.unwrap();
+        assert!(matches!(upload.format, AudioFormat::Json));
+
+        let model = "--vox\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nparakeet\r\n";
+        let duplicate = format!("{FILE}{model}{model}");
         let error = read_upload(multipart(&duplicate).await, 5)
             .await
             .err()

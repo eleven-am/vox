@@ -8,10 +8,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use super::{ApiError, App};
-use crate::{
-    models::{self, Model},
-    system,
-};
+use crate::{models::Model, system};
 
 pub(super) fn routes() -> Router<App> {
     model_routes().merge(system_routes())
@@ -52,9 +49,12 @@ struct PullRequest {
     name: String,
 }
 
-async fn pull(request: Result<Json<PullRequest>, JsonRejection>) -> Result<Response, ApiError> {
+async fn pull(
+    State(app): State<App>,
+    request: Result<Json<PullRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
     let Json(req) = request.map_err(|_| ApiError::invalid("Expected a JSON model name"))?;
-    let progress = models::reject_bundled_pull(&req.name);
+    let progress = app.vox.pull_status(&req.name)?;
     let mut line = serde_json::to_string(&progress).map_err(|_| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -131,37 +131,9 @@ async fn trim(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{
-        body::{to_bytes, Body},
-        http::Request,
-    };
-    use tower::Service;
 
     #[test]
     fn bundled_routes_register_without_path_conflicts() {
         let _router = routes();
-    }
-
-    #[tokio::test]
-    async fn bundled_pull_has_an_ndjson_terminal_error_and_no_install_side_effect() {
-        let mut service = Router::new()
-            .route("/v1/models/pull", post(pull))
-            .into_service::<Body>();
-        let response = service
-            .call(
-                Request::post("/v1/models/pull")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"name":"kokoro","variant":"onnx"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers().get(header::CONTENT_TYPE).unwrap(),
-            "application/x-ndjson"
-        );
-        let body = to_bytes(response.into_body(), 4096).await.unwrap();
-        assert_eq!(body.as_ref(), b"{\"status\":\"error\",\"error\":\"This server uses bundled models and cannot pull models\"}\n");
     }
 }

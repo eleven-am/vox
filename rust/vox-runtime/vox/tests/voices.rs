@@ -148,7 +148,7 @@ async fn chatterbox_voices_persist_and_resolve_across_http_and_live_grpc() {
         && voice.get("gender").is_some()
         && voice.get("description").is_some()
         && voice.get("created_at").is_none()));
-    assert!(listed.iter().any(|entry| entry["id"] == "configured"));
+    assert!(listed.iter().any(|entry| entry["id"] == "reference"));
     let imported = listed
         .iter()
         .find(|entry| entry["id"] == legacy_id)
@@ -223,7 +223,7 @@ async fn chatterbox_voices_persist_and_resolve_across_http_and_live_grpc() {
         &speech(
             &server.http,
             CHATTERBOX_MODEL,
-            serde_json::json!("configured"),
+            serde_json::json!("reference"),
         )
         .await,
     );

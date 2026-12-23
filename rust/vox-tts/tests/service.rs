@@ -20,6 +20,7 @@ impl Synthesizer for TestVoice {
         static VOICES: &[VoiceInfo] = &[VoiceInfo {
             id: "default",
             language: "en",
+            gender: None,
         }];
         Capabilities {
             model: "test",

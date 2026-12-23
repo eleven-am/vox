@@ -179,6 +179,16 @@ impl Catalog {
         Ok(Self(models))
     }
 
+    /// Answers a pull request for `name`.
+    ///
+    /// Models are bundled with the server, so pulling a bundled model reports
+    /// success at once, as Python Vox does for a model already present. A name
+    /// the catalog does not hold is [`SelectionError::Missing`].
+    fn pull_status(&self, name: &str) -> Result<PullStatus, SelectionError> {
+        self.find(name).ok_or(SelectionError::Missing)?;
+        Ok(PullStatus { status: "success" })
+    }
+
     fn find(&self, name: &str) -> Option<&BundledModel> {
         let name = canonical_name(name);
         self.0.iter().find(|model| model.info.name == name)
@@ -252,6 +262,11 @@ mod tests {
             catalog.select(speech::PARAKEET_MODEL, Kind::Tts),
             Err(SelectionError::WrongKind(Kind::Tts))
         );
+        assert_eq!(catalog.pull_status("kokoro").unwrap().status, "success");
+        assert_eq!(
+            catalog.pull_status("whisper").err(),
+            Some(SelectionError::Missing)
+        );
         let clone_model = catalog.find("chatterbox").unwrap();
         assert_eq!(clone_model.layers.len(), 9);
         assert_eq!(clone_model.info.size_bytes, 45);
@@ -311,21 +326,14 @@ impl Vox {
     pub(crate) fn models(&self) -> impl Iterator<Item = Model> + '_ {
         self.catalog.0.iter().map(|model| model.info)
     }
+
+    /// Answers a model pull from any transport; see [`Catalog::pull_status`].
+    pub(crate) fn pull_status(&self, name: &str) -> Result<PullStatus, SelectionError> {
+        self.catalog.pull_status(name)
+    }
 }
 
 #[derive(Serialize)]
 pub(crate) struct PullStatus {
     pub status: &'static str,
-    pub error: &'static str,
-}
-
-pub(crate) fn reject_bundled_pull(name: &str) -> PullStatus {
-    PullStatus {
-        status: "error",
-        error: if name.trim().is_empty() {
-            "Model name is required"
-        } else {
-            "This server uses bundled models and cannot pull models"
-        },
-    }
 }

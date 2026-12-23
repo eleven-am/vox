@@ -397,7 +397,7 @@ async def check_chatterbox_lifecycle(stub):
             output = (
                 wire.ConversationResponseOutput(
                     model=model,
-                    voice="configured" if model == chatterbox else "af_heart",
+                    voice="reference" if model == chatterbox else "af_heart",
                 )
                 if model
                 else None
@@ -417,7 +417,7 @@ async def check_chatterbox_lifecycle(stub):
                     created = event.response_created
                     if created.generation_id != generation or created.output.model != (model or kokoro):
                         raise RuntimeError(f"{generation}: incorrect effective model")
-                    if model == chatterbox and created.output.voice != "configured":
+                    if model == chatterbox and created.output.voice != "reference":
                         raise RuntimeError(f"{generation}: incorrect effective Chatterbox voice")
                     response_id = created.response_id
                 elif kind == "audio_delta":

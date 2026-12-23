@@ -7,7 +7,7 @@ use vox_tts::{
 
 use crate::{grpc::wire::ConversationResponseOutput, models::Kind, voices, Vox};
 
-const CHATTERBOX_VOICE: &str = "configured";
+const CHATTERBOX_VOICE: &str = "reference";
 
 pub(crate) struct SynthesisModels {
     kokoro: Tts<Kokoro>,
@@ -132,6 +132,7 @@ impl SynthesisModels {
                     preset.id,
                     model.model,
                     preset.language,
+                    preset.gender,
                     false,
                 )
             }));
@@ -158,6 +159,7 @@ impl SynthesisModels {
                 "Configured reference",
                 model,
                 "en",
+                None,
                 true,
             ));
         }
@@ -403,6 +405,11 @@ impl VoiceCatalog<'_> {
         Ok((selected, effective))
     }
 
+    /// Resolves the model, voice and language used for one synthesis.
+    ///
+    /// Language tags are compared without regard to case. An empty tag or `en`
+    /// keeps generic English; any other English tag on an English voice selects
+    /// that voice's own dialect. A tag for another language must match the voice.
     fn select(
         &self,
         default: Model,
@@ -417,7 +424,8 @@ impl VoiceCatalog<'_> {
             _ => return Err(Error::Unsupported("unknown synthesis model")),
         };
         let capabilities = self.capabilities(model)?;
-        let language = if language.is_empty() { "en" } else { language };
+        let language = language.trim().to_ascii_lowercase();
+        let english = matches!(language.as_str(), "" | "en") || language.starts_with("en-");
         let (voice, language) = match model {
             Model::Kokoro => {
                 let voice = if voice.is_empty() {
@@ -432,15 +440,20 @@ impl VoiceCatalog<'_> {
                     .iter()
                     .find(|preset| preset.id == voice)
                     .ok_or(Error::Unsupported("unknown synthesis voice"))?;
-                if language != "en" && language != preset.language {
-                    return Err(Error::Unsupported(
-                        "requested language does not match the synthesis voice",
-                    ));
-                }
+                let language = match language.as_str() {
+                    "" | "en" => "en",
+                    _ if english && preset.language.starts_with("en") => preset.language,
+                    requested if requested == preset.language => preset.language,
+                    _ => {
+                        return Err(Error::Unsupported(
+                            "requested language does not match the synthesis voice",
+                        ))
+                    }
+                };
                 (voice, language)
             }
             Model::Chatterbox => {
-                if !matches!(language, "en" | "en-us" | "en-gb") {
+                if !english {
                     return Err(Error::Unsupported("Chatterbox supports English text only"));
                 }
                 let voice = if voice.is_empty() {
@@ -486,6 +499,7 @@ mod tests {
         presets: &[VoiceInfo {
             id: "reader",
             language: "en-gb",
+            gender: Some("female"),
         }],
         default_voice: Some("reader"),
         reference_voice: false,
@@ -515,19 +529,19 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(implicit.voice.as_deref(), Some("configured"));
+        assert_eq!(implicit.voice.as_deref(), Some("reference"));
         let (selected, effective) = catalog
             .reply(
                 &default,
                 ConversationResponseOutput {
                     model: Some(vox_tts::CHATTERBOX_MODEL.into()),
-                    voice: Some("configured".into()),
+                    voice: Some("reference".into()),
                     ..Default::default()
                 },
             )
             .unwrap();
         assert_eq!(effective.model.as_deref(), Some(CHATTERBOX.model));
-        assert_eq!(effective.voice.as_deref(), Some("configured"));
+        assert_eq!(effective.voice.as_deref(), Some("reference"));
         assert_eq!(effective.language.as_deref(), Some("en"));
         assert_eq!(
             catalog
@@ -568,21 +582,32 @@ mod tests {
             kokoro: &KOKORO,
             chatterbox: Some(&CHATTERBOX),
         };
+        for tag in ["en-us", "EN-US", "en-GB"] {
+            assert_eq!(
+                catalog
+                    .select(Model::Kokoro, KOKORO.model, "", tag)
+                    .unwrap()
+                    .language,
+                "en-gb"
+            );
+        }
         assert!(catalog
-            .select(Model::Kokoro, KOKORO.model, "", "en-us")
+            .select(Model::Kokoro, KOKORO.model, "", "fr")
             .is_err());
         assert!(catalog
             .select(Model::Kokoro, CHATTERBOX.model, "reader", "en")
             .is_err());
         assert!(catalog
-            .select(Model::Kokoro, CHATTERBOX.model, "configured", "fr")
+            .select(Model::Kokoro, CHATTERBOX.model, "reference", "fr")
             .is_err());
-        assert_eq!(
-            catalog
-                .select(Model::Kokoro, CHATTERBOX.model, "configured", "en-us")
-                .unwrap()
-                .language,
-            "en"
-        );
+        for tag in ["en-us", "EN-US", "en"] {
+            assert_eq!(
+                catalog
+                    .select(Model::Kokoro, CHATTERBOX.model, "reference", tag)
+                    .unwrap()
+                    .language,
+                "en"
+            );
+        }
     }
 }

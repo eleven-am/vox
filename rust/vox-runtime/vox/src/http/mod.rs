@@ -61,7 +61,17 @@ pub fn router(vox: Arc<Vox>, key: Option<String>, upload_bytes: usize) -> io::Re
         .layer(middleware::from_fn_with_state(key.clone(), authenticate))
         .merge(voices::routes(key, app.uploads.byte_limit()))
         .merge(probes())
+        .fallback(route_not_found)
+        .method_not_allowed_fallback(method_not_allowed)
         .with_state(app))
+}
+
+async fn route_not_found() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "Not Found")
+}
+
+async fn method_not_allowed() -> ApiError {
+    ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed")
 }
 
 fn probes() -> Router<App> {
@@ -140,7 +150,6 @@ struct CustomVoice {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct SpeechBody {
     input: String,
     #[serde(default)]
@@ -191,11 +200,13 @@ impl SpeechBody {
 }
 
 async fn synthesize(State(app): State<App>, request: Request) -> Result<Response, ApiError> {
-    let permit = app
-        .speech_responses
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| speech::Error::Busy)?;
+    let permit = timeout(
+        RESPONSE_TIMEOUT,
+        app.speech_responses.clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| speech::Error::Busy)?
+    .map_err(|_| speech::Error::Busy)?;
     let Json(body) = timeout(
         RESPONSE_TIMEOUT,
         Json::<SpeechBody>::from_request(request, &app),
@@ -206,7 +217,7 @@ async fn synthesize(State(app): State<App>, request: Request) -> Result<Response
         if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
             ApiError::too_large()
         } else {
-            ApiError::invalid("Invalid speech JSON or unsupported field")
+            ApiError::invalid("Invalid speech JSON")
         }
     })?;
     let (request, format) = body.into_request()?;
@@ -252,9 +263,10 @@ impl From<speech::Error> for ApiError {
         match error {
             speech::Error::Invalid(reason) => Self::invalid(reason),
             speech::Error::ModelSelection(error) => error.into(),
-            speech::Error::Busy => {
-                Self::new(StatusCode::TOO_MANY_REQUESTS, "Speech capacity is full")
-            }
+            speech::Error::Busy => Self::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Speech capacity stayed full; retry later",
+            ),
             speech::Error::Unavailable => {
                 Self::new(StatusCode::SERVICE_UNAVAILABLE, "Speech engine unavailable")
             }
@@ -328,10 +340,20 @@ mod tests {
             let body: SpeechBody = serde_json::from_str(options).unwrap();
             assert!(body.into_request().is_err());
         }
-        assert!(serde_json::from_str::<SpeechBody>(
-            r#"{"input":"Hello.","instructions":"whisper"}"#
-        )
-        .is_err());
+        let body: SpeechBody =
+            serde_json::from_str(r#"{"input":"Hello.","instructions":"whisper","user":"u1"}"#)
+                .unwrap();
+        assert_eq!(body.into_request().unwrap().0.input, "Hello.");
+    }
+
+    #[test]
+    fn speech_speed_is_clamped_to_the_engine_range_like_python() {
+        for (speed, expected) in [(0.25, 0.5), (4.0, 2.0), (1.25, 1.25), (0.0, 1.0)] {
+            let body: SpeechBody =
+                serde_json::from_value(serde_json::json!({"input": "Hello.", "speed": speed}))
+                    .unwrap();
+            assert_eq!(body.into_request().unwrap().0.speed, expected);
+        }
     }
 
     #[test]
@@ -345,6 +367,37 @@ mod tests {
             .unwrap()
             .into_request()
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn unknown_routes_and_methods_answer_with_a_json_detail() {
+        use axum::body::{to_bytes, Body};
+        use axum::http::Request as HttpRequest;
+        use tower::Service;
+
+        let app = Router::new()
+            .route("/audio", post(|| async { StatusCode::NO_CONTENT }))
+            .fallback(route_not_found)
+            .method_not_allowed_fallback(method_not_allowed);
+        let mut service = app.into_service::<Body>();
+        for (request, status, detail) in [
+            (
+                HttpRequest::get("/missing").body(Body::empty()).unwrap(),
+                StatusCode::NOT_FOUND,
+                "Not Found",
+            ),
+            (
+                HttpRequest::get("/audio").body(Body::empty()).unwrap(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "Method Not Allowed",
+            ),
+        ] {
+            let response = service.call(request).await.unwrap();
+            assert_eq!(response.status(), status);
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body, serde_json::json!({ "detail": detail }));
+        }
     }
 
     #[tokio::test]

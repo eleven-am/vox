@@ -89,6 +89,7 @@ pub struct ReferenceVoice {
 pub struct VoiceInfo {
     pub id: &'static str,
     pub language: &'static str,
+    pub gender: Option<&'static str>,
 }
 
 #[derive(Clone, Debug)]

@@ -20,9 +20,13 @@ const MAX_TRANSCRIPT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRANSCRIPT_SEGMENTS: usize = 16_384;
 const TIMED_WORD_BUDGET_BYTES: usize = 96;
 
+/// Returns the speaking rate to synthesize with.
+///
+/// A missing or non-positive speed means the normal rate; any other value is
+/// clamped to the 0.5–2.0 range the engines support, as Python Vox does.
 pub(crate) fn synthesis_speed(speed: f32) -> f32 {
     if speed > 0.0 {
-        speed
+        speed.clamp(0.5, 2.0)
     } else {
         1.0
     }

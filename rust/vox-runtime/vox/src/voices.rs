@@ -137,6 +137,7 @@ impl Metadata {
         name: &str,
         model: &'static str,
         language: &'static str,
+        gender: Option<&'static str>,
         is_cloned: bool,
     ) -> Self {
         Self {
@@ -144,7 +145,7 @@ impl Metadata {
             name: name.into(),
             model,
             language: Some(language.into()),
-            gender: None,
+            gender: gender.map(Into::into),
             description: None,
             is_cloned,
         }

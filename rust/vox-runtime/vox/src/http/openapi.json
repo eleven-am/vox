@@ -121,7 +121,7 @@
       "requestBody": {"required": true, "content": {"application/json": {"schema": {
         "type": "object", "required": ["name"], "properties": {"name": {"type": "string"}, "variant": {"type": "string", "description": "Accepted for compatibility; no model is installed."}}
       }}}},
-      "responses": {"200": {"description": "One NDJSON terminal error record with status and error", "content": {"application/x-ndjson": {"schema": {"type": "string"}}}}, "default": {"$ref": "#/components/responses/Error"}}
+      "responses": {"200": {"description": "One NDJSON record {\"status\":\"success\"} for a bundled model", "content": {"application/x-ndjson": {"schema": {"type": "string"}}}}, "404": {"$ref": "#/components/responses/Error"}, "default": {"$ref": "#/components/responses/Error"}}
     }},
     "/v1/models/loaded": {"get": {
       "operationId": "listLoadedModels",
@@ -140,7 +140,7 @@
     }},
     "/v1/models/{name}/trim": {
       "parameters": [{"$ref": "#/components/parameters/ModelName"}],
-      "post": {"operationId": "trimModel", "description": "A nonresident model is already a no-op. Resident Rust workers do not expose cache trimming.", "responses": {
+      "post": {"operationId": "trimModel", "description": "A nonresident bundled model is already a no-op. Resident Rust workers do not expose cache trimming. Unknown models return 404.", "responses": {
         "200": {"description": "No resident worker needed trimming", "content": {"application/json": {"schema": {
           "type": "object", "required": ["status"], "properties": {"status": {"const": "success"}}
         }}}},
@@ -281,7 +281,7 @@
             {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}, "additionalProperties": false}
           ]},
           "language": {"type": ["string", "null"]},
-          "speed": {"type": ["number", "null"], "default": 1, "description": "Use 0.5–2.0; a nonpositive value selects the default."},
+          "speed": {"type": ["number", "null"], "default": 1, "description": "Values outside 0.5–2.0 are clamped to that range; a nonpositive value selects the default."},
           "response_format": {"enum": ["wav", "pcm", "mp3", "flac", "opus", null], "default": "wav"},
           "stream": {"type": ["boolean", "null"], "default": false},
           "stream_format": {"enum": ["audio", null]},

@@ -31,114 +31,142 @@ const ENGLISH_VOICES: &[VoiceInfo] = &[
     VoiceInfo {
         id: "af_alloy",
         language: "en-us",
+        gender: Some("female"),
     },
     VoiceInfo {
         id: "af_aoede",
         language: "en-us",
+        gender: Some("female"),
     },
     VoiceInfo {
         id: "af_bella",
         language: "en-us",
+        gender: Some("female"),
     },
     VoiceInfo {
         id: "af_heart",
         language: "en-us",
+        gender: Some("female"),
     },
     VoiceInfo {
         id: "af_jessica",
         language: "en-us",
+        gender: Some("female"),
     },
     VoiceInfo {
         id: "af_kore",
         language: "en-us",
+        gender: Some("female"),
     },
     VoiceInfo {
         id: "af_nicole",
         language: "en-us",
+        gender: Some("female"),
     },
     VoiceInfo {
         id: "af_nova",
         language: "en-us",
+        gender: Some("female"),
     },
     VoiceInfo {
         id: "af_river",
         language: "en-us",
+        gender: Some("female"),
     },
     VoiceInfo {
         id: "af_sarah",
         language: "en-us",
+        gender: Some("female"),
     },
     VoiceInfo {
         id: "af_sky",
         language: "en-us",
+        gender: Some("female"),
     },
     VoiceInfo {
         id: "am_adam",
         language: "en-us",
+        gender: Some("male"),
     },
     VoiceInfo {
         id: "am_echo",
         language: "en-us",
+        gender: Some("male"),
     },
     VoiceInfo {
         id: "am_eric",
         language: "en-us",
+        gender: Some("male"),
     },
     VoiceInfo {
         id: "am_fenrir",
         language: "en-us",
+        gender: Some("male"),
     },
     VoiceInfo {
         id: "am_liam",
         language: "en-us",
+        gender: Some("male"),
     },
     VoiceInfo {
         id: "am_michael",
         language: "en-us",
+        gender: Some("male"),
     },
     VoiceInfo {
         id: "am_onyx",
         language: "en-us",
+        gender: Some("male"),
     },
     VoiceInfo {
         id: "am_puck",
         language: "en-us",
+        gender: Some("male"),
     },
     VoiceInfo {
         id: "am_santa",
         language: "en-us",
+        gender: Some("male"),
     },
     VoiceInfo {
         id: "bf_alice",
         language: "en-gb",
+        gender: Some("female"),
     },
     VoiceInfo {
         id: "bf_emma",
         language: "en-gb",
+        gender: Some("female"),
     },
     VoiceInfo {
         id: "bf_isabella",
         language: "en-gb",
+        gender: Some("female"),
     },
     VoiceInfo {
         id: "bf_lily",
         language: "en-gb",
+        gender: Some("female"),
     },
     VoiceInfo {
         id: "bm_daniel",
         language: "en-gb",
+        gender: Some("male"),
     },
     VoiceInfo {
         id: "bm_fable",
         language: "en-gb",
+        gender: Some("male"),
     },
     VoiceInfo {
         id: "bm_george",
         language: "en-gb",
+        gender: Some("male"),
     },
     VoiceInfo {
         id: "bm_lewis",
         language: "en-gb",
+        gender: Some("male"),
     },
 ];
 
