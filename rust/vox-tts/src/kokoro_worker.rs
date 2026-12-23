@@ -17,7 +17,7 @@ use crate::{Error, Result};
 
 use crate::worker_support::{model_error, valid_pcm};
 
-use super::{split_ipa, KokoroPiece, ENGLISH_VOICES, MAX_IPA, MAX_PCM_SAMPLES, SAMPLE_RATE};
+use super::{split_ipa, KokoroPiece, MAX_IPA, MAX_PCM_SAMPLES, PRESETS, SAMPLE_RATE};
 
 const CUDA_ARENA_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_COMMAND_BYTES: u64 = 8192;
@@ -161,7 +161,12 @@ fn rejection_reason(error: Error) -> Result<String> {
 fn create(config: &OfflineTtsConfig) -> Result<OfflineTts> {
     let tts =
         OfflineTts::create(config).ok_or_else(|| Error::Model("could not load Kokoro".into()))?;
-    if tts.sample_rate() != SAMPLE_RATE as i32 || tts.num_speakers() < ENGLISH_VOICES.len() as i32 {
+    let speakers = PRESETS
+        .iter()
+        .map(|preset| preset.speaker + 1)
+        .max()
+        .unwrap_or(0);
+    if tts.sample_rate() != SAMPLE_RATE as i32 || tts.num_speakers() < speakers {
         return Err(Error::Model(
             "unexpected Kokoro sample rate or speaker table".into(),
         ));
@@ -170,7 +175,7 @@ fn create(config: &OfflineTtsConfig) -> Result<OfflineTts> {
 }
 
 fn synthesize(engine: &OfflineTts, piece: &KokoroPiece) -> Result<sherpa_onnx::GeneratedAudio> {
-    if !(0..ENGLISH_VOICES.len() as i32).contains(&piece.speaker)
+    if !PRESETS.iter().any(|preset| preset.speaker == piece.speaker)
         || !(0.5..=2.0).contains(&piece.speed)
         || !(1..=MAX_IPA).contains(&piece.phonemes.chars().count())
         || piece.phonemes.contains('\0')

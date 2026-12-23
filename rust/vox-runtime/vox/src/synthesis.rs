@@ -451,9 +451,11 @@ impl VoiceCatalog<'_> {
 
     /// Resolves the model, voice and language used for one synthesis.
     ///
-    /// Language tags are compared without regard to case. An empty tag or `en`
-    /// keeps generic English; any other English tag on an English voice selects
-    /// that voice's own dialect. A tag for another language must match the voice.
+    /// Language tags are compared without regard to case. On an English voice an
+    /// empty tag or `en` keeps generic English and any other English tag selects
+    /// the voice's own dialect. A voice in another language defaults to its own
+    /// language and accepts that language with or without a region, such as
+    /// `pt-br`; any other tag is rejected.
     fn select(
         &self,
         default: Model,
@@ -484,10 +486,17 @@ impl VoiceCatalog<'_> {
                     .iter()
                     .find(|preset| preset.id == voice)
                     .ok_or(Error::Unsupported("unknown synthesis voice"))?;
+                let english_voice = preset.language.starts_with("en");
                 let language = match language.as_str() {
-                    "" | "en" => "en",
-                    _ if english && preset.language.starts_with("en") => preset.language,
-                    requested if requested == preset.language => preset.language,
+                    "" | "en" if english_voice => "en",
+                    "" => preset.language,
+                    _ if english && english_voice => preset.language,
+                    requested
+                        if requested == preset.language
+                            || requested.split('-').next() == Some(preset.language) =>
+                    {
+                        preset.language
+                    }
                     _ => {
                         return Err(Error::Unsupported(
                             "requested language does not match the synthesis voice",
@@ -540,11 +549,18 @@ mod tests {
     const KOKORO: Capabilities = Capabilities {
         model: "kokoro-tts:v1.0",
         sample_rate: 24_000,
-        presets: &[VoiceInfo {
-            id: "reader",
-            language: "en-gb",
-            gender: Some("female"),
-        }],
+        presets: &[
+            VoiceInfo {
+                id: "reader",
+                language: "en-gb",
+                gender: Some("female"),
+            },
+            VoiceInfo {
+                id: "lectora",
+                language: "es",
+                gender: Some("female"),
+            },
+        ],
         default_voice: Some("reader"),
         reference_voice: false,
     };
@@ -605,6 +621,25 @@ mod tests {
             )
             .unwrap();
         assert_eq!(effective.voice.as_deref(), KOKORO.default_voice);
+    }
+
+    #[test]
+    fn non_english_voices_default_to_their_language_and_accept_regional_tags() {
+        let catalog = VoiceCatalog {
+            kokoro: &KOKORO,
+            chatterbox: None,
+        };
+        for requested in ["", "es", "ES-es"] {
+            let selected = catalog
+                .select(Model::Kokoro, "", "lectora", requested)
+                .unwrap();
+            assert_eq!(selected.language, "es");
+        }
+        for requested in ["en", "fr"] {
+            assert!(catalog
+                .select(Model::Kokoro, "", "lectora", requested)
+                .is_err());
+        }
     }
 
     #[test]

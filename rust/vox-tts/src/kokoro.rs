@@ -1,4 +1,10 @@
-use std::{io, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    io,
+    path::PathBuf,
+    process::Stdio,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -27,148 +33,79 @@ const SYNTHESIS_DEADLINE: Duration = Duration::from_secs(10);
 const DEFAULT: &str = "af_heart";
 pub const KOKORO_MODEL: &str = "kokoro-tts:v1.0";
 
-const ENGLISH_VOICES: &[VoiceInfo] = &[
-    VoiceInfo {
-        id: "af_alloy",
-        language: "en-us",
-        gender: Some("female"),
-    },
-    VoiceInfo {
-        id: "af_aoede",
-        language: "en-us",
-        gender: Some("female"),
-    },
-    VoiceInfo {
-        id: "af_bella",
-        language: "en-us",
-        gender: Some("female"),
-    },
-    VoiceInfo {
-        id: "af_heart",
-        language: "en-us",
-        gender: Some("female"),
-    },
-    VoiceInfo {
-        id: "af_jessica",
-        language: "en-us",
-        gender: Some("female"),
-    },
-    VoiceInfo {
-        id: "af_kore",
-        language: "en-us",
-        gender: Some("female"),
-    },
-    VoiceInfo {
-        id: "af_nicole",
-        language: "en-us",
-        gender: Some("female"),
-    },
-    VoiceInfo {
-        id: "af_nova",
-        language: "en-us",
-        gender: Some("female"),
-    },
-    VoiceInfo {
-        id: "af_river",
-        language: "en-us",
-        gender: Some("female"),
-    },
-    VoiceInfo {
-        id: "af_sarah",
-        language: "en-us",
-        gender: Some("female"),
-    },
-    VoiceInfo {
-        id: "af_sky",
-        language: "en-us",
-        gender: Some("female"),
-    },
-    VoiceInfo {
-        id: "am_adam",
-        language: "en-us",
-        gender: Some("male"),
-    },
-    VoiceInfo {
-        id: "am_echo",
-        language: "en-us",
-        gender: Some("male"),
-    },
-    VoiceInfo {
-        id: "am_eric",
-        language: "en-us",
-        gender: Some("male"),
-    },
-    VoiceInfo {
-        id: "am_fenrir",
-        language: "en-us",
-        gender: Some("male"),
-    },
-    VoiceInfo {
-        id: "am_liam",
-        language: "en-us",
-        gender: Some("male"),
-    },
-    VoiceInfo {
-        id: "am_michael",
-        language: "en-us",
-        gender: Some("male"),
-    },
-    VoiceInfo {
-        id: "am_onyx",
-        language: "en-us",
-        gender: Some("male"),
-    },
-    VoiceInfo {
-        id: "am_puck",
-        language: "en-us",
-        gender: Some("male"),
-    },
-    VoiceInfo {
-        id: "am_santa",
-        language: "en-us",
-        gender: Some("male"),
-    },
-    VoiceInfo {
-        id: "bf_alice",
-        language: "en-gb",
-        gender: Some("female"),
-    },
-    VoiceInfo {
-        id: "bf_emma",
-        language: "en-gb",
-        gender: Some("female"),
-    },
-    VoiceInfo {
-        id: "bf_isabella",
-        language: "en-gb",
-        gender: Some("female"),
-    },
-    VoiceInfo {
-        id: "bf_lily",
-        language: "en-gb",
-        gender: Some("female"),
-    },
-    VoiceInfo {
-        id: "bm_daniel",
-        language: "en-gb",
-        gender: Some("male"),
-    },
-    VoiceInfo {
-        id: "bm_fable",
-        language: "en-gb",
-        gender: Some("male"),
-    },
-    VoiceInfo {
-        id: "bm_george",
-        language: "en-gb",
-        gender: Some("male"),
-    },
-    VoiceInfo {
-        id: "bm_lewis",
-        language: "en-gb",
-        gender: Some("male"),
-    },
+/// A Kokoro preset: its sherpa-onnx speaker ID, the voice it is listed as,
+/// and the eSpeak NG voice that phonemizes its text.
+struct Preset {
+    speaker: i32,
+    espeak: &'static str,
+    info: VoiceInfo,
+}
+
+const fn preset(
+    speaker: i32,
+    id: &'static str,
+    language: &'static str,
+    espeak: &'static str,
+    gender: &'static str,
+) -> Preset {
+    Preset {
+        speaker,
+        espeak,
+        info: VoiceInfo {
+            id,
+            language,
+            gender: Some(gender),
+        },
+    }
+}
+
+/// Kokoro v1.0 presets for the languages Vox serves, by their speaker IDs in
+/// the bundled kokoro-multi-lang-v1_0 voice table.
+const PRESETS: &[Preset] = &[
+    preset(0, "af_alloy", "en-us", "en-us", "female"),
+    preset(1, "af_aoede", "en-us", "en-us", "female"),
+    preset(2, "af_bella", "en-us", "en-us", "female"),
+    preset(3, "af_heart", "en-us", "en-us", "female"),
+    preset(4, "af_jessica", "en-us", "en-us", "female"),
+    preset(5, "af_kore", "en-us", "en-us", "female"),
+    preset(6, "af_nicole", "en-us", "en-us", "female"),
+    preset(7, "af_nova", "en-us", "en-us", "female"),
+    preset(8, "af_river", "en-us", "en-us", "female"),
+    preset(9, "af_sarah", "en-us", "en-us", "female"),
+    preset(10, "af_sky", "en-us", "en-us", "female"),
+    preset(11, "am_adam", "en-us", "en-us", "male"),
+    preset(12, "am_echo", "en-us", "en-us", "male"),
+    preset(13, "am_eric", "en-us", "en-us", "male"),
+    preset(14, "am_fenrir", "en-us", "en-us", "male"),
+    preset(15, "am_liam", "en-us", "en-us", "male"),
+    preset(16, "am_michael", "en-us", "en-us", "male"),
+    preset(17, "am_onyx", "en-us", "en-us", "male"),
+    preset(18, "am_puck", "en-us", "en-us", "male"),
+    preset(19, "am_santa", "en-us", "en-us", "male"),
+    preset(20, "bf_alice", "en-gb", "en-gb", "female"),
+    preset(21, "bf_emma", "en-gb", "en-gb", "female"),
+    preset(22, "bf_isabella", "en-gb", "en-gb", "female"),
+    preset(23, "bf_lily", "en-gb", "en-gb", "female"),
+    preset(24, "bm_daniel", "en-gb", "en-gb", "male"),
+    preset(25, "bm_fable", "en-gb", "en-gb", "male"),
+    preset(26, "bm_george", "en-gb", "en-gb", "male"),
+    preset(27, "bm_lewis", "en-gb", "en-gb", "male"),
+    preset(28, "ef_dora", "es", "es", "female"),
+    preset(29, "em_alex", "es", "es", "male"),
+    preset(30, "ff_siwis", "fr", "fr-fr", "female"),
+    preset(31, "hf_alpha", "hi", "hi", "female"),
+    preset(32, "hf_beta", "hi", "hi", "female"),
+    preset(33, "hm_omega", "hi", "hi", "male"),
+    preset(34, "hm_psi", "hi", "hi", "male"),
+    preset(35, "if_sara", "it", "it", "female"),
+    preset(36, "im_nicola", "it", "it", "male"),
+    preset(42, "pf_dora", "pt", "pt-br", "female"),
+    preset(43, "pm_alex", "pt", "pt-br", "male"),
+    preset(44, "pm_santa", "pt", "pt-br", "male"),
 ];
+
+static VOICES: LazyLock<Vec<VoiceInfo>> =
+    LazyLock::new(|| PRESETS.iter().map(|preset| preset.info.clone()).collect());
 
 #[derive(Clone)]
 pub struct KokoroConfig {
@@ -249,7 +186,10 @@ async fn start_worker(config: &KokoroConfig, presence: &WorkerPresence) -> Resul
 }
 
 async fn validate_frontend() -> Result<()> {
-    for dialect in ["en-us", "en-gb"] {
+    let mut dialects: Vec<_> = PRESETS.iter().map(|preset| preset.espeak).collect();
+    dialects.sort_unstable();
+    dialects.dedup();
+    for dialect in dialects {
         if pieces("Kokoro reads July 4, 2026 at 3:15 p.m.", 3, dialect, 1.0)
             .await?
             .is_empty()
@@ -276,7 +216,7 @@ impl Synthesizer for Kokoro {
         Capabilities {
             model: KOKORO_MODEL,
             sample_rate: SAMPLE_RATE,
-            presets: ENGLISH_VOICES,
+            presets: VOICES.as_slice(),
             default_voice: Some(DEFAULT),
             reference_voice: false,
         }
@@ -419,19 +359,21 @@ fn speaker(request: &Request) -> Result<(i32, &'static str)> {
         Voice::Preset(id) => id,
         Voice::Reference(_) => return Err(Error::Unsupported("Kokoro does not clone voices")),
     };
-    let (index, voice) = ENGLISH_VOICES
+    let preset = PRESETS
         .iter()
-        .enumerate()
-        .find(|(_, voice)| voice.id == id)
+        .find(|preset| preset.info.id == id)
         .ok_or(Error::Unsupported("unknown Kokoro preset voice"))?;
+    let english = preset.info.language.starts_with("en");
     if let Some(language) = &request.language {
-        if !language.eq_ignore_ascii_case("en") && !language.eq_ignore_ascii_case(voice.language) {
+        if !(english && language.eq_ignore_ascii_case("en"))
+            && !language.eq_ignore_ascii_case(preset.info.language)
+        {
             return Err(Error::Unsupported(
                 "requested language does not match the Kokoro voice",
             ));
         }
     }
-    Ok((index as i32, voice.language))
+    Ok((preset.speaker, preset.espeak))
 }
 
 async fn pieces(text: &str, speaker: i32, language: &str, speed: f32) -> Result<Vec<KokoroPiece>> {
@@ -540,7 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn default_and_named_voices_use_pinned_english_speaker_ids() {
+    fn default_and_named_voices_use_pinned_speaker_ids() {
         let mut request = Request {
             usage: crate::Usage::Reply,
             voice: Voice::Default,
@@ -553,5 +495,24 @@ mod tests {
         assert_eq!(speaker(&request).unwrap(), (21, "en-gb"));
         request.language = Some("fr".into());
         assert!(matches!(speaker(&request), Err(Error::Unsupported(_))));
+        request.voice = Voice::Preset("ff_siwis".into());
+        assert_eq!(speaker(&request).unwrap(), (30, "fr-fr"));
+        request.voice = Voice::Preset("pm_santa".into());
+        request.language = Some("pt".into());
+        assert_eq!(speaker(&request).unwrap(), (44, "pt-br"));
+        request.language = Some("en".into());
+        assert!(matches!(speaker(&request), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn non_english_presets_are_listed_with_python_language_codes() {
+        let listed = |language: &str| {
+            VOICES
+                .iter()
+                .filter(|voice| voice.language == language)
+                .count()
+        };
+        assert_eq!(["es", "fr", "hi", "it", "pt"].map(listed), [2, 1, 4, 2, 3]);
+        assert_eq!(VOICES.len(), 40);
     }
 }
