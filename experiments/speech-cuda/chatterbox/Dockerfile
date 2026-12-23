@@ -29,7 +29,7 @@ COPY --from=build /work/experiments/speech-cuda/chatterbox/target/release/chatte
 COPY --from=build /work/experiments/speech-cuda/chatterbox/target/release/baseline /usr/local/bin/
 COPY --from=build /work/rust/target/release/vox-kokoro-cuda-worker /work/rust/target/release/vox-pocket-cuda-worker /usr/local/bin/
 COPY --from=build /opt/sherpa/lib/ /opt/sherpa/lib/
-COPY experiments/speech-cuda/chatterbox/model.sha256 /usr/local/share/vox-chatterbox/model.sha256
+COPY rust/vox-runtime/src/cuda/chatterbox.sha256 /usr/local/share/vox-chatterbox/model.sha256
 COPY experiments/speech-cuda/chatterbox/fetch.sh /usr/local/share/vox-chatterbox/fetch.sh
 COPY experiments/speech-cuda/chatterbox/measure.py /usr/local/share/vox-chatterbox/measure.py
 ENTRYPOINT ["/usr/local/bin/chatterbox"]

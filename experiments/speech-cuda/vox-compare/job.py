@@ -8,6 +8,7 @@ RUNTIME_CLASS = "nvidia"
 GPU = "nvidia.com/gpu"
 FIXTURES = ("/staged/compare-serve.sh", "/staged/replay")
 RUST_MODELS = ("/staged/parakeet", "/staged/kokoro", "/staged/smart-turn.onnx")
+WIRE_FIXTURES = ("/staged/compare-serve.sh", "/staged/parakeet/source.wav")
 PYTHON_RUNTIME_ARCHIVE = "python-runtime.tar"
 KOKORO_BOOTSTRAP = """
 from pathlib import Path
@@ -156,26 +157,48 @@ def copy_python_runtime(build):
 
 def replay_job(arm, build, run_id, runtime_id=None):
     paths = FIXTURES + RUST_MODELS if arm == "rust" else FIXTURES
+    return comparison_job(
+        build, run_id, server_arm=arm, server_image=PYTHON_IMAGE if arm == "python" else build,
+        paths=paths, client_action=arm, job_kind=arm, runtime_id=runtime_id,
+    )
+
+
+def wire_contract_job(arm, build, run_id, *, runtime_id=None, compatibility_image=None):
+    if arm not in ("python", "rust"):
+        raise ValueError("wire comparison requires the Python or Rust arm")
+    if arm == "python" and (not runtime_id or compatibility_image):
+        raise ValueError("wire Python requires its staged runtime only")
+    if arm == "rust" and (not compatibility_image or runtime_id):
+        raise ValueError("wire Rust requires its compatibility image only")
+    return comparison_job(
+        build, run_id, server_arm="compatibility" if arm == "rust" else arm,
+        server_image=compatibility_image if arm == "rust" else PYTHON_IMAGE,
+        paths=WIRE_FIXTURES, client_action="wire-contract", job_kind=f"wire-{arm}",
+        runtime_id=runtime_id,
+    )
+
+
+def comparison_job(build, run_id, *, server_arm, server_image, paths, client_action, job_kind, runtime_id):
     server = {
         "name": "vox",
-        "image": PYTHON_IMAGE if arm == "python" else build,
-        "command": ["/bin/bash", "/assets/compare-serve.sh", arm],
+        "image": server_image,
+        "command": ["/bin/bash", "/assets/compare-serve.sh", server_arm],
         "resources": {
             "requests": {"cpu": "500m", "memory": "1Gi", "ephemeral-storage": "5Gi"},
-            "limits": {"cpu": "4", "memory": "24Gi" if arm == "python" else "6Gi", "ephemeral-storage": "28Gi", GPU: 1},
+            "limits": {"cpu": "4", "memory": "24Gi" if server_arm == "python" else "6Gi", "ephemeral-storage": "28Gi", GPU: 1},
         },
     }
     replay = {
         "name": "replay",
         "image": build,
-        "args": [arm],
+        "args": [client_action],
         "resources": {"requests": {"cpu": "250m", "memory": "128Mi"}, "limits": {"memory": "512Mi"}},
     }
     for container in (server, replay):
         container["volumeMounts"] = [{"name": "assets", "mountPath": "/assets"}]
     stages = [copy_stage(build, paths)]
     volumes = [scratch_volume(), asset_volume(run_id)]
-    if arm == "python" and runtime_id:
+    if server_arm == "python" and runtime_id:
         stages.append(copy_python_runtime(build))
         volumes.append(asset_volume(runtime_id, "staged-python"))
         server["command"] = [
@@ -184,7 +207,7 @@ def replay_job(arm, build, run_id, runtime_id=None):
             "chown -R vox:vox /assets/python-home; exec /bin/bash /assets/compare-serve.sh python",
         ]
     return batch_job(
-        f"vox-compare-{arm}-{run_id}",
+        f"vox-compare-{job_kind}-{run_id}",
         {
             "runtimeClassName": RUNTIME_CLASS,
             "initContainers": stages,
@@ -229,9 +252,9 @@ def isolated_job(action, image, client, run_id):
         "command": ["/bin/bash", "/opt/vox-gpu-fixtures/live-grpc.sh", "check-fixtures"],
         "volumeMounts": [assets, harness],
     }
-    if action in ("adaptive", "latency", "collect-endpoint-text"):
+    if action in ("adaptive", "latency"):
         fixtures["command"] = ["/bin/bash", "-ec"]
-        fixtures["args"] = [adaptive_fixtures_command(latency=action != "adaptive")]
+        fixtures["args"] = [adaptive_fixtures_command(latency=action == "latency")]
     return batch_job(
         f"vox-compare-{action}-{run_id}",
         {
@@ -280,10 +303,11 @@ def isolated_job(action, image, client, run_id):
 
 def isolated_harness(action, run_id):
     config = {"name": f"vox-compare-{action}-{run_id}"}
-    if action in ("adaptive", "latency", "collect-endpoint-text"):
+    if action in ("adaptive", "latency"):
         config["items"] = [
             {"key": "serve.sh", "path": "serve.sh"},
             {"key": "replay.py", "path": "replay.py"},
+            {"key": "transcript.py", "path": "transcript.py"},
             {"key": "rust-turn-fixtures.py", "path": "rust-turn-fixtures.py"},
             {"key": "fixtures.json", "path": "turn-replay/fixtures.json"},
         ]
@@ -312,33 +336,41 @@ def main():
             "python-runtime",
             "python",
             "rust",
+            "wire-python",
+            "wire-rust",
             "bundled",
             "adaptive",
             "adaptive-locked",
             "latency",
-            "collect-endpoint-text",
         ),
     )
     parser.add_argument("image")
     parser.add_argument("run_id")
     parser.add_argument("--python-runtime-id")
     parser.add_argument("--client-image")
+    parser.add_argument("--compatibility-image")
     args = parser.parse_args()
     image_pattern = r"ghcr\.io/eleven-am/speech-cuda-probes@sha256:[a-f0-9]{64}"
     if not re.fullmatch(image_pattern, args.image):
         parser.error("provide the benchmark image by digest")
-    if args.action in ("bundled", "adaptive", "adaptive-locked", "latency", "collect-endpoint-text"):
+    if args.action == "wire-rust":
+        if not re.fullmatch(image_pattern, args.compatibility_image or ""):
+            parser.error("provide the Rust compatibility image by digest")
+    elif args.compatibility_image is not None:
+        parser.error("--compatibility-image is only for wire-rust")
+    if args.action in ("bundled", "adaptive", "adaptive-locked", "latency"):
         if not re.fullmatch(image_pattern, args.client_image or ""):
             parser.error("provide the existing replay client image by digest")
     elif args.client_image is not None:
         parser.error("--client-image is only for a bundled or adaptive replay")
     if not re.fullmatch(r"[a-z0-9]{6,12}", args.run_id):
         parser.error("run_id must be 6–12 lowercase ASCII letters or digits")
+    python_arm = args.action in ("python", "wire-python")
     if args.python_runtime_id is not None and (
-        args.action != "python" or not re.fullmatch(r"[a-z0-9]{6,12}", args.python_runtime_id)
+        not python_arm or not re.fullmatch(r"[a-z0-9]{6,12}", args.python_runtime_id)
     ):
         parser.error("--python-runtime-id is only for the Python arm and must be a valid run ID")
-    if args.action == "python" and args.python_runtime_id is None:
+    if python_arm and args.python_runtime_id is None:
         parser.error("run the isolated python-runtime preflight and provide --python-runtime-id")
     if args.action == "assets":
         manifest = assets_claim(args.run_id)
@@ -346,13 +378,18 @@ def main():
         manifest = preflight_job(args.image, args.run_id)
     elif args.action == "python-runtime":
         manifest = python_runtime_job(args.run_id)
+    elif args.action in ("wire-python", "wire-rust"):
+        manifest = wire_contract_job(
+            args.action.removeprefix("wire-"), args.image, args.run_id,
+            runtime_id=args.python_runtime_id, compatibility_image=args.compatibility_image,
+        )
     elif args.action == "bundled":
         manifest = bundled_job(args.image, args.client_image, args.run_id)
     elif args.action == "adaptive":
         manifest = adaptive_job(args.image, args.client_image, args.run_id)
     elif args.action == "adaptive-locked":
         manifest = adaptive_locked_job(args.image, args.client_image, args.run_id)
-    elif args.action in ("latency", "collect-endpoint-text"):
+    elif args.action == "latency":
         manifest = isolated_job(args.action, args.image, args.client_image, args.run_id)
     else:
         manifest = replay_job(args.action, args.image, args.run_id, args.python_runtime_id)

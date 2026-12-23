@@ -1,6 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+speech_model_script=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
+fetch_manifest_assets() {
+    local model=$1 source=$2 directory=$3
+    local manifest="$speech_model_script/$model.sha256"
+    if [[ ! -r "$manifest" ]]; then
+        manifest="$speech_model_script/../../rust/vox-runtime/src/cuda/$model.sha256"
+    fi
+    local digest filename
+    while read -r digest filename; do
+        download "$source/$filename" "$digest" "$directory/$filename"
+    done < "$manifest"
+}
+
 download() {
     local url=$1 checksum=$2 target=$3
     curl --fail --silent --show-error --location --retry 2 --max-time 150 \
@@ -42,19 +56,14 @@ fe7b4ce83b8381cc5b216bbb4af73c570688d1b819c73bbaed8ca401f4677cd6  LICENSE'
 
 fetch_parakeet() {
     local source='https://huggingface.co/Yiivgeny/parakeet-tdt-0.6b-v3-sherpa-onnx-fp16/resolve/936b807b9cd28d5811710c3e0c7b1b1c172e80ec/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-fp16'
-    download "$source/encoder.onnx" f0dafda301c6524b5aaef10323179915802811d44f9b39471c64d2e3eea2742d "$1/encoder.onnx"
-    download "$source/decoder.onnx" 4ce6dc314db45c8c89e07b91eb1ab99415936f4c8ae158e827bb3a1e4ea2d286 "$1/decoder.onnx"
-    download "$source/joiner.onnx" 453533b4f6ce029c184cdd75d73038d4f811094201a6467126a9df7e11b18b1f "$1/joiner.onnx"
-    download "$source/tokens.txt" d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d "$1/tokens.txt"
+    fetch_manifest_assets parakeet "$source" "$1"
     download 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/en.wav' \
         148b936b43ce7c546a866e64da059f0458aee2d65e617f16e9d94f06e8d99ed6 "$1/source.wav"
 }
 
 fetch_kokoro() {
     local source='https://huggingface.co/csukuangfj/kokoro-multi-lang-v1_0/resolve/f7b96bb6bef5c5da4d3aa4f4e0498fbbf62dc78b'
-    download "$source/model.onnx" b40f62b166ac8164b0627ef48a0b358eda0985e272fb03ef5252e7206305da11 "$1/model.onnx"
-    download "$source/voices.bin" 1c5a5b983d3d50d8586d437a51f3faa2da7919ce76a013c081e65671a3447c29 "$1/voices.bin"
-    download "$source/tokens.txt" 6ebb6bb288f20f3ae8d004d3c2ca27697da27c037d75e81a60e2a6a663f95425 "$1/tokens.txt"
+    fetch_manifest_assets kokoro "$source" "$1"
 }
 
 fetch_nemotron_source() {

@@ -3,8 +3,6 @@ name: Rust Vox
 on:
   push:
     branches:
-      - codex/rust-stt
-      - codex/rust-tts
       - codex/rust-turn-replay
     paths:
       - rust/**
@@ -20,6 +18,7 @@ on:
       - src/vox/core/adapter_runtime.py
       - src/vox/core/atomic_install.py
       - src/vox/core/errors.py
+      - src/vox/core/ner.py
       - src/vox/core/worker_host.py
       - src/vox/audio/codecs.py
       - src/vox/audio/resampler.py
@@ -36,11 +35,13 @@ on:
       - examples/rust-browser-acceptance/**
       - experiments/speech-cuda/chatterbox/**
       - experiments/speech-cuda/fetch-model.sh
+      - experiments/speech-cuda/vox-compare/**
       - .github/workflows/rust-stt.yml
       - src/vox/__init__.py
       - src/vox/core/adapter_runtime.py
       - src/vox/core/atomic_install.py
       - src/vox/core/errors.py
+      - src/vox/core/ner.py
       - src/vox/core/worker_host.py
       - src/vox/audio/codecs.py
       - src/vox/audio/resampler.py
@@ -60,6 +61,10 @@ on:
         default: false
       publish_bundled_vox:
         description: Publish the commit-tagged isolated Rust Vox image with pinned models
+        type: boolean
+        default: false
+      publish_compatibility_vox:
+        description: Publish only the commit-tagged isolated Rust Vox image with speech context
         type: boolean
         default: false
       measure_bundled_vox:
@@ -83,7 +88,27 @@ permissions:
   contents: read
 
 jobs:
+  dispatch-scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Validate isolated operation scope
+        env:
+          REQUESTED_INPUTS: ${{ toJSON(inputs) }}
+        run: |
+          selected=$(jq -er '[(. // {})[] | select(. == true)] | length' <<< "$REQUESTED_INPUTS")
+          if (( selected > 1 )); then
+            echo 'Select at most one isolated Rust Vox operation' >&2
+            exit 1
+          fi
+          if (( selected == 1 )) && [[ "$GITHUB_REF" != 'refs/heads/codex/rust-turn-replay' ]]; then
+            echo 'Run isolated Rust Vox operations from codex/rust-turn-replay' >&2
+            exit 1
+          fi
+
   mic-client:
+    needs: dispatch-scope
+    if: github.event_name != 'workflow_dispatch' || (!inputs.prepare_rtc_sdk_binary && !inputs.publish_rtc_sdk_check)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -102,8 +127,15 @@ jobs:
       - name: Check the browser test client script
         run: |
           sed -n '/^  <script>$/,/^  <\/script>$/p' examples/rtc-browser-client.html | sed '1d;$d' | node --check
+      - name: Verify the isolated comparison job manifests and entrypoints
+        run: |
+          python -B -m unittest discover -s experiments/speech-cuda/vox-compare -p test_job.py -v
+          bash -n experiments/speech-cuda/vox-compare/run.sh
+          bash -n experiments/speech-cuda/vox-compare/serve.sh
 
   build:
+    needs: dispatch-scope
+    if: github.event_name != 'workflow_dispatch' || (!inputs.prepare_rtc_sdk_binary && !inputs.publish_rtc_sdk_check)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -142,11 +174,6 @@ jobs:
             exit 1
           fi
           grep -F 'an NVIDIA GPU is required' "$RUNNER_TEMP/chatterbox-no-cuda.log"
-      - name: Reject conflicting isolated publication requests
-        if: github.event_name == 'workflow_dispatch' && ((inputs.publish_bundled_vox && (inputs.publish_vox_comparison || inputs.publish_live_grpc_v2)) || (inputs.publish_voice_test && (inputs.publish_bundled_vox || inputs.publish_vox_comparison || inputs.publish_live_grpc_v2)))
-        run: |
-          echo 'Select only one isolated Vox publication input for this run' >&2
-          exit 1
       - name: Verify the workers refuse to start without NVIDIA CUDA
         run: |
           check_worker() {
@@ -163,6 +190,8 @@ jobs:
           check_worker /usr/local/bin/vox-kokoro-cuda-worker /unused 0 /unused
 
   speech-context:
+    needs: dispatch-scope
+    if: github.event_name != 'workflow_dispatch' || (!inputs.prepare_rtc_sdk_binary && !inputs.publish_rtc_sdk_check)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -218,73 +247,48 @@ jobs:
           '
 
   live-grpc-test-image:
-    if: github.ref == 'refs/heads/codex/rust-turn-replay' && !inputs.publish_bundled_vox && !inputs.publish_rtc_sdk_check
+    if: github.event_name == 'push' || inputs.publish_live_grpc_v2 || inputs.publish_vox_comparison
     needs: [build, mic-client]
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     permissions:
       contents: read
       packages: write
     env:
-      IMAGE: ghcr.io/eleven-am/speech-cuda-probes:rust-vox-live-grpc-v2
+      LIVE_IMAGE: ghcr.io/eleven-am/speech-cuda-probes:rust-vox-live-grpc-v2
+      COMPARISON_IMAGE: ghcr.io/eleven-am/speech-cuda-probes:vox-compare-${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Build and verify the live gRPC test runner on Linux
         run: |
-          docker build --platform linux/amd64 --target live-grpc-test --tag "$IMAGE" --file rust/Dockerfile .
-          docker run --rm --entrypoint vox-live-grpc-test "$IMAGE" --exact grpc_metrics::delayed_fragment_from_before_the_resumption_is_still_a_cutoff
-          docker run --rm --entrypoint vox-live-grpc-test "$IMAGE" --ignored --list |
+          docker build --platform linux/amd64 --target live-grpc-test --tag "$LIVE_IMAGE" --file rust/Dockerfile .
+          docker run --rm --entrypoint vox-live-grpc-test "$LIVE_IMAGE" --exact grpc_metrics::delayed_fragment_from_before_the_resumption_is_still_a_cutoff
+          docker run --rm --entrypoint vox-live-grpc-test "$LIVE_IMAGE" --ignored --list |
             grep -Fx 'grpc_final_then_interruption_clears_reply_and_accepts_replacement: test'
       - name: Verify the replay inputs are usable speech
-        run: docker run --rm "$IMAGE" check-fixtures
-      - name: Push only the live gRPC test tag
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_live_grpc_v2
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: docker run --rm "$LIVE_IMAGE" check-fixtures
+      - name: Build and verify the shared replay client on the tested live image
+        if: github.event_name == 'push' || inputs.publish_vox_comparison
         run: |
-          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          docker push "$IMAGE"
-          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE"
-
-  vox-comparison:
-    if: github.ref == 'refs/heads/codex/rust-turn-replay' && (github.event_name == 'push' || (inputs.publish_vox_comparison && !inputs.publish_bundled_vox))
-    needs: [build, mic-client]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    permissions:
-      contents: read
-      packages: write
-    env:
-      IMAGE: ghcr.io/eleven-am/speech-cuda-probes:vox-compare-${{ github.sha }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Build current Rust Vox and the shared replay client
-        run: |
-          docker build --platform linux/amd64 --target live-grpc-test --tag vox-comparison-base:ci --file rust/Dockerfile .
-          docker build --platform linux/amd64 --build-arg VOX_BENCH_BASE=vox-comparison-base:ci \
-            --tag "$IMAGE" --file experiments/speech-cuda/vox-compare/Dockerfile .
-      - name: Verify the shared replay client and multilingual fixtures
-        run: docker run --rm "$IMAGE" check
-      - name: Verify the isolated job launcher
-        run: |
-          python3 -B -m unittest discover -s experiments/speech-cuda/vox-compare -p test_job.py -v
-          docker run --rm --entrypoint /bin/bash "$IMAGE" -ec \
+          docker build --platform linux/amd64 --build-arg VOX_BENCH_BASE="$LIVE_IMAGE" \
+            --tag "$COMPARISON_IMAGE" --file experiments/speech-cuda/vox-compare/Dockerfile .
+          docker run --rm "$COMPARISON_IMAGE" check
+          docker run --rm --entrypoint /bin/bash "$COMPARISON_IMAGE" -ec \
             'cd /opt/vox-compare; python3 -B -m unittest discover -p test_replay.py -v'
-      - name: Publish only the isolated comparison tag
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_vox_comparison
+      - name: Publish only the requested isolated replay tag
+        if: github.event_name == 'workflow_dispatch' && (inputs.publish_live_grpc_v2 || inputs.publish_vox_comparison)
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE: ${{ inputs.publish_vox_comparison && env.COMPARISON_IMAGE || env.LIVE_IMAGE }}
         run: |
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           docker push "$IMAGE"
           docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE"
 
   voice-test:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/rust-turn-replay' && inputs.publish_voice_test && !inputs.publish_bundled_vox && !inputs.publish_vox_comparison && !inputs.publish_live_grpc_v2
+    if: inputs.publish_voice_test
     needs: [build]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -311,7 +315,8 @@ jobs:
           docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE"
 
   rtc-sdk-check:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/rust-turn-replay' && (inputs.publish_rtc_sdk_check || inputs.prepare_rtc_sdk_binary) && !inputs.publish_bundled_vox && !inputs.publish_live_grpc_v2 && !inputs.publish_vox_comparison && !inputs.publish_voice_test && !inputs.measure_bundled_vox
+    needs: dispatch-scope
+    if: inputs.publish_rtc_sdk_check || inputs.prepare_rtc_sdk_binary
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -327,7 +332,7 @@ jobs:
       - name: Build and verify the instrumented Linux Vox binary
         run: docker build --platform linux/amd64 --tag vox-candidate:ci --file rust/Dockerfile .
       - name: Extract the tested Linux Vox binary
-        if: inputs.prepare_rtc_sdk_binary && !inputs.publish_rtc_sdk_check
+        if: inputs.prepare_rtc_sdk_binary
         run: |
           container=$(docker create vox-candidate:ci)
           trap 'docker rm "$container" >/dev/null' EXIT
@@ -335,7 +340,7 @@ jobs:
           cd "$RUNNER_TEMP"
           sha256sum vox > vox.sha256
       - uses: actions/upload-artifact@v4
-        if: inputs.prepare_rtc_sdk_binary && !inputs.publish_rtc_sdk_check
+        if: inputs.prepare_rtc_sdk_binary
         with:
           name: isolated-rtc-vox-${{ github.sha }}
           path: |
@@ -367,7 +372,7 @@ jobs:
           docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE"
 
   bundled-vox:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/rust-turn-replay' && (inputs.publish_bundled_vox || inputs.measure_bundled_vox) && !inputs.publish_vox_comparison && !inputs.publish_live_grpc_v2 && !inputs.publish_voice_test
+    if: inputs.publish_bundled_vox || inputs.measure_bundled_vox
     needs: [build, mic-client]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -425,7 +430,42 @@ jobs:
             layers:[.layers[]|{digest,size}]
           }' | tee "$RUNNER_TEMP/vox-size.json"
       - name: Publish only the isolated model-bundled image
-        if: inputs.publish_bundled_vox && !inputs.measure_bundled_vox
+        if: inputs.publish_bundled_vox
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE"
+
+  compatibility-vox:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_compatibility_vox
+    needs: [build, mic-client]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/eleven-am/speech-cuda-probes:rust-vox-compatibility-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the isolated compatibility server on Linux
+        run: docker buildx build --platform linux/amd64 --target compatibility --load --tag "$IMAGE" --file rust/Dockerfile .
+      - name: Verify the image contains checked model assets and both analyzer environments
+        run: |
+          docker run --rm --network none --entrypoint /bin/bash "$IMAGE" -euc '
+            cd /opt/vox/models
+            sha256sum --check --strict /usr/local/share/vox/licenses/MODELS.SHA256SUMS
+            test -r "$VOX_SPEECH_CONTEXT_BRIDGE"
+            test -r "$VOX_ANNOTATION_BRIDGE"
+            "$VOX_SPEECH_CONTEXT_PYTHON" -B -c "import numpy, soundfile, soxr"
+            "$VOX_ANNOTATION_PYTHON" -B -c "import en_core_web_sm"
+          '
+      - name: Publish only the isolated compatibility image
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

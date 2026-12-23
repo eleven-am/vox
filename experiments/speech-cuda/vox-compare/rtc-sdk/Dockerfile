@@ -11,7 +11,8 @@ RUN cargo build --release --jobs 2
 FROM node:24-bookworm-slim AS browser-build
 WORKDIR /probe
 RUN npm install --omit=dev --save-exact @eleven-am/vox-rtc-client@0.2.5 @eleven-am/vox-rtc-server@0.2.8 playwright@1.66.0
-COPY experiments/speech-cuda/vox-compare/rtc-sdk/browser.mjs ./
+COPY experiments/speech-cuda/vox-compare/rtc-sdk/browser.mjs experiments/speech-cuda/vox-compare/rtc-sdk/voiced.mjs experiments/speech-cuda/vox-compare/rtc-sdk/voiced.test.mjs ./
+RUN node --test voiced.test.mjs
 
 FROM ${VOX_BUNDLE}
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright

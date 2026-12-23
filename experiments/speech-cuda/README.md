@@ -1,5 +1,10 @@
 # Standalone speech CUDA probes
 
+These are model experiments, not the Vox server. The first Kokoro-only probe
+stays on `codex/kokoro-cuda-probe`; production Kokoro is owned by
+[`vox-tts`](../../rust/vox-tts/README.md). For the integrated server, including
+the bundled and speech-context targets, see the [Rust Vox build guide](../../docs/rust-audio-api.md#build-and-image-selection).
+
 The probe image runs either model alone in Rust with Sherpa-ONNX 2.0.3 and ONNX Runtime 1.28.2. It contains no model weights, Python, PyTorch, or Vox dependencies. GitHub CI builds it; only a `speech-cuda-probes-vX.Y.Z` tag publishes the standalone GHCR package.
 
 The job fetches the selected model into a temporary volume using `fetch-speech-model <model> /output/model` before running the probe with `<model> /output/model`. The downloads pin revisions and check SHA-256. Run the jobs sequentially on `talos-cluster-cp-0`, with the NVIDIA runtime, one GPU allocation, no retries, a deadline, and a writable `/output` volume. No production service is involved. The job checks free VRAM before launching and stops its own process if headroom falls below 768 MiB. The per-session CUDA memory arena limits are not whole-process VRAM limits.
@@ -8,6 +13,18 @@ The job fetches the selected model into a temporary volume using `fetch-speech-m
 - Parakeet uses the [community FP16 export of NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/Yiivgeny/parakeet-tdt-0.6b-v3-sherpa-onnx-fp16) and Sherpa's [public example fixture](https://k2-fsa.github.io/sherpa/onnx/pretrained_models/offline-transducer/nemo-transducer-models.html), converted to 16 kHz. The probe checks the normalized transcript and the count, ordering, and bounds of token timestamps. This is offline transcription, not first-partial latency.
 
 The probe reports model load, first inference, and the median of ten warm runs before profiling a separate inference. Each ONNX session must produce its own trace in the pinned Sherpa session creation order. Checked compute includes convolutions, matrix multiplies, attention, and recurrent operations. Small shape and bookkeeping operations need not run on the GPU. Missing traces or checked compute outside CUDA fail verification.
+
+## Integrated Vox tests
+
+The [Rust Vox workflow](../../.github/workflows/rust-stt.yml) builds `live-grpc-test`
+once per replay run. The [Python/Rust replay client](vox-compare/README.md) layers
+onto that tested image; it does not rebuild the server separately. On pushes to
+`codex/rust-turn-replay`, CI validates both paths without publishing. A manual
+run with no inputs runs the core checks only. Select at most one isolated
+operation and dispatch it from `codex/rust-turn-replay`. `publish_live_grpc_v2` and
+`publish_vox_comparison` keep their separate test tags; `prepare_rtc_sdk_binary`
+stages a checksummed Linux binary without building replay images or publishing
+to GHCR. None of these test targets is a production deployment.
 
 ## Real-time STT replay
 

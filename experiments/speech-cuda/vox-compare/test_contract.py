@@ -1,8 +1,51 @@
+import http.client
+import json
 import struct
 import unittest
-from unittest.mock import Mock, mock_open
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+from unittest.mock import Mock, mock_open, patch
 
-from contract import differences, model_names, readable_recording_payload, wav_observation
+from contract import (
+    RecordingFixture,
+    context_observation,
+    differences,
+    grpc_recording_observation,
+    load_recording_fixture,
+    load_reference,
+    main,
+    model_discovery,
+    observe_grpc,
+    observe_recordings,
+    preset_discovery,
+    readable_recording_payload,
+    recording_observation,
+    wav_observation,
+)
+
+
+def complete_context():
+    return {
+        "schema_version": 2,
+        "status": "complete",
+        "emotions": [{"label": "neutral", "start_ms": 10, "end_ms": 70}],
+        "vocal": [],
+        "sounds": [{"label": "speech", "start_ms": 10, "end_ms": 70, "score": 0.9}],
+    }
+
+
+def aligned_grpc_recording(wire):
+    response = wire.TranscribeResponse(
+        model="parakeet-stt:tdt-0.6b-v3", text="Hello world.", language="en",
+        duration_ms=700, processing_ms=5,
+        segments=[wire.TranscriptSegment(text="Hello world.", start_ms=12, end_ms=690, words=[
+            wire.WordTimestamp(word="Hello", start_ms=20, end_ms=209),
+            wire.WordTimestamp(word="world.", start_ms=301, end_ms=520),
+        ])],
+    )
+    response.speech_context.update(complete_context())
+    return response
 
 
 class ContractTest(unittest.TestCase):
@@ -31,15 +74,217 @@ class ContractTest(unittest.TestCase):
         ])
 
     def test_catalog_requires_both_observed_models(self):
+        kokoro = dict(
+            name="kokoro-tts:v1.0", type="tts", format="onnx",
+            architecture="kokoro", size_bytes=12, description="Kokoro",
+        )
         with self.assertRaisesRegex(ValueError, "parakeet-stt"):
-            model_names(["kokoro-tts:v1.0"], str)
+            model_discovery([kokoro])
+
+    def test_model_discovery_checks_types_without_requiring_identical_artifacts(self):
+        rows = [
+            dict(name="kokoro-tts:v1.0", type="tts", format="onnx",
+                 architecture="kokoro", size_bytes=12, description="Kokoro"),
+            dict(name="parakeet-stt:tdt-0.6b-v3", type="stt", format="pytorch",
+                 architecture="parakeet", size_bytes=30, description="Parakeet"),
+        ]
+        self.assertEqual(model_discovery(rows), {
+            "kokoro-tts:v1.0": "tts", "parakeet-stt:tdt-0.6b-v3": "stt",
+        })
+        for invalid in (
+            rows + rows[:1],
+            [{**rows[0], "type": "stt"}, rows[1]],
+            [{**rows[0], "size_bytes": True}, rows[1]],
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                model_discovery(invalid)
+
+    def test_filtered_voice_contract_rejects_spurious_model_and_cloned_preset(self):
+        voice = dict(id="af_heart", name="Heart", language="en-us", gender=None, description=None, is_cloned=False)
+        self.assertEqual(preset_discovery([voice]), {"id": "af_heart", "is_cloned": False})
+        self.assertEqual(
+            preset_discovery([{**voice, "model": ""}], grpc=True),
+            {"id": "af_heart", "is_cloned": False},
+        )
+        for row, grpc in (
+            ({**voice, "is_cloned": True}, False),
+            ({**voice, "model": None}, False),
+            ({**voice, "model": "kokoro-tts:v1.0"}, True),
+        ):
+            with self.subTest(row=row, grpc=grpc), self.assertRaises(ValueError):
+                preset_discovery([row], grpc=grpc)
 
     def test_recording_uses_readable_multipart_defaults_without_publishing_audio(self):
         fixture = Mock(name="fixture")
         fixture.name = "public.wav"
         fixture.open = mock_open(read_data=b"audio-content")
-        payload = readable_recording_payload(fixture, "fixture-boundary")
+        filename, audio = load_recording_fixture(fixture)
+        payload = readable_recording_payload(filename, audio, "fixture-boundary", False)
         self.assertIn(b'filename="public.wav"\r\n', payload)
         self.assertIn(b'name="speech_context"\r\n\r\nfalse', payload)
         self.assertIn(b'name="temperature"\r\n\r\n0', payload)
         self.assertTrue(payload.endswith(b"\r\n--fixture-boundary--\r\n"))
+
+    def test_recording_checks_both_modes_against_one_reference_without_logging_payloads(self):
+        fixture = RecordingFixture("public.wav", b"audio-content", ["d'accord", "café"])
+        headers = Mock()
+        headers.get_content_type.return_value = "application/json"
+        with patch("contract.request") as request:
+            request.side_effect = [
+                (200, headers, json.dumps({"text": "D’accord, café."}).encode()),
+                (200, headers, json.dumps({"text": "D'accord café", "speech_context": complete_context()}).encode()),
+            ]
+            result = observe_recordings(None, fixture)
+        self.assertIn(b'name="speech_context"\r\n\r\nfalse', request.call_args_list[0].args[3])
+        self.assertIn(b'name="speech_context"\r\n\r\ntrue', request.call_args_list[1].args[3])
+        self.assertTrue(result["plain"]["matches_reference"])
+        self.assertEqual(result["with_context"]["context"]["status"], "complete")
+        report = json.dumps(result, ensure_ascii=False)
+        for value in ("café", "neutral", "audio-content"):
+            self.assertNotIn(value, report)
+
+    def test_nonempty_wrong_transcripts_do_not_pass(self):
+        with self.assertRaisesRegex(ValueError, "normalized reference"):
+            recording_observation({"text": "a different answer"}, ["the", "right", "answer"], speech_context=False)
+
+    def test_grpc_recording_requires_real_aligned_words_and_complete_context(self):
+        from vox.grpc import vox_pb2 as wire
+
+        response = aligned_grpc_recording(wire)
+        report = grpc_recording_observation(response, ["hello", "world"])
+        self.assertTrue(report["word_timings"])
+        self.assertEqual(report["context"]["status"], "complete")
+        self.assertNotIn("Hello", json.dumps(report))
+        self.assertNotIn("neutral", json.dumps(report))
+        response.segments[0].words[1].end_ms = 701
+        with self.assertRaisesRegex(ValueError, "word timing"):
+            grpc_recording_observation(response, ["hello", "world"])
+        response.segments[0].words[1].end_ms = 520
+        response.segments[0].words[1].word = "squirrel"
+        with self.assertRaisesRegex(ValueError, "word timings do not match"):
+            grpc_recording_observation(response, ["hello", "world"])
+        response.segments[0].words[1].word = "world."
+        response.speech_context["sounds"][0]["end_ms"] = 701
+        with self.assertRaisesRegex(ValueError, "exceeds recording duration"):
+            grpc_recording_observation(response, ["hello", "world"])
+        response.speech_context["sounds"][0]["end_ms"] = 70
+        response.speech_context["status"] = "partial"
+        with self.assertRaisesRegex(ValueError, "analyzers did not complete"):
+            grpc_recording_observation(response, ["hello", "world"])
+
+    def test_grpc_word_alignment_must_match_each_segment_not_just_the_full_text(self):
+        from vox.grpc import vox_pb2 as wire
+
+        response = aligned_grpc_recording(wire)
+        response.segments[0].text = "Hello"
+        response.segments.add(text="world.", start_ms=690, end_ms=700)
+        with self.assertRaisesRegex(ValueError, "do not match their segment"):
+            grpc_recording_observation(response, ["hello", "world"])
+
+    def test_paired_client_requests_grpc_alignment_and_context_over_the_wire(self):
+        import grpc
+
+        from vox.grpc import vox_pb2 as wire, vox_pb2_grpc as services
+
+        fixture = RecordingFixture("public.wav", b"public-fixture-audio", ["hello", "world"])
+        health = Mock(spec=services.HealthServiceServicer)
+        health.Health.return_value = wire.HealthResponse(status="ok")
+        models = Mock(spec=services.ModelServiceServicer)
+        models.List.return_value = wire.ListModelsResponse(models=[
+            wire.ModelInfo(name="parakeet-stt:tdt-0.6b-v3", type="stt"),
+            wire.ModelInfo(name="kokoro-tts:v1.0", type="tts"),
+        ])
+        synthesis = Mock(spec=services.SynthesisServiceServicer)
+        synthesis.ListVoices.return_value = wire.ListVoicesResponse(voices=[wire.VoiceInfo(id="af_heart", name="Heart")])
+
+        def synthesize(_request, _context):
+            yield wire.AudioChunk(audio=struct.pack("<f", 0.1), sample_rate=24000, is_final=True)
+
+        synthesis.Synthesize = synthesize
+        transcription = Mock(spec=services.TranscriptionServiceServicer)
+        transcription.Transcribe.return_value = aligned_grpc_recording(wire)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            server = grpc.server(pool)
+            services.add_HealthServiceServicer_to_server(health, server)
+            services.add_ModelServiceServicer_to_server(models, server)
+            services.add_SynthesisServiceServicer_to_server(synthesis, server)
+            services.add_TranscriptionServiceServicer_to_server(transcription, server)
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            try:
+                result = observe_grpc(f"127.0.0.1:{port}", fixture)
+            finally:
+                self.assertTrue(server.stop(grace=None).wait(timeout=5))
+
+        transcription.Transcribe.assert_called_once()
+        sent = transcription.Transcribe.call_args.args[0]
+        self.assertEqual(sent, wire.TranscribeRequest(
+            audio=fixture.audio, model="parakeet-stt:tdt-0.6b-v3", language="en",
+            word_timestamps=True, speech_context=True,
+        ))
+        self.assertTrue(result["recording"]["matches_reference"])
+        self.assertNotIn("public-fixture-audio", json.dumps(result))
+
+    def test_wire_probe_cannot_accept_a_successful_wrong_http_transcript(self):
+        requests = []
+
+        class IncorrectTranscript(BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append(self.rfile.read(int(self.headers["Content-Length"])))
+                reply = b'{"text":"a different answer"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+            def log_request(self, *args):
+                return None
+
+        fixture = RecordingFixture("public.wav", b"audio-content", ["the", "right", "answer"])
+        with HTTPServer(("127.0.0.1", 0), IncorrectTranscript) as server:
+            worker = Thread(target=server.serve_forever)
+            worker.start()
+            connection = http.client.HTTPConnection(*server.server_address, timeout=5)
+            try:
+                with self.assertRaisesRegex(ValueError, "normalized reference"):
+                    observe_recordings(connection, fixture)
+            finally:
+                connection.close()
+                server.shutdown()
+                worker.join()
+        self.assertEqual(len(requests), 1)
+        self.assertIn(b'name="speech_context"\r\n\r\nfalse', requests[0])
+
+    def test_invalid_context_cannot_pass_even_with_correct_text(self):
+        for invalid in (
+            None,
+            {"schema_version": 2, "status": "failed", "unavailable": ["speaker", "sounds"]},
+            {**complete_context(), "schema_version": 2.0},
+            {**complete_context(), "status": "partial", "unavailable": ["speaker"]},
+            {**complete_context(), "vocal": None},
+            {**complete_context(), "voice": []},
+            {**complete_context(), "sounds": [{"label": "speech", "start_ms": 1, "end_ms": 3, "score": True}]},
+            {**complete_context(), "emotions": [{"label": "neutral", "start_ms": 8, "end_ms": 7}]},
+        ):
+            with self.subTest(context=invalid), self.assertRaises(ValueError):
+                recording_observation({"text": "hello", "speech_context": invalid}, ["hello"], speech_context=True)
+        self.assertEqual(context_observation(complete_context())["tracks"], ["emotions", "sounds", "vocal"])
+
+    def test_fixture_reference_pair_is_required_before_network_io(self):
+        for flag in ("--fixture", "--reference"):
+            with self.subTest(flag=flag), patch("sys.argv", ["contract", "capture", flag, "not-opened"]), patch(
+                "sys.stderr"
+            ), patch("contract.observe_http") as observe:
+                with self.assertRaises(SystemExit) as result:
+                    main()
+                self.assertEqual(result.exception.code, 2)
+                observe.assert_not_called()
+
+    def test_reference_has_a_size_limit_and_must_contain_words(self):
+        for content in (b"...\n", b"a" * (64 * 1024 + 1)):
+            path = Mock()
+            path.open = mock_open(read_data=content)
+            with self.subTest(size=len(content)), self.assertRaises(ValueError):
+                load_reference(path)

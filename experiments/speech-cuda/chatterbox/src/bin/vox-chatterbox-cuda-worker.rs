@@ -10,6 +10,7 @@ use hound::{SampleFormat, WavSpec, WavWriter};
 use vox_chatterbox_worker::{CudaChatterbox, Result, SAMPLE_RATE, load_cuda};
 use vox_runtime::cuda::{
     MAX_SYNTHESIS_SECONDS, Reply, STARTUP_MARKER,
+    model_assets::{CHATTERBOX_MANIFEST, manifest_assets},
     reference::{ReferenceRequest, read_reference_request},
     require_gpu, write_reply,
 };
@@ -74,9 +75,8 @@ fn run(output: &mut impl Write) -> Result<()> {
 }
 
 fn verify_assets(directory: &Path) -> Result<()> {
-    for line in include_str!("../../model.sha256").lines() {
-        let (digest, file) = line.split_once("  ").ok_or("invalid Chatterbox manifest")?;
-        vox_runtime::cuda::checked_asset(&directory.join(file), digest)?;
+    for asset in manifest_assets(CHATTERBOX_MANIFEST) {
+        asset.verify(directory)?;
     }
     Ok(())
 }

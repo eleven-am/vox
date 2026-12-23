@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-arm=${1:?expected python, rust, or bundled}
+arm=${1:?expected python, rust, bundled, or compatibility}
 marker=/assets/server-ready
 pid=
 pull_pid=
@@ -99,16 +99,31 @@ case "$arm" in
         export VOX_CHATTERBOX_REFERENCE_WAV=/assets/chatterbox-smoke.wav
         setsid /usr/local/bin/vox serve-bundled 127.0.0.1:9090 &
         ;;
+    compatibility)
+        test -x "${VOX_SPEECH_CONTEXT_PYTHON:?the compatibility image must configure speech context}"
+        test -r "${VOX_SPEECH_CONTEXT_BRIDGE:?the compatibility image must stage the analyzer bridge}"
+        export VOX_HTTP_LISTEN=127.0.0.1:11435
+        setsid /usr/local/bin/vox serve-bundled 127.0.0.1:9090 &
+        ;;
     *) exit 2 ;;
 esac
 pid=$!
+
+http_ready() {
+    case "$arm" in
+        python) curl -fsS --max-time 1 http://127.0.0.1:11435/v1/health >/dev/null 2>&1 ;;
+        compatibility)
+            "$VOX_SPEECH_CONTEXT_PYTHON" -B -c 'from urllib.request import urlopen; urlopen("http://127.0.0.1:11435/readyz", timeout=1).close()' >/dev/null 2>&1
+            ;;
+        *) return 0 ;;
+    esac
+}
 
 while (( SECONDS < startup_deadline )); do
     kill -0 "$pid"
     require_headroom 2048
     sample_bundle_resources
-    if (printf '' > /dev/tcp/127.0.0.1/9090) 2>/dev/null &&
-        { [[ "$arm" != python ]] || curl -fsS --max-time 1 http://127.0.0.1:11435/v1/health >/dev/null 2>&1; }; then
+    if (printf '' > /dev/tcp/127.0.0.1/9090) 2>/dev/null && http_ready; then
         break
     fi
     sleep 1

@@ -4,5 +4,5 @@ RUN /opt/vox-fixture-python/bin/pip install --no-cache-dir --only-binary=:all: '
 WORKDIR /opt/vox-compare
 COPY src/vox/grpc/vox_pb2.py src/vox/grpc/vox_pb2_grpc.py vox/grpc/
 COPY experiments/speech-cuda/vox-compare/replay.py experiments/speech-cuda/vox-compare/test_replay.py experiments/speech-cuda/vox-compare/run.sh experiments/speech-cuda/vox-compare/serve.sh ./
-COPY experiments/speech-cuda/vox-compare/contract.py experiments/speech-cuda/vox-compare/test_contract.py ./
+COPY experiments/speech-cuda/vox-compare/contract.py experiments/speech-cuda/vox-compare/test_contract.py experiments/speech-cuda/vox-compare/transcript.py ./
 ENTRYPOINT ["/bin/bash", "/opt/vox-compare/run.sh"]

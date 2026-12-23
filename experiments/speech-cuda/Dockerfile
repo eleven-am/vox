@@ -14,8 +14,8 @@ RUN mkdir -p /opt/sherpa && \
     test -f /opt/sherpa/lib/libonnxruntime_providers_cuda.so
 
 WORKDIR /work
-COPY Cargo.toml ./
-COPY src/ ./src/
+COPY experiments/speech-cuda/Cargo.toml ./
+COPY experiments/speech-cuda/src/ ./src/
 RUN rustup component add rustfmt && cargo fmt --check && \
     cargo test --release && cargo build --release
 
@@ -27,9 +27,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     apt-get clean
 COPY --from=build /opt/sherpa/lib/ /opt/sherpa/lib/
 COPY --from=build /work/target/release/speech-cuda-probes /usr/local/bin/speech-cuda-probes
-COPY --chmod=755 fetch-model.sh /usr/local/bin/fetch-speech-model
-COPY --chmod=755 fetch-replay.sh /usr/local/bin/fetch-speech-replay
-COPY replay-clips.tsv /usr/local/share/speech-replay/clips.tsv
-COPY --chmod=755 run-probe.sh /usr/local/bin/run-speech-probe
+COPY --chmod=755 experiments/speech-cuda/fetch-model.sh /usr/local/bin/fetch-speech-model
+COPY rust/vox-runtime/src/cuda/parakeet.sha256 rust/vox-runtime/src/cuda/kokoro.sha256 /usr/local/bin/
+COPY --chmod=755 experiments/speech-cuda/fetch-replay.sh /usr/local/bin/fetch-speech-replay
+COPY experiments/speech-cuda/replay-clips.tsv /usr/local/share/speech-replay/clips.tsv
+COPY --chmod=755 experiments/speech-cuda/run-probe.sh /usr/local/bin/run-speech-probe
 WORKDIR /output
 ENTRYPOINT ["/usr/local/bin/run-speech-probe"]

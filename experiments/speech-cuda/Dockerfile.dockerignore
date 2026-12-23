@@ -1,0 +1,16 @@
+**
+!experiments/
+!experiments/speech-cuda/
+!experiments/speech-cuda/Cargo.toml
+!experiments/speech-cuda/src/
+!experiments/speech-cuda/src/**
+!experiments/speech-cuda/fetch-model.sh
+!experiments/speech-cuda/fetch-replay.sh
+!experiments/speech-cuda/replay-clips.tsv
+!experiments/speech-cuda/run-probe.sh
+!rust/
+!rust/vox-runtime/
+!rust/vox-runtime/src/
+!rust/vox-runtime/src/cuda/
+!rust/vox-runtime/src/cuda/parakeet.sha256
+!rust/vox-runtime/src/cuda/kokoro.sha256

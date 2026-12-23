@@ -33,6 +33,7 @@ COPY --from=build /work/rust/target/release/vox-stt-cuda-worker /usr/local/bin/v
 COPY --from=build /work/experiments/speech-cuda/turn-replay/target/release/vox-turn-replay /usr/local/bin/vox-turn-replay
 COPY --from=build /work/src/vox/streaming/assets/silero_vad.onnx /usr/local/share/vox-turn-replay/silero.onnx
 COPY experiments/speech-cuda/replay-clips.tsv experiments/speech-cuda/fetch-replay.sh experiments/speech-cuda/fetch-model.sh experiments/speech-cuda/replay_fixtures.py experiments/speech-cuda/rust-turn-fixtures.py /work/fixtures/
+COPY rust/vox-runtime/src/cuda/parakeet.sha256 rust/vox-runtime/src/cuda/kokoro.sha256 /work/fixtures/
 COPY experiments/speech-cuda/turn-replay/fixtures.json experiments/speech-cuda/turn-replay/stage.sh experiments/speech-cuda/turn-replay/parity.py experiments/speech-cuda/turn-replay/run.sh /work/fixtures/turn-replay/
 
 FROM replay-base AS verification

@@ -1,19 +1,31 @@
 import argparse
+import hashlib
 import http.client
 import json
 import struct
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
-import grpc
-
-from vox.grpc import vox_pb2 as wire
-from vox.grpc import vox_pb2_grpc as services
+from transcript import words
 
 
-EXPECTED_MODELS = {"parakeet-stt:tdt-0.6b-v3", "kokoro-tts:v1.0"}
+RECORDING_MODEL = "parakeet-stt:tdt-0.6b-v3"
+EXPECTED_MODELS = {RECORDING_MODEL: "stt", "kokoro-tts:v1.0": "tts"}
+MODEL_FIELDS = ("name", "type", "format", "architecture", "size_bytes", "description")
+VOICE_FIELDS = ("id", "name", "language", "gender", "description", "is_cloned")
 SPEECH_TEXT = "This is the Vox compatibility check."
 MAX_FIXTURE_BYTES = 16 * 1024 * 1024
+MAX_REFERENCE_BYTES = 64 * 1024
+HTTP_CAPTURE_TIMEOUT = 90
+GRPC_RECORDING_TIMEOUT = 90
+
+
+@dataclass(frozen=True)
+class RecordingFixture:
+    filename: str
+    audio: bytes
+    expected_words: list[str]
 
 
 def request(connection, method, route, payload=None, headers=None, capture_limit=1024 * 1024):
@@ -27,11 +39,46 @@ def request(connection, method, route, payload=None, headers=None, capture_limit
     return response.status, response.headers, bytes(captured)
 
 
-def model_names(rows, name):
-    names = {name(row) for row in rows}
-    if not EXPECTED_MODELS <= names:
-        raise ValueError(f"Missing comparison models: {sorted(EXPECTED_MODELS - names)}")
-    return sorted(names & EXPECTED_MODELS)
+def model_discovery(rows):
+    observed = {}
+    text_fields = ("name", "type", "format", "architecture", "description")
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != set(MODEL_FIELDS):
+            raise ValueError("Invalid model discovery fields")
+        name = row["name"]
+        if not all(isinstance(row[field], str) for field in text_fields):
+            raise ValueError("Invalid model discovery strings")
+        size = row["size_bytes"]
+        if not name or name in observed or type(size) is not int or size < 0:
+            raise ValueError("Invalid or duplicated model discovery entry")
+        observed[name] = row["type"]
+    required = {name: observed.get(name) for name in EXPECTED_MODELS}
+    if required != EXPECTED_MODELS:
+        mismatches = sorted(name for name, kind in required.items() if kind != EXPECTED_MODELS[name])
+        raise ValueError(f"Missing model or wrong model type: {mismatches}")
+    return required
+
+
+def preset_discovery(rows, *, grpc=False):
+    required_fields = set(VOICE_FIELDS) | ({"model"} if grpc else set())
+    matched = []
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != required_fields:
+            raise ValueError("Invalid filtered voice discovery fields")
+        if grpc and row["model"] != "":
+            raise ValueError("Filtered gRPC voices must omit the model")
+        if not all(isinstance(row[field], str) and row[field] for field in ("id", "name")):
+            raise ValueError("Voice discovery is missing an ID or display name")
+        optional = (row["language"], row["gender"], row["description"])
+        if not all(value is None or isinstance(value, str) for value in optional):
+            raise ValueError("Invalid voice metadata")
+        if type(row["is_cloned"]) is not bool:
+            raise ValueError("Voice discovery is missing the clone flag")
+        if row["id"] == "af_heart":
+            matched.append(row)
+    if len(matched) != 1 or matched[0]["is_cloned"]:
+        raise ValueError("Expected one af_heart preset in filtered voice discovery")
+    return {"id": "af_heart", "is_cloned": False}
 
 
 def wav_observation(audio):
@@ -53,7 +100,7 @@ def wav_observation(audio):
 
 
 def observe_http(host, port, fixture):
-    connection = http.client.HTTPConnection(host, port, timeout=30)
+    connection = http.client.HTTPConnection(host, port, timeout=HTTP_CAPTURE_TIMEOUT)
     try:
         probes = {}
         for route in ("/health", "/healthz", "/v1/health", "/readyz"):
@@ -62,12 +109,13 @@ def observe_http(host, port, fixture):
         status, _, body = request(connection, "GET", "/v1/models")
         if status != 200:
             raise ValueError(f"HTTP model discovery failed with {status}")
-        models = model_names(json.loads(body)["models"], lambda model: model["name"])
+        models = model_discovery(json.loads(body)["models"])
         status, _, body = request(
             connection, "GET", "/v1/audio/voices?model=kokoro-tts%3Av1.0"
         )
-        if status != 200 or not any(voice["id"] == "af_heart" for voice in json.loads(body)["voices"]):
-            raise ValueError("Selected Kokoro voice is missing from filtered discovery")
+        if status != 200:
+            raise ValueError(f"HTTP filtered voice discovery failed with {status}")
+        voice = preset_discovery(json.loads(body)["voices"])
         status, headers, audio = request(
             connection,
             "POST",
@@ -101,16 +149,16 @@ def observe_http(host, port, fixture):
         return {
             "probes": probes,
             "models": models,
-            "filtered_voice_found": True,
+            "filtered_voice": voice,
             "speech": speech,
             "article_speech": {"content_type": headers.get_content_type()},
-            **({"recording": observe_recording(connection, fixture)} if fixture else {}),
+            **({"recording": observe_recordings(connection, fixture)} if fixture else {}),
         }
     finally:
         connection.close()
 
 
-def readable_recording_payload(fixture, boundary):
+def load_recording_fixture(fixture):
     with fixture.open("rb") as file:
         audio = file.read(MAX_FIXTURE_BYTES + 1)
     if not audio or len(audio) > MAX_FIXTURE_BYTES:
@@ -118,17 +166,32 @@ def readable_recording_payload(fixture, boundary):
     filename = fixture.name
     if not filename or any(character in filename for character in '\r\n"'):
         raise ValueError("Invalid fixture filename")
+    return filename, audio
+
+
+def load_reference(path):
+    with path.open("rb") as file:
+        contents = file.read(MAX_REFERENCE_BYTES + 1)
+    if len(contents) > MAX_REFERENCE_BYTES:
+        raise ValueError("Reference transcript exceeds 64 KiB")
+    reference = words(contents.decode("utf-8"))
+    if not reference:
+        raise ValueError("A nonempty reference transcript is required for recording acceptance")
+    return reference
+
+
+def readable_recording_payload(filename, audio, boundary, speech_context):
     prefix = (
         f"--{boundary}\r\n"
         f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
         "Content-Type: application/octet-stream\r\n\r\n"
     ).encode()
     fields = {
-        "model": "parakeet-stt:tdt-0.6b-v3",
+        "model": RECORDING_MODEL,
         "language": "en",
         "response_format": "json",
         "temperature": "0",
-        "speech_context": "false",
+        "speech_context": "true" if speech_context else "false",
     }
     suffix = "".join(
         f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}'
@@ -137,29 +200,142 @@ def readable_recording_payload(fixture, boundary):
     return prefix + audio + (suffix + f"\r\n--{boundary}--\r\n").encode()
 
 
-def observe_recording(connection, fixture):
+def observe_recordings(connection, fixture):
+    return {
+        "audio_sha256": hashlib.sha256(fixture.audio).hexdigest(),
+        "reference_sha256": hashlib.sha256(" ".join(fixture.expected_words).encode()).hexdigest(),
+        "plain": observe_recording(connection, fixture, speech_context=False),
+        "with_context": observe_recording(connection, fixture, speech_context=True),
+    }
+
+
+def observe_recording(connection, fixture, *, speech_context):
     boundary = uuid.uuid4().hex
-    status, _, raw = request(
+    status, headers, raw = request(
         connection,
         "POST",
         "/v1/audio/transcriptions",
-        readable_recording_payload(fixture, boundary),
+        readable_recording_payload(fixture.filename, fixture.audio, boundary, speech_context),
         {"Content-Type": f"multipart/form-data; boundary={boundary}"},
     )
-    if status != 200:
-        raise ValueError(f"Readable-style transcription request failed with {status}")
+    if status != 200 or headers.get_content_type() != "application/json":
+        raise ValueError(f"Readable-style transcription did not return JSON with HTTP 200 (status={status})")
     recording = json.loads(raw)
-    transcript = recording.get("text")
-    if not isinstance(transcript, str) or not transcript.strip():
-        raise ValueError("Recording transcription did not deliver nonempty text")
-    return {"keys": sorted(recording), "nonempty_text": True}
+    return recording_observation(recording, fixture.expected_words, speech_context=speech_context)
 
 
-def observe_grpc(address):
+def recording_observation(recording, expected_words, *, speech_context):
+    transcript = recording.get("text") if isinstance(recording, dict) else None
+    if not isinstance(transcript, str) or not expected_words or words(transcript) != expected_words:
+        raise ValueError("Recording transcription did not match the normalized reference")
+    wanted = {"text", "speech_context"} if speech_context else {"text"}
+    if recording.keys() != wanted:
+        raise ValueError("Unexpected fields in plain recording JSON")
+    observation = {"keys": sorted(recording), "matches_reference": True}
+    if speech_context:
+        observation["context"] = context_observation(recording["speech_context"])
+    return observation
+
+
+def integer_value(value, *, protobuf):
+    return type(value) is int or (protobuf and type(value) is float and value.is_integer())
+
+
+def context_observation(context, *, protobuf=False, duration_ms=None):
+    version = context.get("schema_version") if isinstance(context, dict) else None
+    if not integer_value(version, protobuf=protobuf) or version != 2:
+        raise ValueError("Missing or invalid speech context schema")
+    if context.get("status") != "complete" or context.get("unavailable", []) != []:
+        raise ValueError("Required speech context analyzers did not complete")
+    tracks = ("emotions", "vocal", "sounds")
+    if context.keys() - {"schema_version", "status", "unavailable", *tracks}:
+        raise ValueError("Unexpected speech context fields")
+    for track in tracks:
+        spans = context.get(track)
+        if not isinstance(spans, list):
+            raise ValueError(f"Missing speech context track: {track}")
+        for span in spans:
+            fields = {"label", "start_ms", "end_ms"}
+            if track == "sounds":
+                fields.add("score")
+            if not isinstance(span, dict) or span.keys() != fields:
+                raise ValueError(f"Invalid speech context span: {track}")
+            label, start, end = (span.get(field) for field in ("label", "start_ms", "end_ms"))
+            valid_times = all(integer_value(value, protobuf=protobuf) for value in (start, end))
+            if not isinstance(label, str) or not label.strip() or not valid_times or not 0 <= start < end:
+                raise ValueError(f"Invalid speech context span: {track}")
+            if duration_ms is not None and end > duration_ms:
+                raise ValueError(f"Speech context span exceeds recording duration: {track}")
+            if track == "sounds":
+                score = span.get("score")
+                if type(score) not in (int, float) or not 0 <= score <= 1:
+                    raise ValueError("Invalid sound confidence")
+    return {"schema_version": 2, "status": "complete", "tracks": ["emotions", "sounds", "vocal"]}
+
+
+def grpc_recording_observation(response, expected_words):
+    from google.protobuf.json_format import MessageToDict
+
+    if response.model != RECORDING_MODEL or response.language != "en":
+        raise ValueError("Unexpected gRPC recording model or language")
+    if not expected_words or words(response.text) != expected_words:
+        raise ValueError("gRPC recording did not match the normalized reference")
+    if response.duration_ms <= 0 or response.processing_ms < 0 or not response.segments:
+        raise ValueError("gRPC recording has no valid duration or segments")
+    segment_text = []
+    previous_segment_end = 0
+    has_timing_span = False
+    for segment in response.segments:
+        if not segment.text.strip() or not previous_segment_end <= segment.start_ms <= segment.end_ms <= response.duration_ms:
+            raise ValueError("Invalid gRPC segment timing")
+        previous_segment_end = segment.end_ms
+        segment_text.append(segment.text)
+        aligned_words = []
+        previous_word_end = segment.start_ms
+        for word in segment.words:
+            if (
+                not word.word.strip()
+                or not segment.start_ms <= word.start_ms <= word.end_ms <= segment.end_ms
+                or word.start_ms < previous_word_end
+            ):
+                raise ValueError("Invalid gRPC word timing")
+            if word.HasField("confidence") and not 0 <= word.confidence <= 1:
+                raise ValueError("Invalid gRPC word confidence")
+            aligned_words.append(word.word)
+            previous_word_end = word.end_ms
+            has_timing_span |= word.end_ms > word.start_ms
+        if words(" ".join(aligned_words)) != words(segment.text):
+            raise ValueError("gRPC word timings do not match their segment text")
+    if words(" ".join(segment_text)) != expected_words:
+        raise ValueError("gRPC segments do not match the reference")
+    if not has_timing_span:
+        raise ValueError("gRPC recording has no positive word timing interval")
+    if not response.HasField("speech_context"):
+        raise ValueError("gRPC recording is missing requested speech context")
+    context = context_observation(
+        MessageToDict(response.speech_context), protobuf=True, duration_ms=response.duration_ms,
+    )
+    return {
+        "model": response.model,
+        "language": response.language,
+        "matches_reference": True,
+        "word_timings": True,
+        "context": context,
+    }
+
+
+def observe_grpc(address, fixture=None):
+    import grpc
+
+    from vox.grpc import vox_pb2 as wire
+    from vox.grpc import vox_pb2_grpc as services
+
     with grpc.insecure_channel(address) as channel:
         health = services.HealthServiceStub(channel).Health(wire.HealthRequest(), timeout=10)
         models = services.ModelServiceStub(channel).List(wire.ListModelsRequest(), timeout=10)
-        audio = services.SynthesisServiceStub(channel).Synthesize(
+        synthesis = services.SynthesisServiceStub(channel)
+        voices = synthesis.ListVoices(wire.ListVoicesRequest(model="kokoro-tts:v1.0"), timeout=30)
+        audio = synthesis.Synthesize(
             wire.SynthesizeRequest(model="kokoro-tts:v1.0", voice="af_heart", input=SPEECH_TEXT),
             timeout=30,
         )
@@ -174,10 +350,28 @@ def observe_grpc(address):
             final = chunk.is_final
         if not samples or not final or len(rates) != 1:
             raise ValueError("gRPC synthesis did not complete as a float32 stream")
+        model_rows = [{field: getattr(row, field) for field in MODEL_FIELDS} for row in models.models]
+        voice_rows = [
+            {field: getattr(row, field) for field in (*VOICE_FIELDS, "model")}
+            for row in voices.voices
+        ]
+        recording = {}
+        if fixture is not None:
+            transcription = services.TranscriptionServiceStub(channel)
+            response = transcription.Transcribe(
+                wire.TranscribeRequest(
+                    audio=fixture.audio, model=RECORDING_MODEL, language="en",
+                    word_timestamps=True, speech_context=True,
+                ),
+                timeout=GRPC_RECORDING_TIMEOUT,
+            )
+            recording["recording"] = grpc_recording_observation(response, fixture.expected_words)
         return {
             "health": health.status,
-            "models": model_names(models.models, lambda model: model.name),
+            "models": model_discovery(model_rows),
+            "filtered_voice": preset_discovery(voice_rows, grpc=True),
             "speech": {"sample_rate": rates.pop(), "final": final},
+            **recording,
         }
 
 
@@ -201,14 +395,21 @@ def main():
     capture.add_argument("--http-port", type=int, default=11435)
     capture.add_argument("--grpc-port", type=int, default=9090)
     capture.add_argument("--fixture", type=Path)
+    capture.add_argument("--reference", type=Path, help="UTF-8 expected transcript for the public fixture")
     compare = subcommands.add_parser("compare")
     compare.add_argument("python", type=Path)
     compare.add_argument("rust", type=Path)
     args = parser.parse_args()
     if args.action == "capture":
+        if bool(args.fixture) != bool(args.reference):
+            parser.error("--fixture and --reference must be used together")
+        fixture = None
+        if args.fixture:
+            filename, audio = load_recording_fixture(args.fixture)
+            fixture = RecordingFixture(filename, audio, load_reference(args.reference))
         print(json.dumps({
-            "http": observe_http(args.host, args.http_port, args.fixture),
-            "grpc": observe_grpc(f"{args.host}:{args.grpc_port}"),
+            "http": observe_http(args.host, args.http_port, fixture),
+            "grpc": observe_grpc(f"{args.host}:{args.grpc_port}", fixture),
         }, sort_keys=True))
         return 0
     python, rust = (json.loads(path.read_text()) for path in (args.python, args.rust))

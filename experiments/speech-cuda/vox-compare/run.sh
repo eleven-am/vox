@@ -19,7 +19,14 @@ case "${1:-}" in
         trap 'touch /assets/client-done' EXIT
         python -B /opt/vox-compare/replay.py "$1" /assets/replay
         ;;
+    wire-contract)
+        trap 'touch /assets/client-done' EXIT
+        python -B -c 'import asyncio; from replay import wait_for_server; asyncio.run(wait_for_server())'
+        reference=$(mktemp /assets/wire-reference.XXXXXX)
+        printf '%s\n' 'Ask not what your country can do for you. Ask what you can do for your country.' > "$reference"
+        python -B /opt/vox-compare/contract.py capture --fixture /assets/source.wav --reference "$reference"
+        ;;
     compare) shift; exec python -B /opt/vox-compare/replay.py compare "$@" ;;
     contract) shift; exec python -B /opt/vox-compare/contract.py "$@" ;;
-    *) echo 'Usage: run.sh stage <arm>|check|python|rust|compare <python.log> <rust.log>|contract <capture|compare>' >&2; exit 2 ;;
+    *) echo 'Usage: run.sh stage <arm>|check|python|rust|wire-contract|compare <python.log> <rust.log>|contract <capture|compare>' >&2; exit 2 ;;
 esac

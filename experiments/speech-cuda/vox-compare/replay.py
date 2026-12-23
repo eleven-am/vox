@@ -11,6 +11,7 @@ from pathlib import Path
 import grpc
 import numpy as np
 
+from transcript import words
 from vox.grpc import vox_pb2 as wire
 from vox.grpc.vox_pb2_grpc import ConversationServiceStub
 
@@ -51,30 +52,15 @@ class Final:
     text: str
 
 
-@dataclass(frozen=True)
-class PreviewEvidence:
-    preview_id: int
-    start_ms: int
-    end_ms: int
-    received_ms: float
-    text: str
-    preceding_commit: bool
-
-
 @dataclass
 class Result:
     finals: list[Final] = field(default_factory=list)
     previews: dict[int, int] = field(default_factory=dict)
-    preview_text: list[PreviewEvidence] | None = None
     revocations: set[int] = field(default_factory=set)
     first_pcm_at: float | None = None
     reply_expected: bool = False
     last_word_write_lag_ms: float = 0.0
     endpoint_verdicts: list[tuple[str, str]] = field(default_factory=list)
-
-
-def words(text):
-    return re.findall(r"[^\W_]+(?:['’][^\W_]+)*", text.casefold().replace("’", "'"))
 
 
 def load_trials(root):
@@ -219,7 +205,6 @@ async def send_reply(call, generation=GENERATION, output=None, text=REPLY):
 
 async def receive(call, trial, last_word, request_reply, result, arm):
     response_id = None
-    committed = False
     clock = asyncio.get_running_loop()
     while (event := await call.read()) is not grpc.aio.EOF:
         received = clock.time()
@@ -227,17 +212,6 @@ async def receive(call, trial, last_word, request_reply, result, arm):
         if kind == "turn_preview":
             preview = event.turn_preview
             result.previews[preview.preview_id] = preview.end_ms
-            if result.preview_text is not None:
-                result.preview_text.append(
-                    PreviewEvidence(
-                        preview.preview_id,
-                        preview.start_ms,
-                        preview.end_ms,
-                        round(1000 * (received - last_word), 1),
-                        preview.transcript,
-                        committed,
-                    )
-                )
         elif kind == "turn_preview_revoked":
             preview_id = event.turn_preview_revoked.preview_id
             if preview_id not in result.previews or preview_id in result.revocations:
@@ -246,9 +220,7 @@ async def receive(call, trial, last_word, request_reply, result, arm):
         elif kind == "turn_eou_predicted":
             prediction = event.turn_eou_predicted
             result.endpoint_verdicts.append((prediction.decision, prediction.action))
-            committed |= prediction.action == "commit"
         elif kind == "transcript_done":
-            committed = True
             item = event.transcript_done
             if item.preview_id in result.revocations:
                 raise RuntimeError(f"{trial.id}: a final referenced a revoked preview")
@@ -303,9 +275,9 @@ async def write_replay(call, pcm, origin, request_reply, result, tail):
         await asyncio.sleep(0.02)
 
 
-async def replay(stub, arm, root, trial, *, tail=LISTEN_TAIL, collect_text=False):
+async def replay(stub, arm, root, trial, *, tail=LISTEN_TAIL):
     pcm = read_pcm(root, trial)
-    result = Result(preview_text=[] if collect_text else None)
+    result = Result()
     request_reply = asyncio.Event()
     call = stub.Converse(timeout=10 + trial.last_word / RATE + tail + REPLY_TIMEOUT)
     try:
@@ -341,13 +313,7 @@ async def replay(stub, arm, root, trial, *, tail=LISTEN_TAIL, collect_text=False
             reader.cancel()
             writer.cancel()
             await asyncio.gather(reader, writer, return_exceptions=True)
-        report = trial_report(trial, last_word, result, arm)
-        if result.preview_text is not None:
-            report["preview_text"] = [
-                {**vars(preview), "revoked": preview.preview_id in result.revocations}
-                for preview in result.preview_text
-            ]
-        return report
+        return trial_report(trial, last_word, result, arm)
     finally:
         call.cancel()
 
@@ -644,8 +610,8 @@ async def run_adaptive(root):
         raise RuntimeError(f"adaptive semantics failed for {len(failures)} fixture(s)")
 
 
-def latency_trials(root, split="blind"):
-    rows = [json.loads(line) for line in (root / f"latency-{split}.jsonl").read_text().splitlines()]
+def latency_trials(root):
+    rows = [json.loads(line) for line in (root / "latency-blind.jsonl").read_text().splitlines()]
     ids, groups, trials = set(), set(), []
     for row in rows:
         trial = Trial(**{key: row[key] for key in Trial.__dataclass_fields__ if key in row})
@@ -657,8 +623,6 @@ def latency_trials(root, split="blind"):
                 raise ValueError(f"{trial.id}: invalid natural pause")
         elif kind != "normal" or trial.resume_sample is not None or not words(trial.expected):
             raise ValueError(f"{trial.id}: invalid ordinary turn")
-        if split != "blind" and trial.language != "en":
-            continue
         ids.add(trial.id)
         groups.add(row["group"])
         trials.append(trial)
@@ -685,43 +649,6 @@ async def run_latency(root):
                 report["cutoff_before_resume"] = any(item["end_ms"] <= resume_ms for item in report["finals"])
             print("VOX_LATENCY " + json.dumps(report), flush=True)
         print("VOX_LATENCY " + json.dumps({"completed": len(trials)}), flush=True)
-
-
-async def collect_endpoint_text(root):
-    await wait_for_server()
-    async with grpc.aio.insecure_channel("127.0.0.1:9090") as channel:
-        await asyncio.wait_for(channel.channel_ready(), timeout=20)
-        stub = ConversationServiceStub(channel)
-        for split in ("fit", "validation"):
-            trials = latency_trials(root, split)
-            print(
-                "VOX_TEXT "
-                + json.dumps(
-                    {
-                        "split": split,
-                        "fixtures": fixture_digest(root, trials),
-                        "previews": True,
-                    }
-                ),
-                flush=True,
-            )
-            for trial in trials:
-                report = await replay(stub, "rust", root, trial, collect_text=True)
-                print(
-                    "VOX_TEXT "
-                    + json.dumps(
-                        {
-                            "id": trial.id,
-                            "cohort": trial.cohort,
-                            "last_word_sample": trial.last_word,
-                            "resume_sample": trial.resume_sample,
-                            "previews": report["preview_text"],
-                            "pcm_sha256": hashlib.sha256(read_pcm(root, trial)).hexdigest(),
-                        }
-                    ),
-                    flush=True,
-                )
-            print("VOX_TEXT " + json.dumps({"split": split, "completed": len(trials)}), flush=True)
 
 
 def latency_report(path):
@@ -819,7 +746,6 @@ def main():
             "compare",
             "latency",
             "compare-latency",
-            "collect-endpoint-text",
         ),
     )
     parser.add_argument("inputs", nargs="+", type=Path)
@@ -846,8 +772,6 @@ def main():
             asyncio.run(run("rust", fixtures, adaptive=True))
         case "latency", [fixtures]:
             asyncio.run(run_latency(fixtures))
-        case "collect-endpoint-text", [fixtures]:
-            asyncio.run(collect_endpoint_text(fixtures))
         case "compare-latency", [baseline, candidate]:
             report = compare_latency(baseline, candidate)
             print(json.dumps(report, indent=2))

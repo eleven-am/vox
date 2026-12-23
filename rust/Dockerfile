@@ -88,6 +88,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl jq sox pyt
     rm -rf /var/lib/apt/lists/*
 COPY --from=live-grpc-binary /usr/local/bin/vox-live-grpc-test /usr/local/bin/
 COPY experiments/speech-cuda/live-grpc.sh experiments/speech-cuda/fetch-model.sh experiments/speech-cuda/fetch-replay.sh experiments/speech-cuda/replay-clips.tsv experiments/speech-cuda/replay_fixtures.py experiments/speech-cuda/rust-turn-fixtures.py /opt/vox-gpu-fixtures/
+COPY rust/vox-runtime/src/cuda/parakeet.sha256 rust/vox-runtime/src/cuda/kokoro.sha256 /opt/vox-gpu-fixtures/
 COPY experiments/speech-cuda/turn-replay/fixtures.json experiments/speech-cuda/turn-replay/stage.sh /opt/vox-gpu-fixtures/turn-replay/
 ENTRYPOINT ["/bin/bash", "/opt/vox-gpu-fixtures/live-grpc.sh"]
 
@@ -96,8 +97,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends bzip2 ca-certif
     rm -rf /var/lib/apt/lists/*
 WORKDIR /work
 COPY experiments/speech-cuda/fetch-model.sh ./
+COPY rust/vox-runtime/src/cuda/parakeet.sha256 rust/vox-runtime/src/cuda/kokoro.sha256 ./
 COPY experiments/speech-cuda/turn-replay/fixtures.json ./
-COPY experiments/speech-cuda/chatterbox/fetch.sh experiments/speech-cuda/chatterbox/model.sha256 ./chatterbox/
+COPY experiments/speech-cuda/chatterbox/fetch.sh ./chatterbox/
+COPY rust/vox-runtime/src/cuda/chatterbox.sha256 ./chatterbox/model.sha256
 COPY rust/bundle/fetch.sh rust/bundle/THIRD_PARTY.md ./
 RUN bash fetch.sh
 
@@ -114,32 +117,46 @@ CMD ["serve-bundled", "127.0.0.1:50051"]
 FROM ghcr.io/astral-sh/uv:0.10.0 AS context-uv
 
 FROM ubuntu:24.04 AS context-assets
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates python3 python3-venv
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl python3 python3-venv
 COPY --from=context-uv /uv /usr/local/bin/uv
 WORKDIR /opt/vox/context
 COPY src/vox/__init__.py ./src/vox/
-COPY src/vox/core/adapter_runtime.py src/vox/core/atomic_install.py src/vox/core/errors.py src/vox/core/worker_host.py ./src/vox/core/
+COPY src/vox/core/adapter_runtime.py src/vox/core/atomic_install.py src/vox/core/errors.py src/vox/core/ner.py src/vox/core/worker_host.py ./src/vox/core/
 COPY src/vox/audio/codecs.py src/vox/audio/resampler.py src/vox/audio/pipeline.py ./src/vox/audio/
 COPY src/vox/streaming/codecs.py ./src/vox/streaming/
 COPY src/vox/speech_context/ ./src/vox/speech_context/
-COPY rust/vox-runtime/vox/src/speech_context/bridge.py ./
+COPY rust/vox-runtime/vox/src/speech_context/bridge.py rust/vox-runtime/vox/src/speech_context/annotation.py ./
 ENV PYTHONPATH=/opt/vox/context/src VOX_HOME=/opt/vox/context PYTHONDONTWRITEBYTECODE=1
 RUN uv venv --python /usr/bin/python3 /opt/vox/context/bridge && \
     uv pip install --python /opt/vox/context/bridge/bin/python numpy==2.3.5 soundfile==0.13.1 soxr==1.0.0 cffi==2.0.0 pycparser==3.0 && \
     /usr/bin/python3 -c 'from vox.speech_context.runtime import install_speech_context_runtimes; install_speech_context_runtimes()'
 
+FROM context-assets AS compatibility-assets
+RUN uv venv --python /usr/bin/python3 /opt/vox/context/annotation && \
+    curl --fail --silent --show-error --location --retry 3 \
+        'https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl' \
+        --output /tmp/en_core_web_sm-3.8.0-py3-none-any.whl && \
+    printf '%s  %s\n' 1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85 /tmp/en_core_web_sm-3.8.0-py3-none-any.whl | sha256sum -c - && \
+    uv pip install --python /opt/vox/context/annotation/bin/python 'spacy==3.8.14' /tmp/en_core_web_sm-3.8.0-py3-none-any.whl && \
+    mkdir -p /opt/vox/context/runtime/ner && \
+    /opt/vox/context/annotation/bin/python -c 'from vox.core.ner import preload_model; assert preload_model()'
+
 FROM bundled AS compatibility
 RUN apt-get update && apt-get install -y --no-install-recommends python3 libsndfile1 && rm -rf /var/lib/apt/lists/*
-COPY --from=context-assets /opt/vox/context/ /opt/vox/context/
+COPY --from=compatibility-assets /opt/vox/context/ /opt/vox/context/
 ENV VOX_SPEECH_CONTEXT_PYTHON=/opt/vox/context/bridge/bin/python \
-    VOX_SPEECH_CONTEXT_BRIDGE=/opt/vox/context/bridge.py
+    VOX_SPEECH_CONTEXT_BRIDGE=/opt/vox/context/bridge.py \
+    VOX_ANNOTATION_PYTHON=/opt/vox/context/annotation/bin/python \
+    VOX_ANNOTATION_BRIDGE=/opt/vox/context/annotation.py
 
 FROM test AS compatibility-context-test
 RUN apt-get update && apt-get install -y --no-install-recommends python3 libsndfile1 && rm -rf /var/lib/apt/lists/*
-COPY --from=context-assets /opt/vox/context/ /opt/vox/context/
+COPY --from=compatibility-assets /opt/vox/context/ /opt/vox/context/
 ENV VOX_SPEECH_CONTEXT_PYTHON=/opt/vox/context/bridge/bin/python \
-    VOX_SPEECH_CONTEXT_BRIDGE=/opt/vox/context/bridge.py
-ENTRYPOINT ["cargo", "test", "--offline", "--release", "--locked", "-p", "vox", "--lib", "speech_context::tests::staged_analyzers_return_a_context_through_the_rust_bridge", "--", "--ignored", "--exact", "--nocapture"]
+    VOX_SPEECH_CONTEXT_BRIDGE=/opt/vox/context/bridge.py \
+    VOX_ANNOTATION_PYTHON=/opt/vox/context/annotation/bin/python \
+    VOX_ANNOTATION_BRIDGE=/opt/vox/context/annotation.py
+ENTRYPOINT ["cargo", "test", "--offline", "--release", "--locked", "-p", "vox", "--lib", "staged_analyzers_return", "--", "--ignored", "--nocapture"]
 
 FROM context-assets AS context-smoke
 RUN apt-get update && apt-get install -y --no-install-recommends espeak-ng ffmpeg && rm -rf /var/lib/apt/lists/*
@@ -165,7 +182,7 @@ RUN cargo test -p vox --test http_audio --release --no-run --locked --message-fo
 FROM compatibility AS compatibility-test
 RUN apt-get update && apt-get install -y --no-install-recommends curl python3-venv && \
     python3 -m venv /opt/vox-contract-python && \
-    /opt/vox-contract-python/bin/pip install --no-cache-dir 'openai==2.15.0' && \
+    /opt/vox-contract-python/bin/pip install --no-cache-dir 'openai==2.15.0' 'websockets==16.0' && \
     rm -rf /var/lib/apt/lists/*
 ENV PATH=/opt/vox-contract-python/bin:$PATH
 ENV VOX_HTTP_TEST_ASSETS=/opt/vox/models \

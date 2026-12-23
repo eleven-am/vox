@@ -12,20 +12,66 @@ Run Python then Rust, one at a time, only with at least 6 GiB free on the 5060 T
 
 ## Wire contract probe
 
+After the standard `preflight` and `python-runtime` jobs have completed, render
+the paired wire-only jobs with the same comparison-client digest and staged
+fixture ID:
+
+```sh
+python -B job.py wire-python "$comparison_image" "$run_id" --python-runtime-id "$python_runtime_id"
+python -B job.py wire-rust "$comparison_image" "$run_id" --compatibility-image "$compatibility_image"
+```
+
+Use the digest of the Rust `compatibility` target, not the plain `bundled`
+target. The `publish_compatibility_vox` workflow input, when explicitly run,
+builds and checks that target and publishes only its isolated tag. Render both
+manifests before starting either job. Run them one at a time with the replay
+GPU headroom above. Both wire jobs use the staged, checksum-pinned public
+Parakeet WAV and require the expected transcript independently of server
+output. Collect the JSON from each `replay` container. The jobs do not mount
+an application or production storage; the staged input claim is read-only.
+
 With each isolated server started and its Parakeet and Kokoro models staged,
-run `contract capture` in the comparison client, using loopback in the same pod
+the manual equivalent is `contract capture` in the comparison client, using loopback in the same pod
 or explicit isolated ports. Save each run's JSON on the operator side, then run
 `contract compare python.json rust.json`. This checks liveness and readiness
-shapes, the required model IDs, Ferret-style filtered voice discovery,
+shapes, the required model IDs and types, Ferret-style filtered voice
+discovery (including the omitted model field on both transports),
 Readable-style article MP3, the HTTP WAV default, and gRPC audio framing
 without recording the speech payload. Pass `--fixture` with the same public
-recording for both runs to also check Readable's multipart recording upload.
-The probe uses public fixed text and expects
-the benchmark server's private, keyless listener. This probe does not replace
-the unmodified application checks.
+recording, with `--reference expected.txt` pointing to its independently
+verified UTF-8 transcript, on both runs. The probe sends the same bytes over
+HTTP (JSON with speech context off and on) and unary gRPC (with speech
+context and word timings). All transcripts must match the reference after
+case/punctuation normalization. The gRPC segments and words must also match
+the reference and have ordered, in-range word timings. The context requests
+must return all three v2 tracks in a complete response. Use a short public
+fixture within the analyzer and recording limits. Reports include input and
+reference hashes, not audio, text, emotions, or sound labels. The probe expects the
+isolated server's private, keyless listener; use the compatibility image
+with configured context analyzers for the Rust arm. This probe does not
+replace checks in the unmodified applications.
+
+## Unchanged SDKs: connection and voiced turn
+
+The RTC diagnostic keeps its connection-only invocation:
+`vox-rtc-check <isolated-vox-http-url>`. Add a public, tightly trimmed WAV
+and its independently verified UTF-8 transcript to run a voiced turn:
+`vox-rtc-check <isolated-vox-http-url> <public.wav> <expected.txt>`.
+Use the same short utterance (15 seconds maximum) and reference on both arms.
+The Rust arm must run the image with the speech-context analyzers.
+Supply `VOX_API_KEY` at runtime if the isolated server requires one.
+
+The existing browser and server SDKs send the WAV over WebRTC, require one
+correct final and complete speech-context v2, then send a fixed Kokoro
+`af_heart` reply. The test requires the matching response to finish, decoded
+non-silent reply audio on the browser track, and a closed gateway session.
+The report keeps fixture hashes and estimates elapsed time from the end of
+the trimmed capture to the first non-silent browser audio. This is measured
+on the browser track, not at a speaker, and does not include real agent
+inference. It is still an SDK probe, not the unchanged Readable/Ferret run.
 
 ## Bundled Rust arm
 
-Run `job.py bundled <bundle-digest> <run-id> --client-image <existing-comparison-digest>` with a temporary ConfigMap named `vox-compare-bundled-<run-id>` containing this directory's `serve.sh` and `replay.py`. Only the isolated Vox server requests CUDA. The init containers stage the pinned replay clips and generate a local eSpeak test reference; the model-bundled server mounts no model store or private recording. Use the same input fingerprint when comparing to a stored baseline.
+Run `job.py bundled <bundle-digest> <run-id> --client-image <existing-comparison-digest>` with a temporary ConfigMap named `vox-compare-bundled-<run-id>` containing this directory's `serve.sh`, `replay.py`, and `transcript.py`. Include `transcript.py` with the harness overrides for adaptive and latency jobs as well. Only the isolated Vox server requests CUDA. The init containers stage the pinned replay clips and generate a local eSpeak test reference; the model-bundled server mounts no model store or private recording. Use the same input fingerprint when comparing to a stored baseline.
 
 The bundled arm measures cutoffs and missing finals even though the Smart Turn-only policy permits both. Two controls check that a known positive score releases promptly and a known negative score remains open without an automatic silence commit. After all 118 clips, the same-call synthesis smoke test plays Kokoro, selects Chatterbox, cancels after first PCM, and plays Chatterbox and Kokoro again. The final completion marker includes these checks. GPU samples and container peak RAM are emitted separately by the server, not attributed to the replay client. Remove the temporary job and ConfigMap after collecting their logs.

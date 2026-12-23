@@ -49,7 +49,6 @@
 !experiments/speech-cuda/chatterbox/Cargo.lock
 !experiments/speech-cuda/chatterbox/src/
 !experiments/speech-cuda/chatterbox/src/**
-!experiments/speech-cuda/chatterbox/model.sha256
 !experiments/speech-cuda/chatterbox/fetch.sh
 !experiments/speech-cuda/chatterbox/runtime.sh
 !experiments/speech-cuda/turn-replay/

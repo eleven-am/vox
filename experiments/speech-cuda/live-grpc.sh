@@ -7,16 +7,7 @@ assets=/assets
 stage() {
     check_fixtures
     bash "$root/fetch-model.sh" parakeet "$assets/parakeet"
-    local kokoro=https://huggingface.co/csukuangfj/kokoro-multi-lang-v1_0/resolve/f7b96bb6bef5c5da4d3aa4f4e0498fbbf62dc78b
-    mkdir -p "$assets/kokoro"
-    for file in model.onnx voices.bin tokens.txt; do
-        curl -fsSL --retry 2 --max-time 300 "$kokoro/$file" -o "$assets/kokoro/$file"
-    done
-    sha256sum --check --strict --status <<SUMS
-b40f62b166ac8164b0627ef48a0b358eda0985e272fb03ef5252e7206305da11  $assets/kokoro/model.onnx
-1c5a5b983d3d50d8586d437a51f3faa2da7919ce76a013c081e65671a3447c29  $assets/kokoro/voices.bin
-6ebb6bb288f20f3ae8d004d3c2ca27697da27c037d75e81a60e2a6a663f95425  $assets/kokoro/tokens.txt
-SUMS
+    bash "$root/fetch-model.sh" kokoro "$assets/kokoro"
 }
 
 check_fixtures() {
