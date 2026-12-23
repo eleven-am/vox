@@ -80,7 +80,10 @@ impl Analyzer {
 
     async fn open_bridge(python: &std::path::Path, script: &std::path::Path) -> io::Result<Bridge> {
         Bridge::start(python, script).await.map_err(|error| {
-            io::Error::new(error.kind(), format!("Annotation worker startup failed: {error}"))
+            io::Error::new(
+                error.kind(),
+                format!("Annotation worker startup failed: {error}"),
+            )
         })
     }
 
@@ -297,7 +300,9 @@ done
         let analyzer = Analyzer::start(
             std::env::var_os("VOX_ANNOTATION_PYTHON").unwrap().into(),
             std::env::var_os("VOX_ANNOTATION_BRIDGE").unwrap().into(),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         let text = "Paris is in France. Email me at contact@example.com.";
         let annotation = analyzer.annotate(text, "en").await.unwrap();
         let email = annotation

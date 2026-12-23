@@ -63,10 +63,13 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
             .unwrap();
     }
     if with_annotation {
-        engine.configure_annotation(
-            required_env("VOX_ANNOTATION_PYTHON").into(),
-            required_env("VOX_ANNOTATION_BRIDGE").into(),
-        ).await.unwrap();
+        engine
+            .configure_annotation(
+                required_env("VOX_ANNOTATION_PYTHON").into(),
+                required_env("VOX_ANNOTATION_BRIDGE").into(),
+            )
+            .await
+            .unwrap();
     }
     let engine = std::sync::Arc::new(engine);
     let smart_turn = SmartTurn::load(&assets.join("smart-turn.onnx")).unwrap();

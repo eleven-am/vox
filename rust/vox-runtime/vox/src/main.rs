@@ -118,7 +118,8 @@ async fn serve(
             .await?;
     }
     if let Some((python, bridge)) = annotation {
-        vox.configure_annotation(python.into(), bridge.into()).await?;
+        vox.configure_annotation(python.into(), bridge.into())
+            .await?;
     }
     let vox = Arc::new(vox);
     let rtc = vox::rtc::Rtc::from_env(vox.clone(), smart_turn.clone())?;
