@@ -22,7 +22,6 @@ use webrtc::{
     media_stream::{
         track_local::{static_rtp::TrackLocalStaticRTP, TrackLocal},
         track_remote::TrackRemote,
-        Track,
     },
     peer_connection::{
         register_default_interceptors, MediaEngine, PeerConnection, PeerConnectionBuilder,
