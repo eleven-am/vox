@@ -51,9 +51,7 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let engine = load(Path::new(directory), device, Path::new(startup))?;
     eprintln!("{STARTUP_MARKER}");
     write_reply(output, &Reply::<usize>::Ready).map_err(model_error)?;
-    serve(input, output, |piece| {
-        synthesize(&engine, piece).map(|audio| audio.samples().to_vec())
-    })
+    serve(input, output, |piece| synthesize(&engine, piece))
 }
 
 /// Answers Kokoro pieces read from `input` until it closes.
@@ -174,7 +172,7 @@ fn create(config: &OfflineTtsConfig) -> Result<OfflineTts> {
     Ok(tts)
 }
 
-fn synthesize(engine: &OfflineTts, piece: &KokoroPiece) -> Result<sherpa_onnx::GeneratedAudio> {
+fn synthesize(engine: &OfflineTts, piece: &KokoroPiece) -> Result<Vec<f32>> {
     if !PRESETS.iter().any(|preset| preset.speaker == piece.speaker)
         || !(0.5..=2.0).contains(&piece.speed)
         || !(1..=MAX_IPA).contains(&piece.phonemes.chars().count())
@@ -192,15 +190,31 @@ fn synthesize(engine: &OfflineTts, piece: &KokoroPiece) -> Result<sherpa_onnx::G
             .collect()]),
         ..Default::default()
     };
-    let audio = engine
-        .generate_with_config("", &config, None::<fn(&[f32], f32) -> bool>)
-        .ok_or_else(|| Error::Model("Kokoro returned no audio".into()))?;
-    if audio.sample_rate() != SAMPLE_RATE as i32 || !valid_pcm(audio.samples(), MAX_PCM_SAMPLES) {
-        return Err(Error::Rejected(
+    let audio = engine.generate_with_config("", &config, None::<fn(&[f32], f32) -> bool>);
+    rendered_samples(
+        audio
+            .as_ref()
+            .map(|audio| (audio.sample_rate(), audio.samples())),
+    )
+}
+
+/// Accepts the engine's output for one piece as `(sample rate, samples)`.
+///
+/// The engine returns nothing when the piece yields no audio. That, audio at
+/// another rate, and silent or invalid samples are answers about this piece,
+/// so they reject it with [`Error::Rejected`].
+fn rendered_samples(audio: Option<(i32, &[f32])>) -> Result<Vec<f32>> {
+    match audio {
+        None => Err(Error::Rejected("Kokoro returned no audio".into())),
+        Some((rate, samples))
+            if rate == SAMPLE_RATE as i32 && valid_pcm(samples, MAX_PCM_SAMPLES) =>
+        {
+            Ok(samples.to_vec())
+        }
+        Some(_) => Err(Error::Rejected(
             "Kokoro returned silent or invalid audio".into(),
-        ));
+        )),
     }
-    Ok(audio)
 }
 
 #[cfg(test)]
@@ -240,11 +254,38 @@ mod tests {
     }
 
     #[test]
+    fn a_piece_without_audio_is_rejected_and_the_worker_keeps_serving() {
+        let requests = concat!(
+            r#"{"speaker":0,"speed":1.0,"phonemes":"empty"}"#,
+            "\n",
+            r#"{"speaker":0,"speed":1.0,"phonemes":"spoken"}"#,
+            "\n",
+        );
+        let mut output = Vec::new();
+        serve(&mut requests.as_bytes(), &mut output, |piece| {
+            if piece.phonemes == "empty" {
+                rendered_samples(None)
+            } else {
+                rendered_samples(Some((SAMPLE_RATE as i32, &[0.25, -0.25])))
+            }
+        })
+        .unwrap();
+        let mut expected = br#"{"status":"rejected","reason":"Kokoro returned no audio"}"#.to_vec();
+        expected.extend(b"\n{\"status\":\"output\",\"output\":2}\n");
+        expected.extend(
+            [0.25f32, -0.25]
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes()),
+        );
+        assert_eq!(output, expected);
+    }
+
+    #[test]
     fn an_engine_failure_ends_the_worker() {
         let requests = concat!(r#"{"speaker":0,"speed":1.0,"phonemes":"spoken"}"#, "\n");
         let mut output = Vec::new();
         let result = serve(&mut requests.as_bytes(), &mut output, |_| {
-            Err(Error::Model("Kokoro returned no audio".into()))
+            Err(Error::Model("Kokoro could not run the model".into()))
         });
         assert!(matches!(result, Err(Error::Model(_))));
         assert!(output.is_empty());
