@@ -1,11 +1,11 @@
-use std::{
-    net::SocketAddr,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+//! The server side of one WebRTC peer connection: answering the browser's
+//! offer with Opus audio, and adding its trickled ICE candidates.
+
+mod events;
+#[cfg(test)]
+mod tests;
+
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use rtc::{
     media_stream::MediaStreamTrack,
@@ -16,53 +16,22 @@ use rtc::{
     },
 };
 use tokio::sync::mpsc;
-use tonic::Status;
 use uuid::Uuid;
 use webrtc::{
-    data_channel::DataChannel,
-    media_stream::{
-        track_local::{static_rtp::TrackLocalStaticRTP, TrackLocal},
-        track_remote::TrackRemote,
-        Track,
-    },
+    media_stream::track_local::{static_rtp::TrackLocalStaticRTP, TrackLocal},
     peer_connection::{
         register_default_interceptors, MediaEngine, PeerConnection, PeerConnectionBuilder,
-        PeerConnectionEventHandler, RTCBundlePolicy, RTCConfigurationBuilder, RTCIceCandidateInit,
-        RTCIceConnectionState, RTCIceGatheringState, RTCIceServer, RTCPeerConnectionIceEvent,
-        RTCPeerConnectionState, RTCSessionDescription, Registry, SettingEngineBuilder,
+        RTCBundlePolicy, RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceServer,
+        RTCSessionDescription, Registry, SettingEngineBuilder,
     },
 };
 
+use self::events::Handler;
+pub(super) use self::events::PeerEvent;
 use super::{bundle::BundleTransport, media::RATE};
-use crate::grpc::wire;
+use crate::{conversation::Error, grpc::wire};
 
-pub(super) enum PeerEvent {
-    Candidate {
-        generation: Option<u64>,
-        candidate: Option<RTCIceCandidateInit>,
-    },
-    Track {
-        generation: Option<u64>,
-        track: Arc<dyn TrackRemote>,
-    },
-    Data {
-        generation: Option<u64>,
-        channel: Arc<dyn DataChannel>,
-    },
-    Connected {
-        generation: Option<u64>,
-    },
-    State {
-        event: &'static str,
-        state: String,
-        generation: Option<u64>,
-    },
-    Closed {
-        generation: Option<u64>,
-        reason: &'static str,
-    },
-}
-
+/// An answered peer connection and the assistant audio track it sends.
 pub(super) struct Peer {
     connection: Arc<dyn PeerConnection>,
     output: Arc<TrackLocalStaticRTP>,
@@ -73,18 +42,21 @@ pub(super) struct Peer {
 }
 
 impl Peer {
+    /// Answers the browser's `offer` for negotiation `generation`, reporting
+    /// the peer's events to `events`. Fails with [`Error::Invalid`] for an
+    /// unusable offer and [`Error::Unavailable`] when the peer cannot be set up.
     pub(super) async fn answer(
         offer: wire::RtcSessionDescription,
         generation: Option<u64>,
         ice: Vec<wire::RtcIceServer>,
         udp: SocketAddr,
         events: mpsc::Sender<PeerEvent>,
-    ) -> Result<(Self, wire::RtcSessionDescription), Status> {
+    ) -> Result<(Self, wire::RtcSessionDescription), Error> {
         if offer.r#type != "offer" || offer.sdp.is_empty() || offer.sdp.len() > 64 * 1024 {
-            return Err(Status::invalid_argument("RTC requires a bounded SDP offer"));
+            return Err(Error::Invalid("RTC requires a bounded SDP offer".into()));
         }
         let offer = RTCSessionDescription::offer(offer.sdp)
-            .map_err(|_| Status::invalid_argument("Invalid RTC SDP offer"))?;
+            .map_err(|_| Error::Invalid("Invalid RTC SDP offer".into()))?;
         let (offer, bundle_transport) = BundleTransport::remote_offer(offer)?;
         let mut engine = MediaEngine::default();
         engine
@@ -110,11 +82,7 @@ impl Peer {
                     .collect(),
             )
             .build();
-        let handler = Handler {
-            events,
-            generation,
-            overflow: AtomicBool::new(false),
-        };
+        let handler = Handler::new(events, generation);
         let transport = SettingEngineBuilder::new()
             .with_answering_dtls_role(RTCDtlsRole::Server)
             .build();
@@ -156,7 +124,7 @@ impl Peer {
         };
         let accepted = tokio::time::timeout(Duration::from_secs(2), peer.accept(offer))
             .await
-            .unwrap_or_else(|_| Err(Status::deadline_exceeded("RTC negotiation timed out")));
+            .unwrap_or_else(|_| Err(Error::Deadline("RTC negotiation timed out".into())));
         match accepted {
             Ok((answer, payload_type)) => {
                 peer.payload_type = payload_type;
@@ -172,7 +140,7 @@ impl Peer {
     async fn accept(
         &self,
         offer: RTCSessionDescription,
-    ) -> Result<(wire::RtcSessionDescription, u8), Status> {
+    ) -> Result<(wire::RtcSessionDescription, u8), Error> {
         self.connection
             .set_remote_description(offer)
             .await
@@ -203,7 +171,7 @@ impl Peer {
             .codecs
             .into_iter()
             .find(|codec| codec.rtp_codec.mime_type.eq_ignore_ascii_case("audio/opus"))
-            .ok_or_else(|| Status::invalid_argument("RTC offer must negotiate Opus audio"))?
+            .ok_or_else(|| Error::Invalid("RTC offer must negotiate Opus audio".into()))?
             .payload_type;
         Ok((
             wire::RtcSessionDescription {
@@ -214,10 +182,12 @@ impl Peer {
         ))
     }
 
+    /// Adds a remote ICE candidate; candidates for a transport the BUNDLE
+    /// answer dropped are ignored, as is the end-of-candidates marker.
     pub(super) async fn add_candidate(
         &self,
         candidate: Option<RTCIceCandidateInit>,
-    ) -> Result<(), Status> {
+    ) -> Result<(), Error> {
         match candidate {
             Some(candidate)
                 if self
@@ -231,128 +201,23 @@ impl Peer {
                 .connection
                 .add_ice_candidate(candidate)
                 .await
-                .map_err(|_| Status::invalid_argument("Invalid remote RTC ICE candidate")),
+                .map_err(|_| Error::Invalid("Invalid remote RTC ICE candidate".into())),
             None => Ok(()),
         }
     }
 
+    /// The track that carries assistant audio to the browser.
     pub(super) fn output(&self) -> Arc<TrackLocalStaticRTP> {
         self.output.clone()
     }
 
+    /// Closes the peer connection.
     pub(super) async fn close(&self) {
         let _ = self.connection.close().await;
     }
 }
 
-struct Handler {
-    events: mpsc::Sender<PeerEvent>,
-    generation: Option<u64>,
-    overflow: AtomicBool,
-}
-
-impl Handler {
-    fn emit(&self, event: PeerEvent) {
-        if self.events.try_send(event).is_err()
-            && !self.events.is_closed()
-            && !self.overflow.swap(true, Ordering::Relaxed)
-        {
-            let events = self.events.clone();
-            let generation = self.generation;
-            tokio::spawn(async move {
-                let _ = events
-                    .send(PeerEvent::Closed {
-                        generation,
-                        reason: "rtc_backpressure",
-                    })
-                    .await;
-            });
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl PeerConnectionEventHandler for Handler {
-    async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
-        match event.candidate.to_json() {
-            Ok(mut candidate) => {
-                candidate.sdp_mid = None;
-                candidate.sdp_mline_index = Some(0);
-                self.emit(PeerEvent::Candidate {
-                    generation: self.generation,
-                    candidate: Some(candidate),
-                });
-            }
-            Err(_) => self.emit(PeerEvent::Closed {
-                generation: self.generation,
-                reason: "signaling_error",
-            }),
-        }
-    }
-
-    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
-        self.emit(PeerEvent::State {
-            event: "rtc.ice_gathering_state",
-            state: state.to_string(),
-            generation: self.generation,
-        });
-        if state == RTCIceGatheringState::Complete {
-            self.emit(PeerEvent::Candidate {
-                generation: self.generation,
-                candidate: None,
-            });
-        }
-    }
-
-    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
-        self.emit(PeerEvent::State {
-            event: "rtc.connection_state",
-            state: state.to_string(),
-            generation: self.generation,
-        });
-        let reason = match state {
-            RTCPeerConnectionState::Failed => "peer_connection_failed",
-            RTCPeerConnectionState::Closed => "peer_connection_closed",
-            RTCPeerConnectionState::Connected => {
-                self.emit(PeerEvent::Connected {
-                    generation: self.generation,
-                });
-                return;
-            }
-            _ => return,
-        };
-        self.emit(PeerEvent::Closed {
-            generation: self.generation,
-            reason,
-        });
-    }
-
-    async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
-        self.emit(PeerEvent::State {
-            event: "rtc.ice_connection_state",
-            state: state.to_string(),
-            generation: self.generation,
-        });
-    }
-
-    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
-        if track.kind().await == RtpCodecKind::Audio {
-            self.emit(PeerEvent::Track {
-                generation: self.generation,
-                track,
-            });
-        }
-    }
-
-    async fn on_data_channel(&self, channel: Arc<dyn DataChannel>) {
-        self.emit(PeerEvent::Data {
-            generation: self.generation,
-            channel,
-        });
-    }
-}
-
-fn peer_error(stage: &'static str, error: webrtc::error::Error) -> Status {
+fn peer_error(stage: &'static str, error: webrtc::error::Error) -> Error {
     if std::env::var_os("VOX_RTC_TRACE_NEGOTIATION").is_some_and(|value| value == "1") {
         let debug = format!("{error:?}");
         let kind = debug.split(['(', ' ', '{']).next().unwrap_or_default();
@@ -366,7 +231,7 @@ fn peer_error(stage: &'static str, error: webrtc::error::Error) -> Status {
         };
         tracing::info!("VOX_RTC_NEGOTIATION stage={stage} error_kind={kind}");
     }
-    Status::unavailable("RTC peer operation failed")
+    Error::Unavailable("RTC peer operation failed".into())
 }
 
 fn opus() -> RTCRtpCodec {
@@ -376,113 +241,5 @@ fn opus() -> RTCRtpCodec {
         channels: 2,
         sdp_fmtp_line: "minptime=10;useinbandfec=1".into(),
         ..Default::default()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{net::Ipv4Addr, time::Duration};
-
-    use tokio::time::timeout;
-    use webrtc::data_channel::DataChannelEvent;
-
-    use super::*;
-
-    #[tokio::test]
-    async fn offer_answer_trickle_ice_and_data_channel_round_trip_over_udp() {
-        negotiate_audio_and_data_channel(false).await;
-    }
-
-    #[tokio::test]
-    async fn bundled_offer_with_independent_initial_ice_connects_audio_and_data() {
-        negotiate_audio_and_data_channel(true).await;
-    }
-
-    async fn negotiate_audio_and_data_channel(independent_ice: bool) {
-        timeout(Duration::from_secs(10), async {
-            let udp = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-            let (client_events, mut client_ice) = mpsc::channel(64);
-            let mut media = MediaEngine::default();
-            media.register_codec(RTCRtpCodecParameters { rtp_codec: opus(), payload_type: 109 }, RtpCodecKind::Audio).unwrap();
-            let client = PeerConnectionBuilder::new()
-                .with_udp_addrs(vec![udp])
-                .with_media_engine(media)
-                .with_handler(Arc::new(Handler {
-                    events: client_events,
-                    generation: Some(1),
-                    overflow: AtomicBool::new(false),
-                }))
-                .build().await.unwrap();
-            let data = client.create_data_channel("vox-events", None).await.unwrap();
-            let client_track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
-                "browser".into(), "mic".into(), "mic".into(), RtpCodecKind::Audio,
-                vec![RTCRtpEncodingParameters { codec: opus(), ..Default::default() }],
-            )));
-            client.add_track(client_track).await.unwrap();
-            let offer = client.create_offer(None).await.unwrap();
-            client.set_local_description(offer.clone()).await.unwrap();
-            let mut description = offer.unmarshal().unwrap();
-            if independent_ice {
-                let application = description.media_descriptions.iter_mut()
-                    .find(|media| media.media_name.media == "application").unwrap();
-                for attribute in &mut application.attributes {
-                    if attribute.key == "ice-ufrag" {
-                        attribute.value = Some("appOnlyUfrag".into());
-                    } else if attribute.key == "ice-pwd" {
-                        attribute.value = Some("independentDataIcePassword".into());
-                    }
-                }
-            }
-            let (server_events, mut callbacks) = mpsc::channel(64);
-            let (server, answer) = Peer::answer(wire::RtcSessionDescription {
-                r#type: "offer".into(),
-                sdp: description.marshal(),
-            }, Some(1), Vec::new(), udp, server_events).await.expect("initial BUNDLE offer must receive an answer");
-            assert_eq!(server.payload_type, 109);
-            assert!(answer.sdp.lines().any(|line| line == "a=setup:passive"));
-            client.set_remote_description(RTCSessionDescription::answer(answer.sdp).unwrap()).await.unwrap();
-            let channel = loop {
-                tokio::select! {
-                    Some(event) = client_ice.recv() => if let PeerEvent::Candidate { candidate: Some(candidate), .. } = event {
-                        server.add_candidate(Some(candidate)).await.unwrap();
-                    },
-                    Some(event) = callbacks.recv() => match event {
-                        PeerEvent::Candidate { candidate: Some(candidate), .. } => client.add_ice_candidate(candidate).await.unwrap(),
-                        PeerEvent::Data { channel, .. } => break channel,
-                        PeerEvent::Closed { reason, .. } => panic!("RTC closed before data exchange: {reason}"),
-                        _ => (),
-                    }
-                }
-            };
-            loop {
-                match data.poll().await {
-                    Some(DataChannelEvent::OnOpen) => break,
-                    Some(DataChannelEvent::OnClose | DataChannelEvent::OnError) | None => panic!("client data did not open"),
-                    _ => (),
-                }
-            }
-            data.send_text("browser says hello").await.unwrap();
-            assert_channel_text(&channel, b"browser says hello").await;
-            channel.send_text("server says hello").await.unwrap();
-            assert_channel_text(&data, b"server says hello").await;
-            client.close().await.unwrap();
-            server.close().await;
-        }).await.expect("loopback WebRTC handshake or data transfer timed out");
-    }
-
-    async fn assert_channel_text(channel: &Arc<dyn DataChannel>, expected: &[u8]) {
-        loop {
-            match channel.poll().await {
-                Some(DataChannelEvent::OnMessage(msg)) => {
-                    assert!(msg.is_string);
-                    assert_eq!(&msg.data[..], expected);
-                    return;
-                }
-                Some(DataChannelEvent::OnClose | DataChannelEvent::OnError) | None => {
-                    panic!("data channel closed")
-                }
-                _ => (),
-            }
-        }
     }
 }

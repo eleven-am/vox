@@ -19,9 +19,7 @@ use super::{
     App,
 };
 use crate::{
-    speech::{
-        self, sample_milliseconds, timestamps::Segment, Error, TranscriptParts, PARAKEET_MODEL,
-    },
+    speech::{sample_milliseconds, timestamps::Segment, Error, TranscriptParts, PARAKEET_MODEL},
     Vox,
 };
 

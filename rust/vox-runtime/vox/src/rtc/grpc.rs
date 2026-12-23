@@ -9,23 +9,28 @@ use super::{
     protocol::{self, ApplicationEvent},
     Call, Control, ControlCommand, ControlEvent, Rtc,
 };
-use crate::grpc::{
-    authenticate,
-    wire::{
-        self, converse_client_message::Msg as Conversation,
-        rtc_control_client_message::Msg as Input, rtc_control_server_message::Msg as Output,
-        rtc_service_server::RtcService,
+use crate::{
+    conversation::Error,
+    grpc::{
+        authenticate,
+        wire::{
+            self, converse_client_message::Msg as Conversation,
+            rtc_control_client_message::Msg as Input, rtc_control_server_message::Msg as Output,
+            rtc_service_server::RtcService,
+        },
     },
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The gRPC `RtcService`: session bootstrap and the control stream.
 pub(crate) struct Service {
     rtc: Arc<Rtc>,
     key: Option<String>,
 }
 
 impl Service {
+    /// A service that requires `key`, when set, on every call.
     pub(super) fn new(rtc: Arc<Rtc>, key: Option<String>) -> Self {
         Self { rtc, key }
     }
@@ -44,6 +49,7 @@ impl RtcService for Service {
             .registry
             .create(Control::Grpc, request.into_inner().browser_events)
             .map(Response::new)
+            .map_err(Status::from)
     }
 
     async fn control(
@@ -116,7 +122,7 @@ async fn deliver(
     )
 }
 
-fn to_command(input: Option<Input>) -> Result<ControlCommand, Status> {
+fn to_command(input: Option<Input>) -> Result<ControlCommand, Error> {
     Ok(match input {
         Some(Input::SessionUpdate(update)) => {
             ControlCommand::Conversation(Conversation::SessionUpdate(update))
@@ -146,7 +152,7 @@ fn to_command(input: Option<Input>) -> Result<ControlCommand, Status> {
                     .sdp_m_line_index
                     .map(u16::try_from)
                     .transpose()
-                    .map_err(|_| Status::invalid_argument("Invalid RTC media line index"))?,
+                    .map_err(|_| Error::Invalid("Invalid RTC media line index".into()))?,
                 username_fragment: candidate.username_fragment,
                 ..Default::default()
             }),
@@ -161,7 +167,7 @@ fn to_command(input: Option<Input>) -> Result<ControlCommand, Status> {
                 serde_json::Value::Null
             } else {
                 serde_json::from_str(&event.payload_json)
-                    .map_err(|_| Status::invalid_argument("Invalid browser event JSON"))?
+                    .map_err(|_| Error::Invalid("Invalid browser event JSON".into()))?
             };
             ControlCommand::ToBrowser(ApplicationEvent {
                 event: event.event,
@@ -169,7 +175,7 @@ fn to_command(input: Option<Input>) -> Result<ControlCommand, Status> {
             })
         }
         Some(Input::Attach(_)) | None => {
-            return Err(Status::invalid_argument("Invalid RTC control command"))
+            return Err(Error::Invalid("Invalid RTC control command".into()))
         }
     })
 }

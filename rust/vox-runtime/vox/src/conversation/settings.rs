@@ -11,7 +11,9 @@ use vox_stt::{ConversationOptions, SAMPLE_RATE};
 
 use crate::grpc::wire::{ConversationSessionUpdate, ConversationTurnPolicy};
 
+/// The voice activity detector every conversation uses.
 pub(super) const VAD: &str = "silero";
+/// The end-of-turn detector every conversation uses.
 pub(super) const TURN_DETECTOR: &str = "smart-turn";
 const DEFAULT_PROFILE: &str = "default";
 const PROFILES: &[&str] = &[
@@ -32,12 +34,19 @@ const PROFILE_ALIASES: &[(&str, &str)] = &[
 const VAD_NAMES: &[&str] = &["silero", "silero-onnx"];
 const DETECTOR_NAMES: &[&str] = &[TURN_DETECTOR, "livekit", "livekit-eou", "eou"];
 
+/// The settings of one conversation.
 pub(super) struct Settings {
+    /// The PCM rate of conversation audio.
     pub sample_rate: u32,
+    /// The transcript language.
     pub language: String,
+    /// Whether user speech may interrupt replies by default.
     pub allow_interruptions: bool,
+    /// Whether partial transcripts may confirm an interruption.
     pub partial_interrupts: bool,
+    /// The canonical turn-taking profile name.
     pub turn_profile: String,
+    /// The recognizer options of the session.
     pub recognition: ConversationOptions,
 }
 

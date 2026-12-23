@@ -1,200 +1,21 @@
-use std::{collections::VecDeque, future::pending, time::Duration};
+//! What the user actually heard of a reply that ended early: the text of the
+//! spans that finished playing, and the part of the playing span that a
+//! quick re-transcription of its played audio confirms.
+
+mod history;
+mod snapshot;
+
+use std::{future::pending, time::Duration};
 
 use sherpa_onnx::LinearResampler;
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
-use vox_stt::{Stt, MAX_SPOKEN_PREFIX_SECONDS, SAMPLE_RATE};
+use vox_stt::{Stt, SAMPLE_RATE};
 
+pub(crate) use self::{history::History, snapshot::Snapshot};
+use super::response::Identity;
 use crate::grpc::wire::ConversationResponseSpokenText;
 
-use super::response::Identity;
-
 const RESOLUTION_BUDGET: Duration = Duration::from_millis(350);
-
-pub(crate) struct History {
-    sample_rate: u32,
-    sent_samples: u64,
-    span_start: u64,
-    spans: VecDeque<Span>,
-    completed: String,
-    capture: Vec<i16>,
-    capture_exceeded: bool,
-    incomplete: bool,
-}
-
-struct Span {
-    text: String,
-    end: Option<u64>,
-}
-
-impl History {
-    pub(crate) fn new(sample_rate: u32) -> Self {
-        Self {
-            sample_rate,
-            sent_samples: 0,
-            span_start: 0,
-            spans: VecDeque::new(),
-            completed: String::new(),
-            capture: Vec::new(),
-            capture_exceeded: false,
-            incomplete: false,
-        }
-    }
-
-    pub(crate) fn start_span(&mut self, text: String) {
-        if self.incomplete {
-            return;
-        }
-        if self.spans.back().is_some_and(|span| span.end.is_none()) {
-            self.stop_tracking_tail();
-            return;
-        }
-        self.spans.push_back(Span { text, end: None });
-    }
-
-    pub(crate) fn size_span(&mut self, end: u64) {
-        if let Some(span) = self.spans.back_mut() {
-            if span.end.is_some() {
-                self.stop_tracking_tail();
-                return;
-            }
-            span.end = Some(end);
-            self.complete_spans();
-        }
-    }
-
-    pub(crate) fn observe_sent(&mut self, mut samples: &[i16]) {
-        while !samples.is_empty() && !self.incomplete {
-            let Some(span) = self.spans.front() else {
-                self.stop_tracking_tail();
-                break;
-            };
-            let count = span.end.map_or(samples.len(), |end| {
-                samples
-                    .len()
-                    .min(end.saturating_sub(self.sent_samples) as usize)
-            });
-            let (played, remaining) = samples.split_at(count);
-            self.sent_samples += count as u64;
-            self.capture(played);
-            self.complete_spans();
-            samples = remaining;
-        }
-    }
-
-    fn capture(&mut self, samples: &[i16]) {
-        if self.capture_exceeded {
-            return;
-        }
-        let limit = (self.sample_rate * MAX_SPOKEN_PREFIX_SECONDS) as usize;
-        if self.capture.len() + samples.len() > limit {
-            self.capture = Vec::new();
-            self.capture_exceeded = true;
-        } else {
-            self.capture.extend_from_slice(samples);
-        }
-    }
-
-    fn complete_spans(&mut self) {
-        while let Some(end) = self.spans.front().and_then(|span| span.end) {
-            if end > self.sent_samples {
-                break;
-            }
-            if end <= self.span_start || end != self.sent_samples {
-                self.stop_tracking_tail();
-                break;
-            }
-            let span = self.spans.pop_front().unwrap();
-            self.completed.push_str(&span.text);
-            self.span_start = end;
-            self.capture = Vec::new();
-            self.capture_exceeded = false;
-        }
-    }
-
-    pub(crate) fn stop_tracking_tail(&mut self) {
-        self.incomplete = true;
-        self.spans.clear();
-        self.capture = Vec::new();
-    }
-
-    pub(crate) fn snapshot(self) -> Snapshot {
-        let played = self.sent_samples - self.span_start;
-        let played_ms = (played * 1000 / u64::from(self.sample_rate)) as u32;
-        let partial = self.spans.into_iter().next();
-        let tail = match partial {
-            Some(span) if played > 0 && !self.capture_exceeded && !self.incomplete => {
-                Tail::Captured {
-                    text: span.text,
-                    samples: self.capture,
-                    rate: self.sample_rate,
-                    played_ms,
-                }
-            }
-            _ if self.incomplete || played > 0 => Tail::Omitted { played_ms },
-            _ => Tail::None,
-        };
-        Snapshot {
-            completed: self.completed,
-            tail,
-        }
-    }
-}
-
-pub(crate) struct Snapshot {
-    completed: String,
-    tail: Tail,
-}
-
-enum Tail {
-    None,
-    Omitted {
-        played_ms: u32,
-    },
-    Captured {
-        text: String,
-        samples: Vec<i16>,
-        rate: u32,
-        played_ms: u32,
-    },
-}
-
-impl Snapshot {
-    #[cfg(test)]
-    pub(crate) fn completed_text(&self) -> &str {
-        &self.completed
-    }
-
-    fn into_resolution(self, id: Identity) -> (ConversationResponseSpokenText, Option<Partial>) {
-        let (partial_status, played_audio_ms, partial) = match self.tail {
-            Tail::None => ("not_needed", 0, None),
-            Tail::Omitted { played_ms } => ("partial_omitted", played_ms, None),
-            Tail::Captured {
-                text,
-                samples,
-                rate,
-                played_ms,
-            } => (
-                "partial_omitted",
-                played_ms,
-                Some(Partial {
-                    text,
-                    samples,
-                    rate,
-                }),
-            ),
-        };
-        (
-            ConversationResponseSpokenText {
-                response_id: id.response,
-                generation_id: id.generation,
-                spoken_text: self.completed,
-                partial_status: partial_status.into(),
-                played_audio_ms,
-            },
-            partial,
-        )
-    }
-}
 
 struct Partial {
     text: String,
@@ -232,16 +53,16 @@ impl Partial {
         let audio = if self.rate == SAMPLE_RATE {
             samples
         } else {
-            let mut resampler = LinearResampler::create(self.rate as i32, SAMPLE_RATE as i32)
-                .ok_or(vox_stt::Error::Configuration(
-                    "could not resample spoken audio",
-                ))?;
+            let resampler = LinearResampler::create(self.rate as i32, SAMPLE_RATE as i32).ok_or(
+                vox_stt::Error::Configuration("could not resample spoken audio"),
+            )?;
             resampler.resample(&samples, true)
         };
         stt.transcribe_spoken_prefix(audio).await
     }
 }
 
+/// The spoken-text event for a reply whose transport does not report playout.
 pub(super) fn unavailable(id: Identity) -> ConversationResponseSpokenText {
     ConversationResponseSpokenText {
         response_id: id.response,
@@ -251,6 +72,7 @@ pub(super) fn unavailable(id: Identity) -> ConversationResponseSpokenText {
     }
 }
 
+/// A reply's spoken text: ready now, or waiting on the tail's transcription.
 pub(super) enum Resolution {
     Ready(ConversationResponseSpokenText),
     Pending(PendingResolution),
@@ -262,6 +84,8 @@ fn clean_event(mut event: ConversationResponseSpokenText) -> ConversationRespons
 }
 
 impl Resolution {
+    /// Resolves reply `id` from its playout `snapshot`, transcribing the
+    /// played tail on a background task when there is one.
     pub(super) fn start(id: Identity, snapshot: Option<Snapshot>, stt: Stt) -> Self {
         let Some(snapshot) = snapshot else {
             return Self::Ready(unavailable(id));
@@ -283,6 +107,8 @@ impl Resolution {
     }
 }
 
+/// A spoken-text resolution waiting for its tail transcription, with the
+/// completed-span text to publish if it is not waited for.
 pub(super) struct PendingResolution {
     fallback: ConversationResponseSpokenText,
     ready: oneshot::Receiver<ConversationResponseSpokenText>,
@@ -290,6 +116,8 @@ pub(super) struct PendingResolution {
 }
 
 impl PendingResolution {
+    /// The resolved event once transcription finishes; never resolves
+    /// without a pending job.
     pub(super) async fn ready(job: Option<&mut Self>) -> Option<ConversationResponseSpokenText> {
         match job {
             Some(job) => Some(
@@ -301,6 +129,8 @@ impl PendingResolution {
         }
     }
 
+    /// The resolved event if transcription already finished, otherwise the
+    /// completed-span text alone.
     pub(super) fn without_waiting(mut self) -> ConversationResponseSpokenText {
         self.ready
             .try_recv()
@@ -356,46 +186,6 @@ mod tests {
             response: "r1".into(),
             generation: "g1".into(),
         }
-    }
-
-    #[test]
-    fn frame_crossing_a_span_boundary_retains_only_the_current_prefix_audio() {
-        let mut history = History::new(1_000);
-        history.start_span("One. ".into());
-        history.size_span(3);
-        history.start_span("Two three.".into());
-        history.size_span(8);
-        history.observe_sent(&[101, 102, 103, 201, 202]);
-        let (event, partial) = history.snapshot().into_resolution(identity());
-        assert_eq!(event.spoken_text, "One. ");
-        assert_eq!(event.played_audio_ms, 2);
-        assert_eq!(partial.unwrap().samples, [201, 202]);
-    }
-
-    #[test]
-    fn published_text_without_sent_audio_is_not_history() {
-        let mut history = History::new(1_000);
-        history.start_span("Never sent.".into());
-        history.size_span(12);
-        let (event, partial) = history.snapshot().into_resolution(identity());
-        assert_eq!(event.partial_status, "not_needed");
-        assert!(event.spoken_text.is_empty());
-        assert!(partial.is_none());
-    }
-
-    #[test]
-    fn an_over_limit_span_holds_no_pcm_and_can_still_complete() {
-        let mut history = History::new(10);
-        history.start_span("First sentence. ".into());
-        history.observe_sent(&[12; 31]);
-        assert!(history.capture.is_empty());
-        history.size_span(31);
-        history.start_span("Second sentence.".into());
-        history.observe_sent(&[13; 31]);
-        let (event, partial) = history.snapshot().into_resolution(identity());
-        assert_eq!(event.spoken_text, "First sentence. ");
-        assert_eq!(event.partial_status, "partial_omitted");
-        assert!(partial.is_none());
     }
 
     #[test]
