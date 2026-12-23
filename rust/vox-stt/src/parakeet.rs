@@ -6,7 +6,7 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-use vox_runtime::cuda::Worker;
+use vox_runtime::cuda::{Worker, WorkerPresence};
 
 use crate::{Config, Error, Result};
 
@@ -17,31 +17,52 @@ pub(crate) struct Recognition {
     pub text: String,
     pub tokens: Vec<String>,
     pub offsets: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub durations: Vec<u32>,
+}
+
+impl Recognition {
+    fn validate_token_durations(&mut self, samples: usize) {
+        if self.durations.len() != self.offsets.len()
+            || self
+                .offsets
+                .iter()
+                .zip(&self.durations)
+                .any(|(start, duration)| u64::from(*start) + u64::from(*duration) > samples as u64)
+        {
+            self.durations.clear();
+        }
+    }
 }
 
 pub(crate) struct CudaWorker {
     connection: Arc<Mutex<Connection>>,
     ready: watch::Sender<bool>,
+    presence: WorkerPresence,
 }
 
 struct Connection {
     config: Config,
     worker: Option<Worker>,
     restart: Option<JoinHandle<Result<Worker>>>,
-    recovered: bool,
+    restarted_without_progress: bool,
+    presence: WorkerPresence,
 }
 
 impl CudaWorker {
     pub async fn start(config: &Config) -> Result<Self> {
-        let worker = start_worker(config).await?;
+        let presence = WorkerPresence::default();
+        let worker = start_worker(config, &presence).await?;
         Ok(Self {
             connection: Arc::new(Mutex::new(Connection {
                 config: config.clone(),
                 worker: Some(worker),
                 restart: None,
-                recovered: false,
+                restarted_without_progress: false,
+                presence: presence.clone(),
             })),
             ready: watch::channel(true).0,
+            presence,
         })
     }
 
@@ -49,9 +70,13 @@ impl CudaWorker {
         DecoderReadiness(self.ready.subscribe())
     }
 
+    pub fn presence(&self) -> WorkerPresence {
+        self.presence.clone()
+    }
+
     pub fn recognize(
         &self,
-        audio: Vec<f32>,
+        audio: Arc<Vec<f32>>,
     ) -> impl std::future::Future<Output = Result<Recognition>> + Send + 'static {
         let connection = Arc::clone(&self.connection);
         let ready = self.ready.clone();
@@ -59,7 +84,7 @@ impl CudaWorker {
             let samples = audio.len();
             let mut payload = Vec::with_capacity(4 + samples * 4);
             payload.extend((samples as u32).to_le_bytes());
-            payload.extend(audio.into_iter().flat_map(f32::to_le_bytes));
+            payload.extend(audio.iter().copied().flat_map(f32::to_le_bytes));
             let mut state = connection.lock().await;
             state.recognize(&payload, samples, &ready).await
         }
@@ -83,14 +108,15 @@ impl DecoderReadiness {
     }
 }
 
-async fn start_worker(config: &Config) -> Result<Worker> {
-    Worker::start(
+async fn start_worker(config: &Config, presence: &WorkerPresence) -> Result<Worker> {
+    Worker::start_tracked(
         &config.cuda_worker,
         vec![
             config.parakeet_directory.clone().into_os_string(),
             config.cuda_warmup_wav.clone().into_os_string(),
             config.cuda_device.to_string().into(),
         ],
+        presence,
     )
     .await
     .map_err(|error| Error::Model(error.to_string()))
@@ -123,6 +149,7 @@ impl Connection {
         };
         let failure = match timeout(DECODE_DEADLINE, worker.request::<Recognition>(payload)).await {
             Ok(Ok(result)) if valid_result(&result, samples) => {
+                self.restarted_without_progress = false;
                 ready.send_replace(true);
                 return Ok(result);
             }
@@ -134,17 +161,18 @@ impl Connection {
         let reaped = worker.stop_and_reap().await;
         self.worker.take();
         if reaped
-            && !self.recovered
+            && !self.restarted_without_progress
             && matches!(
                 failure.kind(),
                 io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::TimedOut
             )
         {
-            self.recovered = true;
+            self.restarted_without_progress = true;
             let config = self.config.clone();
             let ready = ready.clone();
+            let presence = self.presence.clone();
             self.restart = Some(tokio::spawn(async move {
-                let worker = start_worker(&config).await?;
+                let worker = start_worker(&config, &presence).await?;
                 ready.send_replace(true);
                 Ok(worker)
             }));
@@ -191,28 +219,63 @@ mod tests {
         Limits,
     };
 
+    #[test]
+    fn invalid_optional_token_duration_preserves_the_transcript() {
+        let mut result = Recognition {
+            text: "hello".into(),
+            tokens: vec!["hello".into()],
+            offsets: vec![320],
+            durations: vec![640],
+        };
+        result.validate_token_durations(800);
+        assert!(result.durations.is_empty());
+        assert!(valid_result(&result, 800));
+        assert_eq!(result.text, "hello");
+    }
+
     #[tokio::test]
-    async fn a_reaped_decoder_exit_does_not_close_stt() {
+    async fn successful_decode_rearms_restart_without_allowing_a_crash_loop() {
         let directory = tempfile::tempdir().unwrap();
         let script = directory.path().join("decoder");
-        fs::write(&script, r#"
-if [ ! -e "$1/started" ]; then
-    : > "$1/started"
-    printf '%s\n' 'vox: cuda startup complete' >&2
-    printf '%s\n' '{"status":"ready"}'
-    dd bs=1 count=8 of=/dev/null 2>/dev/null
-    exit 1
+        fs::write(
+            &script,
+            r#"
+set -eu
+starts=0
+if [ -f "$1/starts" ]; then
+    read -r starts < "$1/starts"
 fi
-while [ ! -e "$1/allow-recovery" ]; do
-    sleep 0.02
-done
+starts=$((starts + 1))
+printf '%s\n' "$starts" > "$1/starts"
+if [ "$starts" = 2 ]; then
+    while [ ! -e "$1/allow-recovery" ]; do
+        sleep 0.02
+    done
+fi
 printf '%s\n' 'vox: cuda startup complete' >&2
 printf '%s\n' '{"status":"ready"}'
-while dd bs=1 count=8 of=/dev/null 2>/dev/null; do
-    printf '%s\n' '{"status":"output","output":{"text":"recovered","tokens":[],"offsets":[]}}' || exit 0
-    sleep 1
-done
-"#).unwrap();
+dd bs=1 count=8 of="$1/request" 2>/dev/null
+case "$starts" in
+    1)
+        mv "$1/request" "$1/interrupted-live"
+        ;;
+    2)
+        cmp "$1/request" "$1/interrupted-live"
+        printf '{"status":"output","output":{"text":"worker %s","tokens":[],"offsets":[]}}\n' "$starts"
+        dd bs=1 count=8 of="$1/interrupted-recording" 2>/dev/null
+        ;;
+    3)
+        cmp "$1/request" "$1/interrupted-recording"
+        for request in 1 2; do
+            printf '{"status":"output","output":{"text":"worker %s request %s","tokens":[],"offsets":[]}}\n' "$starts" "$request"
+            dd bs=1 count=8 of=/dev/null 2>/dev/null
+        done
+        ;;
+esac
+exit 1
+"#,
+        )
+        .unwrap();
         let config = Config {
             cuda_worker: "/bin/sh".into(),
             cuda_device: 0,
@@ -254,8 +317,44 @@ done
         })
         .await
         .unwrap();
-        assert_eq!(first.unwrap().text, "recovered");
-        assert_eq!(admission.decode(vec![0.2]).await.unwrap().text, "recovered");
+        assert_eq!(first.unwrap().text, "worker 2");
         assert!(ready.is_ready());
+        let mut recording = scheduler.admit(Work::Recording).unwrap();
+        let recovered = timeout(
+            Duration::from_secs(5),
+            recording.decode_recording(vec![0.2]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(recovered.text, "worker 3 request 1");
+        drop(recording);
+        let second = timeout(
+            Duration::from_secs(5),
+            admission.decode_live_final(
+                vec![0.3],
+                #[cfg(feature = "turn-replay")]
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.unwrap().text, "worker 3 request 2");
+        let third = timeout(
+            Duration::from_secs(5),
+            admission.decode_live_final(
+                vec![0.4],
+                #[cfg(feature = "turn-replay")]
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(third, Err(Error::Model(_))));
+        assert!(!ready.is_ready());
+        assert_eq!(
+            fs::read_to_string(directory_path.join("starts")).unwrap(),
+            "4\n"
+        );
     }
 }

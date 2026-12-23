@@ -8,7 +8,7 @@ use tokio::{
     time::timeout,
 };
 use vox_runtime::{
-    cuda::{Worker, MAX_SYNTHESIS_SECONDS},
+    cuda::{ResidentWorker, Worker, WorkerPresence, MAX_SYNTHESIS_SECONDS},
     Engine, Gpu,
 };
 
@@ -149,6 +149,7 @@ pub struct KokoroConfig {
 pub struct Kokoro {
     worker: Mutex<KokoroWorker>,
     ready: watch::Sender<bool>,
+    presence: WorkerPresence,
 }
 
 struct KokoroWorker {
@@ -179,14 +180,20 @@ impl Tts<Kokoro> {
                 .adapter()
                 .is_some_and(|adapter| *adapter.ready.borrow())
     }
+
+    pub fn resident_worker(&self, include_rss: bool) -> Option<ResidentWorker> {
+        self.adapter()?.presence.snapshot(include_rss)
+    }
 }
 
 impl Kokoro {
     async fn load(config: KokoroConfig) -> Result<Self> {
         validate_frontend().await?;
-        let process = start_worker(&config).await?;
+        let presence = WorkerPresence::default();
+        let process = start_worker(&config, &presence).await?;
         Ok(Self {
             ready: watch::channel(true).0,
+            presence,
             worker: Mutex::new(KokoroWorker {
                 config,
                 process: Some(process),
@@ -197,13 +204,14 @@ impl Kokoro {
     }
 }
 
-async fn start_worker(config: &KokoroConfig) -> Result<Worker> {
-    Worker::start(
+async fn start_worker(config: &KokoroConfig, presence: &WorkerPresence) -> Result<Worker> {
+    Worker::start_tracked(
         &config.cuda_worker,
         vec![
             config.model_directory.clone().into_os_string(),
             config.cuda_device.to_string().into(),
         ],
+        presence,
     )
     .await
     .map_err(model_error)
@@ -324,8 +332,9 @@ impl Synthesizer for Kokoro {
         if state.recovery.allow_restart(transport_closed && reaped) {
             let config = state.config.clone();
             let ready = self.ready.clone();
+            let presence = self.presence.clone();
             state.restart = Some(tokio::spawn(async move {
-                let worker = start_worker(&config).await?;
+                let worker = start_worker(&config, &presence).await?;
                 ready.send_replace(true);
                 Ok(worker)
             }));

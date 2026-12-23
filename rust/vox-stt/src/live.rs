@@ -2,7 +2,7 @@ mod silence;
 
 use std::{collections::VecDeque, future::Future, path::Path, pin::Pin};
 
-use sherpa_onnx::{LinearResampler, SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
+use sherpa_onnx::{SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
 use tokio::{
     runtime::Handle,
     sync::{mpsc, watch},
@@ -10,11 +10,13 @@ use tokio::{
 };
 
 use crate::context_audio::{self, ContextAudio};
+use crate::pcm::PcmNormalizer;
 use crate::stitch::{Stitcher, Window, OVERLAP_SAMPLES};
 use crate::{parakeet::Recognition, scheduler::Admission, Error, Result, TranscriptSegment};
 use crate::{
     turn_endpoint::{score_audio_span, PauseHistory, TurnEndpoint},
-    SmartTurn, MAX_WINDOW_SAMPLES, SAMPLE_RATE,
+    ConversationOptions, PartialCadence, SmartTurn, StreamingOptions, MAX_WINDOW_SAMPLES,
+    SAMPLE_RATE,
 };
 use vox_runtime::cuda::checked_asset;
 
@@ -77,6 +79,11 @@ impl EvidenceControl {
 #[derive(Clone, Debug, PartialEq)]
 pub enum LiveEvent {
     Transcript(TranscriptSegment),
+    StreamPartial {
+        segment: TranscriptSegment,
+        speech_start: u64,
+        processing_ms: u32,
+    },
     TurnPreview {
         id: u64,
         segment: TranscriptSegment,
@@ -117,6 +124,8 @@ struct LiveMode {
     conversation_events: bool,
     turn_previews: bool,
     capture_context: bool,
+    word_timestamps: bool,
+    partials: Option<PartialCadence>,
     #[cfg(feature = "turn-replay")]
     collect: bool,
     #[cfg(feature = "turn-replay")]
@@ -164,10 +173,11 @@ pub fn collect_turn_audio(
         trace: Some(trace.clone()),
         ..LiveMode::default()
     };
-    let mut audio = LiveAudio::new(LiveFormat {
+    let mut audio = LiveFormat {
         sample_rate: SAMPLE_RATE,
         channels: 1,
-    })?;
+    }
+    .normalizer()?;
     for frame in samples.chunks(VAD_FRAME) {
         segmenter.accept(audio.normalize(frame, false), false)?;
     }
@@ -184,6 +194,7 @@ impl LiveSession {
         admission: Admission,
         silero: &Silero,
         format: LiveFormat,
+        options: StreamingOptions,
     ) -> Result<Self> {
         Self::start(
             admission,
@@ -191,6 +202,9 @@ impl LiveSession {
             format,
             LiveMode {
                 conversation_events: true,
+                word_timestamps: options.word_timestamps,
+                capture_context: options.capture_context,
+                partials: options.partials,
                 ..LiveMode::default()
             },
         )
@@ -201,8 +215,7 @@ impl LiveSession {
         silero: &Silero,
         format: LiveFormat,
         model: SmartTurn,
-        turn_previews: bool,
-        capture_context: bool,
+        options: ConversationOptions,
     ) -> Result<Self> {
         Self::start(
             admission,
@@ -211,8 +224,9 @@ impl LiveSession {
             LiveMode {
                 endpoint: Some(TurnEndpoint::new(model)),
                 conversation_events: true,
-                turn_previews,
-                capture_context,
+                turn_previews: options.turn_previews,
+                capture_context: options.capture_context,
+                word_timestamps: options.word_timestamps,
                 ..LiveMode::default()
             },
         )
@@ -253,6 +267,7 @@ impl LiveSession {
         let (samples, frames) = mpsc::channel(INPUT_FRAMES);
         let (transcripts, segments) = mpsc::channel(OUTPUT_SEGMENTS);
         let (evidence, evidence_requests) = watch::channel(None);
+        let slot = admission.hold_slot();
         let silero = silero.clone();
         let worker = runtime.spawn(run(
             admission,
@@ -269,6 +284,7 @@ impl LiveSession {
                 abort: Some(worker.abort_handle()),
                 format,
                 evidence,
+                slot,
             },
             output: LiveOutput {
                 segments,
@@ -279,7 +295,8 @@ impl LiveSession {
 }
 
 enum Input {
-    Pcm(Vec<i16>),
+    Pcm { values: Vec<i16>, rate: u32 },
+    Normalized(Vec<f32>),
     End,
 }
 
@@ -288,26 +305,62 @@ pub struct LiveInput {
     abort: Option<AbortHandle>,
     format: LiveFormat,
     evidence: watch::Sender<Option<EvidenceRequest>>,
+    slot: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl LiveInput {
+    pub async fn send_encoded(
+        &mut self,
+        data: &[u8],
+        format: Option<crate::RecordingFormat>,
+    ) -> Result<()> {
+        if data.is_empty() || data.len() > crate::MAX_LIVE_ENCODED_BYTES {
+            return Err(Error::InvalidAudio(
+                "Expected an encoded audio message up to 512 KiB",
+            ));
+        }
+        let mut audio = crate::recording::decode_audio_chunk(
+            data,
+            self.slot.clone(),
+            format,
+            SAMPLE_RATE as usize * 2,
+        )
+        .await?;
+        crate::recording::normalize_encoded(&mut audio);
+        for chunk in audio.chunks(SAMPLE_RATE as usize * MAX_PACKET_MS / 1000) {
+            self.samples
+                .send(Input::Normalized(chunk.to_vec()))
+                .await
+                .map_err(|_| Error::Closed)?;
+        }
+        Ok(())
+    }
+
     pub fn evidence_control(&self) -> EvidenceControl {
         EvidenceControl(self.evidence.clone())
     }
 
     pub async fn send_pcm16(&mut self, interleaved: &[i16]) -> Result<()> {
+        self.send_pcm16_at_rate(interleaved, self.format.sample_rate)
+            .await
+    }
+
+    pub async fn send_pcm16_at_rate(&mut self, interleaved: &[i16], rate: u32) -> Result<()> {
         let channels = self.format.channels as usize;
-        if interleaved.is_empty()
+        if !(8_000..=48_000).contains(&rate)
+            || interleaved.is_empty()
             || interleaved.len() % channels != 0
-            || interleaved.len() / channels
-                > self.format.sample_rate as usize * MAX_PACKET_MS / 1000
+            || interleaved.len() / channels > rate as usize * MAX_PACKET_MS / 1000
         {
             return Err(Error::InvalidAudio(
                 "expected complete PCM frames, at most 200 ms per packet",
             ));
         }
         let slot = self.samples.reserve().await.map_err(|_| Error::Closed)?;
-        slot.send(Input::Pcm(interleaved.to_vec()));
+        slot.send(Input::Pcm {
+            values: interleaved.to_vec(),
+            rate,
+        });
         Ok(())
     }
 
@@ -405,7 +458,10 @@ async fn run_live(
     .map_err(live_cpu_error)??;
     let cpu_slot = admission.hold_slot();
     let mut decoder = LiveDecoder::new(admission);
-    let mut turn = LiveTurn::default();
+    let mut turn = LiveTurn {
+        word_timestamps: processor.segmenter.mode.word_timestamps,
+        ..LiveTurn::default()
+    };
     #[cfg(feature = "turn-replay")]
     {
         turn.trace = processor.segmenter.mode.trace.clone();
@@ -432,8 +488,13 @@ async fn run_live(
                     if let Some(event) = decoded.take_interruption_evidence(active) {
                         emit(&transcripts, event).await?;
                     }
-                    if let Decoded::Final(window) = decoded {
-                        turn.accept_decode(window);
+                    match decoded {
+                        Decoded::Final(window) => turn.accept_decode(window),
+                        Decoded::Partial { segment, speech_start, processing_ms } if frames.is_empty()
+                            && processor.segmenter.speech_start == Some(speech_start) => {
+                                let _ = transcripts.try_send(LiveEvent::StreamPartial { segment, speech_start, processing_ms });
+                            },
+                        _ => (),
                     }
                 }
                 turn.start_candidate(&mut decoder);
@@ -502,6 +563,10 @@ async fn run_live(
         {
             processor.segmenter.evidence.record(scan);
             decoder.start_evidence(scan, samples);
+        } else if backlog_drained && !decoder.is_running() {
+            if let Some((span, samples)) = processor.segmenter.partial_audio() {
+                decoder.start_partial(span, samples);
+            }
         }
     }
 }
@@ -536,10 +601,8 @@ struct ProcessedInput {
 
 impl LiveProcessor {
     fn accept(mut self, packet: Input, request: Option<EvidenceRequest>) -> Result<ProcessedInput> {
-        let (samples, end) = match packet {
-            Input::Pcm(pcm) => (self.audio.normalize(&pcm, false), false),
-            Input::End => (self.audio.normalize(&[], true), true),
-        };
+        let end = matches!(packet, Input::End);
+        let samples = self.audio.accept(packet)?;
         let events = self.segmenter.accept(samples, end)?;
         let evidence = request.and_then(|request| self.segmenter.evidence_audio(request));
         Ok(ProcessedInput {
@@ -550,11 +613,122 @@ impl LiveProcessor {
     }
 }
 
+struct LiveAudio {
+    channels: u8,
+    pcm: Option<(u32, PcmNormalizer)>,
+}
+
+impl LiveAudio {
+    fn new(format: LiveFormat) -> Result<Self> {
+        Ok(Self {
+            channels: format.channels,
+            pcm: Some((format.sample_rate, format.normalizer()?)),
+        })
+    }
+
+    fn accept(&mut self, input: Input) -> Result<Vec<f32>> {
+        match input {
+            Input::Pcm { values, rate } => self.normalize_pcm(&values, rate),
+            Input::Normalized(samples) => {
+                let mut tail = self.flush_pcm();
+                if tail.is_empty() {
+                    return Ok(samples);
+                }
+                tail.extend(samples);
+                Ok(tail)
+            }
+            Input::End => Ok(self.flush_pcm()),
+        }
+    }
+
+    fn normalize_pcm(&mut self, values: &[i16], rate: u32) -> Result<Vec<f32>> {
+        if let Some((active_rate, normalizer)) = &mut self.pcm {
+            if *active_rate == rate {
+                return Ok(normalizer.normalize(values, false));
+            }
+        }
+        let mut next = PcmNormalizer::new(rate, usize::from(self.channels))?;
+        let mut samples = self.flush_pcm();
+        samples.extend(next.normalize(values, false));
+        self.pcm = Some((rate, next));
+        Ok(samples)
+    }
+
+    fn flush_pcm(&mut self) -> Vec<f32> {
+        self.pcm
+            .take()
+            .map(|(_, mut pcm)| pcm.normalize(&[], true))
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod live_audio_tests {
+    use super::*;
+
+    #[test]
+    fn changing_rate_and_encoding_emits_the_complete_audio_in_order() {
+        let mut audio = LiveAudio::new(LiveFormat {
+            sample_rate: 48_000,
+            channels: 1,
+        })
+        .unwrap();
+        let first = vec![12_000; 960];
+        let encoded = vec![0.1; 352];
+        let second = vec![-9_000; 480];
+        let third = vec![6_000; 960];
+        let mut actual = Vec::new();
+        for packet in [
+            Input::Pcm {
+                values: first[..480].to_vec(),
+                rate: 48_000,
+            },
+            Input::Pcm {
+                values: first[480..].to_vec(),
+                rate: 48_000,
+            },
+            Input::Normalized(encoded.clone()),
+            Input::Pcm {
+                values: second.clone(),
+                rate: 24_000,
+            },
+            Input::Pcm {
+                values: third.clone(),
+                rate: 48_000,
+            },
+            Input::End,
+        ] {
+            actual.extend(audio.accept(packet).unwrap());
+        }
+        let mut expected = PcmNormalizer::new(48_000, 1)
+            .unwrap()
+            .normalize(&first, true);
+        expected.extend(encoded);
+        expected.extend(
+            PcmNormalizer::new(24_000, 1)
+                .unwrap()
+                .normalize(&second, true),
+        );
+        expected.extend(
+            PcmNormalizer::new(48_000, 1)
+                .unwrap()
+                .normalize(&third, true),
+        );
+        assert_eq!(actual.len(), 320 + 352 + 320 + 320);
+        assert_eq!(actual.len(), expected.len());
+        assert!(actual
+            .iter()
+            .zip(expected)
+            .all(|(sample, expected)| (sample - expected).abs() < 1e-6));
+    }
+}
+
 #[derive(Default)]
 struct LiveTurn {
     candidate: Option<Candidate>,
     stitched: Option<StitchedTurn>,
     offered_preview: Option<PauseId>,
+    word_timestamps: bool,
     #[cfg(feature = "turn-replay")]
     trace: Option<Trace>,
 }
@@ -566,7 +740,15 @@ enum Candidate {
 
 enum Decoded {
     Final(RecognizedWindow),
-    Evidence { scan: EvidenceScan, text: String },
+    Evidence {
+        scan: EvidenceScan,
+        text: String,
+    },
+    Partial {
+        segment: TranscriptSegment,
+        speech_start: u64,
+        processing_ms: u32,
+    },
 }
 
 impl Decoded {
@@ -701,12 +883,16 @@ impl LiveTurn {
             .as_ref()
             .is_some_and(|stitched| window.start_sample >= stitched.end_sample)
         {
-            if let Some(segment) = self.stitched.take().and_then(|part| part.stitcher.finish()) {
-                emit(transcripts, LiveEvent::Transcript(segment)).await?;
+            if let Some(part) = self.stitched.take() {
+                if let Some(segment) = part.stitcher.finish()? {
+                    emit(transcripts, LiveEvent::Transcript(segment)).await?;
+                }
             }
         }
+        let word_timestamps = self.word_timestamps;
         let stitched = self.stitched.get_or_insert_with(|| StitchedTurn {
-            stitcher: Stitcher::starting_at(window.start_sample),
+            stitcher: Stitcher::starting_at(window.start_sample)
+                .with_word_timestamps(word_timestamps),
             end_sample: window.end_sample,
         });
         stitched.end_sample = window.end_sample;
@@ -725,6 +911,7 @@ impl LiveTurn {
         decoder: &mut LiveDecoder,
         transcripts: &mpsc::Sender<LiveEvent>,
     ) -> Result<()> {
+        decoder.cancel_partial_request();
         let recognized = self.take_recognized(decoder).await?;
         self.publish_final(recognized, transcripts).await
     }
@@ -763,23 +950,16 @@ impl LiveTurn {
                     end_sample,
                     ..
                 } = window;
-                if !recognition.text.is_empty() {
-                    emit(
-                        transcripts,
-                        LiveEvent::Transcript(TranscriptSegment {
-                            text: recognition.text,
-                            start_sample,
-                            end_sample,
-                        }),
-                    )
-                    .await?;
+                let window = Window::from_recognition(recognition, start_sample, end_sample);
+                if let Some(segment) = window.into_segment(self.word_timestamps)? {
+                    emit(transcripts, LiveEvent::Transcript(segment)).await?;
                 }
                 return emit(transcripts, LiveEvent::UtteranceCompleted { end_sample }).await;
             }
         }
         self.offered_preview = None;
         if let Some(stitched) = self.stitched.take() {
-            if let Some(segment) = stitched.stitcher.finish() {
+            if let Some(segment) = stitched.stitcher.finish()? {
                 emit(transcripts, LiveEvent::Transcript(segment)).await?;
             }
             emit(
@@ -830,6 +1010,16 @@ struct InFlightDecode {
 enum DecodePurpose {
     Final(DecodeSpan),
     Evidence(EvidenceScan),
+    Partial(PartialSpan),
+}
+
+#[derive(Clone, Copy)]
+struct PartialSpan {
+    start_sample: u64,
+    end_sample: u64,
+    speech_start: u64,
+    word_timestamps: bool,
+    started: std::time::Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -860,6 +1050,7 @@ impl RecognizedWindow {
                 text: self.recognition.text.clone(),
                 start_sample: self.start_sample,
                 end_sample: self.end_sample,
+                words: Vec::new(),
             },
         })
     }
@@ -904,6 +1095,15 @@ impl LiveDecoder {
         );
     }
 
+    fn start_partial(&mut self, span: PartialSpan, audio: Vec<f32>) {
+        self.dispatch(
+            DecodeAudio::unchanged(audio),
+            DecodePurpose::Partial(span),
+            #[cfg(feature = "turn-replay")]
+            None,
+        );
+    }
+
     fn dispatch(
         &mut self,
         audio: DecodeAudio,
@@ -920,7 +1120,9 @@ impl LiveDecoder {
             work: Box::pin(async move {
                 let DecodeAudio { samples, offsets } = audio;
                 match purpose {
-                    DecodePurpose::Evidence(_) => job_admission.decode_evidence(samples).await,
+                    DecodePurpose::Evidence(_) | DecodePurpose::Partial(_) => {
+                        job_admission.decode_evidence(samples).await
+                    }
                     DecodePurpose::Final(_) => {
                         let mut result = job_admission
                             .decode_live_final(
@@ -929,7 +1131,7 @@ impl LiveDecoder {
                                 trace,
                             )
                             .await?;
-                        offsets.restore(&mut result.offsets);
+                        offsets.restore(&mut result);
                         Ok(result)
                     }
                 }
@@ -939,6 +1141,13 @@ impl LiveDecoder {
 
     fn cancel_final_request(&mut self) {
         if matches!(self, Self::Running(running) if matches!(running.purpose, DecodePurpose::Final(_)))
+        {
+            self.cancel_request();
+        }
+    }
+
+    fn cancel_partial_request(&mut self) {
+        if matches!(self, Self::Running(running) if matches!(running.purpose, DecodePurpose::Partial(_)))
         {
             self.cancel_request();
         }
@@ -967,17 +1176,22 @@ impl LiveDecoder {
         let result = running.work.as_mut().await;
         let admission = running.admission.clone();
         let purpose = running.purpose;
-        let evidence_skipped = matches!(purpose, DecodePurpose::Evidence(_))
-            && matches!(&result, Err(Error::Busy | Error::WorkerInterrupted(_)));
+        let optional_skipped = match purpose {
+            DecodePurpose::Partial(_) => result.is_err(),
+            DecodePurpose::Evidence(_) => {
+                matches!(&result, Err(Error::Busy | Error::WorkerInterrupted(_)))
+            }
+            DecodePurpose::Final(_) => false,
+        };
         *self = if result.is_ok()
-            || evidence_skipped
+            || optional_skipped
             || matches!(&result, Err(Error::WorkerInterrupted(_)))
         {
             Self::Idle(admission)
         } else {
             Self::Failed
         };
-        if evidence_skipped {
+        if optional_skipped {
             return Ok(None);
         }
         let recognition = result?;
@@ -993,6 +1207,22 @@ impl LiveDecoder {
                 scan,
                 text: recognition.text,
             },
+            DecodePurpose::Partial(span) => {
+                return Ok(Window::from_recognition(
+                    recognition,
+                    span.start_sample,
+                    span.end_sample,
+                )
+                .into_segment(span.word_timestamps)
+                .ok()
+                .flatten()
+                .map(|segment| Decoded::Partial {
+                    segment,
+                    speech_start: span.speech_start,
+                    processing_ms: u32::try_from(span.started.elapsed().as_millis())
+                        .unwrap_or(u32::MAX),
+                }));
+            }
         }))
     }
 }
@@ -1001,42 +1231,14 @@ async fn emit(transcripts: &mpsc::Sender<LiveEvent>, event: LiveEvent) -> Result
     transcripts.send(event).await.map_err(|_| Error::Cancelled)
 }
 
-struct LiveAudio {
-    channels: usize,
-    resampler: Option<LinearResampler>,
-}
-
-impl LiveAudio {
-    fn new(format: LiveFormat) -> Result<Self> {
-        if !(8_000..=48_000).contains(&format.sample_rate) || !(1..=2).contains(&format.channels) {
+impl LiveFormat {
+    fn normalizer(self) -> Result<PcmNormalizer> {
+        if !(8_000..=48_000).contains(&self.sample_rate) || !(1..=2).contains(&self.channels) {
             return Err(Error::InvalidAudio(
                 "expected mono or stereo PCM at 8–48 kHz",
             ));
         }
-        let resampler = if format.sample_rate != SAMPLE_RATE {
-            Some(
-                LinearResampler::create(format.sample_rate as i32, SAMPLE_RATE as i32)
-                    .ok_or_else(|| Error::Model("could not initialize audio resampling".into()))?,
-            )
-        } else {
-            None
-        };
-        Ok(Self {
-            channels: format.channels as usize,
-            resampler,
-        })
-    }
-
-    fn normalize(&mut self, pcm: &[i16], end: bool) -> Vec<f32> {
-        let scale = 32768.0 * self.channels as f32;
-        let mono: Vec<f32> = pcm
-            .chunks_exact(self.channels)
-            .map(|frame| frame.iter().map(|sample| f32::from(*sample)).sum::<f32>() / scale)
-            .collect();
-        match &self.resampler {
-            Some(resampler) => resampler.resample(&mono, end),
-            None => mono,
-        }
+        PcmNormalizer::new(self.sample_rate, self.channels as usize)
     }
 }
 
@@ -1086,6 +1288,7 @@ impl Silero {
             active_pause: None,
             last_pause: 0,
             evidence: EvidenceCadence::default(),
+            last_partial_end: None,
             context: context_audio::Capture::default(),
             mode: LiveMode::default(),
         })
@@ -1109,6 +1312,7 @@ struct Segmenter {
     active_pause: Option<PauseId>,
     last_pause: u64,
     evidence: EvidenceCadence,
+    last_partial_end: Option<u64>,
     context: context_audio::Capture,
     mode: LiveMode,
 }
@@ -1240,6 +1444,7 @@ impl Segmenter {
         self.speech_start = None;
         self.active_pause = None;
         self.evidence = EvidenceCadence::default();
+        self.last_partial_end = None;
         self.context.finish();
         if let Some(endpoint) = &mut self.mode.endpoint {
             endpoint.resume();
@@ -1309,6 +1514,7 @@ impl Segmenter {
         }
         if self.speech_start.is_none() && self.mode.detect_boundaries() {
             self.speech_start = Some(cursor);
+            self.last_partial_end = None;
             #[cfg(feature = "turn-replay")]
             if let Some(trace) = &self.mode.trace {
                 trace.speech_onset(cursor);
@@ -1630,6 +1836,40 @@ impl Segmenter {
         }
     }
 
+    fn partial_audio(&mut self) -> Option<(PartialSpan, Vec<f32>)> {
+        let cadence = self.mode.partials?;
+        let speech_start = self.speech_start?;
+        let cursor = self.real_samples - self.pending.len() as u64;
+        if cursor.saturating_sub(speech_start) < cadence.window_samples
+            || cursor.saturating_sub(self.last_partial_end.unwrap_or(speech_start))
+                < cadence.stride_samples
+        {
+            return None;
+        }
+        let head = cursor - self.audio.len() as u64;
+        let onset = speech_start.saturating_sub(VAD_LOOKBACK as u64);
+        let start = cursor
+            .saturating_sub(cadence.window_samples + 300 * u64::from(SAMPLE_RATE) / 1000)
+            .max(onset)
+            .max(head);
+        let samples = self
+            .audio
+            .range((start - head) as usize..)
+            .copied()
+            .collect();
+        self.last_partial_end = Some(cursor);
+        Some((
+            PartialSpan {
+                start_sample: start,
+                end_sample: cursor,
+                speech_start,
+                word_timestamps: self.mode.word_timestamps,
+                started: std::time::Instant::now(),
+            },
+            samples,
+        ))
+    }
+
     fn window(&self, start_sample: u64, end_sample: u64, cursor: u64) -> Result<AudioWindow> {
         let head = cursor - self.audio.len() as u64;
         if start_sample < head
@@ -1691,6 +1931,7 @@ mod tests {
                     text: "hello".into(),
                     tokens: vec!["hello".into()],
                     offsets: vec![0],
+                    durations: Vec::new(),
                 })
             })
         })
@@ -1709,6 +1950,7 @@ mod tests {
                 text: "hello".into(),
                 start_sample: 200,
                 end_sample: 16_200,
+                words: Vec::new(),
             }))
         );
         assert_eq!(
@@ -1766,6 +2008,7 @@ mod tests {
                 text: "Stop.".into(),
                 tokens: Vec::new(),
                 offsets: Vec::new(),
+                durations: Vec::new(),
             },
         };
         let request = EvidenceRequest {
@@ -1891,6 +2134,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_provisional_decode_cannot_replace_the_final_window() {
+        let scheduler = Scheduler::start(Limits::default(), || Ok(recognized_length)).unwrap();
+        let mut decoder = LiveDecoder::new(scheduler.admit(Work::Live).unwrap());
+        let mut turn = LiveTurn::default();
+        let (output, mut events) = mpsc::channel(4);
+        decoder.start_partial(
+            PartialSpan {
+                start_sample: 200,
+                end_sample: 4200,
+                speech_start: 200,
+                word_timestamps: false,
+                started: std::time::Instant::now(),
+            },
+            vec![0.1; 4000],
+        );
+        let Some(Decoded::Partial { segment, .. }) = decoder.completed().await.unwrap() else {
+            panic!("missing partial");
+        };
+        assert_eq!(segment.text, "4000");
+        turn.set_candidate(audio_window(8000), &mut decoder);
+        turn.finish(&mut decoder, &output).await.unwrap();
+        assert_final(&mut events, 8000);
+    }
+
+    #[tokio::test]
+    async fn a_failed_provisional_decode_leaves_the_final_decoder_available() {
+        let scheduler = Scheduler::start(Limits::default(), || {
+            Ok(|audio: &[f32]| {
+                if audio.len() == 4000 {
+                    return Err(Error::Model("provisional decode failed".into()));
+                }
+                recognized_length(audio)
+            })
+        })
+        .unwrap();
+        let mut decoder = LiveDecoder::new(scheduler.admit(Work::Live).unwrap());
+        decoder.start_partial(
+            PartialSpan {
+                start_sample: 200,
+                end_sample: 4200,
+                speech_start: 200,
+                word_timestamps: false,
+                started: std::time::Instant::now(),
+            },
+            vec![0.1; 4000],
+        );
+        assert!(decoder.completed().await.unwrap().is_none());
+        let mut turn = LiveTurn::default();
+        let (output, mut events) = mpsc::channel(4);
+        turn.set_candidate(audio_window(8000), &mut decoder);
+        turn.finish(&mut decoder, &output).await.unwrap();
+        assert_final(&mut events, 8000);
+    }
+
+    #[test]
+    fn a_new_utterance_cannot_inherit_the_previous_partial_stride() {
+        let model = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../src/vox/streaming/assets/silero_vad.onnx");
+        let mut segmenter = Silero::load(&model).unwrap().segmenter().unwrap();
+        let cadence = PartialCadence::from_milliseconds(250, 1_000).unwrap();
+        segmenter.mode.conversation_events = true;
+        segmenter.mode.partials = Some(cadence);
+        let mut events = Vec::new();
+        let second_onset = 10_000;
+        segmenter.last_partial_end = Some(8_000);
+        segmenter.vad_boundary(true, second_onset, &mut events);
+        segmenter.real_samples = second_onset + cadence.stride_samples - 1;
+        segmenter.retain_audio(&vec![0.1; cadence.stride_samples as usize - 1]);
+        assert!(segmenter.partial_audio().is_none());
+        segmenter.real_samples += 1;
+        segmenter.retain_audio(&[0.1]);
+        let (partial, audio) = segmenter.partial_audio().unwrap();
+        assert_eq!(partial.speech_start, second_onset);
+        assert_eq!(partial.end_sample, segmenter.real_samples);
+        assert_eq!(audio.len(), 8_800);
+    }
+
+    #[tokio::test]
+    async fn streaming_final_uses_worker_alignment_without_an_extra_decode() {
+        let scheduler = Scheduler::start(Limits::default(), || {
+            Ok(|_: &[f32]| {
+                Ok(Recognition {
+                    text: "nice work".into(),
+                    tokens: vec!["nice".into(), " work".into()],
+                    offsets: vec![640, 3200],
+                    durations: vec![1600, 2400],
+                })
+            })
+        })
+        .unwrap();
+        let mut decoder = LiveDecoder::new(scheduler.admit(Work::Live).unwrap());
+        let mut turn = LiveTurn {
+            word_timestamps: true,
+            ..LiveTurn::default()
+        };
+        let (output, mut events) = mpsc::channel(4);
+        turn.set_candidate(audio_window(8_000), &mut decoder);
+        turn.finish(&mut decoder, &output).await.unwrap();
+        let Some(LiveEvent::Transcript(segment)) = events.recv().await else {
+            panic!("missing final");
+        };
+        assert_eq!(segment.text, "nice work");
+        assert_eq!(
+            segment
+                .words
+                .iter()
+                .map(|word| (word.text.as_str(), word.start_sample, word.end_sample))
+                .collect::<Vec<_>>(),
+            [("nice", 840, 2440), ("work", 3400, 5800)]
+        );
+        assert!(matches!(
+            events.try_recv(),
+            Ok(LiveEvent::UtteranceCompleted { end_sample: 8200 })
+        ));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn early_decode_is_not_published_until_pause_ends() {
         let scheduler = Scheduler::start(Limits::default(), || Ok(recognized_length)).unwrap();
         let mut decoder = LiveDecoder::new(scheduler.admit(Work::Live).unwrap());
@@ -1993,6 +2354,7 @@ mod tests {
                     text: "8000".into(),
                     start_sample,
                     end_sample,
+                    words: Vec::new(),
                 }))
             );
         }
@@ -2041,13 +2403,17 @@ mod tests {
                 Ok(Recognition {
                     text: audio.len().to_string(),
                     tokens: vec![audio.len().to_string()],
-                    offsets: vec![SAMPLE_RATE * 2],
+                    offsets: vec![SAMPLE_RATE],
+                    durations: vec![SAMPLE_RATE / 2],
                 })
             })
         })
         .unwrap();
         let mut decoder = LiveDecoder::new(scheduler.admit(Work::Live).unwrap());
-        let mut turn = LiveTurn::default();
+        let mut turn = LiveTurn {
+            word_timestamps: true,
+            ..LiveTurn::default()
+        };
         let (output, mut events) = mpsc::channel(4);
         let audio = std::iter::repeat_n(0.0, (5 * rate) as usize).collect();
         let mut gaps = SpeechGaps::default();
@@ -2063,14 +2429,23 @@ mod tests {
             panic!("expected final decode");
         };
         assert_eq!(recognized.recognition.text, "41600");
-        assert_eq!(recognized.recognition.offsets, [SAMPLE_RATE * 44 / 10]);
+        assert_eq!(recognized.recognition.offsets, [SAMPLE_RATE]);
         turn.accept_decode(recognized);
         assert!(events.try_recv().is_err());
         turn.finish(&mut decoder, &output).await.unwrap();
-        assert!(matches!(
-            events.try_recv().unwrap(),
-            LiveEvent::Transcript(segment) if segment.start_sample == 200 && segment.end_sample == 200 + 5 * rate
-        ));
+        let LiveEvent::Transcript(segment) = events.try_recv().unwrap() else {
+            panic!("expected final transcript")
+        };
+        assert_eq!(segment.start_sample, 200);
+        assert_eq!(segment.end_sample, 200 + 5 * rate);
+        assert_eq!(
+            segment.words,
+            [crate::TranscriptWord {
+                text: "41600".into(),
+                start_sample: 200 + rate,
+                end_sample: 200 + 39 * rate / 10,
+            }]
+        );
         assert_eq!(
             events.try_recv().unwrap(),
             LiveEvent::UtteranceCompleted {
@@ -2295,6 +2670,7 @@ mod tests {
             text: audio.len().to_string(),
             tokens: Vec::new(),
             offsets: Vec::new(),
+            durations: Vec::new(),
         })
     }
 
@@ -2306,6 +2682,7 @@ mod tests {
                 text: samples.to_string(),
                 start_sample: 200,
                 end_sample,
+                words: Vec::new(),
             })
         );
         assert_eq!(

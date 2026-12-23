@@ -44,6 +44,57 @@ pub(crate) fn valid_chunk(text: &str) -> bool {
             .all(|symbol| symbol.len() <= MAX_GRAPHEME_BYTES)
 }
 
+pub fn narration_chunks(text: &str, max_chars: usize) -> impl Iterator<Item = &str> {
+    let mut remaining = text.trim();
+    std::iter::from_fn(move || {
+        if remaining.is_empty() {
+            return None;
+        }
+        let cut = narration_boundary(remaining, max_chars);
+        let (chunk, tail) = remaining.split_at(cut);
+        remaining = tail.trim_start();
+        Some(chunk.trim_end())
+    })
+}
+
+fn narration_boundary(text: &str, max_chars: usize) -> usize {
+    if max_chars == 0 {
+        return text.len();
+    }
+    let Some((limit, _)) = text.char_indices().nth(max_chars) else {
+        return text.len();
+    };
+    let hard_cut = text
+        .grapheme_indices(true)
+        .take_while(|(start, _)| *start <= limit)
+        .last()
+        .map_or(
+            limit,
+            |(start, grapheme)| if start == 0 { grapheme.len() } else { start },
+        );
+    let window = &text[..hard_cut];
+    completed_sentence_boundary(window)
+        .or_else(|| clause_boundaries(window).last())
+        .or_else(|| word_boundary(window, 0))
+        .unwrap_or(hard_cut)
+}
+
+fn completed_sentence_boundary(text: &str) -> Option<usize> {
+    let mut end = 0;
+    let mut boundary = None;
+    for sentence in text.split_sentence_bounds() {
+        end += sentence.len();
+        if end < text.len()
+            || sentence
+                .trim_end()
+                .ends_with(['.', '!', '?', '。', '！', '？', '．', '।', '؟'])
+        {
+            boundary = Some(end);
+        }
+    }
+    boundary
+}
+
 fn split_at(text: &str, end: bool, opening_reply: bool) -> Option<usize> {
     let first = text.split_sentence_bounds().next()?;
     let limit = text.grapheme_indices(true).nth(MAX_CHUNK_CHARS);
@@ -98,6 +149,18 @@ fn ends_sentence(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narration_groups_sentences_without_splitting_graphemes() {
+        let text = "One. Two. Trois. 猫。";
+        let chunks: Vec<_> = narration_chunks(text, 11).collect();
+        assert_eq!(chunks, ["One. Two.", "Trois. 猫。"]);
+        assert_eq!(narration_chunks(text, 0).collect::<Vec<_>>(), [text]);
+        assert_eq!(
+            narration_chunks("e\u{301}x", 1).collect::<Vec<_>>(),
+            ["e\u{301}", "x"]
+        );
+    }
 
     #[test]
     fn opening_does_not_wait_for_end_of_the_request() {

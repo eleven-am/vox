@@ -9,7 +9,8 @@ use sherpa_onnx::{
     OfflineTtsModelConfig,
 };
 use vox_runtime::cuda::{
-    checked_asset, provider, require_gpu, verify_placement, write_reply, Reply, STARTUP_MARKER,
+    model_assets::{manifest_asset, KOKORO_MANIFEST},
+    provider, require_gpu, verify_placement, write_reply, Reply, STARTUP_MARKER,
 };
 
 use crate::{Error, Result};
@@ -87,30 +88,18 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     }
 }
 
+fn model_asset(directory: &Path, filename: &str) -> Result<String> {
+    manifest_asset(KOKORO_MANIFEST, filename)
+        .verify(directory)
+        .map_err(model_error)
+}
+
 fn load(directory: &Path, device: u32, startup: &Path) -> Result<OfflineTts> {
     require_gpu().map_err(model_error)?;
     let model = OfflineTtsKokoroModelConfig {
-        model: Some(
-            checked_asset(
-                &directory.join("model.onnx"),
-                "b40f62b166ac8164b0627ef48a0b358eda0985e272fb03ef5252e7206305da11",
-            )
-            .map_err(model_error)?,
-        ),
-        voices: Some(
-            checked_asset(
-                &directory.join("voices.bin"),
-                "1c5a5b983d3d50d8586d437a51f3faa2da7919ce76a013c081e65671a3447c29",
-            )
-            .map_err(model_error)?,
-        ),
-        tokens: Some(
-            checked_asset(
-                &directory.join("tokens.txt"),
-                "6ebb6bb288f20f3ae8d004d3c2ca27697da27c037d75e81a60e2a6a663f95425",
-            )
-            .map_err(model_error)?,
-        ),
+        model: Some(model_asset(directory, "model.onnx")?),
+        voices: Some(model_asset(directory, "voices.bin")?),
+        tokens: Some(model_asset(directory, "tokens.txt")?),
         ..Default::default()
     };
     let mut config = OfflineTtsConfig {

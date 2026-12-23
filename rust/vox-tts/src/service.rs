@@ -46,6 +46,7 @@ struct State<A> {
     replies: Arc<Semaphore>,
     articles: Arc<Semaphore>,
     closed: watch::Sender<bool>,
+    admission: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl<A> State<A> {
@@ -73,6 +74,7 @@ impl<A: Synthesizer> Tts<A> {
                 replies: Arc::new(Semaphore::new(MAX_REPLY_JOBS)),
                 articles: Arc::new(Semaphore::new(MAX_ARTICLE_JOBS)),
                 closed: watch::channel(false).0,
+                admission: Arc::new(tokio::sync::RwLock::new(())),
             }),
         })
     }
@@ -91,16 +93,36 @@ impl<A: Synthesizer> Tts<A> {
         }
     }
 
+    pub(crate) fn reserve_idle(&self) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        let guard = self.state.admission.clone().try_write_owned().ok()?;
+        let load = self.load();
+        (load.replies == 0 && load.articles == 0 && !*self.state.closed.borrow()).then_some(guard)
+    }
+
     pub fn shutdown(&self) {
         self.state.close();
     }
 
+    pub fn validate(&self, request: &Request) -> Result<()> {
+        let adapter = self.adapter().ok_or(Error::Closed)?;
+        validate_request(&self.state.capabilities, request)?;
+        adapter.validate(request)
+    }
+
     pub fn open(&self, request: Request) -> Result<(TextInput, Synthesis)> {
+        self.open_shared(Arc::new(request))
+    }
+
+    fn open_shared(&self, request: Arc<Request>) -> Result<(TextInput, Synthesis)> {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| Error::Invalid("synthesis needs a Tokio runtime"))?;
-        let adapter = self.adapter().ok_or(Error::Closed)?;
-        validate_request(&self.state.capabilities, &request)?;
-        adapter.validate(&request)?;
+        self.validate(&request)?;
+        let admission = self
+            .state
+            .admission
+            .clone()
+            .try_read_owned()
+            .map_err(|_| Error::Busy)?;
         let limit = match request.usage {
             Usage::Reply => &self.state.replies,
             Usage::Article => &self.state.articles,
@@ -116,9 +138,10 @@ impl<A: Synthesizer> Tts<A> {
         let mut closed = self.state.closed.subscribe();
         let state = Arc::clone(&self.state);
         let worker = runtime.spawn(async move {
+            let _admission = admission;
             tokio::select! {
                 biased;
-                result = synthesize(state, Arc::new(permit), Arc::new(request), packets, output) => result,
+                result = synthesize(state, Arc::new(permit), request, packets, output) => result,
                 _ = closed.wait_for(|closed| *closed) => Err(Error::Closed),
             }
         });
@@ -134,12 +157,16 @@ impl<A: Synthesizer> Tts<A> {
     }
 
     pub fn from_text(&self, request: Request, text: String) -> Result<Synthesis> {
+        self.from_shared_text(Arc::new(request), text)
+    }
+
+    pub fn from_shared_text(&self, request: Arc<Request>, text: String) -> Result<Synthesis> {
         if text.len() > MAX_INLINE_BYTES || !text.graphemes(true).all(valid_input) {
             return Err(Error::Invalid(
                 "invalid or oversized inline text; use streaming for long inputs",
             ));
         }
-        let (input, mut output) = self.open(request)?;
+        let (input, mut output) = self.open_shared(request)?;
         output.feeder = Some(tokio::spawn(send_text(input, text)));
         Ok(output)
     }

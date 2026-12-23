@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use crate::{parakeet::Recognition, Error, Result, TranscriptSegment, SAMPLE_RATE};
+use crate::{parakeet::Recognition, Error, Result, TranscriptSegment, TranscriptWord, SAMPLE_RATE};
 
 const ANCHOR_TOLERANCE: u64 = SAMPLE_RATE as u64 / 4;
 pub(crate) const OVERLAP_SAMPLES: usize = SAMPLE_RATE as usize;
@@ -22,17 +22,28 @@ impl Window {
         }
     }
 
+    pub(crate) fn into_segment(self, word_timestamps: bool) -> Result<Option<TranscriptSegment>> {
+        let words = if word_timestamps {
+            self.words()?
+        } else {
+            Vec::new()
+        };
+        Ok(self.segment(self.recognition.text.len(), self.start, self.end, &words))
+    }
+
     fn words(&self) -> Result<Vec<Word<'_>>> {
         let mut words = Vec::new();
         let mut cursor = 0;
         let mut start = 0;
         let mut position = 0;
+        let mut word_end = 0;
         let text = &self.recognition.text;
-        for (token, offset) in self
+        for (index, (token, offset)) in self
             .recognition
             .tokens
             .iter()
             .zip(&self.recognition.offsets)
+            .enumerate()
         {
             let token_text = token.trim_start();
             let after_space = text.len() - text[cursor..].trim_start().len();
@@ -41,6 +52,7 @@ impl Window {
                 words.push(Word {
                     range: start..cursor,
                     position,
+                    end: word_end,
                     text,
                 });
             }
@@ -53,6 +65,13 @@ impl Window {
                     "recording token text does not align with the transcript".into(),
                 ));
             }
+            let duration = self
+                .recognition
+                .durations
+                .get(index)
+                .copied()
+                .unwrap_or_default();
+            word_end = (self.start + u64::from(*offset) + u64::from(duration)).min(self.end);
             cursor = after_space + token_text.len();
         }
         if cursor != text.len() {
@@ -64,6 +83,7 @@ impl Window {
             words.push(Word {
                 range: start..cursor,
                 position,
+                end: word_end,
                 text,
             });
         }
@@ -75,6 +95,7 @@ impl Window {
         keep_until: usize,
         start_sample: u64,
         end_sample: u64,
+        words: &[Word<'_>],
     ) -> Option<TranscriptSegment> {
         let text = self
             .recognition
@@ -88,17 +109,49 @@ impl Window {
             text: text.into(),
             start_sample,
             end_sample,
+            words: self.committed_words(words, keep_until, start_sample, end_sample),
         })
+    }
+
+    fn committed_words(
+        &self,
+        words: &[Word<'_>],
+        keep_until: usize,
+        start: u64,
+        end: u64,
+    ) -> Vec<TranscriptWord> {
+        let mut selected = words
+            .iter()
+            .filter(|word| word.range.start >= self.keep_from && word.range.end <= keep_until)
+            .peekable();
+        let mut timestamps = Vec::new();
+        while let Some(word) = selected.next() {
+            let next_start = selected.peek().map_or(end, |next| next.position.min(end));
+            timestamps.push(word.timestamp(start, next_start));
+        }
+        timestamps
     }
 }
 
 struct Word<'a> {
     range: Range<usize>,
     position: u64,
+    end: u64,
     text: &'a str,
 }
 
 impl Word<'_> {
+    fn timestamp(&self, segment_start: u64, segment_end: u64) -> TranscriptWord {
+        let start_sample = self
+            .position
+            .clamp(segment_start.min(segment_end), segment_end);
+        TranscriptWord {
+            text: self.text[self.range.clone()].into(),
+            start_sample,
+            end_sample: self.end.clamp(start_sample, segment_end),
+        }
+    }
+
     fn key(&self) -> String {
         self.text[self.range.clone()]
             .trim_matches(|character: char| character.is_ascii_punctuation())
@@ -110,6 +163,7 @@ impl Word<'_> {
 pub(crate) struct Stitcher {
     previous: Option<Window>,
     committed_through: u64,
+    word_timestamps: bool,
 }
 
 impl Stitcher {
@@ -117,6 +171,19 @@ impl Stitcher {
         Self {
             previous: None,
             committed_through: start_sample,
+            word_timestamps: false,
+        }
+    }
+
+    pub(crate) fn with_word_timestamps(mut self, enabled: bool) -> Self {
+        self.word_timestamps = enabled;
+        self
+    }
+
+    pub fn recording(word_timestamps: bool) -> Self {
+        Self {
+            word_timestamps,
+            ..Self::default()
         }
     }
 
@@ -125,23 +192,40 @@ impl Stitcher {
             self.previous = Some(next);
             return Ok(None);
         };
-        let seam = choose_seam(&previous, &next)?;
-        let committed =
-            previous.segment(seam.previous_until, self.committed_through, seam.position);
+        let previous_words = previous.words()?;
+        let next_words = next.words()?;
+        let seam = choose_seam(&previous, &next, &previous_words, &next_words);
+        let committed = previous.segment(
+            seam.previous_until,
+            self.committed_through,
+            seam.position,
+            if self.word_timestamps {
+                &previous_words
+            } else {
+                &[]
+            },
+        );
         self.committed_through = seam.position;
         next.keep_from = seam.next_from;
         self.previous = Some(next);
         Ok(committed)
     }
 
-    pub fn finish(self) -> Option<TranscriptSegment> {
-        self.previous.and_then(|window| {
-            window.segment(
-                window.recognition.text.len(),
-                self.committed_through,
-                window.end,
-            )
-        })
+    pub fn finish(self) -> Result<Option<TranscriptSegment>> {
+        let Some(window) = self.previous else {
+            return Ok(None);
+        };
+        let words = if self.word_timestamps {
+            window.words()?
+        } else {
+            Vec::new()
+        };
+        Ok(window.segment(
+            window.recognition.text.len(),
+            self.committed_through,
+            window.end,
+            &words,
+        ))
     }
 }
 
@@ -151,24 +235,22 @@ struct Seam {
     position: u64,
 }
 
-fn choose_seam(previous: &Window, next: &Window) -> Result<Seam> {
+fn choose_seam(previous: &Window, next: &Window, left: &[Word<'_>], right: &[Word<'_>]) -> Seam {
     let middle = next.start + (previous.end - next.start) / 2;
-    let left = previous.words()?;
-    let right = next.words()?;
     if let Some((left_anchor, right_anchor)) =
-        shared_anchor(&left, &right, next.start..previous.end, middle)
+        shared_anchor(left, right, next.start..previous.end, middle)
     {
-        return Ok(Seam {
+        return Seam {
             previous_until: left_anchor.range.start,
             next_from: right_anchor.range.start,
             position: right_anchor.position,
-        });
+        };
     }
-    Ok(Seam {
-        previous_until: boundary(&left, middle, previous.recognition.text.len()),
-        next_from: boundary(&right, middle, next.recognition.text.len()),
+    Seam {
+        previous_until: boundary(left, middle, previous.recognition.text.len()),
+        next_from: boundary(right, middle, next.recognition.text.len()),
         position: middle,
-    })
+    }
 }
 
 fn boundary(words: &[Word<'_>], position: u64, end: usize) -> usize {
@@ -258,6 +340,7 @@ mod tests {
                     .into(),
                 tokens: tokens.iter().map(|(token, _)| token.to_string()).collect(),
                 offsets: tokens.iter().map(|(_, time)| *time).collect(),
+                durations: Vec::new(),
             },
             start,
             end,
@@ -284,7 +367,7 @@ mod tests {
                 ))
                 .unwrap()
                 .unwrap();
-            let second = stitcher.finish().unwrap();
+            let second = stitcher.finish().unwrap().unwrap();
             assert_eq!(
                 (first.text.as_str(), second.text.as_str()),
                 ("before", "hello after")
@@ -295,7 +378,7 @@ mod tests {
 
     #[test]
     fn two_deliberate_occurrences_survive_an_overlap() {
-        let mut stitcher = Stitcher::default();
+        let mut stitcher = Stitcher::recording(true);
         stitcher
             .push(window(
                 &[("before", 100), (" go", 20_000), (" go", 28_000)],
@@ -311,10 +394,49 @@ mod tests {
             ))
             .unwrap()
             .unwrap();
-        let second = stitcher.finish().unwrap();
+        let second = stitcher.finish().unwrap().unwrap();
         assert_eq!(
             format!("{} {}", first.text, second.text),
             "before go go after"
+        );
+        let words: Vec<_> = first
+            .words
+            .iter()
+            .chain(&second.words)
+            .map(|word| (word.text.as_str(), word.start_sample))
+            .collect();
+        assert_eq!(
+            words,
+            [
+                ("before", 100),
+                ("go", 20_000),
+                ("go", 28_000),
+                ("after", 36_000)
+            ]
+        );
+    }
+
+    #[test]
+    fn final_window_reports_subword_bounds_without_a_second_decode() {
+        let mut stitcher = Stitcher::recording(true);
+        let mut recognized = window(&[("Para", 400), ("keet", 1600), (" works", 2400)], 0, 3200);
+        recognized.recognition.durations = vec![1000, 1000, 1200];
+        stitcher.push(recognized).unwrap();
+        let segment = stitcher.finish().unwrap().unwrap();
+        assert_eq!(
+            segment.words,
+            [
+                TranscriptWord {
+                    text: "Parakeet".into(),
+                    start_sample: 400,
+                    end_sample: 2400
+                },
+                TranscriptWord {
+                    text: "works".into(),
+                    start_sample: 2400,
+                    end_sample: 3200
+                },
+            ]
         );
     }
 }

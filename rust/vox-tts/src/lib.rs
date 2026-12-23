@@ -17,6 +17,7 @@ pub use kokoro::{run_kokoro_worker, Kokoro, KokoroConfig, KOKORO_MODEL};
 pub use pocket::{pocket_capabilities, run_pocket_worker, Pocket, PocketConfig, POCKET_MODEL};
 pub use reference::{decode_reference_wav, read_reference_wav, MAX_REFERENCE_BYTES};
 pub use service::{Load, Synthesis, TextInput, Tts};
+pub use text::narration_chunks;
 
 #[derive(Debug)]
 pub enum Error {

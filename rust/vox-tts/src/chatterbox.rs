@@ -8,7 +8,7 @@ use tokio::{
 use vox_runtime::cuda::{
     headroom::{available_ram_mib, available_vram_mib},
     reference::{encode_reference_request, validate_reference},
-    Worker, MAX_SYNTHESIS_SECONDS,
+    ResidentWorker, Worker, WorkerPresence, MAX_SYNTHESIS_SECONDS,
 };
 
 use crate::{
@@ -37,6 +37,7 @@ pub struct Chatterbox {
     worker: Arc<Mutex<ChatterboxWorker>>,
     activity: watch::Sender<Option<Instant>>,
     reaper: JoinHandle<()>,
+    presence: WorkerPresence,
 }
 
 struct ChatterboxWorker {
@@ -46,6 +47,7 @@ struct ChatterboxWorker {
     retry_at: Option<Instant>,
     recovery: TransportRecovery,
     unreaped: bool,
+    presence: WorkerPresence,
     #[cfg(test)]
     fake_headroom: bool,
 }
@@ -76,6 +78,7 @@ impl Chatterbox {
         }
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| Error::Invalid("Chatterbox requires a Tokio runtime"))?;
+        let presence = WorkerPresence::default();
         let worker = Arc::new(Mutex::new(ChatterboxWorker {
             config,
             process: None,
@@ -83,6 +86,7 @@ impl Chatterbox {
             retry_at: None,
             recovery: TransportRecovery::default(),
             unreaped: false,
+            presence: presence.clone(),
             #[cfg(test)]
             fake_headroom: false,
         }));
@@ -92,7 +96,37 @@ impl Chatterbox {
             worker,
             activity,
             reaper,
+            presence,
         })
+    }
+}
+
+impl crate::Tts<Chatterbox> {
+    pub fn resident_worker(&self, include_rss: bool) -> Option<ResidentWorker> {
+        self.adapter()?.presence.snapshot(include_rss)
+    }
+
+    pub async fn evict_idle(&self) -> Result<bool> {
+        let Some(idle) = self.reserve_idle() else {
+            return Ok(false);
+        };
+        let Some(adapter) = self.adapter() else {
+            return Ok(false);
+        };
+        tokio::spawn(async move {
+            let _idle = idle;
+            let mut worker = adapter.worker.lock().await;
+            if Arc::strong_count(&worker.phrase_leases) > 1 {
+                return Ok(false);
+            }
+            let evicted = worker.stop_process().await?;
+            if evicted {
+                adapter.activity.send_replace(None);
+            }
+            Ok(evicted)
+        })
+        .await
+        .map_err(|error| Error::WorkerUnavailable(error.to_string()))?
     }
 }
 
@@ -145,13 +179,7 @@ async fn reap_idle(
                         }
                         continue;
                     }
-                    if let Some(process) = worker.process.as_mut() {
-                        if !process.stop_and_reap().await {
-                            worker.unreaped = true;
-                        } else {
-                            worker.process.take();
-                        }
-                    }
+                    let _ = worker.stop_process().await;
                     drop(worker);
                     if activity.changed().await.is_err() {
                         return;
@@ -244,6 +272,21 @@ fn reference_voice(request: &Request) -> Result<&ReferenceVoice> {
 }
 
 impl ChatterboxWorker {
+    async fn stop_process(&mut self) -> Result<bool> {
+        let Some(process) = self.process.as_mut() else {
+            return Ok(false);
+        };
+        if !process.stop_and_reap().await {
+            self.unreaped = true;
+            return Err(Error::WorkerUnavailable(
+                "Chatterbox worker termination was not confirmed".into(),
+            ));
+        }
+        self.process.take();
+        self.unreaped = false;
+        Ok(true)
+    }
+
     async fn ensure_started(&mut self) -> Result<()> {
         if self.unreaped {
             return Err(Error::WorkerUnavailable(
@@ -287,12 +330,13 @@ impl ChatterboxWorker {
             let ram = available_ram_mib()?;
             config.require_headroom(vram, ram)?;
         }
-        Worker::start(
+        Worker::start_tracked(
             &config.cuda_worker,
             vec![
                 config.model_directory.clone().into_os_string(),
                 config.cuda_device.to_string().into(),
             ],
+            &self.presence,
         )
         .await
     }
@@ -339,12 +383,7 @@ impl ChatterboxWorker {
             failure.kind(),
             io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::TimedOut
         );
-        let reaped = process.stop_and_reap().await;
-        if reaped {
-            self.process = None;
-        } else {
-            self.unreaped = true;
-        }
+        let reaped = self.stop_process().await.is_ok_and(|stopped| stopped);
         if self.recovery.allow_restart(closed && reaped) {
             Err(Error::WorkerInterrupted(failure.to_string()))
         } else if !reaped {
@@ -465,6 +504,7 @@ done
         })
         .await
         .unwrap();
+        assert!(!tts.evict_idle().await.unwrap());
         drop(first);
         let mut second = tts
             .from_text(request.clone(), "Second request.".into())
@@ -482,8 +522,11 @@ done
         assert!(completed);
         assert!(directory.path().join("request-2").exists());
         assert_eq!(fs::read(directory.path().join("starts")).unwrap(), b"x");
-        drop(second);
-        tokio::time::sleep(Duration::from_secs(4)).await;
+        while second.next_event().await.unwrap().is_some() {}
+        assert!(tts.resident_worker(false).is_some());
+        assert!(tts.evict_idle().await.unwrap());
+        assert!(tts.resident_worker(false).is_none());
+        assert!(!tts.evict_idle().await.unwrap());
         let mut after_idle = tts.from_text(request, "After idle.".into()).unwrap();
         timeout(Duration::from_secs(8), async {
             while after_idle.next_event().await.unwrap().is_some() {}
@@ -491,6 +534,14 @@ done
         .await
         .unwrap();
         assert_eq!(fs::read(directory.path().join("starts")).unwrap(), b"xx");
+        assert!(tts.resident_worker(false).is_some());
+        timeout(Duration::from_secs(6), async {
+            while tts.resident_worker(false).is_some() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
         tts.shutdown();
     }
 }

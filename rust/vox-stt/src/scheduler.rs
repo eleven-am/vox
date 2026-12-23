@@ -1,4 +1,4 @@
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use vox_runtime::{Class, Engine, Gpu, Outcome};
@@ -10,6 +10,8 @@ use crate::{
 
 #[cfg(feature = "turn-replay")]
 use crate::turn_replay::PauseTrace;
+
+const DECODER_RECOVERY_WAIT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy)]
 pub(crate) enum Work {
@@ -31,14 +33,16 @@ impl Work {
 pub struct Load {
     pub live_sessions: usize,
     pub recordings: usize,
+    pub spoken_prefixes: usize,
     pub pending_windows: usize,
     pub pending_samples: usize,
     pub decoding_samples: usize,
     pub available: bool,
 }
 
-type Decode =
-    dyn Fn(Vec<f32>) -> Pin<Box<dyn Future<Output = Result<Recognition>> + Send>> + Send + Sync;
+type Decode = dyn Fn(Arc<Vec<f32>>) -> Pin<Box<dyn Future<Output = Result<Recognition>> + Send>>
+    + Send
+    + Sync;
 
 pub(crate) struct Scheduler {
     gpu: Gpu,
@@ -56,7 +60,7 @@ impl Scheduler {
     pub fn start_on<F, D>(gpu: Gpu, limits: Limits, decode: D) -> Arc<Self>
     where
         F: Future<Output = Result<Recognition>> + Send + 'static,
-        D: Fn(Vec<f32>) -> F + Send + Sync + 'static,
+        D: Fn(Arc<Vec<f32>>) -> F + Send + Sync + 'static,
     {
         Self::start_with_readiness(gpu, limits, None, decode)
     }
@@ -69,7 +73,7 @@ impl Scheduler {
     ) -> Arc<Self>
     where
         F: Future<Output = Result<Recognition>> + Send + 'static,
-        D: Fn(Vec<f32>) -> F + Send + Sync + 'static,
+        D: Fn(Arc<Vec<f32>>) -> F + Send + Sync + 'static,
     {
         let decode: Arc<Decode> = Arc::new(move |audio| Box::pin(decode(audio)));
         Arc::new(Self {
@@ -89,6 +93,7 @@ impl Scheduler {
         Load {
             live_sessions: self.limits.live_sessions - self.live.available_permits(),
             recordings: self.limits.recordings - self.recordings.available_permits(),
+            spoken_prefixes: 1 - self.spoken_prefix.available_permits(),
             pending_windows: load.pending_jobs,
             pending_samples: load.pending_units,
             decoding_samples: load.running_units,
@@ -169,12 +174,26 @@ impl Admission {
         audio: Vec<f32>,
         #[cfg(feature = "turn-replay")] trace: Option<PauseTrace>,
     ) -> Result<Recognition> {
-        let readiness = self.scheduler.readiness.clone();
-        let retry = readiness.as_ref().map(|_| audio.clone());
+        self.decode_with_recovery(
+            audio,
+            Class::LiveFinal,
+            #[cfg(feature = "turn-replay")]
+            trace,
+        )
+        .await
+    }
+
+    async fn decode_with_recovery(
+        &mut self,
+        audio: Vec<f32>,
+        class: Class,
+        #[cfg(feature = "turn-replay")] trace: Option<PauseTrace>,
+    ) -> Result<Recognition> {
+        let audio = Arc::new(audio);
         let result = self
             .decode_inner(
-                audio,
-                Class::LiveFinal,
+                Arc::clone(&audio),
+                class,
                 #[cfg(feature = "turn-replay")]
                 trace.clone(),
             )
@@ -182,19 +201,14 @@ impl Admission {
         if !matches!(&result, Err(Error::WorkerInterrupted(_))) {
             return result;
         }
-        let (Some(readiness), Some(retry)) = (readiness, retry) else {
+        let Some(readiness) = self.scheduler.readiness.clone() else {
             return result;
         };
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(8),
-            readiness.wait_until_ready(),
-        )
-        .await
-        {
+        match tokio::time::timeout(DECODER_RECOVERY_WAIT, readiness.wait_until_ready()).await {
             Ok(Ok(())) => {
                 self.decode_inner(
-                    retry,
-                    Class::LiveFinal,
+                    audio,
+                    class,
                     #[cfg(feature = "turn-replay")]
                     trace,
                 )
@@ -214,8 +228,18 @@ impl Admission {
 
     pub async fn decode(&mut self, audio: Vec<f32>) -> Result<Recognition> {
         self.decode_inner(
-            audio,
+            Arc::new(audio),
             self.work.class(),
+            #[cfg(feature = "turn-replay")]
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn decode_recording(&mut self, audio: Vec<f32>) -> Result<Recognition> {
+        self.decode_with_recovery(
+            audio,
+            Class::Background,
             #[cfg(feature = "turn-replay")]
             None,
         )
@@ -224,7 +248,7 @@ impl Admission {
 
     pub(crate) async fn decode_evidence(&mut self, audio: Vec<f32>) -> Result<Recognition> {
         self.decode_inner(
-            audio,
+            Arc::new(audio),
             Class::Background,
             #[cfg(feature = "turn-replay")]
             None,
@@ -234,7 +258,7 @@ impl Admission {
 
     async fn decode_inner(
         &mut self,
-        audio: Vec<f32>,
+        audio: Arc<Vec<f32>>,
         class: Class,
         #[cfg(feature = "turn-replay")] trace: Option<PauseTrace>,
     ) -> Result<Recognition> {
@@ -294,6 +318,7 @@ mod tests {
             text: audio[0].to_string(),
             tokens: Vec::new(),
             offsets: Vec::new(),
+            durations: Vec::new(),
         })
     }
 

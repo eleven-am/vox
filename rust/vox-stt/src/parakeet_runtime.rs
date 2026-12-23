@@ -6,7 +6,9 @@ use std::{
 
 use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig, OfflineTransducerModelConfig, Wave};
 use vox_runtime::cuda::{
-    checked_asset, provider, require_gpu, verify_placement, write_reply, Reply, STARTUP_MARKER,
+    checked_asset,
+    model_assets::{manifest_asset, PARAKEET_MANIFEST},
+    provider, require_gpu, verify_placement, write_reply, Reply, STARTUP_MARKER,
 };
 
 use crate::{Error, Result, MAX_WINDOW_SAMPLES, SAMPLE_RATE};
@@ -19,6 +21,12 @@ const WARMUP_TEXT: &str =
     "ask not what your country can do for you ask what you can do for your country";
 fn model_error(error: io::Error) -> Error {
     Error::Model(error.to_string())
+}
+
+fn model_asset(directory: &Path, filename: &str) -> Result<String> {
+    manifest_asset(PARAKEET_MANIFEST, filename)
+        .verify(directory)
+        .map_err(model_error)
 }
 
 pub fn run_cuda_worker() -> Result<()> {
@@ -93,33 +101,11 @@ fn window_size(input: &mut impl Read) -> Result<Option<usize>> {
 fn load(directory: &Path, warmup: &Path, device: u32, startup: &Path) -> Result<OfflineRecognizer> {
     require_gpu().map_err(model_error)?;
     let transducer = OfflineTransducerModelConfig {
-        encoder: Some(
-            checked_asset(
-                &directory.join("encoder.onnx"),
-                "f0dafda301c6524b5aaef10323179915802811d44f9b39471c64d2e3eea2742d",
-            )
-            .map_err(model_error)?,
-        ),
-        decoder: Some(
-            checked_asset(
-                &directory.join("decoder.onnx"),
-                "4ce6dc314db45c8c89e07b91eb1ab99415936f4c8ae158e827bb3a1e4ea2d286",
-            )
-            .map_err(model_error)?,
-        ),
-        joiner: Some(
-            checked_asset(
-                &directory.join("joiner.onnx"),
-                "453533b4f6ce029c184cdd75d73038d4f811094201a6467126a9df7e11b18b1f",
-            )
-            .map_err(model_error)?,
-        ),
+        encoder: Some(model_asset(directory, "encoder.onnx")?),
+        decoder: Some(model_asset(directory, "decoder.onnx")?),
+        joiner: Some(model_asset(directory, "joiner.onnx")?),
     };
-    let tokens = checked_asset(
-        &directory.join("tokens.txt"),
-        "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
-    )
-    .map_err(model_error)?;
+    let tokens = model_asset(directory, "tokens.txt")?;
     let warmup = warmup_audio(warmup)?;
     let mut config = OfflineRecognizerConfig::default();
     config.model_config.transducer = transducer;
@@ -210,16 +196,25 @@ fn recognize(recognizer: &OfflineRecognizer, audio: &[f32]) -> Result<Recognitio
         .into_iter()
         .map(|seconds| token_offset(seconds, audio.len()))
         .collect::<Result<Vec<_>>>()?;
-    let result = Recognition {
+    let durations = result
+        .durations
+        .unwrap_or_default()
+        .into_iter()
+        .map(|seconds| token_offset(seconds, audio.len()))
+        .collect::<Result<Vec<_>>>()
+        .unwrap_or_default();
+    let mut result = Recognition {
         text: result.text.trim().into(),
         tokens: result.tokens,
         offsets,
+        durations,
     };
     if !valid_result(&result, audio.len()) {
         return Err(Error::Model(
             "Parakeet returned inconsistent token timestamps".into(),
         ));
     }
+    result.validate_token_durations(audio.len());
     Ok(result)
 }
 

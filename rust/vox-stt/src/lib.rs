@@ -4,7 +4,9 @@ mod context_audio;
 mod endpoint_calibration;
 mod live;
 mod parakeet;
+mod pcm;
 mod recording;
+mod recording_stream;
 mod scheduler;
 mod smart_turn;
 mod stitch;
@@ -14,7 +16,7 @@ pub mod turn_replay;
 
 use std::{fmt, fs::File, io, path::PathBuf, sync::Arc};
 
-pub use context_audio::ContextAudio;
+pub use context_audio::{ContextAudio, RecordingContextAudio};
 #[cfg(feature = "turn-replay")]
 pub use live::collect_turn_audio;
 pub use live::{
@@ -22,7 +24,10 @@ pub use live::{
     LiveSession,
 };
 pub use parakeet::run_cuda_worker;
-pub use recording::RecordingSummary;
+pub use recording::{decode_audio_chunk, RecordingFormat, RecordingSummary};
+pub use recording_stream::{
+    RecordingProgress, RecordingStream, RecordingStreamFormat, MAX_RECORDING_STREAM_FRAME_BYTES,
+};
 pub use scheduler::Load;
 pub use smart_turn::SmartTurn;
 pub use smart_turn::COMPLETE_THRESHOLD as SMART_TURN_THRESHOLD;
@@ -30,11 +35,13 @@ pub use turn_endpoint::ENDPOINT_COMPLETION_THRESHOLD;
 
 use parakeet::{CudaWorker, DecoderReadiness};
 use scheduler::Scheduler;
+use vox_runtime::cuda::{ResidentWorker, WorkerPresence};
 use vox_runtime::{Gpu, GpuError};
 
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const DEFAULT_LIVE_SILENCE_MS: u32 = 800;
 pub const MAX_SPOKEN_PREFIX_SECONDS: u32 = 3;
+pub const MAX_LIVE_ENCODED_BYTES: usize = 512 * 1024;
 const MAX_WINDOW_SAMPLES: usize = SAMPLE_RATE as usize * 15;
 
 #[derive(Debug)]
@@ -93,6 +100,58 @@ pub struct TranscriptSegment {
     pub text: String,
     pub start_sample: u64,
     pub end_sample: u64,
+    pub words: Vec<TranscriptWord>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TranscriptWord {
+    pub text: String,
+    pub start_sample: u64,
+    pub end_sample: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RecordingOptions {
+    pub capture_context: bool,
+    pub word_timestamps: bool,
+    pub format: Option<RecordingFormat>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConversationOptions {
+    pub turn_previews: bool,
+    pub capture_context: bool,
+    pub word_timestamps: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct StreamingOptions {
+    pub word_timestamps: bool,
+    pub capture_context: bool,
+    pub partials: Option<PartialCadence>,
+}
+
+#[derive(Clone, Copy)]
+pub struct PartialCadence {
+    window_samples: u64,
+    stride_samples: u64,
+}
+
+impl PartialCadence {
+    pub fn from_milliseconds(window: u32, stride: u32) -> Result<Self> {
+        let window = if window == 0 { 1500 } else { window };
+        let stride = if stride == 0 { 700 } else { stride };
+        if !(250..=10_000).contains(&window) || !(250..=10_000).contains(&stride) {
+            return Err(Error::Configuration(
+                "partial window and stride must be 250–10000 ms",
+            ));
+        }
+        let samples = |ms| u64::from(ms) * u64::from(SAMPLE_RATE) / 1000;
+        Ok(Self {
+            window_samples: samples(window),
+            stride_samples: samples(stride),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -128,6 +187,7 @@ pub struct Stt {
     live: Arc<live::Silero>,
     recording_byte_limit: u64,
     decoder_ready: DecoderReadiness,
+    worker_presence: WorkerPresence,
 }
 
 impl Stt {
@@ -152,6 +212,7 @@ impl Stt {
             CudaWorker::start(&config).await
         })??;
         let decoder_ready = engine.readiness();
+        let worker_presence = engine.presence();
         Ok(Self {
             scheduler: Scheduler::start_with_readiness(
                 gpu,
@@ -162,6 +223,7 @@ impl Stt {
             live,
             recording_byte_limit,
             decoder_ready,
+            worker_presence,
         })
     }
 
@@ -173,6 +235,10 @@ impl Stt {
         self.decoder_ready.is_ready() && self.load().available
     }
 
+    pub fn resident_worker(&self, include_rss: bool) -> Option<ResidentWorker> {
+        self.worker_presence.snapshot(include_rss)
+    }
+
     pub fn shutdown(&self) {
         self.scheduler.close();
     }
@@ -182,27 +248,23 @@ impl Stt {
         LiveSession::new(admission, &self.live, format)
     }
 
-    pub fn open_streaming(&self, format: LiveFormat) -> Result<LiveSession> {
+    pub fn open_streaming(
+        &self,
+        format: LiveFormat,
+        options: StreamingOptions,
+    ) -> Result<LiveSession> {
         let admission = self.scheduler.admit(scheduler::Work::Live)?;
-        LiveSession::streaming(admission, &self.live, format)
+        LiveSession::streaming(admission, &self.live, format, options)
     }
 
     pub fn open_conversation(
         &self,
         format: LiveFormat,
         model: SmartTurn,
-        turn_previews: bool,
-        capture_context: bool,
+        options: ConversationOptions,
     ) -> Result<LiveSession> {
         let admission = self.scheduler.admit(scheduler::Work::Live)?;
-        LiveSession::conversation(
-            admission,
-            &self.live,
-            format,
-            model,
-            turn_previews,
-            capture_context,
-        )
+        LiveSession::conversation(admission, &self.live, format, model, options)
     }
 
     pub async fn transcribe_spoken_prefix(&self, audio: Vec<f32>) -> Result<String> {
@@ -221,12 +283,47 @@ impl Stt {
         capture_context: bool,
         emit: impl FnMut(TranscriptSegment) -> Result<()>,
     ) -> Result<RecordingSummary> {
+        self.transcribe_recording_with_options(
+            file,
+            RecordingOptions {
+                capture_context,
+                ..Default::default()
+            },
+            emit,
+        )
+        .await
+    }
+
+    pub async fn transcribe_recording_with_options(
+        &self,
+        file: File,
+        options: RecordingOptions,
+        emit: impl FnMut(TranscriptSegment) -> Result<()>,
+    ) -> Result<RecordingSummary> {
         let admission = self.scheduler.admit(scheduler::Work::Recording)?;
         let mut closed = admission.closed();
         tokio::select! {
             biased;
-            result = recording::transcribe(admission, file, self.recording_byte_limit, capture_context, emit) => result,
+            result = recording::transcribe(admission, file, self.recording_byte_limit, options, emit) => result,
             _ = closed.wait_for(|closed| *closed) => Err(Error::Closed),
         }
+    }
+
+    pub fn open_recording_stream(
+        &self,
+        format: RecordingStreamFormat,
+        chunk_ms: u32,
+        overlap_ms: u32,
+        byte_limit: u64,
+        options: RecordingOptions,
+    ) -> Result<RecordingStream> {
+        RecordingStream::new(
+            self.scheduler.admit(scheduler::Work::Recording)?,
+            self.recording_byte_limit.min(byte_limit),
+            format,
+            chunk_ms,
+            overlap_ms,
+            options,
+        )
     }
 }
