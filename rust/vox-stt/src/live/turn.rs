@@ -1,10 +1,11 @@
 //! The utterance being published: its pending or recognized pause window,
 //! the windows already stitched across long pauses, and its turn preview.
+//! Publishing its transcripts lives in [`publish`].
 
 use tokio::sync::mpsc;
 
 use super::{
-    decoded::{Decoded, RecognizedWindow},
+    decoded::RecognizedWindow,
     decoder::LiveDecoder,
     events::{emit, LiveEvent},
     mode::LiveMode,
@@ -13,10 +14,12 @@ use super::{
 };
 #[cfg(feature = "turn-replay")]
 use crate::turn_replay::Trace;
-use crate::{
-    stitch::{Stitcher, Window},
-    Error, Result,
-};
+use crate::Result;
+
+mod publish;
+mod stitched;
+
+use stitched::StitchedTurn;
 
 /// Publication state of the current utterance.
 ///
@@ -37,12 +40,8 @@ enum Candidate {
     Recognized(RecognizedWindow),
 }
 
-struct StitchedTurn {
-    stitcher: Stitcher,
-    end_sample: u64,
-}
-
 impl LiveTurn {
+    /// An empty turn configured by the session `mode`.
     pub(super) fn new(mode: &LiveMode) -> Self {
         Self {
             word_timestamps: mode.word_timestamps,
@@ -63,6 +62,8 @@ impl LiveTurn {
         emit(transcripts, LiveEvent::UtteranceDiscarded).await
     }
 
+    /// The pause whose window is recognized and awaiting publication, or the
+    /// end of the stitched utterance.
     pub(super) fn recognized_pause(&self) -> Option<RecognizedPause> {
         if let Some(Candidate::Recognized(window)) = &self.candidate {
             return Some(RecognizedPause {
@@ -72,15 +73,18 @@ impl LiveTurn {
         }
         self.stitched.as_ref().map(|stitched| RecognizedPause {
             pause: None,
-            end_sample: stitched.end_sample,
+            end_sample: stitched.end_sample(),
         })
     }
 
+    /// Makes `window` the utterance's pending window, cancelling any decode
+    /// requested for the previous one.
     pub(super) fn set_candidate(&mut self, window: AudioWindow, decoder: &mut LiveDecoder) {
         decoder.cancel_request();
         self.candidate = Some(Candidate::Pending(window));
     }
 
+    /// Starts decoding the pending window unless a decode is running.
     pub(super) fn start_candidate(&mut self, decoder: &mut LiveDecoder) {
         if decoder.is_running() {
             return;
@@ -93,16 +97,20 @@ impl LiveTurn {
         }
     }
 
+    /// Holds `window` until the turn ends, commits or resumes.
     pub(super) fn accept_decode(&mut self, window: RecognizedWindow) {
         self.candidate = Some(Candidate::Recognized(window));
     }
 
+    /// Drops the pause window because speech resumed in the pause.
     pub(super) fn resume(&mut self, decoder: &mut LiveDecoder) {
         self.candidate = None;
         self.offered_preview = None;
         decoder.cancel_final_request();
     }
 
+    /// Offers a preview of the recognized pause window if the segmenter has
+    /// one for it.
     pub(super) fn preview_open_pause(
         &mut self,
         segmenter: &Segmenter,
@@ -116,6 +124,8 @@ impl LiveTurn {
         }
     }
 
+    /// Sends `preview` unless the utterance is stitched, the preview was
+    /// already offered, or the event queue is full.
     pub(super) fn offer_preview(
         &mut self,
         preview: PreviewDraft,
@@ -135,145 +145,12 @@ impl LiveTurn {
             }
         }
     }
-
-    pub(super) async fn rollover(
-        &mut self,
-        window: AudioWindow,
-        decoder: &mut LiveDecoder,
-        transcripts: &mpsc::Sender<LiveEvent>,
-    ) -> Result<()> {
-        self.set_candidate(window, decoder);
-        self.retain_paused(decoder, transcripts).await
-    }
-
-    pub(super) async fn retain_paused(
-        &mut self,
-        decoder: &mut LiveDecoder,
-        transcripts: &mpsc::Sender<LiveEvent>,
-    ) -> Result<()> {
-        let recognized = self.take_recognized(decoder).await?.ok_or(Error::Closed)?;
-        self.append_window(recognized, transcripts).await
-    }
-
-    async fn append_window(
-        &mut self,
-        window: RecognizedWindow,
-        transcripts: &mpsc::Sender<LiveEvent>,
-    ) -> Result<()> {
-        if self
-            .stitched
-            .as_ref()
-            .is_some_and(|stitched| window.start_sample >= stitched.end_sample)
-        {
-            if let Some(part) = self.stitched.take() {
-                if let Some(segment) = part.stitcher.finish()? {
-                    emit(transcripts, LiveEvent::Transcript(segment)).await?;
-                }
-            }
-        }
-        let word_timestamps = self.word_timestamps;
-        let stitched = self.stitched.get_or_insert_with(|| StitchedTurn {
-            stitcher: Stitcher::starting_at(window.start_sample)
-                .with_word_timestamps(word_timestamps),
-            end_sample: window.end_sample,
-        });
-        stitched.end_sample = window.end_sample;
-        if let Some(segment) = stitched.stitcher.push(Window::from_recognition(
-            window.recognition,
-            window.start_sample,
-            window.end_sample,
-        ))? {
-            emit(transcripts, LiveEvent::Transcript(segment)).await?;
-        }
-        Ok(())
-    }
-
-    pub(super) async fn finish(
-        &mut self,
-        decoder: &mut LiveDecoder,
-        transcripts: &mpsc::Sender<LiveEvent>,
-    ) -> Result<()> {
-        decoder.cancel_partial_request();
-        let recognized = self.take_recognized(decoder).await?;
-        self.publish_final(recognized, transcripts).await
-    }
-
-    pub(super) async fn commit_ready(
-        &mut self,
-        decoder: &mut LiveDecoder,
-        transcripts: &mpsc::Sender<LiveEvent>,
-    ) -> Result<()> {
-        let recognized = match self.candidate.take() {
-            Some(Candidate::Recognized(window)) => Some(window),
-            None if self.stitched.is_some() => None,
-            _ => {
-                return Err(Error::Model(
-                    "endpoint released without a matching transcript".into(),
-                ));
-            }
-        };
-        decoder.cancel_request();
-        self.publish_final(recognized, transcripts).await
-    }
-
-    async fn publish_final(
-        &mut self,
-        recognized: Option<RecognizedWindow>,
-        transcripts: &mpsc::Sender<LiveEvent>,
-    ) -> Result<()> {
-        if let Some(window) = recognized {
-            if self.stitched.is_some() {
-                self.append_window(window, transcripts).await?;
-            } else {
-                self.offered_preview = None;
-                let RecognizedWindow {
-                    recognition,
-                    start_sample,
-                    end_sample,
-                    ..
-                } = window;
-                let window = Window::from_recognition(recognition, start_sample, end_sample);
-                if let Some(segment) = window.into_segment(self.word_timestamps)? {
-                    emit(transcripts, LiveEvent::Transcript(segment)).await?;
-                }
-                return emit(transcripts, LiveEvent::UtteranceCompleted { end_sample }).await;
-            }
-        }
-        self.offered_preview = None;
-        if let Some(stitched) = self.stitched.take() {
-            if let Some(segment) = stitched.stitcher.finish()? {
-                emit(transcripts, LiveEvent::Transcript(segment)).await?;
-            }
-            emit(
-                transcripts,
-                LiveEvent::UtteranceCompleted {
-                    end_sample: stitched.end_sample,
-                },
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    async fn take_recognized(
-        &mut self,
-        decoder: &mut LiveDecoder,
-    ) -> Result<Option<RecognizedWindow>> {
-        self.start_candidate(decoder);
-        while decoder.is_running() {
-            if let Some(Decoded::Final(window)) = decoder.completed().await? {
-                self.accept_decode(window);
-            }
-            self.start_candidate(decoder);
-        }
-        match self.candidate.take() {
-            Some(Candidate::Recognized(window)) => Ok(Some(window)),
-            None => Ok(None),
-            Some(Candidate::Pending(_)) => Err(Error::Closed),
-        }
-    }
 }
 
 #[cfg(test)]
 #[path = "turn_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "turn_pause_tests.rs"]
+mod pause_tests;
