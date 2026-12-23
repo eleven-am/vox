@@ -57,6 +57,17 @@ pub enum Error {
     Model(String),
 }
 
+impl Error {
+    /// Whether this decode failure is confined to the utterance being decoded.
+    ///
+    /// A worker that was interrupted and is restarting, or that rejected one
+    /// window, leaves the live session usable: the utterance is discarded and
+    /// the next one is decoded normally.
+    pub(crate) fn is_utterance_scoped(&self) -> bool {
+        matches!(self, Self::WorkerInterrupted(_) | Self::InvalidAudio(_))
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

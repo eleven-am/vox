@@ -51,6 +51,22 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let engine = load(Path::new(directory), device, Path::new(startup))?;
     eprintln!("{STARTUP_MARKER}");
     write_reply(output, &Reply::<usize>::Ready).map_err(model_error)?;
+    serve(input, output, |piece| {
+        synthesize(&engine, piece).map(|audio| audio.samples().to_vec())
+    })
+}
+
+/// Answers Kokoro pieces read from `input` until it closes.
+///
+/// Each request line holds one [`KokoroPiece`]. A piece that cannot be decoded
+/// or rendered is answered with [`Reply::Rejected`] and the worker keeps
+/// serving; a malformed or oversized request line, or a failed write, ends the
+/// loop with an error because the request stream can no longer be trusted.
+fn serve(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    mut render: impl FnMut(&KokoroPiece) -> Result<Vec<f32>>,
+) -> Result<()> {
     let mut bytes = Vec::new();
     let mut reply = Vec::new();
     loop {
@@ -66,23 +82,31 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
                 "incomplete or oversized Kokoro worker request",
             ));
         }
-        let piece: KokoroPiece =
-            serde_json::from_slice(&bytes).map_err(|error| Error::Model(error.to_string()))?;
-        let audio = synthesize(&engine, &piece)?;
+        let rendered = serde_json::from_slice::<KokoroPiece>(&bytes)
+            .map_err(|error| Error::Model(error.to_string()))
+            .and_then(|piece| render(&piece));
+        let samples = match rendered {
+            Ok(samples) => samples,
+            Err(error) => {
+                write_reply(
+                    output,
+                    &Reply::<usize>::Rejected {
+                        reason: error.to_string(),
+                    },
+                )
+                .map_err(model_error)?;
+                continue;
+            }
+        };
         write_reply(
             output,
             &Reply::Output {
-                output: audio.samples().len(),
+                output: samples.len(),
             },
         )
         .map_err(model_error)?;
         reply.clear();
-        reply.extend(
-            audio
-                .samples()
-                .iter()
-                .flat_map(|sample| sample.to_le_bytes()),
-        );
+        reply.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
         output.write_all(&reply).map_err(model_error)?;
         output.flush().map_err(model_error)?;
     }
@@ -166,4 +190,50 @@ fn synthesize(engine: &OfflineTts, piece: &KokoroPiece) -> Result<sherpa_onnx::G
         ));
     }
     Ok(audio)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_piece_that_cannot_be_rendered_is_rejected_and_the_worker_keeps_serving() {
+        let requests = concat!(
+            r#"{"speaker":0,"speed":1.0,"phonemes":"silent"}"#,
+            "\n",
+            r#"{"speaker":0,"speed":1.0,"phonemes":"spoken"}"#,
+            "\n",
+        );
+        let mut output = Vec::new();
+
+        serve(&mut requests.as_bytes(), &mut output, |piece| {
+            if piece.phonemes == "silent" {
+                Err(Error::Model(
+                    "Kokoro returned silent or invalid audio".into(),
+                ))
+            } else {
+                Ok(vec![0.25, -0.25])
+            }
+        })
+        .unwrap();
+
+        let mut expected = br#"{"status":"rejected","reason":"TTS model error: Kokoro returned silent or invalid audio"}"#.to_vec();
+        expected.extend(b"\n{\"status\":\"output\",\"output\":2}\n");
+        expected.extend(
+            [0.25f32, -0.25]
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes()),
+        );
+        assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn a_malformed_request_line_ends_the_worker() {
+        let mut output = Vec::new();
+        let result = serve(&mut "no newline".as_bytes(), &mut output, |_| {
+            Ok(vec![0.25])
+        });
+        assert!(matches!(result, Err(Error::Invalid(_))));
+        assert!(output.is_empty());
+    }
 }

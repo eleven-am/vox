@@ -477,8 +477,8 @@ async fn run_live(
             }
             result = decoder.completed() => {
                 let result = match result {
-                    Err(Error::WorkerInterrupted(_)) => {
-                        turn.discard_interrupted(&mut processor.segmenter, &transcripts).await?;
+                    Err(error) if error.is_utterance_scoped() => {
+                        turn.discard_utterance(&mut processor.segmenter, &transcripts).await?;
                         continue;
                     }
                     result => result?,
@@ -543,8 +543,8 @@ async fn run_live(
                 SegmenterEvent::Committed => turn.commit_ready(&mut decoder, &transcripts).await,
                 SegmenterEvent::Notify(event) => emit(&transcripts, event).await,
             };
-            if matches!(&result, Err(Error::WorkerInterrupted(_))) {
-                turn.discard_interrupted(&mut processor.segmenter, &transcripts)
+            if result.as_ref().is_err_and(Error::is_utterance_scoped) {
+                turn.discard_utterance(&mut processor.segmenter, &transcripts)
                     .await?;
                 break;
             }
@@ -778,7 +778,7 @@ struct StitchedTurn {
 }
 
 impl LiveTurn {
-    async fn discard_interrupted(
+    async fn discard_utterance(
         &mut self,
         segmenter: &mut Segmenter,
         transcripts: &mpsc::Sender<LiveEvent>,
@@ -1178,14 +1178,14 @@ impl LiveDecoder {
         let purpose = running.purpose;
         let optional_skipped = match purpose {
             DecodePurpose::Partial(_) => result.is_err(),
-            DecodePurpose::Evidence(_) => {
-                matches!(&result, Err(Error::Busy | Error::WorkerInterrupted(_)))
-            }
+            DecodePurpose::Evidence(_) => result
+                .as_ref()
+                .is_err_and(|error| matches!(error, Error::Busy) || error.is_utterance_scoped()),
             DecodePurpose::Final(_) => false,
         };
         *self = if result.is_ok()
             || optional_skipped
-            || matches!(&result, Err(Error::WorkerInterrupted(_)))
+            || result.as_ref().is_err_and(Error::is_utterance_scoped)
         {
             Self::Idle(admission)
         } else {
@@ -2159,11 +2159,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_provisional_decode_leaves_the_final_decoder_available() {
+    async fn a_rejected_provisional_decode_leaves_the_final_decoder_available() {
         let scheduler = Scheduler::start(Limits::default(), || {
             Ok(|audio: &[f32]| {
                 if audio.len() == 4000 {
-                    return Err(Error::Model("provisional decode failed".into()));
+                    return Err(Error::InvalidAudio("Parakeet rejected this window"));
                 }
                 recognized_length(audio)
             })
@@ -2186,6 +2186,31 @@ mod tests {
         turn.set_candidate(audio_window(8000), &mut decoder);
         turn.finish(&mut decoder, &output).await.unwrap();
         assert_final(&mut events, 8000);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_final_decode_leaves_the_decoder_available_for_the_next_utterance() {
+        let scheduler = Scheduler::start(Limits::default(), || {
+            Ok(|audio: &[f32]| {
+                if audio.len() == 8000 {
+                    return Err(Error::InvalidAudio("Parakeet rejected this window"));
+                }
+                recognized_length(audio)
+            })
+        })
+        .unwrap();
+        let mut decoder = LiveDecoder::new(scheduler.admit(Work::Live).unwrap());
+        let (output, mut events) = mpsc::channel(4);
+        let mut rejected = LiveTurn::default();
+        rejected.set_candidate(audio_window(8000), &mut decoder);
+        assert!(matches!(
+            rejected.finish(&mut decoder, &output).await,
+            Err(Error::InvalidAudio(_))
+        ));
+        let mut turn = LiveTurn::default();
+        turn.set_candidate(audio_window(4000), &mut decoder);
+        turn.finish(&mut decoder, &output).await.unwrap();
+        assert_final(&mut events, 4000);
     }
 
     #[test]

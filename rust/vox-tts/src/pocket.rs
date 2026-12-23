@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 use sherpa_onnx::Wave;
 use tokio::{sync::Mutex, time::timeout};
 use unicode_segmentation::UnicodeSegmentation;
-use vox_runtime::cuda::Worker;
+use vox_runtime::cuda::{recovery::RestartBudget, Worker};
 
 use crate::text::valid_chunk;
-use crate::worker_support::{valid_pcm, TransportRecovery};
+use crate::worker_support::valid_pcm;
 use crate::{Capabilities, Error, Pcm, ReferenceVoice, Request, Result, Synthesizer, Voice};
 
 pub const POCKET_MODEL: &str = "pocket-tts:1.0";
@@ -40,7 +40,7 @@ pub struct Pocket {
 struct PocketWorker {
     config: PocketConfig,
     process: Option<Worker>,
-    recovery: TransportRecovery,
+    recovery: RestartBudget,
     replacement_pending: bool,
 }
 
@@ -62,7 +62,7 @@ impl Pocket {
             worker: Mutex::new(PocketWorker {
                 config,
                 process: None,
-                recovery: TransportRecovery::default(),
+                recovery: RestartBudget::default(),
                 replacement_pending: false,
             }),
         })
@@ -244,7 +244,7 @@ async fn synthesize_owned(worker: &Mutex<PocketWorker>, piece: PocketPiece) -> R
         None => false,
     };
     let reason = format!("{description}: {error}");
-    if state.recovery.allow_restart(transport_closed && reaped) {
+    if transport_closed && reaped && state.recovery.take() {
         state.replacement_pending = true;
         Err(Error::WorkerInterrupted(reason))
     } else if !reaped {

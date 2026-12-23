@@ -7,13 +7,14 @@ use tokio::{
 };
 use vox_runtime::cuda::{
     headroom::{available_ram_mib, available_vram_mib},
+    recovery::{Failure, RestartBudget},
     reference::{encode_reference_request, validate_reference},
     ResidentWorker, Worker, WorkerPresence, MAX_SYNTHESIS_SECONDS,
 };
 
 use crate::{
     text::valid_chunk,
-    worker_support::{model_error, valid_pcm, TransportRecovery},
+    worker_support::{model_error, valid_pcm},
     Capabilities, Error, Pcm, ReferenceVoice, Request, Result, Synthesizer, Voice,
 };
 
@@ -45,7 +46,7 @@ struct ChatterboxWorker {
     process: Option<Worker>,
     phrase_leases: Arc<()>,
     retry_at: Option<Instant>,
-    recovery: TransportRecovery,
+    recovery: RestartBudget,
     unreaped: bool,
     presence: WorkerPresence,
     #[cfg(test)]
@@ -84,7 +85,7 @@ impl Chatterbox {
             process: None,
             phrase_leases: Arc::new(()),
             retry_at: None,
-            recovery: TransportRecovery::default(),
+            recovery: RestartBudget::default(),
             unreaped: false,
             presence: presence.clone(),
             #[cfg(test)]
@@ -358,12 +359,8 @@ impl ChatterboxWorker {
         )
         .await
         {
-            Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidInput => {
-                return Err(Error::Invalid(
-                    "Chatterbox could not render this phrase within the audio limit",
-                ));
-            }
             Ok(Ok(mut samples)) if valid_pcm(&samples, MAX_SAMPLES) => {
+                self.recovery.succeeded();
                 for sample in &mut samples {
                     *sample = sample.clamp(-1.0, 1.0);
                 }
@@ -372,19 +369,24 @@ impl ChatterboxWorker {
                     sample_rate: SAMPLE_RATE,
                 });
             }
-            Ok(Ok(_)) => io::Error::other("Chatterbox returned invalid audio"),
-            Ok(Err(error)) => error,
-            Err(_) => io::Error::new(
+            Ok(Ok(_)) => Failure::Broken(io::Error::other("Chatterbox returned invalid audio")),
+            Ok(Err(error)) => Failure::classify(error),
+            Err(_) => Failure::Interrupted(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "Chatterbox exceeded the synthesis deadline",
-            ),
+            )),
         };
-        let closed = matches!(
-            failure.kind(),
-            io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::TimedOut
-        );
+        let (failure, interrupted) = match failure {
+            Failure::Rejected(_) => {
+                return Err(Error::Invalid(
+                    "Chatterbox could not render this phrase within the audio limit",
+                ))
+            }
+            Failure::Interrupted(error) => (error, true),
+            Failure::Broken(error) => (error, false),
+        };
         let reaped = self.stop_process().await.is_ok_and(|stopped| stopped);
-        if self.recovery.allow_restart(closed && reaped) {
+        if interrupted && reaped && self.recovery.take() {
             Err(Error::WorkerInterrupted(failure.to_string()))
         } else if !reaped {
             Err(Error::Model(format!(

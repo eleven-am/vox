@@ -62,6 +62,21 @@ fn run(input: &mut impl Read, output: &mut impl Write) -> Result<()> {
     )?;
     eprintln!("{STARTUP_MARKER}");
     write_reply(output, &Reply::<Recognition>::Ready).map_err(model_error)?;
+    serve(input, output, |audio| recognize(&recognizer, audio))
+}
+
+/// Answers Parakeet windows read from `input` until it closes.
+///
+/// Each request is a little-endian `u32` sample count followed by that many
+/// `f32` samples. A window the model cannot transcribe is answered with
+/// [`Reply::Rejected`] and the worker keeps serving; an invalid window size, a
+/// short read or a failed write ends the loop with an error because the request
+/// stream can no longer be trusted.
+fn serve(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    mut transcribe: impl FnMut(&[f32]) -> Result<Recognition>,
+) -> Result<()> {
     let mut pcm = Vec::new();
     let mut audio = Vec::new();
     while let Some(samples) = window_size(input)? {
@@ -72,13 +87,13 @@ fn run(input: &mut impl Read, output: &mut impl Write) -> Result<()> {
             pcm.chunks_exact(4)
                 .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap())),
         );
-        write_reply(
-            output,
-            &Reply::Output {
-                output: recognize(&recognizer, &audio)?,
+        let reply = match transcribe(&audio) {
+            Ok(output) => Reply::Output { output },
+            Err(error) => Reply::Rejected {
+                reason: error.to_string(),
             },
-        )
-        .map_err(model_error)?;
+        };
+        write_reply(output, &reply).map_err(model_error)?;
     }
     Ok(())
 }
@@ -232,6 +247,59 @@ fn token_offset(seconds: f32, samples: usize) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn window(samples: &[f32]) -> Vec<u8> {
+        let mut bytes = (samples.len() as u32).to_le_bytes().to_vec();
+        bytes.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+        bytes
+    }
+
+    #[test]
+    fn a_window_that_cannot_be_transcribed_is_rejected_and_the_worker_keeps_serving() {
+        let mut requests = window(&[f32::NAN]);
+        requests.extend(window(&[0.25]));
+        let mut output = Vec::new();
+
+        serve(&mut requests.as_slice(), &mut output, |audio| {
+            if audio[0].is_nan() {
+                Err(Error::InvalidAudio("non-finite sample sent to Parakeet"))
+            } else {
+                Ok(Recognition {
+                    text: "hello".into(),
+                    tokens: vec!["hello".into()],
+                    offsets: vec![0],
+                    durations: Vec::new(),
+                })
+            }
+        })
+        .unwrap();
+
+        let output = String::from_utf8(output).unwrap();
+        let mut replies = output.lines();
+        assert_eq!(
+            replies.next(),
+            Some(
+                r#"{"status":"rejected","reason":"Invalid audio: non-finite sample sent to Parakeet"}"#
+            )
+        );
+        assert_eq!(
+            replies.next(),
+            Some(
+                r#"{"status":"output","output":{"text":"hello","tokens":["hello"],"offsets":[0]}}"#
+            )
+        );
+        assert_eq!(replies.next(), None);
+    }
+
+    #[test]
+    fn an_invalid_window_size_ends_the_worker() {
+        let mut output = Vec::new();
+        let result = serve(&mut window(&[]).as_slice(), &mut output, |_| {
+            unreachable!("an empty window is never transcribed")
+        });
+        assert!(matches!(result, Err(Error::InvalidAudio(_))));
+        assert!(output.is_empty());
+    }
 
     #[test]
     fn serving_checks_the_largest_supported_decode_without_altering_speech() {

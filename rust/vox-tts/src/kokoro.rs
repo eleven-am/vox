@@ -8,11 +8,14 @@ use tokio::{
     time::timeout,
 };
 use vox_runtime::{
-    cuda::{ResidentWorker, Worker, WorkerPresence, MAX_SYNTHESIS_SECONDS},
+    cuda::{
+        recovery::{Failure, RestartBudget},
+        ResidentWorker, Worker, WorkerPresence, MAX_SYNTHESIS_SECONDS,
+    },
     Engine, Gpu,
 };
 
-use crate::worker_support::{model_error, valid_pcm, TransportRecovery};
+use crate::worker_support::{model_error, valid_pcm};
 use crate::{Capabilities, Error, Pcm, Request, Result, Synthesizer, Tts, Voice, VoiceInfo};
 
 pub(crate) const SAMPLE_RATE: u32 = 24_000;
@@ -155,7 +158,7 @@ pub struct Kokoro {
 struct KokoroWorker {
     config: KokoroConfig,
     process: Option<Worker>,
-    recovery: TransportRecovery,
+    recovery: RestartBudget,
     restart: Option<tokio::task::JoinHandle<Result<Worker>>>,
 }
 
@@ -197,7 +200,7 @@ impl Kokoro {
             worker: Mutex::new(KokoroWorker {
                 config,
                 process: Some(process),
-                recovery: TransportRecovery::default(),
+                recovery: RestartBudget::default(),
                 restart: None,
             }),
         })
@@ -303,25 +306,30 @@ impl Synthesizer for Kokoro {
             worker.request_audio(&payload, MAX_PCM_SAMPLES),
         )
         .await;
-        let (error, transport_closed) = match output {
+        let failure = match output {
             Ok(Ok(samples)) if valid_pcm(&samples, MAX_PCM_SAMPLES) => {
+                state.recovery.succeeded();
                 return Ok(Pcm {
                     samples: samples
                         .into_iter()
                         .map(|sample| sample.clamp(-1.0, 1.0))
                         .collect(),
                     sample_rate: SAMPLE_RATE,
-                })
+                });
             }
-            Ok(Ok(_)) => ("returned invalid audio".into(), false),
-            Ok(Err(error)) => (
-                error.to_string(),
-                matches!(
-                    error.kind(),
-                    io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
-                ),
-            ),
-            Err(_) => ("exceeded the synthesis deadline".into(), true),
+            Ok(Ok(_)) => Failure::Broken(io::Error::other("returned invalid audio")),
+            Ok(Err(error)) => Failure::classify(error),
+            Err(_) => Failure::Interrupted(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "exceeded the synthesis deadline",
+            )),
+        };
+        let (error, interrupted) = match failure {
+            Failure::Rejected(_) => {
+                return Err(Error::Invalid("Kokoro could not render this phrase"))
+            }
+            Failure::Interrupted(error) => (error, true),
+            Failure::Broken(error) => (error, false),
         };
         self.ready.send_replace(false);
         let reaped = match state.process.take() {
@@ -329,7 +337,7 @@ impl Synthesizer for Kokoro {
             None => false,
         };
         let reason = format!("{piece}: {error}");
-        if state.recovery.allow_restart(transport_closed && reaped) {
+        if interrupted && reaped && state.recovery.take() {
             let config = state.config.clone();
             let ready = self.ready.clone();
             let presence = self.presence.clone();
@@ -499,14 +507,6 @@ mod tests {
             .await
             .unwrap();
         assert!(question.last().unwrap().phonemes.ends_with('?'));
-    }
-
-    #[test]
-    fn recovery_is_reserved_for_one_transport_failure() {
-        let mut recovery = TransportRecovery::default();
-        assert!(!recovery.allow_restart(false));
-        assert!(recovery.allow_restart(true));
-        assert!(!recovery.allow_restart(true));
     }
 
     #[test]

@@ -6,7 +6,10 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-use vox_runtime::cuda::{Worker, WorkerPresence};
+use vox_runtime::cuda::{
+    recovery::{Failure, RestartBudget},
+    Worker, WorkerPresence,
+};
 
 use crate::{Config, Error, Result};
 
@@ -45,7 +48,7 @@ struct Connection {
     config: Config,
     worker: Option<Worker>,
     restart: Option<JoinHandle<Result<Worker>>>,
-    restarted_without_progress: bool,
+    recovery: RestartBudget,
     presence: WorkerPresence,
 }
 
@@ -58,7 +61,7 @@ impl CudaWorker {
                 config: config.clone(),
                 worker: Some(worker),
                 restart: None,
-                restarted_without_progress: false,
+                recovery: RestartBudget::default(),
                 presence: presence.clone(),
             })),
             ready: watch::channel(true).0,
@@ -149,25 +152,30 @@ impl Connection {
         };
         let failure = match timeout(DECODE_DEADLINE, worker.request::<Recognition>(payload)).await {
             Ok(Ok(result)) if valid_result(&result, samples) => {
-                self.restarted_without_progress = false;
+                self.recovery.succeeded();
                 ready.send_replace(true);
                 return Ok(result);
             }
-            Ok(Ok(_)) => io::Error::other("CUDA worker sent an invalid transcript reply"),
-            Ok(Err(error)) => error,
-            Err(_) => io::Error::new(io::ErrorKind::TimedOut, "CUDA decode exceeded its deadline"),
+            Ok(Ok(_)) => Failure::Broken(io::Error::other(
+                "CUDA worker sent an invalid transcript reply",
+            )),
+            Ok(Err(error)) => Failure::classify(error),
+            Err(_) => Failure::Interrupted(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "CUDA decode exceeded its deadline",
+            )),
+        };
+        let (failure, interrupted) = match failure {
+            Failure::Rejected(_) => {
+                return Err(Error::InvalidAudio("Parakeet could not decode this audio"))
+            }
+            Failure::Interrupted(error) => (error, true),
+            Failure::Broken(error) => (error, false),
         };
         ready.send_replace(false);
         let reaped = worker.stop_and_reap().await;
         self.worker.take();
-        if reaped
-            && !self.restarted_without_progress
-            && matches!(
-                failure.kind(),
-                io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::TimedOut
-            )
-        {
-            self.restarted_without_progress = true;
+        if interrupted && reaped && self.recovery.take() {
             let config = self.config.clone();
             let ready = ready.clone();
             let presence = self.presence.clone();
@@ -355,6 +363,64 @@ exit 1
         assert_eq!(
             fs::read_to_string(directory_path.join("starts")).unwrap(),
             "4\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_window_fails_one_decode_and_keeps_the_worker() {
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("decoder");
+        fs::write(
+            &script,
+            r#"
+set -eu
+printf 'start\n' >> "$1/starts"
+printf '%s\n' 'vox: cuda startup complete' >&2
+printf '%s\n' '{"status":"ready"}'
+while dd bs=1 count=8 of="$1/request" 2>/dev/null && [ -s "$1/request" ]; do
+    printf '%s\n' '{"status":"rejected","reason":"out-of-range timestamp"}'
+done
+"#,
+        )
+        .unwrap();
+        let config = Config {
+            cuda_worker: "/bin/sh".into(),
+            cuda_device: 0,
+            parakeet_directory: script,
+            silero_model: directory.path().into(),
+            cuda_warmup_wav: directory.path().into(),
+            limits: Limits::default(),
+        };
+        let gpu = vox_runtime::Gpu::start().unwrap();
+        let worker = gpu
+            .prepare(vox_runtime::Engine::Recognition, async move {
+                CudaWorker::start(&config).await
+            })
+            .unwrap()
+            .unwrap();
+        let ready = worker.readiness();
+        let scheduler = Scheduler::start_with_readiness(
+            gpu,
+            Limits::default(),
+            Some(ready.clone()),
+            move |audio| worker.recognize(audio),
+        );
+
+        for _ in 0..2 {
+            let mut recording = scheduler.admit(Work::Recording).unwrap();
+            let result = timeout(
+                Duration::from_secs(5),
+                recording.decode_recording(vec![0.2]),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(result, Err(Error::InvalidAudio(_))), "{result:?}");
+            assert!(ready.is_ready());
+            assert!(scheduler.load().available);
+        }
+        assert_eq!(
+            fs::read_to_string(directory.path().join("starts")).unwrap(),
+            "start\n"
         );
     }
 }

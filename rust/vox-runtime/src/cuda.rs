@@ -20,6 +20,7 @@ use tokio::{
 
 pub mod headroom;
 pub mod model_assets;
+pub mod recovery;
 pub mod reference;
 mod residency;
 
