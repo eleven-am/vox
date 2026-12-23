@@ -238,3 +238,7 @@ impl LiveDecoder {
 #[cfg(test)]
 #[path = "decoder_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "decoder_superseded_tests.rs"]
+mod superseded_tests;
