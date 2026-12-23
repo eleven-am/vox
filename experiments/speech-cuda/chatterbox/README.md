@@ -6,17 +6,17 @@ Sherpa/ONNX stack. It uses Resemble AI's MIT-licensed
 Chatterbox Turbo ONNX revision `d21799bd0354adb85e348b8a0442a8405110a2cf`,
 the `chatterbox-rs` 0.2.0 Rust crate, and the Linux ONNX Runtime 1.31.0
 CUDA 12 build. Chatterbox uses the pinned NVIDIA cuDNN 9.28.1 runtime;
-the Pocket and Kokoro baselines use the original Vox CUDA runtime. The
+the Kokoro baseline uses the original Vox CUDA runtime. The
 model weights are not embedded in the benchmark image. The serving bundle
 includes the required weights but no voice references.
 `bash /usr/local/share/vox-chatterbox/fetch.sh /models/chatterbox` fetches
 and verifies just the required files (roughly 2.2 GB). Stage the existing
-Pocket and Kokoro model folders under `/models` with the same model fetcher
+Kokoro model folder under `/models` with the same model fetcher
 used by the Rust Vox bundle.
 
 Use an isolated GPU allocation with one visible NVIDIA GPU; don't run beside
 changing GPU workloads if comparing memory. Use the same consented mono
-PCM16 WAV (1–3 seconds, up to 512 KiB) for both cloning engines.
+PCM16 WAV (1–3 seconds, up to 512 KiB) for Chatterbox.
 Kokoro uses its built-in `af_heart` voice.
 
 ```sh

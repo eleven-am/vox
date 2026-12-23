@@ -58,10 +58,11 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
 
 /// Answers Kokoro pieces read from `input` until it closes.
 ///
-/// Each request line holds one [`KokoroPiece`]. A piece that cannot be decoded
-/// or rendered is answered with [`Reply::Rejected`] and the worker keeps
-/// serving; a malformed or oversized request line, or a failed write, ends the
-/// loop with an error because the request stream can no longer be trusted.
+/// Each request line holds one [`KokoroPiece`]. A piece that is invalid or
+/// renders unusable audio is answered with [`Reply::Rejected`] and the worker
+/// keeps serving. An engine failure, a malformed or oversized request line, or
+/// a failed write ends the loop with an error, which the caller reports as
+/// [`Reply::Failed`] before the worker exits.
 fn serve(
     input: &mut impl BufRead,
     output: &mut impl Write,
@@ -83,18 +84,13 @@ fn serve(
             ));
         }
         let rendered = serde_json::from_slice::<KokoroPiece>(&bytes)
-            .map_err(|error| Error::Model(error.to_string()))
+            .map_err(|error| Error::Rejected(error.to_string()))
             .and_then(|piece| render(&piece));
         let samples = match rendered {
             Ok(samples) => samples,
             Err(error) => {
-                write_reply(
-                    output,
-                    &Reply::<usize>::Rejected {
-                        reason: error.to_string(),
-                    },
-                )
-                .map_err(model_error)?;
+                let reason = rejection_reason(error)?;
+                write_reply(output, &Reply::<usize>::Rejected { reason }).map_err(model_error)?;
                 continue;
             }
         };
@@ -152,6 +148,16 @@ fn load(directory: &Path, device: u32, startup: &Path) -> Result<OfflineTts> {
     Ok(engine)
 }
 
+/// Returns the reason to reject one piece with, or `error` itself when it is
+/// an engine failure that must end the worker.
+fn rejection_reason(error: Error) -> Result<String> {
+    match error {
+        Error::Rejected(reason) => Ok(reason),
+        Error::Invalid(reason) => Ok(reason.into()),
+        error => Err(error),
+    }
+}
+
 fn create(config: &OfflineTtsConfig) -> Result<OfflineTts> {
     let tts =
         OfflineTts::create(config).ok_or_else(|| Error::Model("could not load Kokoro".into()))?;
@@ -185,7 +191,7 @@ fn synthesize(engine: &OfflineTts, piece: &KokoroPiece) -> Result<sherpa_onnx::G
         .generate_with_config("", &config, None::<fn(&[f32], f32) -> bool>)
         .ok_or_else(|| Error::Model("Kokoro returned no audio".into()))?;
     if audio.sample_rate() != SAMPLE_RATE as i32 || !valid_pcm(audio.samples(), MAX_PCM_SAMPLES) {
-        return Err(Error::Model(
+        return Err(Error::Rejected(
             "Kokoro returned silent or invalid audio".into(),
         ));
     }
@@ -208,7 +214,7 @@ mod tests {
 
         serve(&mut requests.as_bytes(), &mut output, |piece| {
             if piece.phonemes == "silent" {
-                Err(Error::Model(
+                Err(Error::Rejected(
                     "Kokoro returned silent or invalid audio".into(),
                 ))
             } else {
@@ -217,7 +223,8 @@ mod tests {
         })
         .unwrap();
 
-        let mut expected = br#"{"status":"rejected","reason":"TTS model error: Kokoro returned silent or invalid audio"}"#.to_vec();
+        let mut expected =
+            br#"{"status":"rejected","reason":"Kokoro returned silent or invalid audio"}"#.to_vec();
         expected.extend(b"\n{\"status\":\"output\",\"output\":2}\n");
         expected.extend(
             [0.25f32, -0.25]
@@ -225,6 +232,17 @@ mod tests {
                 .flat_map(|sample| sample.to_le_bytes()),
         );
         assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn an_engine_failure_ends_the_worker() {
+        let requests = concat!(r#"{"speaker":0,"speed":1.0,"phonemes":"spoken"}"#, "\n");
+        let mut output = Vec::new();
+        let result = serve(&mut requests.as_bytes(), &mut output, |_| {
+            Err(Error::Model("Kokoro returned no audio".into()))
+        });
+        assert!(matches!(result, Err(Error::Model(_))));
+        assert!(output.is_empty());
     }
 
     #[test]

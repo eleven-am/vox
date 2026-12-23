@@ -68,10 +68,11 @@ fn run(input: &mut impl Read, output: &mut impl Write) -> Result<()> {
 /// Answers Parakeet windows read from `input` until it closes.
 ///
 /// Each request is a little-endian `u32` sample count followed by that many
-/// `f32` samples. A window the model cannot transcribe is answered with
-/// [`Reply::Rejected`] and the worker keeps serving; an invalid window size, a
-/// short read or a failed write ends the loop with an error because the request
-/// stream can no longer be trusted.
+/// `f32` samples. A window that is invalid or yields an unusable transcript is
+/// answered with [`Reply::Rejected`] and the worker keeps serving. An engine
+/// failure, an invalid window size, a short read or a failed write ends the
+/// loop with an error, which the caller reports as [`Reply::Failed`] before the
+/// worker exits.
 fn serve(
     input: &mut impl Read,
     output: &mut impl Write,
@@ -90,12 +91,22 @@ fn serve(
         let reply = match transcribe(&audio) {
             Ok(output) => Reply::Output { output },
             Err(error) => Reply::Rejected {
-                reason: error.to_string(),
+                reason: rejection_reason(error)?,
             },
         };
         write_reply(output, &reply).map_err(model_error)?;
     }
     Ok(())
+}
+
+/// Returns the reason to reject one window with, or `error` itself when it is
+/// an engine failure that must end the worker.
+fn rejection_reason(error: Error) -> Result<String> {
+    match error {
+        Error::Rejected(reason) => Ok(reason),
+        Error::InvalidAudio(reason) => Ok(reason.into()),
+        error => Err(error),
+    }
 }
 
 fn window_size(input: &mut impl Read) -> Result<Option<usize>> {
@@ -225,7 +236,7 @@ fn recognize(recognizer: &OfflineRecognizer, audio: &[f32]) -> Result<Recognitio
         durations,
     };
     if !valid_result(&result, audio.len()) {
-        return Err(Error::Model(
+        return Err(Error::Rejected(
             "Parakeet returned inconsistent token timestamps".into(),
         ));
     }
@@ -237,7 +248,7 @@ fn token_offset(seconds: f32, samples: usize) -> Result<u32> {
     let offset = (seconds * SAMPLE_RATE as f32).round();
     if !offset.is_finite() || offset < 0.0 || offset > (samples + SAMPLE_RATE as usize / 10) as f32
     {
-        return Err(Error::Model(
+        return Err(Error::Rejected(
             "Parakeet returned an out-of-range timestamp".into(),
         ));
     }
@@ -278,9 +289,7 @@ mod tests {
         let mut replies = output.lines();
         assert_eq!(
             replies.next(),
-            Some(
-                r#"{"status":"rejected","reason":"Invalid audio: non-finite sample sent to Parakeet"}"#
-            )
+            Some(r#"{"status":"rejected","reason":"non-finite sample sent to Parakeet"}"#)
         );
         assert_eq!(
             replies.next(),
@@ -289,6 +298,16 @@ mod tests {
             )
         );
         assert_eq!(replies.next(), None);
+    }
+
+    #[test]
+    fn an_engine_failure_ends_the_worker() {
+        let mut output = Vec::new();
+        let result = serve(&mut window(&[0.25]).as_slice(), &mut output, |_| {
+            Err(Error::Model("Parakeet returned no result".into()))
+        });
+        assert!(matches!(result, Err(Error::Model(_))));
+        assert!(output.is_empty());
     }
 
     #[test]

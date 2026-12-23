@@ -5,14 +5,6 @@ edition = "2021"
 rust-version = "1.93"
 publish = false
 
-[features]
-pocket-benchmark = []
-
-[[bin]]
-name = "vox-pocket-cuda-worker"
-path = "src/bin/vox-pocket-cuda-worker.rs"
-required-features = ["pocket-benchmark"]
-
 [dependencies]
 hound = "=3.5.1"
 serde = { version = "1", features = ["derive"] }

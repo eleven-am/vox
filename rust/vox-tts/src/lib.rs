@@ -2,8 +2,6 @@
 
 mod chatterbox;
 mod kokoro;
-#[cfg(feature = "pocket-benchmark")]
-mod pocket;
 mod reference;
 mod service;
 mod text;
@@ -13,8 +11,6 @@ use std::{fmt, future::Future, sync::Arc};
 
 pub use chatterbox::{Chatterbox, ChatterboxConfig, CHATTERBOX_MODEL};
 pub use kokoro::{run_kokoro_worker, Kokoro, KokoroConfig, KOKORO_MODEL};
-#[cfg(feature = "pocket-benchmark")]
-pub use pocket::{pocket_capabilities, run_pocket_worker, Pocket, PocketConfig, POCKET_MODEL};
 pub use reference::{decode_reference_wav, read_reference_wav, MAX_REFERENCE_BYTES};
 pub use service::{Load, Synthesis, TextInput, Tts};
 pub use text::narration_chunks;
@@ -26,6 +22,8 @@ pub enum Error {
     Cancelled,
     Invalid(&'static str),
     Unsupported(&'static str),
+    /// The engine refused this request's input; the worker keeps serving.
+    Rejected(String),
     WorkerInterrupted(String),
     WorkerUnavailable(String),
     Model(String),
@@ -40,6 +38,9 @@ impl fmt::Display for Error {
             Self::Invalid(reason) => write!(formatter, "Invalid synthesis request: {reason}"),
             Self::Unsupported(reason) => {
                 write!(formatter, "Unsupported synthesis request: {reason}")
+            }
+            Self::Rejected(reason) => {
+                write!(formatter, "TTS engine rejected the request: {reason}")
             }
             Self::WorkerInterrupted(reason) => {
                 write!(formatter, "TTS worker interrupted: {reason}")

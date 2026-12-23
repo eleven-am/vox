@@ -78,7 +78,7 @@ prove full data-channel compatibility with the distinct-credential legacy offer.
 3. Keep the unsupported surfaces explicit. Prioritize only options used by
    real clients (such as structured transcripts or streaming operations).
    Decide separately whether to retain Python's mutable model management and
-   memory endpoints, and whether Pocket should become a selectable engine.
+   memory endpoints.
    Keep saved voice migration separate from the connection and audio API test.
 
 ## Unchanged consumer contracts

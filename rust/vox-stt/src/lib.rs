@@ -51,6 +51,8 @@ pub enum Error {
     Closed,
     Cancelled,
     InvalidAudio(&'static str),
+    /// The engine refused this window's audio; the worker keeps serving.
+    Rejected(String),
     RecordingDecode(io::Error),
     Resource(io::Error),
     WorkerInterrupted(String),
@@ -64,7 +66,7 @@ impl Error {
     /// window, leaves the live session usable: the utterance is discarded and
     /// the next one is decoded normally.
     pub(crate) fn is_utterance_scoped(&self) -> bool {
-        matches!(self, Self::WorkerInterrupted(_) | Self::InvalidAudio(_))
+        matches!(self, Self::WorkerInterrupted(_) | Self::Rejected(_))
     }
 }
 
@@ -76,6 +78,7 @@ impl fmt::Display for Error {
             Self::Closed => formatter.write_str("STT service or session is closed"),
             Self::Cancelled => formatter.write_str("STT output consumer closed"),
             Self::InvalidAudio(reason) => write!(formatter, "Invalid audio: {reason}"),
+            Self::Rejected(reason) => write!(formatter, "STT engine rejected the audio: {reason}"),
             Self::RecordingDecode(error) => write!(formatter, "Recording decoder failed: {error}"),
             Self::Resource(error) => write!(formatter, "STT resource error: {error}"),
             Self::WorkerInterrupted(reason) => {

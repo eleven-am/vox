@@ -376,24 +376,19 @@ impl ChatterboxWorker {
                 "Chatterbox exceeded the synthesis deadline",
             )),
         };
-        let (failure, interrupted) = match failure {
-            Failure::Rejected(_) => {
-                return Err(Error::Invalid(
-                    "Chatterbox could not render this phrase within the audio limit",
-                ))
-            }
-            Failure::Interrupted(error) => (error, true),
-            Failure::Broken(error) => (error, false),
+        let error = match &failure {
+            Failure::Rejected(reason) => return Err(Error::Rejected(reason.clone())),
+            Failure::Interrupted(error) | Failure::Broken(error) => error.to_string(),
         };
         let reaped = self.stop_process().await.is_ok_and(|stopped| stopped);
-        if interrupted && reaped && self.recovery.take() {
-            Err(Error::WorkerInterrupted(failure.to_string()))
+        if self.recovery.allows_restart(&failure, reaped) {
+            Err(Error::WorkerInterrupted(error))
         } else if !reaped {
             Err(Error::Model(format!(
-                "{failure}; Chatterbox worker termination was not confirmed"
+                "{error}; Chatterbox worker termination was not confirmed"
             )))
         } else {
-            Err(model_error(failure))
+            Err(Error::Model(error))
         }
     }
 }

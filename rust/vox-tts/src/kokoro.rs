@@ -352,12 +352,9 @@ impl Synthesizer for Kokoro {
                 "exceeded the synthesis deadline",
             )),
         };
-        let (error, interrupted) = match failure {
-            Failure::Rejected(_) => {
-                return Err(Error::Invalid("Kokoro could not render this phrase"))
-            }
-            Failure::Interrupted(error) => (error, true),
-            Failure::Broken(error) => (error, false),
+        let error = match &failure {
+            Failure::Rejected(reason) => return Err(Error::Rejected(format!("{piece}: {reason}"))),
+            Failure::Interrupted(error) | Failure::Broken(error) => error.to_string(),
         };
         self.ready.send_replace(false);
         let reaped = match state.process.take() {
@@ -365,7 +362,7 @@ impl Synthesizer for Kokoro {
             None => false,
         };
         let reason = format!("{piece}: {error}");
-        if interrupted && reaped && state.recovery.take() {
+        if state.recovery.allows_restart(&failure, reaped) {
             let config = state.config.clone();
             let ready = self.ready.clone();
             let presence = self.presence.clone();

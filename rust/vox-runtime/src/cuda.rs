@@ -164,8 +164,10 @@ impl Worker {
             Err(error) => return Err(error),
         };
         match reply {
-            Reply::Rejected { reason } => Err(io::Error::new(io::ErrorKind::InvalidInput, reason)),
-            Reply::Failed { reason } => Err(io::Error::other(reason)),
+            Reply::Rejected { reason } => {
+                Err(io::Error::other(recovery::Refusal::Rejected(reason)))
+            }
+            Reply::Failed { reason } => Err(io::Error::other(recovery::Refusal::Failed(reason))),
             reply => Ok(reply),
         }
     }

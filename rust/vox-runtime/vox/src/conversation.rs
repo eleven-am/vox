@@ -583,7 +583,7 @@ impl Session {
                 Ok(())
             }
             LiveEvent::UtteranceCompleted { end_sample } => self.finish_turn(end_sample).await,
-            LiveEvent::UtteranceInterrupted => self.discard_unrecognized_turn().await,
+            LiveEvent::UtteranceDiscarded => self.discard_unrecognized_turn().await,
         }
     }
 
@@ -597,7 +597,7 @@ impl Session {
         }
         self.error(
             "transcription_unavailable",
-            "Transcription was interrupted. Please repeat your turn.",
+            "Transcription of this turn failed. Please repeat your turn.",
             "",
         )
         .await

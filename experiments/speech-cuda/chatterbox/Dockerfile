@@ -9,7 +9,7 @@ COPY rust/ rust/
 COPY experiments/speech-cuda/chatterbox/ experiments/speech-cuda/chatterbox/
 WORKDIR /work/experiments/speech-cuda/chatterbox
 RUN rustup component add rustfmt && cargo fmt --check && cargo test --locked --release && cargo build --locked --release --bins
-RUN cargo build --release --locked --manifest-path /work/rust/Cargo.toml --package vox-tts --features pocket-benchmark --bins
+RUN cargo build --release --locked --manifest-path /work/rust/Cargo.toml --package vox-tts --bins
 
 FROM debian:bookworm-slim AS ort
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
@@ -27,7 +27,7 @@ COPY --from=ort /opt/ort/ /opt/ort/
 COPY --from=ort /opt/cudnn/ /opt/cudnn/
 COPY --from=build /work/experiments/speech-cuda/chatterbox/target/release/chatterbox /usr/local/bin/
 COPY --from=build /work/experiments/speech-cuda/chatterbox/target/release/baseline /usr/local/bin/
-COPY --from=build /work/rust/target/release/vox-kokoro-cuda-worker /work/rust/target/release/vox-pocket-cuda-worker /usr/local/bin/
+COPY --from=build /work/rust/target/release/vox-kokoro-cuda-worker /usr/local/bin/
 COPY --from=build /opt/sherpa/lib/ /opt/sherpa/lib/
 COPY rust/vox-runtime/src/cuda/chatterbox.sha256 /usr/local/share/vox-chatterbox/model.sha256
 COPY experiments/speech-cuda/chatterbox/fetch.sh /usr/local/share/vox-chatterbox/fetch.sh

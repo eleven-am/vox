@@ -19,8 +19,7 @@ not in the server or its HTTP, gRPC and WebRTC contracts:
 | `compatibility` | Same server and models, plus speech-context and text-annotation workers. Use this target for Readable and Ferret acceptance testing. |
 | `vox` / `release` | Runtime without the bundled model weights. Supply assets explicitly with `serve`. |
 
-Pocket has an implementation in the TTS crate but is not registered by the
-serving binary and is not included in the bundle. The [standalone CUDA probes](../experiments/speech-cuda/README.md)
+The [standalone CUDA probes](../experiments/speech-cuda/README.md)
 are not alternative serving builds. The [compatibility inventory](rust-python-compatibility.md)
 tracks the remaining cutover work.
 

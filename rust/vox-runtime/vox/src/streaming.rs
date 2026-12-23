@@ -472,11 +472,11 @@ impl Output {
                     self.start_final(end_sample);
                     continue;
                 }
-                LiveEvent::UtteranceInterrupted => {
+                LiveEvent::UtteranceDiscarded => {
                     self.turn.take();
                     self.partial = PartialText::default();
                     Event::Error {
-                        message: "Transcription was interrupted. Please repeat your turn.",
+                        message: "Transcription of this turn failed. Please repeat your turn.",
                     }
                 }
                 _ => continue,

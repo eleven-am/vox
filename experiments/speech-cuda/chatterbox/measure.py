@@ -125,8 +125,8 @@ def summarize(arm, rows):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("models", type=Path, help="directory with chatterbox/, pocket/, and kokoro/")
-    parser.add_argument("reference", type=Path, help="one consented mono WAV used by both cloning engines")
+    parser.add_argument("models", type=Path, help="directory with chatterbox/ and kokoro/")
+    parser.add_argument("reference", type=Path, help="one consented mono WAV used by the cloning engine")
     parser.add_argument("output", type=Path, help="new directory for timing logs and listening samples")
     parser.add_argument("--gpu-uuid", required=True, help="visible GPU UUID from nvidia-smi -L")
     args = parser.parse_args()
@@ -140,7 +140,7 @@ def main():
         "LD_LIBRARY_PATH": "/opt/sherpa/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64",
     }
     results = []
-    for arm in ("chatterbox", "pocket", "kokoro"):
+    for arm in ("chatterbox", "kokoro"):
         inputs = [args.models / arm, args.reference, args.output]
         command = ["chatterbox", *inputs] if arm == "chatterbox" else ["baseline", arm, *inputs]
         result = {"arm": arm}

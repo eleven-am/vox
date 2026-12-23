@@ -321,6 +321,9 @@ impl From<vox_stt::Error> for Error {
     fn from(error: vox_stt::Error) -> Self {
         match error {
             vox_stt::Error::InvalidAudio(reason) => Self::Invalid(reason),
+            vox_stt::Error::Rejected(_) => {
+                Self::Invalid("The speech engine could not decode this audio")
+            }
             vox_stt::Error::RecordingDecode(error)
                 if error.kind() == std::io::ErrorKind::InvalidData =>
             {
@@ -340,6 +343,9 @@ impl From<vox_tts::Error> for Error {
         match error {
             vox_tts::Error::Invalid(reason) | vox_tts::Error::Unsupported(reason) => {
                 Self::Invalid(reason)
+            }
+            vox_tts::Error::Rejected(_) => {
+                Self::Invalid("The speech engine could not render this text")
             }
             vox_tts::Error::Busy => Self::Busy,
             vox_tts::Error::Closed

@@ -92,7 +92,9 @@ pub enum LiveEvent {
         end_sample: u64,
     },
     ContextAudio(ContextAudio),
-    UtteranceInterrupted,
+    /// The current utterance could not be decoded, because the worker was
+    /// interrupted or rejected its audio, and was dropped; the session continues.
+    UtteranceDiscarded,
     SpeechStarted {
         sample: u64,
     },
@@ -787,7 +789,7 @@ impl LiveTurn {
         self.stitched = None;
         self.offered_preview = None;
         segmenter.discard_utterance();
-        emit(transcripts, LiveEvent::UtteranceInterrupted).await
+        emit(transcripts, LiveEvent::UtteranceDiscarded).await
     }
     fn recognized_pause(&self) -> Option<RecognizedPause> {
         if let Some(Candidate::Recognized(window)) = &self.candidate {
@@ -2163,7 +2165,7 @@ mod tests {
         let scheduler = Scheduler::start(Limits::default(), || {
             Ok(|audio: &[f32]| {
                 if audio.len() == 4000 {
-                    return Err(Error::InvalidAudio("Parakeet rejected this window"));
+                    return Err(Error::Rejected("Parakeet rejected this window".into()));
                 }
                 recognized_length(audio)
             })
@@ -2193,7 +2195,7 @@ mod tests {
         let scheduler = Scheduler::start(Limits::default(), || {
             Ok(|audio: &[f32]| {
                 if audio.len() == 8000 {
-                    return Err(Error::InvalidAudio("Parakeet rejected this window"));
+                    return Err(Error::Rejected("Parakeet rejected this window".into()));
                 }
                 recognized_length(audio)
             })
@@ -2205,7 +2207,7 @@ mod tests {
         rejected.set_candidate(audio_window(8000), &mut decoder);
         assert!(matches!(
             rejected.finish(&mut decoder, &output).await,
-            Err(Error::InvalidAudio(_))
+            Err(Error::Rejected(_))
         ));
         let mut turn = LiveTurn::default();
         turn.set_candidate(audio_window(4000), &mut decoder);

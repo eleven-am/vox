@@ -165,17 +165,14 @@ impl Connection {
                 "CUDA decode exceeded its deadline",
             )),
         };
-        let (failure, interrupted) = match failure {
-            Failure::Rejected(_) => {
-                return Err(Error::InvalidAudio("Parakeet could not decode this audio"))
-            }
-            Failure::Interrupted(error) => (error, true),
-            Failure::Broken(error) => (error, false),
+        let error = match &failure {
+            Failure::Rejected(reason) => return Err(Error::Rejected(reason.clone())),
+            Failure::Interrupted(error) | Failure::Broken(error) => error.to_string(),
         };
         ready.send_replace(false);
         let reaped = worker.stop_and_reap().await;
         self.worker.take();
-        if interrupted && reaped && self.recovery.take() {
+        if self.recovery.allows_restart(&failure, reaped) {
             let config = self.config.clone();
             let ready = ready.clone();
             let presence = self.presence.clone();
@@ -184,14 +181,14 @@ impl Connection {
                 ready.send_replace(true);
                 Ok(worker)
             }));
-            return Err(Error::WorkerInterrupted(failure.to_string()));
+            return Err(Error::WorkerInterrupted(error));
         }
         if !reaped {
             return Err(Error::Model(format!(
-                "{failure}; Parakeet worker termination was not confirmed"
+                "{error}; Parakeet worker termination was not confirmed"
             )));
         }
-        Err(Error::Model(failure.to_string()))
+        Err(Error::Model(error))
     }
 }
 
@@ -414,7 +411,7 @@ done
             )
             .await
             .unwrap();
-            assert!(matches!(result, Err(Error::InvalidAudio(_))), "{result:?}");
+            assert!(matches!(result, Err(Error::Rejected(_))), "{result:?}");
             assert!(ready.is_ready());
             assert!(scheduler.load().available);
         }

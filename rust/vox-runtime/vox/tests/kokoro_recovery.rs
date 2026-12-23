@@ -103,13 +103,43 @@ done
     for _ in 0..2 {
         assert!(matches!(
             failed_reply(&tts, reply_request()).await,
-            Error::Invalid(_)
+            Error::Rejected(_)
         ));
         assert!(tts.is_ready());
     }
     assert_eq!(
         fs::read_to_string(directory.path().join("starts")).unwrap(),
         "start\n"
+    );
+}
+
+#[tokio::test]
+async fn an_engine_failure_restarts_the_worker_instead_of_closing_synthesis() {
+    let directory = tempfile::tempdir().unwrap();
+    let tts = start_fake_kokoro(
+        directory.path(),
+        r#"printf 'start\n' >> "$1/starts"
+printf 'vox: cuda startup complete\n' >&2
+printf '{"status":"ready"}\n'
+IFS= read -r request
+if [ "$(wc -l < "$1/starts")" -gt 1 ]; then
+    printf '{"status":"output","output":2}\n'
+    printf '\000\000\200\076\000\000\200\076'
+    IFS= read -r request
+fi
+printf '{"status":"failed","reason":"Kokoro returned no audio"}\n'
+exit 1
+"#,
+    );
+
+    assert!(matches!(
+        failed_reply(&tts, reply_request()).await,
+        Error::WorkerInterrupted(_)
+    ));
+    synthesized_after_recovery(&tts).await;
+    assert_eq!(
+        fs::read_to_string(directory.path().join("starts")).unwrap(),
+        "start\nstart\n"
     );
 }
 

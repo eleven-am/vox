@@ -6,17 +6,15 @@ use std::{
 
 use vox_chatterbox_worker::{Result, SAMPLE_RATE, audible, cases, ms, record, require_gpu};
 use vox_runtime::Gpu;
-use vox_tts::{
-    Event, KokoroConfig, Pocket, PocketConfig, Request, Synthesis, Synthesizer, Tts, Usage, Voice,
-};
+use vox_tts::{Event, KokoroConfig, Request, Synthesis, Synthesizer, Tts, Usage, Voice};
 
 #[tokio::main]
 async fn main() -> Result<()> {
     require_gpu()?;
     let args: Vec<_> = env::args_os().skip(1).map(PathBuf::from).collect();
-    let [arm, models, reference, output] = args.as_slice() else {
+    let [arm, models, _reference, output] = args.as_slice() else {
         return Err(
-            "usage: baseline <kokoro|pocket> <model-dir> <reference-wav> <output-dir>".into(),
+            "usage: baseline kokoro <model-dir> <reference-wav> <output-dir>".into(),
         );
     };
     std::fs::create_dir_all(output)?;
@@ -41,19 +39,7 @@ async fn main() -> Result<()> {
             )
             .await
         }
-        Some("pocket") => {
-            let voice = Voice::Reference(Pocket::read_reference(reference)?);
-            let tts = Tts::new(
-                gpu,
-                Pocket::new(PocketConfig {
-                    model_directory: models.clone(),
-                    cuda_device: 0,
-                    cuda_worker: "/usr/local/bin/vox-pocket-cuda-worker".into(),
-                })?,
-            )?;
-            benchmark(tts, "pocket", voice, output, start).await
-        }
-        _ => Err("expected kokoro or pocket".into()),
+        _ => Err("expected kokoro".into()),
     }
 }
 
