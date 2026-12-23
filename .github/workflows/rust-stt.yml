@@ -388,7 +388,8 @@ jobs:
         run: docker buildx build --platform linux/amd64 --target bundled --load --tag "$IMAGE" --file rust/Dockerfile .
       - name: Verify the complete model bundle and absence of voice references
         run: |
-          test "$(docker image inspect --format '{{json .Config.Cmd}}' "$IMAGE")" = '["serve"]'
+          test "$(docker image inspect --format '{{json .Config.Cmd}}' "$IMAGE")" = '["serve","--host","0.0.0.0"]'
+          test "$(docker image inspect --format '{{.Config.User}}' "$IMAGE")" = vox
           docker run --rm --network none --entrypoint /bin/bash "$IMAGE" -euc '
             cd /opt/vox/models
             licenses=/usr/local/share/vox/licenses
@@ -403,11 +404,19 @@ jobs:
             test -x /usr/local/bin/vox-chatterbox-cuda-worker
             test ! -e /usr/local/bin/vox-pocket-cuda-worker
           '
+      - name: Confirm the bundled default command requires an API key
+        run: |
+          output="${RUNNER_TEMP}/bundled-no-key.log"
+          if timeout 60s docker run --rm --network none --runtime=runc --env NVIDIA_VISIBLE_DEVICES=void "$IMAGE" >"$output" 2>&1; then
+            echo 'The bundled image unexpectedly served 0.0.0.0 without VOX_API_KEY' >&2
+            exit 1
+          fi
+          grep -F 'VOX_API_KEY is required for a non-loopback listen address' "$output"
       - name: Confirm the bundled default command requires CUDA offline
         run: |
           output="${RUNNER_TEMP}/bundled-no-cuda.log"
           status=0
-          timeout 60s docker run --rm --network none --runtime=runc --env NVIDIA_VISIBLE_DEVICES=void "$IMAGE" >"$output" 2>&1 || status=$?
+          timeout 60s docker run --rm --network none --runtime=runc --env NVIDIA_VISIBLE_DEVICES=void --env VOX_API_KEY=ci-placeholder-key "$IMAGE" >"$output" 2>&1 || status=$?
           if [[ "$status" != 1 ]]; then
             echo "Expected a clean CUDA refusal (exit 1), got $status" >&2
             sed -n '1,30p' "$output" >&2

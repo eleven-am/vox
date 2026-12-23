@@ -1,6 +1,6 @@
-FROM rust:1.100-bookworm AS build
+FROM rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS build
 WORKDIR /work
-ENV ORT_SKIP_DOWNLOAD=1
+ENV ORT_SKIP_DOWNLOAD=1 CARGO_BUILD_JOBS=4
 ENV SHERPA_ONNX_LIB_DIR=/opt/sherpa/lib
 ENV LD_LIBRARY_PATH=/opt/sherpa/lib
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl bzip2 pkg-config libssl-dev
