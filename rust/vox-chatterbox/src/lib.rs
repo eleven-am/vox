@@ -172,7 +172,7 @@ pub fn record(
         let mut writer =
             hound::WavWriter::create(output.join(format!("{arm}-{case}-{run}.wav")), spec)?;
         for sample in samples {
-            writer.write_sample((sample.clamp(-1.0, 32767.0 / 32768.0) * 32768.0).round() as i16)?;
+            writer.write_sample(vox_runtime::pcm::f32_to_i16_lossless(*sample))?;
         }
         writer.finalize()?;
     }
