@@ -62,3 +62,6 @@ fn track<T>(name: &str, result: Result<T, ModelError>) -> Result<Option<T>, Mode
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

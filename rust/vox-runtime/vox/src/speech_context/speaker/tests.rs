@@ -41,6 +41,13 @@ fn no_samples_give_no_windows() {
 }
 
 #[test]
+fn a_recording_too_short_to_span_a_millisecond_gives_no_windows() {
+    assert!(window_ranges(1).is_empty());
+    assert!(window_ranges(8).is_empty());
+    assert_eq!(spans(9), [(0, 1)]);
+}
+
+#[test]
 fn half_milliseconds_round_to_even_like_python() {
     assert_eq!(sample_ms(112_008), 7000);
     assert_eq!(sample_ms(24), 2);

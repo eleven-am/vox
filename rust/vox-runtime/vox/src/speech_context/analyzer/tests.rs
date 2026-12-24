@@ -13,6 +13,9 @@ use crate::{
 const SIREN_CLIP: &str = "ced/8.wav";
 const SPEECH_CLIP: &str = "sense/en.wav";
 const PATIENCE: Duration = Duration::from_secs(30);
+/// Far below the 35 s an uncancelled analysis of the long recording takes in
+/// a debug build, so a slot freed within it was freed by cancellation.
+const CANCELLATION_LIMIT: Duration = Duration::from_secs(5);
 const REFUSAL_LIMIT: Duration = Duration::from_secs(1);
 const LONG_RECORDING_SECONDS: usize = 300;
 
@@ -58,7 +61,7 @@ async fn refused_status(pending: &mut Pending) -> serde_json::Value {
 }
 
 async fn wait_for_free_slot(analyzer: &Analyzer) {
-    tokio::time::timeout(PATIENCE, async {
+    tokio::time::timeout(CANCELLATION_LIMIT, async {
         while analyzer.slot.available_permits() == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

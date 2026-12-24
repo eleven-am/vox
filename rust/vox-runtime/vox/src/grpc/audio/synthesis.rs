@@ -22,9 +22,12 @@ use crate::{
 
 const VOICE_ENVELOPE_BYTES: usize = 64 * 1024;
 
-/// The synthesis service, requiring `key` when set and accepting voice
-/// samples of at most `upload_bytes`, capped at the voice size limit;
-/// creating or deleting a voice also requires voice storage's API key.
+/// The synthesis service, requiring `key` when set. Its request messages may
+/// carry a voice sample of up to `voices::source_limit(upload_bytes)` bytes,
+/// the smaller of `upload_bytes` and the voice size limit, plus a 64 KiB
+/// envelope; the voice store enforces the exact sample limit when a voice is
+/// created. Creating or deleting a voice also requires voice storage's API
+/// key.
 pub(in crate::grpc) fn synthesis_service(
     vox: Arc<Vox>,
     key: Option<String>,

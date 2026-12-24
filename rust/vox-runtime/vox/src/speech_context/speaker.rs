@@ -37,7 +37,7 @@ impl SpeakerModel {
     }
 
     /// Tags every window of 16 kHz mono `samples_16k`, in time order; no
-    /// samples give no windows. Fails with [`ModelError::Cancelled`] when
+    /// samples, or too few to span a millisecond, give no windows. Fails with [`ModelError::Cancelled`] when
     /// `cancellation` is set before a window starts.
     pub(crate) fn windows(
         &self,

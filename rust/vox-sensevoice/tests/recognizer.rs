@@ -20,7 +20,7 @@ fn read_clip(models: &Path, name: &str) -> Vec<f32> {
     let spec = reader.spec();
     assert_eq!(
         (spec.channels, spec.sample_rate, spec.bits_per_sample),
-        (1, 16_000, 16)
+        (1, vox_sensevoice::SAMPLE_RATE as u32, 16)
     );
     reader
         .samples::<i16>()

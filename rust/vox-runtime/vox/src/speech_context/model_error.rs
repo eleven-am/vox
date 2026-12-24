@@ -14,7 +14,7 @@ pub(crate) enum ModelError {
     Invalid(String),
     /// The inference engine refused to create or run the named model.
     Engine(&'static str),
-    /// The inference engine could not accept the arguments it was given.
+    /// The arguments cannot be passed to the inference engine.
     Rejected(String),
     /// The analysis was stopped before it finished.
     Cancelled,
@@ -29,10 +29,12 @@ impl fmt::Display for ModelError {
                 formatter,
                 "the {model} model failed in the inference engine"
             ),
-            Self::Rejected(reason) => write!(
-                formatter,
-                "the inference engine rejected its input: {reason}"
-            ),
+            Self::Rejected(reason) => {
+                write!(
+                    formatter,
+                    "{reason}: cannot be passed to the inference engine"
+                )
+            }
             Self::Cancelled => formatter.write_str("the analysis was cancelled"),
         }
     }

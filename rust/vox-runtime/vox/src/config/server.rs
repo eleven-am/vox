@@ -118,7 +118,7 @@ fn annotation(environment: &Environment) -> Result<Option<Bridge>, Box<dyn Error
 
 /// The speech-context models directory, which runs speech context whenever
 /// the models directory holds it. Fails when the entry exists but is not a
-/// readable directory.
+/// directory or cannot be inspected.
 fn speech_context(models: &Path) -> Result<Option<PathBuf>, Box<dyn Error>> {
     let directory = models.join(SPEECH_CONTEXT_MODELS);
     match fs::metadata(&directory) {

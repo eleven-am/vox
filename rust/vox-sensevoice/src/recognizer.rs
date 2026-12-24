@@ -66,7 +66,7 @@ impl Recognizer {
         config.model_config.provider = provider.as_ptr();
         config.decoding_method = decoding_method.as_ptr();
 
-        create_handle(&config)
+        unsafe { create_handle(&config) }
             .map(|handle| Self { handle })
             .ok_or(Error::Engine)
     }
@@ -150,9 +150,13 @@ fn unset_config() -> sys::OfflineRecognizerConfig {
 
 /// Creates the engine's recognizer from `config`, or `None` when it refuses.
 ///
-/// Invariants: the strings `config` points to outlive the call, which copies
-/// what it keeps.
-fn create_handle(config: &sys::OfflineRecognizerConfig) -> Option<NonNull<sys::OfflineRecognizer>> {
+/// # Safety
+///
+/// Every string pointer in `config` must point to a NUL-terminated string that
+/// stays valid for the duration of the call, which copies what it keeps.
+unsafe fn create_handle(
+    config: &sys::OfflineRecognizerConfig,
+) -> Option<NonNull<sys::OfflineRecognizer>> {
     let handle = unsafe { sys::SherpaOnnxCreateOfflineRecognizer(config) };
     NonNull::new(handle.cast_mut())
 }
