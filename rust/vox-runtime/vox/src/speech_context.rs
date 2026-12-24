@@ -6,6 +6,7 @@ mod audio;
 mod bridge;
 mod context;
 mod observations;
+mod reduce;
 
 pub(crate) use self::{
     analyzer::{Analyzer, Pending},

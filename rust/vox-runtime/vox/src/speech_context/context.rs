@@ -26,6 +26,16 @@ enum Status {
     Failed,
 }
 
+impl Status {
+    fn for_tracks(speaker: bool, sounds: bool) -> Self {
+        match (speaker, sounds) {
+            (true, true) => Self::Complete,
+            (false, false) => Self::Failed,
+            _ => Self::Partial,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Track {
@@ -33,13 +43,14 @@ enum Track {
     Sounds,
 }
 
+/// One labelled stretch of the analysed audio; sound spans carry a score.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Span {
-    label: String,
-    start_ms: u64,
-    end_ms: u64,
-    score: Option<f32>,
+pub(super) struct Span {
+    pub(super) label: String,
+    pub(super) start_ms: u64,
+    pub(super) end_ms: u64,
+    pub(super) score: Option<f32>,
 }
 
 impl Context {
@@ -55,18 +66,38 @@ impl Context {
         }
     }
 
+    /// The context of the tracks that were analysed: `speaker` holds the
+    /// emotion and vocal spans, `sounds` the sound spans; a missing track is
+    /// reported unavailable and the status follows from which are missing.
+    pub(super) fn from_tracks(
+        speaker: Option<(Vec<Span>, Vec<Span>)>,
+        sounds: Option<Vec<Span>>,
+    ) -> Self {
+        let mut unavailable = Vec::new();
+        if speaker.is_none() {
+            unavailable.push(Track::Speaker);
+        }
+        if sounds.is_none() {
+            unavailable.push(Track::Sounds);
+        }
+        let (emotions, vocal) = speaker.unzip();
+        Self {
+            schema_version: 2,
+            status: Status::for_tracks(emotions.is_some(), sounds.is_some()),
+            emotions,
+            vocal,
+            sounds,
+            unavailable,
+        }
+    }
+
     /// Whether the context is consistent with its status and every span lies
     /// within the analyzed audio from `start_ms` to `end_ms`.
     pub(super) fn valid(&self, start_ms: u64, end_ms: u64) -> bool {
         let speaker = !self.unavailable.contains(&Track::Speaker);
         let sounds = !self.unavailable.contains(&Track::Sounds);
-        let expected = match (speaker, sounds) {
-            (true, true) => Status::Complete,
-            (false, false) => Status::Failed,
-            _ => Status::Partial,
-        };
         self.schema_version == 2
-            && self.status == expected
+            && self.status == Status::for_tracks(speaker, sounds)
             && self.unavailable.len() == usize::from(!speaker) + usize::from(!sounds)
             && self.emotions.is_some() == speaker
             && self.vocal.is_some() == speaker
