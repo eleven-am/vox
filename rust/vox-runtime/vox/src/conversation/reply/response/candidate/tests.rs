@@ -4,7 +4,7 @@ use tokio::time::Instant;
 use vox_stt::{EvidenceRequest, EvidenceSource};
 
 use super::*;
-use crate::conversation::response::evidence::words;
+use crate::conversation::reply::response::evidence::words;
 
 #[test]
 fn tentative_speech_extends_only_a_live_hold_and_never_renews_its_cap() {

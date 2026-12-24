@@ -2,7 +2,7 @@
 
 use vox_stt::TranscriptSegment;
 
-use super::{error::Error, session::State};
+use super::{error::Error, events::State};
 use crate::speech::timestamps::Word;
 
 const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;

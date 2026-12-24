@@ -1,9 +1,9 @@
 //! `response.start`: validating a new reply generation and opening its synthesis.
 
-use super::{
+use super::{response::Response, Reply};
+use crate::conversation::{
     error::Error,
-    response::Response,
-    session::{Session, State},
+    events::{Client, State},
 };
 use crate::{
     grpc::wire::{self, converse_server_message::Msg as Event},
@@ -13,20 +13,23 @@ use crate::{
 const MAX_GENERATIONS: usize = 4096;
 const MAX_GENERATION_ID_BYTES: usize = 128;
 
-impl Session {
+impl Reply {
     /// Starts a reply, or answers why it cannot start with a recoverable error.
     ///
     /// A start that supersedes the active generation replaces it once the new
     /// synthesis opens; repeating the active uncommitted generation is a no-op.
-    pub(super) async fn start(
+    /// While `user_turn_open`, the reply is rejected as premature.
+    pub(in crate::conversation) async fn start(
         &mut self,
+        client: &mut Client,
         command: wire::ConversationResponseStart,
+        user_turn_open: bool,
     ) -> Result<(), Error> {
         let generation = &command.generation_id;
         if generation.len() > MAX_GENERATION_ID_BYTES
             || (!generation.is_empty() && self.generations.len() >= MAX_GENERATIONS)
         {
-            return self
+            return client
                 .error(
                     "command_invalid",
                     "generation identity limit exceeded",
@@ -34,13 +37,16 @@ impl Session {
                 )
                 .await;
         }
-        if self.reject_response_before_final(generation).await? {
+        if self
+            .reject_before_final(client, generation, user_turn_open)
+            .await?
+        {
             return Ok(());
         }
         let supersedes = &command.supersedes_generation_id;
         if !supersedes.is_empty() {
             if generation.is_empty() || generation == supersedes {
-                return self
+                return client
                     .error(
                         "command_invalid",
                         "replacement requires distinct generation IDs",
@@ -49,11 +55,11 @@ impl Session {
                     .await;
             }
             if !self
-                .response
+                .active
                 .as_ref()
                 .is_some_and(|active| active.id.generation == *supersedes)
             {
-                return self
+                return client
                     .error(
                         "response_stale_generation",
                         "stale response generation",
@@ -61,11 +67,11 @@ impl Session {
                     )
                     .await;
             }
-        } else if let Some(active) = &self.response {
+        } else if let Some(active) = &self.active {
             if !active.is_committed() && active.id.generation == *generation {
                 return Ok(());
             }
-            return self
+            return client
                 .error(
                     "response_already_active",
                     "response already active",
@@ -74,7 +80,7 @@ impl Session {
                 .await;
         }
         if !generation.is_empty() && self.generations.contains(generation) {
-            return self
+            return client
                 .error(
                     "response_stale_generation",
                     "response generation has already been used",
@@ -88,7 +94,7 @@ impl Session {
                 Ok(selected) if selected != model.as_str() => *model = selected.into(),
                 Ok(_) => (),
                 Err(error) => {
-                    return self
+                    return client
                         .error("command_invalid", error.message(), generation)
                         .await
                 }
@@ -98,38 +104,39 @@ impl Session {
         let response = match reply.and_then(|reply| {
             Response::start(
                 reply,
-                self.settings.sample_rate,
+                self.audio_rate,
                 generation.clone(),
-                self.settings.allow_interruptions && command.allow_interruptions.unwrap_or(true),
+                self.allow_interruptions && command.allow_interruptions.unwrap_or(true),
                 self.tts_events.clone(),
             )
         }) {
             Ok(response) => response,
             Err(error) => {
                 let error = Error::from(error);
-                return self
+                return client
                     .error(start_failure_code(&error), error.message(), generation)
                     .await;
             }
         };
         if !supersedes.is_empty() {
-            self.terminate("superseded", generation).await?;
+            self.terminate(client, "superseded", generation).await?;
         }
         if let Some(playout) = &self.playout {
             playout.begin(&response.id.response);
         }
-        self.emit(Event::ResponseCreated(wire::ConversationResponseCreated {
-            response_id: response.id.response.clone(),
-            generation_id: response.id.generation.clone(),
-            output: Some(response.output.clone().into()),
-            supersedes_generation_id: command.supersedes_generation_id,
-        }))
-        .await?;
-        self.response = Some(response);
+        client
+            .emit(Event::ResponseCreated(wire::ConversationResponseCreated {
+                response_id: response.id.response.clone(),
+                generation_id: response.id.generation.clone(),
+                output: Some(response.output.clone().into()),
+                supersedes_generation_id: command.supersedes_generation_id,
+            }))
+            .await?;
+        self.active = Some(response);
         if !generation.is_empty() {
             self.generations.insert(generation.clone());
         }
-        self.transition(State::Thinking).await
+        client.transition(State::Thinking).await
     }
 }
 
