@@ -139,7 +139,9 @@ impl Stt {
         Ok(admission.decode(audio).await?.text)
     }
 
-    /// Transcribes a recording file, passing each segment to `emit`.
+    /// Transcribes a recording file, passing each segment to `emit`. A WAV
+    /// header declaring an unknown length is completed in place, so `file`
+    /// must be open for writing.
     pub async fn transcribe_recording(
         &self,
         file: File,
@@ -158,7 +160,9 @@ impl Stt {
     }
 
     /// Transcribes a recording file with `options`, passing each segment to
-    /// `emit`. Fails with [`Error::Closed`] if the service shuts down first.
+    /// `emit`. A WAV header declaring an unknown length is completed in place,
+    /// so `file` must be open for writing. Fails with [`Error::Closed`] if the
+    /// service shuts down first.
     pub async fn transcribe_recording_with_options(
         &self,
         file: File,
