@@ -99,8 +99,8 @@ case "$arm" in
         setsid /usr/local/bin/vox serve --port 11435 --grpc-port 9090 &
         ;;
     compatibility)
-        test -x "${VOX_SPEECH_CONTEXT_PYTHON:?the compatibility image must configure speech context}"
-        test -r "${VOX_SPEECH_CONTEXT_BRIDGE:?the compatibility image must stage the analyzer bridge}"
+        test -x "${VOX_ANNOTATION_PYTHON:?the compatibility image must configure annotation}"
+        test -r "${VOX_ANNOTATION_BRIDGE:?the compatibility image must stage the annotation bridge}"
         setsid /usr/local/bin/vox serve --port 11435 --grpc-port 9090 &
         ;;
     *) exit 2 ;;
@@ -111,7 +111,7 @@ http_ready() {
     case "$arm" in
         python) curl -fsS --max-time 1 http://127.0.0.1:11435/v1/health >/dev/null 2>&1 ;;
         compatibility)
-            "$VOX_SPEECH_CONTEXT_PYTHON" -B -c 'from urllib.request import urlopen; urlopen("http://127.0.0.1:11435/readyz", timeout=1).close()' >/dev/null 2>&1
+            "$VOX_ANNOTATION_PYTHON" -B -c 'from urllib.request import urlopen; urlopen("http://127.0.0.1:11435/readyz", timeout=1).close()' >/dev/null 2>&1
             ;;
         *) return 0 ;;
     esac

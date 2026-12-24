@@ -130,22 +130,14 @@ COPY --from=bundled-models /usr/local/share/vox/licenses/ /usr/local/share/vox/l
 
 FROM ghcr.io/astral-sh/uv:0.10.0 AS context-uv
 
-FROM ubuntu:24.04 AS context-assets
+FROM ubuntu:24.04 AS compatibility-assets
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl python3 python3-venv
 COPY --from=context-uv /uv /usr/local/bin/uv
 WORKDIR /opt/vox/context
 COPY src/vox/__init__.py ./src/vox/
 COPY src/vox/core/adapter_runtime.py src/vox/core/atomic_install.py src/vox/core/errors.py src/vox/core/ner.py src/vox/core/worker_host.py ./src/vox/core/
-COPY src/vox/audio/codecs.py src/vox/audio/resampler.py src/vox/audio/pipeline.py ./src/vox/audio/
-COPY src/vox/streaming/codecs.py ./src/vox/streaming/
-COPY src/vox/speech_context/ ./src/vox/speech_context/
-COPY rust/vox-runtime/vox/src/speech_context/bridge.py rust/vox-runtime/vox/src/speech_context/annotation.py ./
+COPY rust/vox-runtime/vox/src/annotation/annotation.py ./
 ENV PYTHONPATH=/opt/vox/context/src VOX_HOME=/opt/vox/context PYTHONDONTWRITEBYTECODE=1
-RUN uv venv --python /usr/bin/python3 /opt/vox/context/bridge && \
-    uv pip install --python /opt/vox/context/bridge/bin/python numpy==2.3.5 soundfile==0.13.1 soxr==1.0.0 cffi==2.0.0 pycparser==3.0 && \
-    /usr/bin/python3 -c 'from vox.speech_context.runtime import install_speech_context_runtimes; install_speech_context_runtimes()'
-
-FROM context-assets AS compatibility-assets
 RUN uv venv --python /usr/bin/python3 /opt/vox/context/annotation && \
     curl --fail --silent --show-error --location --retry 3 \
         'https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl' \
@@ -157,25 +149,11 @@ RUN uv venv --python /usr/bin/python3 /opt/vox/context/annotation && \
 
 FROM bundled AS compatibility
 USER root
-RUN apt-get update && apt-get install -y --no-install-recommends python3 libsndfile1 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
 USER vox
 COPY --from=compatibility-assets /opt/vox/context/ /opt/vox/context/
-ENV VOX_SPEECH_CONTEXT_PYTHON=/opt/vox/context/bridge/bin/python \
-    VOX_SPEECH_CONTEXT_BRIDGE=/opt/vox/context/bridge.py \
-    VOX_ANNOTATION_PYTHON=/opt/vox/context/annotation/bin/python \
+ENV VOX_ANNOTATION_PYTHON=/opt/vox/context/annotation/bin/python \
     VOX_ANNOTATION_BRIDGE=/opt/vox/context/annotation.py
-
-FROM test AS compatibility-context-test
-RUN apt-get update && apt-get install -y --no-install-recommends python3 libsndfile1 && rm -rf /var/lib/apt/lists/*
-COPY --from=compatibility-assets /opt/vox/context/ /opt/vox/context/
-ENV VOX_SPEECH_CONTEXT_PYTHON=/opt/vox/context/bridge/bin/python \
-    VOX_SPEECH_CONTEXT_BRIDGE=/opt/vox/context/bridge.py \
-    VOX_ANNOTATION_PYTHON=/opt/vox/context/annotation/bin/python \
-    VOX_ANNOTATION_BRIDGE=/opt/vox/context/annotation.py
-ENTRYPOINT ["cargo", "test", "--offline", "--release", "--locked", "-p", "vox", "--lib", "staged_analyzers_return", "--", "--ignored", "--nocapture"]
-
-FROM context-assets AS context-smoke
-RUN apt-get update && apt-get install -y --no-install-recommends espeak-ng ffmpeg && rm -rf /var/lib/apt/lists/*
 
 FROM test AS voice-test-binary
 RUN apt-get update && apt-get install -y --no-install-recommends jq && \
