@@ -76,9 +76,8 @@ async fn serve(settings: Server) -> Result<(), Box<dyn Error>> {
         chatterbox,
         settings.voice_directory.as_deref(),
     )?;
-    if let Some(bridge) = settings.speech_context {
-        vox.configure_speech_context(bridge.python, bridge.script)
-            .await?;
+    if let Some(directory) = settings.speech_context {
+        vox.configure_speech_context(&directory).await?;
     }
     if let Some(bridge) = settings.annotation {
         vox.configure_annotation(bridge.python, bridge.script)

@@ -1,25 +1,17 @@
-//! The speech context a worker reports, validated against the analyzed
-//! audio and converted to its protobuf form.
+//! The speech context of one turn or recording, converted to its protobuf
+//! form.
 
-use serde::Deserialize;
-
-const MAX_LABEL_BYTES: usize = 96;
-
-/// The worker's speech context for one turn or recording.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The speech context for one turn or recording.
 pub(crate) struct Context {
     schema_version: u32,
     status: Status,
     emotions: Option<Vec<Span>>,
     vocal: Option<Vec<Span>>,
     sounds: Option<Vec<Span>>,
-    #[serde(default)]
     unavailable: Vec<Track>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
     Complete,
     Partial,
@@ -36,16 +28,13 @@ impl Status {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Track {
     Speaker,
     Sounds,
 }
 
 /// One labelled stretch of the analysed audio; sound spans carry a score.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Span {
     pub(super) label: String,
     pub(super) start_ms: u64,
@@ -91,31 +80,6 @@ impl Context {
         }
     }
 
-    /// Whether the context is consistent with its status and every span lies
-    /// within the analyzed audio from `start_ms` to `end_ms`.
-    pub(super) fn valid(&self, start_ms: u64, end_ms: u64) -> bool {
-        let speaker = !self.unavailable.contains(&Track::Speaker);
-        let sounds = !self.unavailable.contains(&Track::Sounds);
-        self.schema_version == 2
-            && self.status == Status::for_tracks(speaker, sounds)
-            && self.unavailable.len() == usize::from(!speaker) + usize::from(!sounds)
-            && self.emotions.is_some() == speaker
-            && self.vocal.is_some() == speaker
-            && self.sounds.is_some() == sounds
-            && [
-                (&self.emotions, false),
-                (&self.vocal, false),
-                (&self.sounds, true),
-            ]
-            .into_iter()
-            .all(|(track, scores)| {
-                track
-                    .iter()
-                    .flatten()
-                    .all(|span| span.valid(start_ms, end_ms, scores))
-            })
-    }
-
     /// The context as the protobuf struct clients receive.
     pub(crate) fn into_wire(self) -> prost_types::Struct {
         let mut fields = prost_types::Struct::default();
@@ -157,19 +121,6 @@ impl Context {
 }
 
 impl Span {
-    fn valid(&self, start_ms: u64, end_ms: u64, scores: bool) -> bool {
-        !self.label.trim().is_empty()
-            && self.label.len() <= MAX_LABEL_BYTES
-            && self.start_ms >= start_ms
-            && self.end_ms > self.start_ms
-            && self.end_ms <= end_ms
-            && if scores {
-                self.score.is_some_and(|score| (0.0..=1.0).contains(&score))
-            } else {
-                self.score.is_none()
-            }
-    }
-
     fn into_wire(self) -> prost_types::Value {
         let mut fields = prost_types::Struct::default();
         fields.fields.insert("label".into(), string(self.label));
@@ -215,20 +166,44 @@ mod tests {
     use super::*;
     use crate::grpc::struct_json;
 
+    fn span(label: &str, start_ms: u64, end_ms: u64, score: Option<f32>) -> Span {
+        Span {
+            label: label.into(),
+            start_ms,
+            end_ms,
+            score,
+        }
+    }
+
     #[test]
-    fn preserves_real_partial_context_and_rejects_mismatched_metadata() {
-        let payload = json!({
-            "schema_version": 2, "status": "partial", "unavailable": ["sounds"],
-            "emotions": [{"label": "happy", "start_ms": 1050, "end_ms": 1400}],
-            "vocal": []
-        });
-        let context: Context = serde_json::from_value(payload.clone()).unwrap();
-        assert!(context.valid(1000, 1500));
-        assert!(!context.valid(1100, 1500));
-        assert_eq!(struct_json(context.into_wire()), payload);
-        let mut malformed = payload;
-        malformed["status"] = json!("complete");
-        let context: Context = serde_json::from_value(malformed).unwrap();
-        assert!(!context.valid(1000, 1500));
+    fn a_missing_track_makes_the_context_partial_and_unavailable() {
+        let context = Context::from_tracks(
+            Some((vec![span("happy", 1050, 1400, None)], Vec::new())),
+            None,
+        );
+        assert_eq!(
+            struct_json(context.into_wire()),
+            json!({
+                "schema_version": 2, "status": "partial", "unavailable": ["sounds"],
+                "emotions": [{"label": "happy", "start_ms": 1050, "end_ms": 1400}],
+                "vocal": []
+            })
+        );
+    }
+
+    #[test]
+    fn both_tracks_make_it_complete_and_neither_makes_it_failed() {
+        let complete = Context::from_tracks(
+            Some((Vec::new(), Vec::new())),
+            Some(vec![span("Siren", 0, 500, Some(0.5))]),
+        );
+        let payload = struct_json(complete.into_wire());
+        assert_eq!(payload["status"], "complete");
+        assert_eq!(payload["sounds"][0]["score"], 0.5);
+        assert!(payload.get("unavailable").is_none());
+        assert_eq!(
+            struct_json(Context::from_tracks(None, None).into_wire()),
+            struct_json(Context::failed().into_wire())
+        );
     }
 }

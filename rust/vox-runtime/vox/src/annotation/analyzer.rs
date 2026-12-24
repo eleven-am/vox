@@ -12,8 +12,8 @@ use tokio::{
     time::{timeout, timeout_at, Instant},
 };
 
-use super::Annotation;
-use crate::{speech::Error, speech_context::Bridge};
+use super::{bridge::Bridge, Annotation};
+use crate::speech::Error;
 
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 const DEADLINE: Duration = Duration::from_secs(8);

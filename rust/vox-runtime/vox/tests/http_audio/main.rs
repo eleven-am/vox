@@ -80,14 +80,11 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
         None,
     )
     .unwrap();
-    let with_context = env::var_os("VOX_SPEECH_CONTEXT_BRIDGE").is_some();
+    let with_context = assets.join("speech-context").is_dir();
     let with_annotation = env::var_os("VOX_ANNOTATION_BRIDGE").is_some();
     if with_context {
         engine
-            .configure_speech_context(
-                PathBuf::from(required_env("VOX_SPEECH_CONTEXT_PYTHON")),
-                PathBuf::from(required_env("VOX_SPEECH_CONTEXT_BRIDGE")),
-            )
+            .configure_speech_context(&assets.join("speech-context"))
             .await
             .unwrap();
     }

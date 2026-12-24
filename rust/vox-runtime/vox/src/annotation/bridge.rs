@@ -1,4 +1,4 @@
-//! The worker process and its line-delimited JSON protocol.
+//! The annotation worker process and its line-delimited JSON protocol.
 
 use std::{io, path::Path, process::Stdio, time::Duration};
 
@@ -8,8 +8,6 @@ use tokio::{
     process::{Child, ChildStdin, ChildStdout, Command},
     time::timeout,
 };
-
-use super::context::Context;
 
 const STARTUP_DEADLINE: Duration = Duration::from_secs(30);
 const MAX_REPLY_BYTES: u64 = 128 * 1024;
@@ -66,20 +64,6 @@ impl Bridge {
                 Err(io::Error::other("analysis worker did not become ready"))
             }
         }
-    }
-
-    /// Asks the worker for the context of the audio file at `path`, which
-    /// starts `offset_ms` into the stream.
-    pub(super) async fn analyze(
-        &mut self,
-        path: &Path,
-        offset_ms: u64,
-        recording: bool,
-    ) -> io::Result<Context> {
-        self.request(
-            &serde_json::json!({"path": path, "offset_ms": offset_ms, "recording": recording}),
-        )
-        .await
     }
 
     /// Sends one request line and reads one reply of at most 128 KiB.

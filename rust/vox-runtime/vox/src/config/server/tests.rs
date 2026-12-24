@@ -63,18 +63,12 @@ fn keyed_servers_store_voices_under_a_created_vox_home() {
 }
 
 #[test]
-fn analyzer_bridges_and_chatterbox_settings_are_validated() {
+fn annotation_bridge_and_chatterbox_settings_are_validated() {
     assert_eq!(
         read(&[], &[("VOX_ANNOTATION_PYTHON", "python")])
             .err()
             .unwrap(),
         "VOX_ANNOTATION_PYTHON and VOX_ANNOTATION_BRIDGE must be configured together"
-    );
-    assert_eq!(
-        read(&[], &[("VOX_SPEECH_CONTEXT_PYTHON", "python")])
-            .err()
-            .unwrap(),
-        "VOX_SPEECH_CONTEXT_BRIDGE is required when speech context is configured"
     );
     assert!(read(&[], &[("VOX_CHATTERBOX_MIN_FREE_VRAM_MIB", "lots")]).is_ok());
     let error = read(
@@ -161,4 +155,14 @@ fn upload_limits_and_cors_origins_are_checked_before_serving() {
         .unwrap(),
         "Invalid VOX_CORS_ORIGINS"
     );
+}
+
+#[test]
+fn speech_context_runs_when_the_models_directory_holds_its_models() {
+    let models = tempfile::tempdir().unwrap();
+    let flags = ["--models", models.path().to_str().unwrap()];
+    assert!(read(&flags, &[]).unwrap().speech_context.is_none());
+    let directory = models.path().join("speech-context");
+    std::fs::create_dir(&directory).unwrap();
+    assert_eq!(read(&flags, &[]).unwrap().speech_context, Some(directory));
 }

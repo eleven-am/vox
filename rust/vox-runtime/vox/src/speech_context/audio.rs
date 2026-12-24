@@ -1,11 +1,10 @@
-//! The audio of one analysis and the file the worker reads it from.
+//! The audio of one analysis: where it sits in its stream and its samples.
 
-use std::{
-    io::{self, Write},
-    path::Path,
-};
+use std::io;
 
-use vox_stt::{ContextAudio, RecordingContextAudio, SAMPLE_RATE};
+use vox_stt::{ContextAudio, RecordingContextAudio};
+
+use super::{reduce::Audio, sample_time::SAMPLE_RATE};
 
 /// Turn audio from a live stream, or a whole recording.
 pub(super) enum AnalysisAudio {
@@ -13,62 +12,59 @@ pub(super) enum AnalysisAudio {
     Recording(RecordingContextAudio),
 }
 
-/// The file handed to the worker: a temporary WAV of turn audio, or the
-/// recording's own file.
-pub(super) enum AnalysisFile {
-    Live(tempfile::NamedTempFile),
-    Recording(RecordingContextAudio),
-}
-
 impl AnalysisAudio {
-    /// The first sample and the sample count of the audio.
-    pub(super) fn sample_span(&self) -> (u64, u64) {
-        match self {
+    /// Where the audio starts in its stream and how long it is, with the
+    /// duration rounded up to a whole millisecond.
+    pub(super) fn timing(&self) -> Audio {
+        let (start, samples) = match self {
             Self::Live(audio) => (audio.start_sample, audio.pcm.len() as u64),
             Self::Recording(audio) => (0, audio.samples()),
+        };
+        let rate = SAMPLE_RATE as u64;
+        Audio {
+            offset_ms: start.saturating_mul(1000) / rate,
+            duration_ms: samples.saturating_mul(1000).div_ceil(rate),
         }
     }
 
-    /// The file the worker reads, writing turn audio to a temporary WAV.
-    pub(super) async fn prepare(self) -> io::Result<AnalysisFile> {
+    /// The audio as 16 kHz mono samples in `-1.0..=1.0`; reads a recording's
+    /// file, so call it off the async runtime.
+    pub(super) fn into_samples(self) -> io::Result<Vec<f32>> {
         match self {
-            Self::Live(audio) => tokio::task::spawn_blocking(move || write_audio(&audio.pcm))
-                .await
+            Self::Live(audio) => Ok(audio.pcm.into_iter().map(pcm_sample).collect()),
+            Self::Recording(audio) => hound::WavReader::open(audio.path())
                 .map_err(io::Error::other)?
-                .map(AnalysisFile::Live),
-            Self::Recording(audio) => Ok(AnalysisFile::Recording(audio)),
+                .samples::<i16>()
+                .map(|sample| sample.map(pcm_sample).map_err(io::Error::other))
+                .collect(),
         }
     }
 }
 
-impl AnalysisFile {
-    /// The path handed to the worker.
-    pub(super) fn path(&self) -> &Path {
-        match self {
-            Self::Live(file) => file.path(),
-            Self::Recording(file) => file.path(),
-        }
-    }
-
-    /// Whether the file is a whole recording rather than turn audio.
-    pub(super) fn is_recording(&self) -> bool {
-        matches!(self, Self::Recording(_))
-    }
+fn pcm_sample(sample: i16) -> f32 {
+    f32::from(sample) / 32768.0
 }
 
-fn write_audio(pcm: &[i16]) -> io::Result<tempfile::NamedTempFile> {
-    let mut file = tempfile::Builder::new().suffix(".wav").tempfile()?;
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: SAMPLE_RATE,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut writer = hound::WavWriter::new(file.as_file_mut(), spec).map_err(io::Error::other)?;
-    for &sample in pcm {
-        writer.write_sample(sample).map_err(io::Error::other)?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_audio_starts_at_its_session_sample_and_spans_whole_milliseconds() {
+        let audio = AnalysisAudio::Live(ContextAudio {
+            start_sample: 16_000,
+            pcm: vec![0; 24],
+        });
+        let timing = audio.timing();
+        assert_eq!((timing.offset_ms, timing.duration_ms), (1000, 2));
     }
-    writer.finalize().map_err(io::Error::other)?;
-    file.as_file_mut().flush()?;
-    Ok(file)
+
+    #[test]
+    fn live_samples_scale_to_the_unit_range() {
+        let audio = AnalysisAudio::Live(ContextAudio {
+            start_sample: 0,
+            pcm: vec![i16::MIN, 0, 16_384],
+        });
+        assert_eq!(audio.into_samples().unwrap(), [-1.0, 0.0, 0.5]);
+    }
 }

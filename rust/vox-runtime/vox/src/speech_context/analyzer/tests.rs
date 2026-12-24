@@ -1,73 +1,50 @@
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use serde_json::json;
-use tokio::{
-    process::Command,
-    sync::oneshot,
-    time::{timeout, Instant},
+use tokio::{sync::oneshot, time::Instant};
+use vox_stt::ContextAudio;
+
+use super::{Analyzer, Context, Pending};
+use crate::{
+    grpc::struct_json,
+    speech_context::model_fixtures::{models_dir, read_clip},
 };
-use vox_stt::{ContextAudio, SAMPLE_RATE};
 
-use super::{Analyzer, Context, Pending, REQUEST_DEADLINE};
-use crate::grpc::struct_json;
+const SIREN_CLIP: &str = "ced/8.wav";
+const SPEECH_CLIP: &str = "sense/en.wav";
+const PATIENCE: Duration = Duration::from_secs(30);
 
-#[cfg(target_os = "linux")]
-#[tokio::test]
-#[ignore = "requires locally staged SenseVoice and YAMNet assets"]
-async fn staged_analyzers_return_a_context_through_the_rust_bridge() {
-    let directory = tempfile::tempdir().unwrap();
-    let source = directory.path().join("speech.wav");
-    assert!(Command::new("espeak-ng")
-        .arg("-w")
-        .arg(&source)
-        .arg("This recording checks the Vox speech context pipeline.")
-        .status()
-        .await
-        .unwrap()
-        .success());
-    let audio = Command::new("ffmpeg")
-        .args(["-nostdin", "-v", "error", "-i"])
-        .arg(&source)
-        .args(["-ar", "16000", "-ac", "1", "-f", "s16le", "pipe:1"])
-        .output()
-        .await
-        .unwrap();
-    assert!(audio.status.success());
-    let pcm: Vec<_> = audio
-        .stdout
-        .chunks_exact(2)
-        .map(|pair| i16::from_le_bytes(pair.try_into().unwrap()))
-        .collect();
-    assert!(pcm.len() > SAMPLE_RATE as usize);
-    let analyzer = Analyzer::start(
-        std::env::var_os("VOX_SPEECH_CONTEXT_PYTHON")
-            .unwrap()
-            .into(),
-        std::env::var_os("VOX_SPEECH_CONTEXT_BRIDGE")
-            .unwrap()
-            .into(),
-    )
+fn models_directory() -> Option<(PathBuf, PathBuf)> {
+    let models = models_dir()?;
+    Some((models.join("speech-context"), models))
+}
+
+fn live_audio(models: &std::path::Path, clip: &str) -> Option<ContextAudio> {
+    Some(ContextAudio {
+        start_sample: 16_000,
+        pcm: read_clip(models, clip)
+            .into_iter()
+            .map(|sample| (sample * 32768.0) as i16)
+            .collect(),
+    })
+}
+
+fn payload(context: Context) -> serde_json::Value {
+    struct_json(context.into_wire())
+}
+
+async fn wait_for_free_slot(analyzer: &Analyzer) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while analyzer.slot.available_permits() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
     .await
-    .unwrap();
-    let mut pending = analyzer.submit(
-        Some(ContextAudio {
-            start_sample: u64::from(SAMPLE_RATE),
-            pcm,
-        }),
-        REQUEST_DEADLINE,
-    );
-    let context = Pending::ready(Some(&mut pending)).await;
-    let payload = struct_json(context.into_wire());
-    assert_eq!(payload["status"], "complete", "{payload}");
-    assert_eq!(payload["schema_version"], 2);
-    for field in ["emotions", "vocal", "sounds"] {
-        assert!(payload[field].is_array(), "{payload}");
-    }
-    analyzer.shutdown().await;
+    .expect("the abandoned analysis finishes");
 }
 
 #[tokio::test]
-async fn an_expired_analysis_delivers_failure_without_waiting_for_the_worker() {
+async fn an_expired_analysis_delivers_failure_without_waiting_for_the_analysis() {
     let (sender, receiver) = oneshot::channel();
     let mut pending = Pending {
         receiver,
@@ -80,7 +57,7 @@ async fn an_expired_analysis_delivers_failure_without_waiting_for_the_worker() {
     .await
     .unwrap();
     assert_eq!(
-        struct_json(delivered.into_wire()),
+        payload(delivered),
         json!({
             "schema_version": 2, "status": "failed", "unavailable": ["speaker", "sounds"]
         })
@@ -88,110 +65,131 @@ async fn an_expired_analysis_delivers_failure_without_waiting_for_the_worker() {
     drop(sender);
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
-async fn context_bridge_has_one_in_flight_job_and_reuses_the_worker() {
-    let directory = tempfile::tempdir().unwrap();
-    let script = directory.path().join("bridge");
-    std::fs::write(
-        &script,
-        r#"
-printf '{"ready":true}\n'
-while IFS= read -r line; do
-printf '{"schema_version":2,"status":"complete","emotions":[],"vocal":[],"sounds":[]}\n'
-done
-"#,
-    )
-    .unwrap();
-    let analyzer = Analyzer::start("/bin/sh".into(), script).await.unwrap();
-    let audio = || {
-        Some(ContextAudio {
-            start_sample: 16_000,
-            pcm: vec![0; 320],
-        })
-    };
-    let mut first = analyzer.submit_live(audio());
-    let mut second = analyzer.submit_live(audio());
-    assert_eq!(status(Pending::ready(Some(&mut second)).await), "failed");
-    assert_eq!(status(Pending::ready(Some(&mut first)).await), "complete");
-    let mut next = analyzer.submit_live(audio());
-    assert_eq!(status(Pending::ready(Some(&mut next)).await), "complete");
+async fn starting_without_the_model_files_fails() {
+    let empty = tempfile::tempdir().unwrap();
+    assert!(Analyzer::start(empty.path()).await.is_err());
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn shutdown_reaps_the_bridge_while_waiting_for_a_reply() {
-    let directory = tempfile::tempdir().unwrap();
-    let script = directory.path().join("bridge");
-    std::fs::write(
-        &script,
-        r#"
-printf '{"ready":true}\n'
-IFS= read -r line
-IFS= read -r line
-"#,
-    )
-    .unwrap();
-    let analyzer = Analyzer::start("/bin/sh".into(), script).await.unwrap();
-    let audio = || {
-        Some(ContextAudio {
-            start_sample: 0,
-            pcm: vec![0; 320],
-        })
+async fn a_turn_is_analysed_by_both_models_and_placed_at_its_session_time() {
+    let Some((directory, models)) = models_directory() else {
+        return;
     };
-    let mut pending = analyzer.submit(audio(), Duration::ZERO);
-    assert_eq!(status(Pending::ready(Some(&mut pending)).await), "failed");
-    assert_eq!(analyzer.slot.available_permits(), 0);
-    let mut skipped = analyzer.submit_live(audio());
-    assert_eq!(status(Pending::ready(Some(&mut skipped)).await), "failed");
-    timeout(Duration::from_secs(3), analyzer.shutdown())
+    let analyzer = Analyzer::start(&directory).await.unwrap();
+    let mut pending = analyzer.submit(live_audio(&models, SIREN_CLIP), PATIENCE);
+    let context = payload(Pending::ready(Some(&mut pending)).await);
+
+    assert_eq!(context["status"], "complete", "{context}");
+    let siren = context["sounds"]
+        .as_array()
+        .and_then(|sounds| sounds.iter().find(|span| span["label"] == "siren"))
+        .unwrap_or_else(|| panic!("no siren span in {context}"));
+    assert!(siren["start_ms"].as_u64().unwrap() >= 1000, "{context}");
+    analyzer.shutdown();
+}
+
+#[tokio::test]
+async fn speech_gets_a_speaker_track_even_when_no_label_applies() {
+    let Some((directory, models)) = models_directory() else {
+        return;
+    };
+    let analyzer = Analyzer::start(&directory).await.unwrap();
+    let mut pending = analyzer.submit(live_audio(&models, SPEECH_CLIP), PATIENCE);
+    let context = payload(Pending::ready(Some(&mut pending)).await);
+
+    assert_eq!(context["status"], "complete", "{context}");
+    for track in ["emotions", "vocal", "sounds"] {
+        assert!(context[track].is_array(), "{context}");
+    }
+    analyzer.shutdown();
+}
+
+#[tokio::test]
+async fn one_analysis_is_in_flight_and_the_next_waits_for_it() {
+    let Some((directory, models)) = models_directory() else {
+        return;
+    };
+    let analyzer = Analyzer::start(&directory).await.unwrap();
+    let mut first = analyzer.submit(live_audio(&models, SIREN_CLIP), PATIENCE);
+    let mut second = analyzer.submit(live_audio(&models, SIREN_CLIP), PATIENCE);
+    assert_eq!(
+        payload(Pending::ready(Some(&mut second)).await)["status"],
+        "failed"
+    );
+    assert_eq!(
+        payload(Pending::ready(Some(&mut first)).await)["status"],
+        "complete"
+    );
+    wait_for_free_slot(&analyzer).await;
+    let mut next = analyzer.submit(live_audio(&models, SIREN_CLIP), PATIENCE);
+    assert_eq!(
+        payload(Pending::ready(Some(&mut next)).await)["status"],
+        "complete"
+    );
+    analyzer.shutdown();
+}
+
+#[tokio::test]
+async fn no_audio_gives_a_failed_context() {
+    let Some((directory, _)) = models_directory() else {
+        return;
+    };
+    let analyzer = Analyzer::start(&directory).await.unwrap();
+    let mut pending = analyzer.submit_live(None);
+    assert_eq!(
+        payload(Pending::ready(Some(&mut pending)).await)["status"],
+        "failed"
+    );
+    assert_eq!(
+        payload(analyzer.analyze_recording(None).await)["status"],
+        "failed"
+    );
+    analyzer.shutdown();
+}
+
+#[tokio::test]
+async fn a_missed_request_deadline_fails_while_the_analysis_still_holds_the_slot() {
+    let Some((directory, models)) = models_directory() else {
+        return;
+    };
+    let analyzer = Analyzer::start_with_deadline(&directory, Duration::from_millis(1))
         .await
         .unwrap();
-    assert!(analyzer.process.lock().await.is_none());
-    assert_eq!(status(Pending::ready(Some(&mut pending)).await), "failed");
-    assert_eq!(status(analyzer.analyze_recording(None).await), "failed");
+    let mut late = analyzer.submit(live_audio(&models, SIREN_CLIP), PATIENCE);
+    assert_eq!(
+        payload(Pending::ready(Some(&mut late)).await)["status"],
+        "failed"
+    );
+    assert_eq!(analyzer.slot.available_permits(), 0);
+    let mut refused = analyzer.submit(live_audio(&models, SIREN_CLIP), PATIENCE);
+    assert_eq!(
+        payload(Pending::ready(Some(&mut refused)).await)["status"],
+        "failed"
+    );
+    wait_for_free_slot(&analyzer).await;
+    analyzer.shutdown();
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn a_worker_request_timeout_reaps_the_bridge_and_allows_the_next_analysis() {
-    let directory = tempfile::tempdir().unwrap();
-    let script = directory.path().join("bridge");
-    std::fs::write(
-        &script,
-        r#"
-if [ ! -e "$0.started" ]; then
-: > "$0.started"
-printf '{"ready":true}\n'
-IFS= read -r line
-IFS= read -r line
-else
-printf '{"ready":true}\n'
-IFS= read -r line
-printf '{"schema_version":2,"status":"complete","emotions":[],"vocal":[],"sounds":[]}\n'
-fi
-"#,
-    )
-    .unwrap();
-    let analyzer =
-        Analyzer::start_with_deadline("/bin/sh".into(), script, Duration::from_millis(100))
-            .await
-            .unwrap();
-    let audio = || {
-        Some(ContextAudio {
-            start_sample: 0,
-            pcm: vec![0; 320],
-        })
+async fn shutdown_fails_the_analysis_in_flight_and_refuses_new_ones() {
+    let Some((directory, models)) = models_directory() else {
+        return;
     };
-    let budget = Duration::from_secs(3);
-    let mut first = analyzer.submit(audio(), budget);
-    assert_eq!(status(Pending::ready(Some(&mut first)).await), "failed");
-    assert!(analyzer.process.lock().await.is_none());
-    let mut next = analyzer.submit(audio(), budget);
-    assert_eq!(status(Pending::ready(Some(&mut next)).await), "complete");
-    analyzer.shutdown().await;
-}
-
-fn status(context: Context) -> serde_json::Value {
-    struct_json(context.into_wire())["status"].clone()
+    let analyzer = Analyzer::start(&directory).await.unwrap();
+    let mut in_flight = analyzer.submit(live_audio(&models, SIREN_CLIP), PATIENCE);
+    analyzer.shutdown();
+    assert_eq!(
+        payload(Pending::ready(Some(&mut in_flight)).await)["status"],
+        "failed"
+    );
+    let mut refused = analyzer.submit(live_audio(&models, SIREN_CLIP), PATIENCE);
+    assert_eq!(
+        payload(Pending::ready(Some(&mut refused)).await)["status"],
+        "failed"
+    );
+    assert_eq!(
+        payload(analyzer.analyze_recording(None).await)["status"],
+        "failed"
+    );
 }

@@ -12,6 +12,7 @@ use super::{cli::Serve, cli::ServeArgs, rtc, Environment};
 
 const CHATTERBOX_WORKER: &str = "/usr/local/bin/vox-chatterbox-cuda-worker";
 const BUNDLED_DEFAULT_VOICE: &str = "default-voice.wav";
+const SPEECH_CONTEXT_MODELS: &str = "speech-context";
 
 /// Everything `vox serve` runs with.
 pub struct Server {
@@ -27,8 +28,9 @@ pub struct Server {
     pub voice_directory: Option<PathBuf>,
     /// Chatterbox, when a reference voice or voice storage needs it.
     pub chatterbox: Option<Chatterbox>,
-    /// The speech-context analyzer bridge, when configured.
-    pub speech_context: Option<Bridge>,
+    /// The directory of the speech-context models, when the models directory
+    /// has them.
+    pub speech_context: Option<PathBuf>,
     /// The annotation analyzer bridge, when configured.
     pub annotation: Option<Bridge>,
     /// RTC network settings.
@@ -38,7 +40,8 @@ pub struct Server {
     pub trace_interruptions: bool,
 }
 
-/// A Python analyzer: the interpreter and the bridge script it runs.
+/// The Python annotation analyzer: the interpreter and the bridge script it
+/// runs.
 pub struct Bridge {
     /// The Python interpreter.
     pub python: PathBuf,
@@ -60,7 +63,7 @@ impl Server {
     ///
     /// A missing `$VOX_HOME` is created when voice storage uses it. Fails for
     /// invalid flags or values (including the upload limit, CORS origins and
-    /// TURN credentials, which the HTTP and RTC owners check), for analyzer
+    /// TURN credentials, which the HTTP and RTC owners check), for annotation
     /// settings given by halves, and for a non-loopback listen address or
     /// voice directory without an API key.
     pub fn read(args: ServeArgs, environment: &Environment) -> Result<Self, Box<dyn Error>> {
@@ -77,7 +80,7 @@ impl Server {
             return Err("VOX_API_KEY is required for a non-loopback listen address".into());
         }
         let voice_directory = voice_directory(environment, api_key.as_deref())?;
-        let speech_context = speech_context(environment)?;
+        let speech_context = speech_context(&flags.models);
         let cors_origins = environment.unicode("VOX_CORS_ORIGINS").unwrap_or_default();
         vox::http::check_cors_origins(&cors_origins)?;
         let chatterbox = chatterbox(environment, &flags, voice_directory.is_some())?;
@@ -112,17 +115,11 @@ fn annotation(environment: &Environment) -> Result<Option<Bridge>, Box<dyn Error
     }
 }
 
-fn speech_context(environment: &Environment) -> Result<Option<Bridge>, Box<dyn Error>> {
-    let Some(python) = environment.os("VOX_SPEECH_CONTEXT_PYTHON") else {
-        return Ok(None);
-    };
-    let script = environment
-        .os("VOX_SPEECH_CONTEXT_BRIDGE")
-        .ok_or("VOX_SPEECH_CONTEXT_BRIDGE is required when speech context is configured")?;
-    Ok(Some(Bridge {
-        python: python.into(),
-        script: script.into(),
-    }))
+/// The speech-context models, which run whenever the models directory holds
+/// them.
+fn speech_context(models: &Path) -> Option<PathBuf> {
+    let directory = models.join(SPEECH_CONTEXT_MODELS);
+    directory.is_dir().then_some(directory)
 }
 
 /// Saved-voice directory, as in Python Vox: `VOX_VOICE_DIRECTORY`, otherwise

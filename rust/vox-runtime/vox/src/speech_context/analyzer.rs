@@ -1,60 +1,56 @@
-//! The analyzer: one in-flight analysis on a restartable worker, with
-//! deadlines that deliver a failed context instead of waiting.
+//! The analyzer: one in-flight analysis on the native models, with deadlines
+//! that deliver a failed context instead of waiting.
 
-use std::{io, path::PathBuf, sync::Arc, time::Duration};
+use std::{io, path::Path, sync::Arc, time::Duration};
 
 use tokio::{
-    sync::{oneshot, watch, Mutex, Semaphore},
+    sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore},
     time::{timeout, Instant},
 };
-use vox_stt::{ContextAudio, RecordingContextAudio, SAMPLE_RATE};
+use vox_stt::{ContextAudio, RecordingContextAudio};
 
-use super::{audio::AnalysisAudio, bridge::Bridge, context::Context};
+use super::{audio::AnalysisAudio, context::Context, models::Models};
 
 const REQUEST_DEADLINE: Duration = Duration::from_secs(12);
 const RECORDING_DEADLINE: Duration = Duration::from_secs(50);
 
-/// Runs speech context analysis on a worker it restarts after a failure;
-/// analyses submitted while one is in flight fail immediately.
+/// Runs speech context analysis on the native models; analyses submitted
+/// while one is in flight fail immediately.
 pub(crate) struct Analyzer {
-    python: PathBuf,
-    script: PathBuf,
-    process: Mutex<Option<Bridge>>,
+    models: Arc<Models>,
     slot: Arc<Semaphore>,
     closed: watch::Sender<bool>,
     request_deadline: Duration,
 }
 
 impl Analyzer {
-    /// Starts the worker `script` with `python`, failing when it does not
-    /// become ready within 30 seconds.
-    pub(crate) async fn start(python: PathBuf, script: PathBuf) -> io::Result<Arc<Self>> {
-        Self::start_with_deadline(python, script, REQUEST_DEADLINE).await
+    /// Loads the speech-context models from `directory`, failing when a model
+    /// file is missing or unusable.
+    pub(crate) async fn start(directory: &Path) -> io::Result<Arc<Self>> {
+        Self::start_with_deadline(directory, REQUEST_DEADLINE).await
     }
 
     async fn start_with_deadline(
-        python: PathBuf,
-        script: PathBuf,
+        directory: &Path,
         request_deadline: Duration,
     ) -> io::Result<Arc<Self>> {
-        let process = Bridge::start(&python, &script).await?;
+        let directory = directory.to_path_buf();
+        let models = tokio::task::spawn_blocking(move || Models::load(&directory))
+            .await
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)?;
         Ok(Arc::new(Self {
-            python,
-            script,
-            process: Mutex::new(Some(process)),
+            models: Arc::new(models),
             slot: Arc::new(Semaphore::new(1)),
             closed: watch::channel(false).0,
             request_deadline,
         }))
     }
 
-    /// Refuses new analyses, fails the one in flight, and stops the worker.
-    pub(crate) async fn shutdown(&self) {
+    /// Refuses new analyses and fails the one in flight.
+    pub(crate) fn shutdown(&self) {
         self.slot.close();
         self.closed.send_replace(true);
-        if let Some(mut bridge) = self.process.lock().await.take() {
-            bridge.stop().await;
-        }
     }
 
     /// Starts analysing one turn's audio within the live metadata budget;
@@ -94,8 +90,7 @@ impl Analyzer {
         if let (Some(audio), Ok(slot)) = (audio, self.slot.clone().try_acquire_owned()) {
             let analyzer = Arc::clone(self);
             tokio::spawn(async move {
-                let context = analyzer.analyze(audio, request_deadline).await;
-                drop(slot);
+                let context = analyzer.analyze(audio, request_deadline, slot).await;
                 let _ = sender.send(context);
             });
         }
@@ -105,63 +100,41 @@ impl Analyzer {
         }
     }
 
-    async fn analyze(&self, audio: AnalysisAudio, request_deadline: Duration) -> Context {
-        let mut closed = self.closed.subscribe();
-        let result = tokio::select! {
-            biased;
-            _ = closed.wait_for(|closed| *closed) => return Context::failed(),
-            result = self.request(audio, request_deadline) => result,
-        };
-        result.unwrap_or_else(|_| Context::failed())
-    }
-
-    async fn request(
+    async fn analyze(
         &self,
         audio: AnalysisAudio,
         request_deadline: Duration,
-    ) -> io::Result<Context> {
-        let recording_deadline = matches!(&audio, AnalysisAudio::Recording(_))
-            .then(|| Instant::now() + request_deadline);
-        let (start, samples) = audio.sample_span();
-        let offset_ms = start.saturating_mul(1000) / u64::from(SAMPLE_RATE);
-        let end_ms = start
-            .saturating_add(samples)
-            .saturating_mul(1000)
-            .div_ceil(u64::from(SAMPLE_RATE));
-        let file = audio.prepare().await?;
-        let mut process = self.process.lock().await;
-        if *self.closed.borrow() {
-            return Err(io::Error::other("speech context analyzer is closed"));
+        slot: OwnedSemaphorePermit,
+    ) -> Context {
+        let mut closed = self.closed.subscribe();
+        tokio::select! {
+            biased;
+            _ = closed.wait_for(|closed| *closed) => Context::failed(),
+            context = self.run(audio, request_deadline, slot) => context,
         }
-        if process.is_none() {
-            let start = Bridge::start(&self.python, &self.script);
-            let bridge = if let Some(deadline) = recording_deadline {
-                tokio::time::timeout_at(deadline, start)
-                    .await
-                    .map_err(io::Error::other)??
-            } else {
-                start.await?
-            };
-            *process = Some(bridge);
-        }
-        let bridge = process.as_mut().unwrap();
-        let remaining = recording_deadline.map_or(request_deadline, |deadline| {
-            deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// Runs the analysis on a blocking thread. The thread keeps `slot` until
+    /// it finishes, so an analysis that outlives its deadline still counts as
+    /// in flight.
+    async fn run(
+        &self,
+        audio: AnalysisAudio,
+        request_deadline: Duration,
+        slot: OwnedSemaphorePermit,
+    ) -> Context {
+        let models = Arc::clone(&self.models);
+        let analysis = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            models.analyze(audio)
         });
-        let result = timeout(
-            remaining,
-            bridge.analyze(file.path(), offset_ms, file.is_recording()),
-        )
-        .await;
-        match result {
-            Ok(Ok(context)) if context.valid(offset_ms, end_ms) => Ok(context),
-            _ => {
-                bridge.stop().await;
-                *process = None;
-                Err(io::Error::other(
-                    "speech context worker did not return valid results",
-                ))
+        match timeout(request_deadline, analysis).await {
+            Ok(Ok(Ok(context))) => context,
+            Ok(Ok(Err(error))) => {
+                tracing::warn!("Speech context analysis failed: {error}");
+                Context::failed()
             }
+            _ => Context::failed(),
         }
     }
 }

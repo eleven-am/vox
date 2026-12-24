@@ -174,14 +174,14 @@ impl Vox {
         self.tts.kokoro()
     }
 
-    /// Starts the Python speech-context analyzer, running `bridge` with
-    /// `python`. Fails when the analyzer process cannot start.
+    /// Loads the speech-context models from `directory` and starts analysing
+    /// turns and recordings with them. Fails when a model file is missing or
+    /// unusable.
     pub async fn configure_speech_context(
         &mut self,
-        python: std::path::PathBuf,
-        bridge: std::path::PathBuf,
+        directory: &std::path::Path,
     ) -> std::io::Result<()> {
-        self.speech_context = Some(speech_context::Analyzer::start(python, bridge).await?);
+        self.speech_context = Some(speech_context::Analyzer::start(directory).await?);
         Ok(())
     }
 
@@ -190,7 +190,7 @@ impl Vox {
         self.tts.shutdown();
         self.stt.shutdown();
         if let Some(analyzer) = &self.speech_context {
-            analyzer.shutdown().await;
+            analyzer.shutdown();
         }
         if let Some(analyzer) = &self.annotation {
             analyzer.shutdown().await;

@@ -2,6 +2,7 @@
 //! model.
 
 mod analyzer;
+mod bridge;
 mod result;
 
 pub(crate) use analyzer::Analyzer;
