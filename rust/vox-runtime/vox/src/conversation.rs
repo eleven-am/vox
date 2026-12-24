@@ -99,6 +99,7 @@ pub(crate) async fn run(
             _ => Error::Unavailable(error.to_string().into()),
         })?;
     let evidence = input.evidence_control();
+    let trace_interruption = vox.trace_interruptions;
     let mut audio = AudioFeed::new(input);
     let (tts_events, tts) = mpsc::channel(1);
     publish(&output, session_created(&vox, &voice, &settings)?).await?;
@@ -117,8 +118,7 @@ pub(crate) async fn run(
         generations: HashSet::new(),
         next_candidate: 0,
         turn: TurnText::default(),
-        trace_interruption: std::env::var_os("VOX_LIVE_GRPC_TRACE_EVIDENCE")
-            .is_some_and(|value| value == "1"),
+        trace_interruption,
     };
     session.drive(commands, &mut audio, stt, tts).await
 }

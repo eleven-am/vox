@@ -78,7 +78,16 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
     let grpc = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", http.local_addr().unwrap());
     let grpc_url = format!("http://{}", grpc.local_addr().unwrap());
-    let rtc = vox::rtc::Rtc::from_env(engine.clone(), smart_turn.clone()).unwrap();
+    let rtc = vox::rtc::Rtc::new(
+        engine.clone(),
+        smart_turn.clone(),
+        vox::rtc::Settings {
+            udp: "0.0.0.0:0".parse().unwrap(),
+            ice: vox::rtc::Ice::default(),
+            trace_negotiation: false,
+        },
+    )
+    .unwrap();
     let app = vox::http::with_request_policy(
         vox::http::router(engine.clone(), Some(KEY.into()), UPLOAD_BYTES)
             .unwrap()

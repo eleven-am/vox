@@ -13,10 +13,7 @@ pub(crate) mod capture;
 mod line;
 mod redact;
 
-use std::{
-    env,
-    io::{self, IsTerminal, Write},
-};
+use std::io::{self, Write};
 
 use tracing::{level_filters::LevelFilter, Subscriber};
 use tracing_subscriber::{layer::SubscriberExt, Registry};
@@ -42,16 +39,6 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Reads `VOX_LOG_LEVEL` and `VOX_LOG_FORMAT`, resolving `auto` against
-    /// whether stdout is a terminal.
-    pub fn from_env() -> Self {
-        Self::parse(
-            env::var("VOX_LOG_LEVEL").ok().as_deref(),
-            env::var("VOX_LOG_FORMAT").ok().as_deref(),
-            io::stdout().is_terminal(),
-        )
-    }
-
     /// Resolves raw setting values the way Python Vox does: missing or
     /// unrecognized values become `INFO` and `auto`.
     pub fn parse(level: Option<&str>, format: Option<&str>, terminal: bool) -> Self {
@@ -62,10 +49,10 @@ impl Settings {
     }
 }
 
-/// Installs [`subscriber`] writing to stdout with [`Settings::from_env`] as
-/// the process-wide default. Fails if a global subscriber is already set.
-pub fn init() -> Result<(), tracing::subscriber::SetGlobalDefaultError> {
-    tracing::subscriber::set_global_default(subscriber(Settings::from_env(), io::stdout()))
+/// Installs [`subscriber`] writing to stdout with `settings` as the
+/// process-wide default. Fails if a global subscriber is already set.
+pub fn init(settings: Settings) -> Result<(), tracing::subscriber::SetGlobalDefaultError> {
+    tracing::subscriber::set_global_default(subscriber(settings, io::stdout()))
 }
 
 /// A subscriber that writes one line per enabled event to `output` in the

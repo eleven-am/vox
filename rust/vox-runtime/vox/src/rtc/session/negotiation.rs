@@ -41,7 +41,7 @@ impl Session {
         let ice = self.rtc.registry.server_ice()?;
         let (callback, callbacks) = mpsc::channel(128);
         let (peer, answer) =
-            Peer::answer(description, generation, ice, self.rtc.udp, callback).await?;
+            Peer::answer(description, generation, ice, self.rtc.network, callback).await?;
         let candidates = std::mem::take(&mut self.remote_candidates);
         for (candidate_generation, candidate) in candidates {
             if candidate_generation == generation {

@@ -1,74 +1,58 @@
-use std::env;
-
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
 
 use crate::{conversation::Error, grpc::wire};
 
-#[derive(Default)]
 /// The STUN and TURN servers given to browsers and used by the server peer.
-pub(super) struct Ice {
-    stun: Vec<String>,
-    turn: Vec<String>,
-    server_stun: Option<Vec<String>>,
-    server_turn: Option<Vec<String>>,
-    auth: Option<TurnAuth>,
+#[derive(Default)]
+pub struct Ice {
+    /// STUN URLs for the browser.
+    pub stun: Vec<String>,
+    /// TURN URLs for the browser.
+    pub turn: Vec<String>,
+    /// STUN URLs for the server peer; `None` uses the browser's.
+    pub server_stun: Option<Vec<String>>,
+    /// TURN URLs for the server peer; `None` uses the browser's.
+    pub server_turn: Option<Vec<String>>,
+    /// The credentials every TURN URL is used with.
+    pub auth: Option<TurnAuth>,
 }
 
-enum TurnAuth {
+/// How TURN credentials are issued.
+pub enum TurnAuth {
+    /// One username and credential for every client.
     Fixed {
+        /// The TURN username.
         username: String,
+        /// The TURN credential.
         credential: String,
     },
+    /// Time-limited credentials signed with a secret shared with the TURN
+    /// server, valid for `ttl` seconds.
     Shared {
+        /// The shared signing secret.
         secret: String,
+        /// Seconds each issued credential stays valid; positive.
         ttl: u64,
     },
 }
 
 impl Ice {
-    /// Reads the `VOX_RTC_*` server and TURN credential settings; TURN URLs
-    /// without credentials are rejected.
-    pub(super) fn from_env() -> Result<Self, std::io::Error> {
-        let stun = optional_urls("VOX_RTC_STUN_URLS").unwrap_or_default();
-        let turn = optional_urls("VOX_RTC_TURN_URLS").unwrap_or_default();
-        let server_stun = optional_urls("VOX_RTC_SERVER_STUN_URLS");
-        let server_turn = optional_urls("VOX_RTC_SERVER_TURN_URLS");
-        let auth = match (
-            nonempty("VOX_RTC_TURN_USERNAME"),
-            nonempty("VOX_RTC_TURN_CREDENTIAL"),
-            nonempty("VOX_RTC_TURN_SECRET"),
-        ) {
-            (Some(username), Some(credential), _) => Some(TurnAuth::Fixed {
-                username,
-                credential,
-            }),
-            (_, _, Some(secret)) => {
-                let ttl = nonempty("VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS")
-                    .unwrap_or_else(|| "3600".into())
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|ttl| *ttl > 0)
-                    .ok_or_else(|| std::io::Error::other("Invalid TURN credential TTL"))?;
-                Some(TurnAuth::Shared { secret, ttl })
-            }
-            _ => None,
-        };
-        if auth.is_none()
-            && (!turn.is_empty() || server_turn.as_ref().is_some_and(|urls| !urls.is_empty()))
+    /// Checks that every configured TURN URL has credentials to go with it.
+    pub(super) fn check(&self) -> Result<(), std::io::Error> {
+        if self.auth.is_none()
+            && (!self.turn.is_empty()
+                || self
+                    .server_turn
+                    .as_ref()
+                    .is_some_and(|urls| !urls.is_empty()))
         {
             return Err(std::io::Error::other(
                 "TURN URLs require static credentials or VOX_RTC_TURN_SECRET",
             ));
         }
-        Ok(Self {
-            stun,
-            turn,
-            server_stun,
-            server_turn,
-            auth,
-        })
+        Ok(())
     }
 
     /// The ICE servers for the browser, with TURN credentials valid at `now`.
@@ -128,19 +112,4 @@ impl Ice {
         }
         Ok(servers)
     }
-}
-
-fn optional_urls(name: &str) -> Option<Vec<String>> {
-    env::var(name).ok().map(|value| {
-        value
-            .split(',')
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-            .map(str::to_owned)
-            .collect()
-    })
-}
-
-fn nonempty(name: &str) -> Option<String> {
-    env::var(name).ok().filter(|value| !value.trim().is_empty())
 }

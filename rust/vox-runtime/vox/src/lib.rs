@@ -39,6 +39,7 @@ pub struct Vox {
     memory_probe: tokio::sync::Mutex<()>,
     speech_context: Option<std::sync::Arc<speech_context::Analyzer>>,
     annotation: Option<std::sync::Arc<annotation::Analyzer>>,
+    trace_interruptions: bool,
 }
 
 pub struct ChatterboxVoice {
@@ -134,6 +135,7 @@ impl Vox {
             memory_probe: tokio::sync::Mutex::new(()),
             speech_context: None,
             annotation: None,
+            trace_interruptions: false,
         })
     }
 
@@ -159,6 +161,12 @@ impl Vox {
         if let Some(analyzer) = &self.annotation {
             analyzer.shutdown().await;
         }
+    }
+
+    /// Logs the evidence each conversation interruption candidate is decided
+    /// on, with the candidate's age and remaining hold.
+    pub fn trace_interruptions(&mut self) {
+        self.trace_interruptions = true;
     }
 
     pub async fn configure_annotation(

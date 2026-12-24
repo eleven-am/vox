@@ -1,5 +1,5 @@
 //! Command line of the `vox` binary, mirroring Python Vox's `vox serve`
-//! flags and their environment variables.
+//! flags and the environment variables clap reads for them.
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
