@@ -8,13 +8,20 @@ use std::{
 
 use vox_sensevoice::{Error, Recognizer};
 
-fn models_dir() -> Option<PathBuf> {
-    std::env::var_os("VOX_CONTEXT_MODELS").map(PathBuf::from)
+fn models_dir() -> PathBuf {
+    std::env::var_os("VOX_CONTEXT_MODELS")
+        .map(PathBuf::from)
+        .expect("VOX_CONTEXT_MODELS must name the speech-context models directory")
 }
 
 fn read_clip(models: &Path, name: &str) -> Vec<f32> {
     let mut reader =
         hound::WavReader::open(models.join("fixtures").join(name)).expect("fixture clip opens");
+    let spec = reader.spec();
+    assert_eq!(
+        (spec.channels, spec.sample_rate, spec.bits_per_sample),
+        (1, 16_000, 16)
+    );
     reader
         .samples::<i16>()
         .map(|sample| f32::from(sample.expect("fixture sample decodes")) / 32768.0)
@@ -49,8 +56,9 @@ fn a_thread_count_beyond_the_engine_range_is_invalid_input() {
 }
 
 #[test]
+#[ignore = "requires VOX_CONTEXT_MODELS"]
 fn a_speech_clip_decodes_to_json_with_emotion_and_event_tags() {
-    let Some(models) = models_dir() else { return };
+    let models = models_dir();
     let recognizer = load(&models, 3);
     let clip = read_clip(&models, "sense/en.wav");
 
@@ -61,8 +69,9 @@ fn a_speech_clip_decodes_to_json_with_emotion_and_event_tags() {
 }
 
 #[test]
+#[ignore = "requires VOX_CONTEXT_MODELS"]
 fn one_recognizer_decodes_from_several_threads() {
-    let Some(models) = models_dir() else { return };
+    let models = models_dir();
     let recognizer = load(&models, 1);
     let clip = read_clip(&models, "sense/en.wav");
 

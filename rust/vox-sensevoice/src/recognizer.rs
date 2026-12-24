@@ -14,7 +14,6 @@ use crate::Error;
 pub const SAMPLE_RATE: usize = 16_000;
 
 const FEATURE_DIM: i32 = 80;
-const MAX_ACTIVE_PATHS: i32 = 4;
 
 /// An offline SenseVoice recognizer.
 ///
@@ -44,10 +43,9 @@ impl Recognizer {
     /// `tokens`, detecting the language and applying inverse text
     /// normalisation, on `threads` CPU threads.
     ///
-    /// The C configuration is built from zeroed memory: every field is an
-    /// integer, a float or a pointer, for which all-zero bytes mean "unset".
-    /// The strings assigned to it outlive the creation call, which copies what
-    /// it keeps.
+    /// Fails with [`Error::InvalidInput`] when a path is not valid text without
+    /// NUL bytes or `threads` exceeds the engine's range, and with
+    /// [`Error::Engine`] when the engine rejects the model.
     pub fn create(model: &Path, tokens: &Path, threads: usize) -> Result<Self, Error> {
         let model = path_c_string(model)?;
         let tokens = path_c_string(tokens)?;
@@ -57,7 +55,7 @@ impl Recognizer {
         let threads = i32::try_from(threads)
             .map_err(|_| Error::InvalidInput("thread count out of range".into()))?;
 
-        let mut config: sys::OfflineRecognizerConfig = unsafe { std::mem::zeroed() };
+        let mut config = unset_config();
         config.feat_config.sample_rate = SAMPLE_RATE as i32;
         config.feat_config.feature_dim = FEATURE_DIM;
         config.model_config.sense_voice.model = model.as_ptr();
@@ -67,10 +65,8 @@ impl Recognizer {
         config.model_config.num_threads = threads;
         config.model_config.provider = provider.as_ptr();
         config.decoding_method = decoding_method.as_ptr();
-        config.max_active_paths = MAX_ACTIVE_PATHS;
 
-        let handle = unsafe { sys::SherpaOnnxCreateOfflineRecognizer(&config) };
-        NonNull::new(handle.cast_mut())
+        create_handle(&config)
             .map(|handle| Self { handle })
             .ok_or(Error::Engine)
     }
@@ -142,6 +138,23 @@ impl Drop for Stream<'_> {
     fn drop(&mut self) {
         unsafe { sys::SherpaOnnxDestroyOfflineStream(self.handle.as_ptr().cast_const()) }
     }
+}
+
+/// A C configuration with every field unset.
+///
+/// Invariants: every field is an integer, a float or a pointer, for which
+/// all-zero bytes mean "unset".
+fn unset_config() -> sys::OfflineRecognizerConfig {
+    unsafe { std::mem::zeroed() }
+}
+
+/// Creates the engine's recognizer from `config`, or `None` when it refuses.
+///
+/// Invariants: the strings `config` points to outlive the call, which copies
+/// what it keeps.
+fn create_handle(config: &sys::OfflineRecognizerConfig) -> Option<NonNull<sys::OfflineRecognizer>> {
+    let handle = unsafe { sys::SherpaOnnxCreateOfflineRecognizer(config) };
+    NonNull::new(handle.cast_mut())
 }
 
 fn path_c_string(path: &Path) -> Result<CString, Error> {
