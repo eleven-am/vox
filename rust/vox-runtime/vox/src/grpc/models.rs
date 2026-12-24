@@ -32,13 +32,12 @@ impl ModelService for Service {
         request: Request<wire::PullRequest>,
     ) -> Result<Response<Self::PullStream>, Status> {
         let request = self.authorized(request)?;
-        let progress = self
-            .vox
+        self.vox
             .pull_status(&request.name)
             .map_err(super::model_selection_status)?;
         Ok(Response::new(tokio_stream::iter(std::iter::once(Ok(
             wire::PullProgress {
-                status: progress.status.into(),
+                status: crate::models::Completed::STATUS.into(),
                 ..Default::default()
             },
         )))))

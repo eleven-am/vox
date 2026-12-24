@@ -184,9 +184,9 @@ impl Catalog {
     /// Models are bundled with the server, so pulling a bundled model reports
     /// success at once, as Python Vox does for a model already present. A name
     /// the catalog does not hold is [`SelectionError::Missing`].
-    fn pull_status(&self, name: &str) -> Result<PullStatus, SelectionError> {
+    fn pull_status(&self, name: &str) -> Result<Completed, SelectionError> {
         self.find(name).ok_or(SelectionError::Missing)?;
-        Ok(PullStatus { status: "success" })
+        Ok(Completed)
     }
 
     fn find(&self, name: &str) -> Option<&BundledModel> {
@@ -262,7 +262,10 @@ mod tests {
             catalog.select(speech::PARAKEET_MODEL, Kind::Tts),
             Err(SelectionError::WrongKind(Kind::Tts))
         );
-        assert_eq!(catalog.pull_status("kokoro").unwrap().status, "success");
+        assert_eq!(
+            serde_json::to_value(catalog.pull_status("kokoro").unwrap()).unwrap(),
+            serde_json::json!({"status": "success"})
+        );
         assert_eq!(
             catalog.pull_status("whisper").err(),
             Some(SelectionError::Missing)
@@ -328,7 +331,7 @@ impl Vox {
     }
 
     /// Answers a model pull from any transport; see [`Catalog::pull_status`].
-    pub(crate) fn pull_status(&self, name: &str) -> Result<PullStatus, SelectionError> {
+    pub(crate) fn pull_status(&self, name: &str) -> Result<Completed, SelectionError> {
         self.catalog.pull_status(name)
     }
 
@@ -350,7 +353,20 @@ impl Vox {
     }
 }
 
-#[derive(Serialize)]
-pub(crate) struct PullStatus {
-    pub status: &'static str,
+/// A model operation that finished at once, such as pulling or trimming a
+/// bundled model; it serializes as `{"status":"success"}`.
+pub(crate) struct Completed;
+
+impl Completed {
+    /// The status every completed operation reports.
+    pub(crate) const STATUS: &'static str = "success";
+}
+
+impl Serialize for Completed {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut status = serializer.serialize_struct("Completed", 1)?;
+        status.serialize_field("status", Self::STATUS)?;
+        status.end()
+    }
 }

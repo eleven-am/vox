@@ -163,13 +163,16 @@ impl Vox {
     /// Bundled models keep their weights resident, so a loaded model cannot be
     /// trimmed and an unloaded one has nothing to trim. A name the catalog does
     /// not hold is a missing model.
-    pub(crate) fn trim_model(&self, name: &str) -> Result<TrimmedModel, crate::speech::Error> {
-        self.bundled_model(name)
+    pub(crate) fn trim_model(
+        &self,
+        name: &str,
+    ) -> Result<crate::models::Completed, crate::speech::Error> {
+        let model = self
+            .bundled_model(name)
             .ok_or(crate::speech::Error::ModelSelection(
                 crate::models::SelectionError::Missing,
             ))?;
-        let name = crate::models::canonical_name(name);
-        let resident = name.rsplit_once(':').is_some_and(|(family, tag)| {
+        let resident = model.name.rsplit_once(':').is_some_and(|(family, tag)| {
             self.loaded_models()
                 .models
                 .iter()
@@ -180,13 +183,8 @@ impl Vox {
                 "This model cannot trim memory without unloading its weights",
             ));
         }
-        Ok(TrimmedModel { status: "success" })
+        Ok(crate::models::Completed)
     }
-}
-
-#[derive(Serialize)]
-pub(crate) struct TrimmedModel {
-    status: &'static str,
 }
 
 #[derive(Serialize)]

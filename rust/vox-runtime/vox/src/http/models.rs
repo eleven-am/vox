@@ -118,7 +118,7 @@ async fn unload_idle(State(app): State<App>) -> Result<Json<system::UnloadedMode
 async fn trim(
     State(app): State<App>,
     Path(name): Path<String>,
-) -> Result<Json<system::TrimmedModel>, ApiError> {
+) -> Result<Json<crate::models::Completed>, ApiError> {
     let Some(name) = name.strip_suffix("/trim") else {
         return Err(ApiError::new(
             StatusCode::METHOD_NOT_ALLOWED,
