@@ -101,6 +101,34 @@ fn analyzer_bridges_and_chatterbox_settings_are_validated() {
     assert_eq!(chatterbox.reference_wav, Some(PathBuf::from("/voice.wav")));
 }
 
+fn models_with_default_voice() -> tempfile::TempDir {
+    let models = tempfile::tempdir().unwrap();
+    std::fs::create_dir(models.path().join("chatterbox")).unwrap();
+    std::fs::write(models.path().join("chatterbox/default-voice.wav"), b"wav").unwrap();
+    models
+}
+
+#[test]
+fn bundled_default_voice_is_the_reference_unless_the_environment_names_one() {
+    let models = models_with_default_voice();
+    let flags = ["--models", models.path().to_str().unwrap()];
+    let bundled = models.path().join("chatterbox/default-voice.wav");
+    let chatterbox = read(&flags, &[]).unwrap().chatterbox.unwrap();
+    assert_eq!(chatterbox.reference_wav, Some(bundled));
+    let chatterbox = read(&flags, &[("VOX_CHATTERBOX_REFERENCE_WAV", "/voice.wav")])
+        .unwrap()
+        .chatterbox
+        .unwrap();
+    assert_eq!(chatterbox.reference_wav, Some(PathBuf::from("/voice.wav")));
+}
+
+#[test]
+fn chatterbox_stays_off_without_a_reference_or_a_bundled_default_voice() {
+    let models = tempfile::tempdir().unwrap();
+    let flags = ["--models", models.path().to_str().unwrap()];
+    assert!(read(&flags, &[]).unwrap().chatterbox.is_none());
+}
+
 #[test]
 fn upload_limits_and_preloads_come_from_the_environment() {
     let server = read(

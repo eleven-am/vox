@@ -58,9 +58,15 @@ transports. There is no API for issuing keys.
 With `VOX_API_KEY` set, stored Chatterbox voices live in
 `$VOX_HOME/voices` (default `~/.vox/voices`), as in Python Vox;
 `VOX_VOICE_DIRECTORY` overrides the location. Without a key voice storage is
-off; Vox creates a missing `$VOX_HOME`. Set `VOX_CHATTERBOX_REFERENCE_WAV` to mount a consented default as
-`reference`, the same ID Python uses. The bundled model is selectable only when a reference or voice
-storage is configured. The bundle never contains a speaker reference.
+off; Vox creates a missing `$VOX_HOME`. A Chatterbox request without a voice
+speaks with the default reference, which is also the `reference` voice ID, the
+same ID Python uses. The bundled image ships Chatterbox Turbo's built-in voice as
+`chatterbox/default-voice.wav` in the models directory, and Vox uses it unless
+`VOX_CHATTERBOX_REFERENCE_WAV` names a different consented WAV (mono PCM16, 1 to
+10 seconds). Chatterbox is selectable whenever such a default exists or voice
+storage is configured. A models directory without the file, such as the mounted
+directory of the weights-free `service` image, has no default: without
+`VOX_CHATTERBOX_REFERENCE_WAV`, a request without a voice fails with a 400.
 The directory must live on a private persistent volume for voices to survive
 container replacement. An explicit `VOX_VOICE_DIRECTORY`'s parent must
 already exist; Vox creates the

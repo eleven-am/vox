@@ -1,13 +1,17 @@
 //! Settings of `vox serve`: its flags joined with the server's environment
 //! variables, all checked before any listener binds or model starts.
 
-use std::{error::Error, path::PathBuf};
+use std::{
+    error::Error,
+    path::{Path, PathBuf},
+};
 
 use vox_tts::ChatterboxConfig;
 
 use super::{cli::Serve, cli::ServeArgs, rtc, Environment};
 
 const CHATTERBOX_WORKER: &str = "/usr/local/bin/vox-chatterbox-cuda-worker";
+const BUNDLED_DEFAULT_VOICE: &str = "default-voice.wav";
 
 /// Everything `vox serve` runs with.
 pub struct Server {
@@ -46,8 +50,8 @@ pub struct Bridge {
 pub struct Chatterbox {
     /// Worker, model directory, idle unload and memory headroom.
     pub config: ChatterboxConfig,
-    /// WAV file of the default reference voice
-    /// (`VOX_CHATTERBOX_REFERENCE_WAV`).
+    /// WAV file of the default reference voice: `VOX_CHATTERBOX_REFERENCE_WAV`,
+    /// otherwise the bundle's `chatterbox/default-voice.wav` when present.
     pub reference_wav: Option<PathBuf>,
 }
 
@@ -156,17 +160,15 @@ fn chatterbox(
     flags: &Serve,
     voice_storage: bool,
 ) -> Result<Option<Chatterbox>, vox_tts::Error> {
+    let model_directory = flags.models.join("chatterbox");
     let reference_wav = environment
         .os("VOX_CHATTERBOX_REFERENCE_WAV")
-        .map(PathBuf::from);
+        .map(PathBuf::from)
+        .or_else(|| bundled_default_voice(&model_directory));
     if reference_wav.is_none() && !voice_storage {
         return Ok(None);
     }
-    let mut config = ChatterboxConfig::new(
-        PathBuf::from(CHATTERBOX_WORKER),
-        flags.models.join("chatterbox"),
-        0,
-    );
+    let mut config = ChatterboxConfig::new(PathBuf::from(CHATTERBOX_WORKER), model_directory, 0);
     config.idle_timeout = flags.chatterbox_idle;
     if let Some(value) = memory_setting(environment, "VOX_CHATTERBOX_MIN_FREE_VRAM_MIB")? {
         config.minimum_free_vram_mib = value;
@@ -178,6 +180,13 @@ fn chatterbox(
         config,
         reference_wav,
     }))
+}
+
+/// The default voice shipped with the bundled Chatterbox model, if the model
+/// directory contains it.
+fn bundled_default_voice(model_directory: &Path) -> Option<PathBuf> {
+    let voice = model_directory.join(BUNDLED_DEFAULT_VOICE);
+    voice.is_file().then_some(voice)
 }
 
 fn memory_setting(environment: &Environment, name: &str) -> Result<Option<u64>, vox_tts::Error> {

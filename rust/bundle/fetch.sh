@@ -9,6 +9,9 @@ mkdir -p "$models"/{parakeet,kokoro,chatterbox} "$licenses"
 fetch_parakeet "$models/parakeet"
 fetch_kokoro "$models/kokoro"
 bash /work/chatterbox/fetch.sh "$models/chatterbox"
+printf '%s  %s\n' 5a0abfa4eae210ecacdad1d6ab01f66c73754deba03460756b93e1a0bc8895e1 /work/chatterbox-default-voice.wav |
+    sha256sum --check --strict --status
+install -m 0644 /work/chatterbox-default-voice.wav "$models/chatterbox/default-voice.wav"
 
 turn_manifest=/work/fixtures.json
 turn_url=$(jq -er .smart_turn.model "$turn_manifest")

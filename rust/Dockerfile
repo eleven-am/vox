@@ -114,7 +114,7 @@ COPY rust/vox-runtime/src/cuda/parakeet.sha256 rust/vox-runtime/src/cuda/kokoro.
 COPY experiments/speech-cuda/turn-replay/fixtures.json ./
 COPY rust/vox-chatterbox/fetch.sh ./chatterbox/
 COPY rust/vox-runtime/src/cuda/chatterbox.sha256 ./chatterbox/model.sha256
-COPY rust/bundle/fetch.sh rust/bundle/THIRD_PARTY.md ./
+COPY rust/bundle/fetch.sh rust/bundle/THIRD_PARTY.md rust/bundle/chatterbox-default-voice.wav ./
 RUN bash fetch.sh
 
 FROM vox AS service
