@@ -91,6 +91,12 @@ impl Playout {
         if let Ok(mut queue) = self.state.lock() {
             if queue.response.as_deref() == Some(response) {
                 queue.suspended = Some(owner);
+                tracing::info!(
+                    response,
+                    owner,
+                    queued_samples = queue.frames.len(),
+                    "RTC reply audio suspended"
+                );
             }
         }
     }
@@ -100,6 +106,12 @@ impl Playout {
         if let Ok(mut queue) = self.state.lock() {
             if queue.response.as_deref() == Some(response) && queue.suspended == Some(owner) {
                 queue.suspended = None;
+                tracing::info!(
+                    response,
+                    owner,
+                    queued_samples = queue.frames.len(),
+                    "RTC reply audio resumed"
+                );
                 self.changed.notify_one();
             }
         }
@@ -189,6 +201,11 @@ impl OutputPlayout for Playout {
                 return None;
             }
             let previous = std::mem::take(&mut *queue);
+            tracing::info!(
+                response,
+                dropped_samples = previous.frames.len(),
+                "RTC reply audio cleared"
+            );
             self.changed.notify_one();
             previous.history
         }?;

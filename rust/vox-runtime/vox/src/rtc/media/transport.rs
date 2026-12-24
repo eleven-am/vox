@@ -7,7 +7,7 @@ use opus::{Application, Channels, Decoder, Encoder};
 use rtc::rtp::{header::Header, packet::Packet};
 use tokio::{
     sync::mpsc,
-    time::{interval, MissedTickBehavior},
+    time::{interval, Instant, MissedTickBehavior},
 };
 use webrtc::media_stream::{
     track_local::{static_rtp::TrackLocalStaticRTP, TrackLocal},
@@ -15,6 +15,8 @@ use webrtc::media_stream::{
 };
 
 use super::{Playout, FRAME, RATE};
+
+const LATE_TICK: Duration = Duration::from_millis(40);
 use crate::{
     conversation::Error,
     grpc::wire::{self, converse_client_message::Msg as Command},
@@ -22,7 +24,8 @@ use crate::{
 };
 
 /// Sends a 20 ms Opus frame of playout, or silence, every 20 ms, and feeds
-/// what was sent to the echo canceller.
+/// what was sent to the echo canceller. A tick more than 40 ms late is
+/// logged at DEBUG.
 pub(in crate::rtc) async fn send_audio(
     playout: Arc<Playout>,
     track: Arc<TrackLocalStaticRTP>,
@@ -36,7 +39,14 @@ pub(in crate::rtc) async fn send_audio(
     let mut sequence = 0u16;
     let mut timestamp = 0u32;
     loop {
-        tick.tick().await;
+        let scheduled = tick.tick().await;
+        let lateness = Instant::now().saturating_duration_since(scheduled);
+        if lateness > LATE_TICK {
+            tracing::debug!(
+                late_ms = lateness.as_millis() as u64,
+                "RTC audio send tick ran late"
+            );
+        }
         let frame = playout.frame()?;
         let payload = encoder.encode_vec(&frame.pcm, 1275).map_err(codec_error)?;
         let packet = Packet {
