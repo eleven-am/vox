@@ -14,15 +14,22 @@ use crate::{Error, Result};
 
 const MAX_IPA_BYTES: u64 = 8192;
 const PHONEMIZE_DEADLINE: Duration = Duration::from_secs(3);
+const STARTUP_PHONEMIZE_DEADLINE: Duration = Duration::from_secs(30);
 
-/// Proves eSpeak NG phonemizes every dialect the presets use.
+/// Proves eSpeak NG phonemizes every dialect the presets use, allowing each
+/// dialect the start-up deadline rather than the live request deadline.
 pub(super) async fn validate_frontend() -> Result<()> {
     let mut dialects: Vec<_> = PRESETS.iter().map(|preset| preset.espeak).collect();
     dialects.sort_unstable();
     dialects.dedup();
     for dialect in dialects {
-        if pieces("Kokoro reads July 4, 2026 at 3:15 p.m.", 3, dialect, 1.0)
-            .await?
+        let sample = "Kokoro reads July 4, 2026 at 3:15 p.m.";
+        if pieces_within(STARTUP_PHONEMIZE_DEADLINE, sample, 3, dialect, 1.0)
+            .await
+            .map_err(|error| match error {
+                Error::Model(reason) => Error::Model(format!("{reason} for {dialect}")),
+                other => other,
+            })?
             .is_empty()
         {
             return Err(Error::Model(format!(
@@ -33,15 +40,26 @@ pub(super) async fn validate_frontend() -> Result<()> {
     Ok(())
 }
 
-/// Phonemizes `text` for `language` and splits it into pieces for `speaker`,
-/// keeping the text's terminal punctuation on the last piece.
+/// Phonemizes `text` for `language` within the live request deadline and
+/// splits it into pieces for `speaker`, keeping the text's terminal
+/// punctuation on the last piece.
 pub(super) async fn pieces(
     text: &str,
     speaker: i32,
     language: &str,
     speed: f32,
 ) -> Result<Vec<KokoroPiece>> {
-    let ipa = timeout(PHONEMIZE_DEADLINE, phonemize(text, language))
+    pieces_within(PHONEMIZE_DEADLINE, text, speaker, language, speed).await
+}
+
+async fn pieces_within(
+    deadline: Duration,
+    text: &str,
+    speaker: i32,
+    language: &str,
+    speed: f32,
+) -> Result<Vec<KokoroPiece>> {
+    let ipa = timeout(deadline, phonemize(text, language))
         .await
         .map_err(|_| Error::Model("eSpeak NG exceeded its deadline".into()))??;
     let mut pieces = split_ipa(&ipa, speaker, speed)?;
