@@ -1,3 +1,5 @@
+//! The gRPC `StreamingService`: live transcription of a streamed recording.
+
 use std::{pin::Pin, sync::Arc, time::Duration};
 
 use tokio::{sync::mpsc, time::timeout};
@@ -11,6 +13,8 @@ use wire::{stream_input::Msg as Input, stream_output::Msg as Output};
 
 const MAX_GRPC_FRAME: usize = vox_stt::MAX_LIVE_ENCODED_BYTES + 4096;
 
+/// The gRPC `StreamingService` over `vox`, requiring `key` when set and
+/// accepting frames up to the largest live encoded payload.
 pub(super) fn service(vox: Arc<Vox>, key: Option<String>) -> StreamingServiceServer<Service> {
     StreamingServiceServer::new(Service { vox, key }).max_decoding_message_size(MAX_GRPC_FRAME)
 }

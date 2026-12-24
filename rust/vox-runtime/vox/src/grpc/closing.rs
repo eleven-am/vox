@@ -6,37 +6,40 @@
 //! handler task that feeds it stops and the connection can drain.
 
 use std::{
+    convert::Infallible,
     future::Future,
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
 };
 
-use axum::http::Response;
+use axum::http::{Request, Response};
 use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
 use pin_project_lite::pin_project;
-use tonic::Status;
-use tower::util::MapResponseLayer;
+use tonic::{service::Routes, Status};
+use tower::util::{BoxCloneSyncServiceLayer, MapResponseLayer};
 
 use crate::shutdown::ShutdownSignal;
 
 /// How long gRPC streams may continue after shutdown begins.
 pub(super) const STREAM_GRACE: Duration = Duration::from_secs(5);
 
+/// The boxed server layer [`close_streams`] builds.
+pub(super) type CloseStreams = BoxCloneSyncServiceLayer<
+    Routes,
+    Request<tonic::body::Body>,
+    Response<tonic::body::Body>,
+    Infallible,
+>;
+
 /// The server layer that wraps every response body in [`Closing`].
-pub(super) fn close_streams(
-    shutdown: ShutdownSignal,
-) -> MapResponseLayer<
-    impl FnOnce(Response<tonic::body::Body>) -> Response<tonic::body::Body>
-        + Clone
-        + Send
-        + Sync
-        + 'static,
-> {
-    MapResponseLayer::new(move |response: Response<tonic::body::Body>| {
-        response.map(|body| tonic::body::Body::new(Closing::new(body, shutdown, STREAM_GRACE)))
-    })
+pub(super) fn close_streams(shutdown: ShutdownSignal) -> CloseStreams {
+    BoxCloneSyncServiceLayer::new(MapResponseLayer::new(
+        move |response: Response<tonic::body::Body>| {
+            response.map(|body| tonic::body::Body::new(Closing::new(body, shutdown, STREAM_GRACE)))
+        },
+    ))
 }
 
 pin_project! {

@@ -1,3 +1,5 @@
+//! The gRPC `ModelService`: pulling and listing the bundled models.
+
 use std::sync::Arc;
 
 use tokio_stream::Iter;
@@ -7,10 +9,12 @@ use super::{authenticate, wire};
 use crate::Vox;
 use wire::model_service_server::{ModelService, ModelServiceServer};
 
+/// The gRPC `ModelService` over `vox`, requiring `key` when set.
 pub(super) fn service(vox: Arc<Vox>, key: Option<String>) -> ModelServiceServer<Service> {
     ModelServiceServer::new(Service { vox, key })
 }
 
+/// Answers model pulls and listings from the bundled catalog.
 pub(super) struct Service {
     vox: Arc<Vox>,
     key: Option<String>,
