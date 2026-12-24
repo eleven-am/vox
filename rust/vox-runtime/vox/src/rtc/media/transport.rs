@@ -15,16 +15,16 @@ use webrtc::media_stream::{
 };
 
 use super::{Playout, FRAME, RATE};
-
-const LATE_TICK: Duration = Duration::from_millis(40);
 use crate::{
     conversation::Error,
     grpc::wire::{self, converse_client_message::Msg as Command},
     rtc::echo::EchoCancellerSession,
 };
 
+const LATE_TICK: Duration = Duration::from_millis(40);
+
 /// Sends a 20 ms Opus frame of playout, or silence, every 20 ms, and feeds
-/// what was sent to the echo canceller. A tick more than 40 ms late is
+/// what was sent to the echo canceller. A tick later than [`LATE_TICK`] is
 /// logged at DEBUG.
 pub(in crate::rtc) async fn send_audio(
     playout: Arc<Playout>,

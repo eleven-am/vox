@@ -783,8 +783,8 @@
       if (assistantAudio.srcObject !== remoteStream) {
         assistantAudio.srcObject = remoteStream;
       }
-      await applyOutputDevice().catch((error) => log("speaker.output_error", { message: error.message }));
       assistantAudio.muted = false;
+      await applyOutputDevice().catch((error) => log("speaker.output_error", { message: error.message }));
       await assistantAudio.play().catch(() => {});
     }
 
@@ -830,6 +830,7 @@
       if (!previous) return rate;
       const emitted = stat.jitterBufferEmittedCount - previous.jitterBufferEmittedCount;
       const seconds = (stat.timestamp - previous.timestamp) / 1000;
+      if (emitted < 0) return rate;
       if (emitted > 0) rate.averageJitterBufferDelaySeconds = (stat.jitterBufferDelay - previous.jitterBufferDelay) / emitted;
       if (seconds > 0) rate.emittedSamplesPerSecond = Math.round(emitted / seconds);
       return rate;
@@ -905,6 +906,7 @@
     function stopRtcStats() {
       if (rtcStatsTimer) clearInterval(rtcStatsTimer);
       rtcStatsTimer = null;
+      previousInboundAudio.clear();
     }
 
     function controlMessageToWire(message) {
@@ -1187,7 +1189,7 @@
       bindDataChannel(pc.createDataChannel("vox-events", { ordered: true }));
       pc.ontrack = (event) => {
         remoteStream = event.streams[0];
-        assistantAudio.srcObject = remoteStream;
+        attachAssistantAudio();
         log("track", { kind: event.track.kind });
         timeline("track", { kind: event.track.kind });
       };

@@ -110,33 +110,30 @@ impl Playout {
 
     /// Holds the reply's audio for interruption candidate `owner`.
     pub(in crate::rtc) fn suspend(&self, response: &str, owner: u64) {
-        if let Ok(mut queue) = self.state.lock() {
-            if queue.response.as_deref() == Some(response) {
+        let queued_samples = match self.state.lock() {
+            Ok(mut queue) if queue.response.as_deref() == Some(response) => {
                 queue.suspended = Some(owner);
-                tracing::info!(
-                    response,
-                    owner,
-                    queued_samples = queue.frames.len(),
-                    "RTC reply audio suspended"
-                );
+                queue.frames.len()
             }
-        }
+            _ => return,
+        };
+        tracing::info!(response, owner, queued_samples, "RTC reply audio suspended");
     }
 
     /// Releases the hold of candidate `owner`; another owner's hold stays.
     pub(in crate::rtc) fn resume(&self, response: &str, owner: u64) {
-        if let Ok(mut queue) = self.state.lock() {
-            if queue.response.as_deref() == Some(response) && queue.suspended == Some(owner) {
+        let queued_samples = match self.state.lock() {
+            Ok(mut queue)
+                if queue.response.as_deref() == Some(response)
+                    && queue.suspended == Some(owner) =>
+            {
                 queue.suspended = None;
-                tracing::info!(
-                    response,
-                    owner,
-                    queued_samples = queue.frames.len(),
-                    "RTC reply audio resumed"
-                );
                 self.changed.notify_one();
+                queue.frames.len()
             }
-        }
+            _ => return,
+        };
+        tracing::info!(response, owner, queued_samples, "RTC reply audio resumed");
     }
 
     /// Takes the next 20 ms frame, padded with silence; empty while held.
