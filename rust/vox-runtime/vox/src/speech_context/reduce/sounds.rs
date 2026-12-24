@@ -106,6 +106,9 @@ fn validate(observations: &SoundObservations) -> Result<(), ReductionError> {
         return Err(ReductionError::SoundFramesOutOfOrder);
     }
     for (index, frame) in observations.frames.iter().enumerate() {
+        if frame.end_ms <= frame.start_ms {
+            return Err(ReductionError::SoundFrameWithoutDuration { frame: index });
+        }
         if frame.scores.len() != observations.classes.len() {
             return Err(ReductionError::ScoreVectorLength { frame: index });
         }

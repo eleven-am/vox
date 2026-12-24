@@ -29,8 +29,12 @@ pub(crate) enum ReductionError {
     EmptyAudio,
     /// Speaker windows do not start in time order.
     SpeakerWindowsOutOfOrder,
+    /// A speaker window does not end after it starts.
+    SpeakerWindowWithoutDuration { window: usize },
     /// Sound frames do not start in time order.
     SoundFramesOutOfOrder,
+    /// A sound frame does not end after it starts.
+    SoundFrameWithoutDuration { frame: usize },
     /// A sound frame does not hold one score per catalogue class.
     ScoreVectorLength { frame: usize },
     /// A sound frame holds a score outside `0.0..=1.0`.
@@ -43,6 +47,15 @@ impl fmt::Display for ReductionError {
             Self::EmptyAudio => write!(formatter, "analysed audio has no duration"),
             Self::SpeakerWindowsOutOfOrder => {
                 write!(formatter, "speaker windows must be time ordered")
+            }
+            Self::SpeakerWindowWithoutDuration { window } => {
+                write!(
+                    formatter,
+                    "speaker window {window} must end after it starts"
+                )
+            }
+            Self::SoundFrameWithoutDuration { frame } => {
+                write!(formatter, "sound frame {frame} must end after it starts")
             }
             Self::SoundFramesOutOfOrder => write!(formatter, "sound frames must be time ordered"),
             Self::ScoreVectorLength { frame } => {

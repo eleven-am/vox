@@ -2,6 +2,10 @@ use serde_json::json;
 
 use super::*;
 
+const HUMAN_VOICE: &str = "/m/09l8g";
+const RESPIRATORY_SOUNDS: &str = "/m/09hlz4";
+const SILENCE: &str = "/m/028v0c";
+
 #[test]
 fn sound_reduction_filters_voice_and_respiratory_taxonomies_without_allowlisting_sounds() {
     let observations = sounds(
@@ -19,10 +23,10 @@ fn sound_reduction_filters_voice_and_respiratory_taxonomies_without_allowlisting
 
     assert_eq!(
         reduced_sounds(&observations, 1440).unwrap(),
-        sound_spans(json!([
+        json!([
             {"label": "breaking glass", "start_ms": 0, "end_ms": 1440, "score": 0.64},
             {"label": "dog", "start_ms": 0, "end_ms": 1440, "score": 0.72},
-        ]))
+        ])
     );
 }
 
@@ -52,10 +56,10 @@ fn sound_reduction_keeps_non_vocal_human_sounds() {
 
     assert_eq!(
         reduced_sounds(&observations, 960).unwrap(),
-        sound_spans(json!([
+        json!([
             {"label": "applause", "start_ms": 0, "end_ms": 960, "score": 0.5},
             {"label": "walk, footsteps", "start_ms": 0, "end_ms": 960, "score": 0.4},
-        ]))
+        ])
     );
 }
 
@@ -72,7 +76,7 @@ fn sound_reduction_removes_explained_ancestor() {
 
     assert_eq!(
         reduced_sounds(&observations, 960).unwrap(),
-        sound_spans(json!([{"label": "bark", "start_ms": 0, "end_ms": 960, "score": 0.9}]))
+        json!([{"label": "bark", "start_ms": 0, "end_ms": 960, "score": 0.9}])
     );
 }
 
@@ -85,30 +89,18 @@ fn sound_reduction_keeps_an_ancestor_a_descendant_explains_less_than_eighty_perc
         ],
         vec![
             frame(0, &[0.7, 0.0]),
-            SoundFrame {
-                start_ms: 960,
-                end_ms: 1920,
-                scores: vec![0.7, 0.0],
-            },
-            SoundFrame {
-                start_ms: 1920,
-                end_ms: 2880,
-                scores: vec![0.7, 0.0],
-            },
-            SoundFrame {
-                start_ms: 2880,
-                end_ms: 3840,
-                scores: vec![0.7, 0.9],
-            },
+            frame(960, &[0.7, 0.0]),
+            frame(1920, &[0.7, 0.0]),
+            frame(2880, &[0.7, 0.9]),
         ],
     );
 
     assert_eq!(
         reduced_sounds(&observations, 3840).unwrap(),
-        sound_spans(json!([
+        json!([
             {"label": "animal", "start_ms": 0, "end_ms": 3840, "score": 0.7},
             {"label": "dog", "start_ms": 2880, "end_ms": 3840, "score": 0.9},
-        ]))
+        ])
     );
 }
 
@@ -125,10 +117,10 @@ fn sound_reduction_requires_repetition_or_one_strong_window() {
 
     assert_eq!(
         reduced_sounds(&observations, 1440).unwrap(),
-        sound_spans(json!([
+        json!([
             {"label": "repeated", "start_ms": 0, "end_ms": 1440, "score": 0.18},
             {"label": "strong", "start_ms": 480, "end_ms": 1440, "score": 0.34},
-        ]))
+        ])
     );
 }
 
@@ -146,11 +138,11 @@ fn sound_reduction_keeps_only_the_three_strongest_classes_in_a_frame() {
 
     assert_eq!(
         reduced_sounds(&observations, 960).unwrap(),
-        sound_spans(json!([
+        json!([
             {"label": "b", "start_ms": 0, "end_ms": 960, "score": 0.9},
             {"label": "c", "start_ms": 0, "end_ms": 960, "score": 0.6},
             {"label": "d", "start_ms": 0, "end_ms": 960, "score": 0.5},
-        ]))
+        ])
     );
 }
 
@@ -163,7 +155,7 @@ fn sound_reduction_clips_to_the_audio_and_drops_frames_after_it() {
 
     assert_eq!(
         reduced_sounds(&observations, 800).unwrap(),
-        sound_spans(json!([{"label": "dog", "start_ms": 0, "end_ms": 800, "score": 0.6}]))
+        json!([{"label": "dog", "start_ms": 0, "end_ms": 800, "score": 0.6}])
     );
 }
 
@@ -198,5 +190,25 @@ fn sound_reduction_rejects_malformed_model_output() {
     assert_eq!(
         reduced_sounds(&unordered, 1000).err(),
         Some(ReductionError::SoundFramesOutOfOrder)
+    );
+}
+
+#[test]
+fn sound_reduction_rejects_a_frame_that_does_not_end_after_it_starts() {
+    let observations = sounds(
+        vec![class("/m/dog", "Dog", &[])],
+        vec![
+            frame(0, &[0.5]),
+            SoundFrame {
+                start_ms: 960,
+                end_ms: 960,
+                scores: vec![0.5],
+            },
+        ],
+    );
+
+    assert_eq!(
+        reduced_sounds(&observations, 1920).err(),
+        Some(ReductionError::SoundFrameWithoutDuration { frame: 1 })
     );
 }

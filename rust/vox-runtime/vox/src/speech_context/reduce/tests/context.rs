@@ -17,7 +17,7 @@ fn reduction_rounds_scores_and_offsets_spans_into_the_recording() {
 
     assert_eq!(
         wire(context)["sounds"],
-        sound_spans(json!([{"label": "dog", "start_ms": 900, "end_ms": 1860, "score": 0.3346}]))
+        json!([{"label": "dog", "start_ms": 900, "end_ms": 1860, "score": 0.3346}])
     );
 }
 
@@ -29,11 +29,11 @@ fn reduction_reports_partial_tracks_without_hiding_success() {
 
     assert_eq!(
         wire(context),
-        expected(json!({
+        json!({
             "schema_version": 2, "status": "partial", "unavailable": ["sounds"],
             "emotions": [{"label": "happy", "start_ms": 0, "end_ms": 1000}],
             "vocal": [],
-        }))
+        })
     );
 }
 
@@ -45,16 +45,16 @@ fn reduction_with_no_track_fails_and_with_both_completes() {
 
     assert_eq!(
         wire(failed),
-        expected(json!({
+        json!({
             "schema_version": 2, "status": "failed", "unavailable": ["speaker", "sounds"],
-        }))
+        })
     );
     assert_eq!(
         wire(complete),
-        expected(json!({
+        json!({
             "schema_version": 2, "status": "complete",
             "emotions": [], "vocal": [], "sounds": [],
-        }))
+        })
     );
 }
 
@@ -64,4 +64,17 @@ fn reduction_rejects_empty_audio() {
         reduce_speech_context(None, None, audio(0)).err(),
         Some(ReductionError::EmptyAudio)
     );
+}
+
+#[test]
+fn reduction_sends_scores_as_the_four_decimal_double_and_rounds_ties_to_even() {
+    let observations = sounds(
+        vec![class("/m/dog", "Dog", &[]), class("/m/cat", "Cat", &[])],
+        vec![frame(0, &[0.73456, 0.53125])],
+    );
+
+    let spans = reduced_sounds(&observations, 960).unwrap();
+
+    assert_eq!(spans[1]["score"], 0.7346);
+    assert_eq!(spans[0]["score"], 0.5312);
 }

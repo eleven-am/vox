@@ -12,6 +12,12 @@ pub(super) fn reduce(windows: &[SpeakerWindow]) -> Result<(Vec<Span>, Vec<Span>)
     {
         return Err(ReductionError::SpeakerWindowsOutOfOrder);
     }
+    if let Some(window) = windows
+        .iter()
+        .position(|window| window.end_ms <= window.start_ms)
+    {
+        return Err(ReductionError::SpeakerWindowWithoutDuration { window });
+    }
     let mut emotions = Vec::new();
     let mut vocal = Vec::new();
     for window in windows {

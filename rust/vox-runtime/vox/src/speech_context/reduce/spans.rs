@@ -5,16 +5,18 @@ use std::collections::BTreeMap;
 
 use crate::speech_context::context::Span;
 
-const SCORE_DECIMALS_SCALE: f32 = 10_000.0;
+const SCORE_DECIMALS_SCALE: f64 = 10_000.0;
 
 /// A span with its label trimmed and lower-cased and its score rounded to
-/// four decimals.
+/// four decimals, ties to even.
 pub(super) fn span(label: &str, start_ms: u64, end_ms: u64, score: Option<f32>) -> Span {
     Span {
         label: label.trim().to_lowercase(),
         start_ms,
         end_ms,
-        score: score.map(|score| (score * SCORE_DECIMALS_SCALE).round() / SCORE_DECIMALS_SCALE),
+        score: score.map(|score| {
+            (f64::from(score) * SCORE_DECIMALS_SCALE).round_ties_even() / SCORE_DECIMALS_SCALE
+        }),
     }
 }
 
