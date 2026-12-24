@@ -40,7 +40,10 @@ pub enum TurnAuth {
 
 impl Ice {
     /// Checks that every configured TURN URL has credentials to go with it.
-    pub(super) fn check(&self) -> Result<(), std::io::Error> {
+    /// `vox serve` calls this while reading its configuration, before any
+    /// listener binds; [`Rtc::new`](super::Rtc::new) calls it again for
+    /// library callers, which can build an `Ice` directly.
+    pub fn check(&self) -> Result<(), std::io::Error> {
         if self.auth.is_none()
             && (!self.turn.is_empty()
                 || self

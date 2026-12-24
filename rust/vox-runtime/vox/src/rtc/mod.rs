@@ -136,7 +136,7 @@ pub struct Rtc {
 
 impl Rtc {
     /// Starts RTC sessions with `settings`. Fails when TURN URLs are
-    /// configured without credentials.
+    /// configured without credentials, as checked by [`Ice::check`].
     pub fn new(vox: Arc<Vox>, smart_turn: SmartTurn, settings: Settings) -> io::Result<Arc<Self>> {
         settings.ice.check()?;
         Ok(Arc::new(Self {
