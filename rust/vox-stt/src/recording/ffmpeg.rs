@@ -17,7 +17,10 @@ use tokio::{
 };
 
 use super::{RecordingFormat, RECORDING_FORMATS};
-use crate::{Error, Result, SAMPLE_RATE};
+use crate::{
+    wav_header::{complete_wav_file_sizes, complete_wav_sizes},
+    Error, Result, SAMPLE_RATE,
+};
 
 const READ_BYTES: usize = 16 * 1024;
 const DECODER_IDLE_LIMIT: Duration = Duration::from_secs(30);
@@ -32,6 +35,9 @@ pub(super) struct RecordingDecoder {
 }
 
 impl RecordingDecoder {
+    /// Starts decoding `file`, completing a placeholder WAV header in place,
+    /// so the file must be open for writing. Fails with [`Error::InvalidAudio`]
+    /// for an empty, non-regular or oversized file.
     pub(super) fn start(
         mut file: File,
         byte_limit: u64,
@@ -44,6 +50,7 @@ impl RecordingDecoder {
                 "expected a nonempty regular file within the configured byte limit",
             ));
         }
+        complete_wav_file_sizes(&file).map_err(Error::Resource)?;
         file.rewind().map_err(Error::Resource)?;
         Self::spawn(Stdio::from(file), "fd:", slot, format)
     }
@@ -157,7 +164,8 @@ impl RecordingDecoder {
     }
 }
 
-/// Decodes one encoded audio message of at most `sample_limit` samples.
+/// Decodes one encoded audio message of at most `sample_limit` samples; a WAV
+/// header declaring an unknown or overlong length is completed first.
 ///
 /// Fails with [`Error::InvalidAudio`] when the message decodes to more, and
 /// with [`Error::RecordingDecode`] when FFmpeg rejects it.
@@ -167,6 +175,8 @@ pub async fn decode_audio_chunk(
     format: Option<RecordingFormat>,
     sample_limit: usize,
 ) -> Result<Vec<f32>> {
+    let data = complete_wav_sizes(data);
+    let data = data.as_ref();
     let mut decoder = RecordingDecoder::spawn(Stdio::piped(), "pipe:0", slot, format)?;
     let mut stdin = decoder.process.as_mut().unwrap().stdin.take().unwrap();
     let feed = async move {

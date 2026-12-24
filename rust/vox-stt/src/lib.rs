@@ -24,6 +24,7 @@ mod transcript;
 mod turn_endpoint;
 #[cfg(feature = "turn-replay")]
 pub mod turn_replay;
+mod wav_header;
 
 pub use config::{
     Config, ConversationOptions, Limits, PartialCadence, RecordingOptions, StreamingOptions,
@@ -47,6 +48,7 @@ pub use smart_turn::SmartTurn;
 pub use smart_turn::COMPLETE_THRESHOLD as SMART_TURN_THRESHOLD;
 pub use transcript::{TranscriptSegment, TranscriptWord};
 pub use turn_endpoint::ENDPOINT_COMPLETION_THRESHOLD;
+pub use wav_header::complete_wav_sizes;
 
 /// The sample rate, in Hz, of all audio the service works with.
 pub const SAMPLE_RATE: u32 = 16_000;

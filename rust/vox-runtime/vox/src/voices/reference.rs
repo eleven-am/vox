@@ -38,7 +38,8 @@ impl VoiceReference {
         if audio.starts_with(b"RIFF") && audio.get(8..12) == Some(b"WAVE") {
             return tokio::task::spawn_blocking(move || {
                 let _slot = slot;
-                let prepared = preparation::prepare_reference(&audio).map_err(invalid_reference)?;
+                let prepared = preparation::prepare_reference(&vox_stt::complete_wav_sizes(&audio))
+                    .map_err(invalid_reference)?;
                 let prepared = (prepared != audio).then_some(prepared);
                 Ok(Self {
                     source: audio,
