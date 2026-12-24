@@ -1,8 +1,6 @@
 //! The speaker track: SenseVoice's emotion and audio-event tag for each
 //! overlapping window of a turn or recording.
 
-#[allow(unsafe_code)]
-mod recognizer;
 mod tags;
 mod windowing;
 
@@ -11,7 +9,8 @@ mod tests;
 
 use std::path::Path;
 
-use self::recognizer::Recognizer;
+use vox_sensevoice::Recognizer;
+
 use super::{
     model_error::{require_file, ModelError},
     observations::SpeakerWindow,

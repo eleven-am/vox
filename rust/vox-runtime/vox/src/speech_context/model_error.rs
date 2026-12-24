@@ -31,6 +31,15 @@ impl fmt::Display for ModelError {
 
 impl std::error::Error for ModelError {}
 
+impl From<vox_sensevoice::Error> for ModelError {
+    fn from(error: vox_sensevoice::Error) -> Self {
+        match error {
+            vox_sensevoice::Error::InvalidInput(reason) => Self::Invalid(reason),
+            vox_sensevoice::Error::Engine => Self::Engine("SenseVoice"),
+        }
+    }
+}
+
 /// Returns `directory/name`, or [`ModelError::MissingFile`] when it is not a file.
 pub(super) fn require_file(directory: &Path, name: &str) -> Result<PathBuf, ModelError> {
     let path = directory.join(name);

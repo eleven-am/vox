@@ -3679,7 +3679,6 @@ dependencies = [
  "serde_json",
  "sha1 0.10.7",
  "sherpa-onnx",
- "sherpa-onnx-sys",
  "sonora",
  "subtle",
  "sync_wrapper",
@@ -3697,6 +3696,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "vox-runtime",
+ "vox-sensevoice",
  "vox-stt",
  "vox-tts",
  "webrtc",
@@ -3712,6 +3712,14 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "vox-sensevoice"
+version = "0.1.0"
+dependencies = [
+ "hound",
+ "sherpa-onnx-sys",
 ]
 
 [[package]]
