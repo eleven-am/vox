@@ -1,23 +1,15 @@
 //! Settings of `vox serve`: its flags joined with the server's environment
 //! variables, all checked before any listener binds or model starts.
 
-use std::{
-    error::Error,
-    fs, io,
-    path::{Path, PathBuf},
-};
+use std::{error::Error, path::PathBuf};
 
 use vox_tts::ChatterboxConfig;
 
 use super::{cli::Serve, cli::ServeArgs, rtc, Environment};
 
-const CHATTERBOX_WORKER: &str = "/usr/local/bin/vox-chatterbox-cuda-worker";
-const BUNDLED_DEFAULT_VOICE: &str = "default-voice.wav";
-const SPEECH_CONTEXT_MODELS: &str = "speech-context";
-
 /// Everything `vox serve` runs with.
 pub struct Server {
-    /// Listen addresses, model directory and preloads from the flags.
+    /// Listen addresses, bundle and preloads from the flags.
     pub flags: Serve,
     /// Largest accepted upload in bytes (`VOX_MAX_UPLOAD_BYTES`).
     pub upload_limit: usize,
@@ -81,7 +73,7 @@ impl Server {
             return Err("VOX_API_KEY is required for a non-loopback listen address".into());
         }
         let voice_directory = voice_directory(environment, api_key.as_deref())?;
-        let speech_context = speech_context(&flags.models)?;
+        let speech_context = flags.bundle.speech_context_if_present()?;
         let cors_origins = environment.unicode("VOX_CORS_ORIGINS").unwrap_or_default();
         vox::http::check_cors_origins(&cors_origins)?;
         let chatterbox = chatterbox(environment, &flags, voice_directory.is_some())?;
@@ -113,19 +105,6 @@ fn annotation(environment: &Environment) -> Result<Option<Bridge>, Box<dyn Error
         _ => Err(
             "VOX_ANNOTATION_PYTHON and VOX_ANNOTATION_BRIDGE must be configured together".into(),
         ),
-    }
-}
-
-/// The speech-context models directory, which runs speech context whenever
-/// the models directory holds it. Fails when the entry exists but is not a
-/// directory or cannot be inspected.
-fn speech_context(models: &Path) -> Result<Option<PathBuf>, Box<dyn Error>> {
-    let directory = models.join(SPEECH_CONTEXT_MODELS);
-    match fs::metadata(&directory) {
-        Ok(metadata) if metadata.is_dir() => Ok(Some(directory)),
-        Ok(_) => Err(format!("{} is not a directory", directory.display()).into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("{}: {error}", directory.display()).into()),
     }
 }
 
@@ -164,15 +143,19 @@ fn chatterbox(
     flags: &Serve,
     voice_storage: bool,
 ) -> Result<Option<Chatterbox>, vox_tts::Error> {
-    let model_directory = flags.models.join("chatterbox");
+    let bundle = &flags.bundle;
     let reference_wav = environment
         .os("VOX_CHATTERBOX_REFERENCE_WAV")
         .map(PathBuf::from)
-        .or_else(|| bundled_default_voice(&model_directory));
+        .or_else(|| bundle.default_voice_if_present());
     if reference_wav.is_none() && !voice_storage {
         return Ok(None);
     }
-    let mut config = ChatterboxConfig::new(PathBuf::from(CHATTERBOX_WORKER), model_directory, 0);
+    let mut config = ChatterboxConfig::new(
+        bundle.chatterbox_worker().to_owned(),
+        bundle.chatterbox().to_owned(),
+        0,
+    );
     config.idle_timeout = flags.chatterbox_idle;
     if let Some(value) = memory_setting(environment, "VOX_CHATTERBOX_MIN_FREE_VRAM_MIB")? {
         config.minimum_free_vram_mib = value;
@@ -184,13 +167,6 @@ fn chatterbox(
         config,
         reference_wav,
     }))
-}
-
-/// The default voice shipped with the bundled Chatterbox model, if the model
-/// directory contains it.
-fn bundled_default_voice(model_directory: &Path) -> Option<PathBuf> {
-    let voice = model_directory.join(BUNDLED_DEFAULT_VOICE);
-    voice.is_file().then_some(voice)
 }
 
 fn memory_setting(environment: &Environment, name: &str) -> Result<Option<u64>, vox_tts::Error> {

@@ -127,6 +127,7 @@ COPY --from=chatterbox-runtime /licenses/ /usr/local/share/vox/licenses/
 FROM service AS bundled
 COPY --from=bundled-models /opt/vox/models/ /opt/vox/models/
 COPY --from=bundled-models /usr/local/share/vox/licenses/ /usr/local/share/vox/licenses/
+RUN ["/usr/local/bin/vox", "check-bundle"]
 
 FROM ghcr.io/astral-sh/uv:0.10.0 AS context-uv
 
@@ -187,4 +188,4 @@ ENV VOX_HTTP_TEST_ASSETS=/opt/vox/models \
 COPY --from=compatibility-test-binary /usr/local/bin/vox-http-audio-test /usr/local/bin/
 ENTRYPOINT ["/usr/local/bin/vox-http-audio-test", "--ignored", "--nocapture"]
 
-FROM vox AS release
+FROM bundled AS release

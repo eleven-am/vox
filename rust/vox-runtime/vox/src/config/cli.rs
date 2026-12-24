@@ -7,11 +7,8 @@ use std::{
     time::Duration,
 };
 
+use super::bundle::{Bundle, BUNDLED_MODELS};
 use clap::{builder::BoolishValueParser, Parser, Subcommand, ValueEnum};
-
-/// Directory the image bundles Parakeet, Kokoro, Chatterbox, Smart Turn and
-/// the SenseVoice-Small and CED-small speech-context models in.
-pub const BUNDLED_MODELS: &str = "/opt/vox/models";
 
 /// The parsed `vox` command line.
 #[derive(Parser)]
@@ -27,6 +24,8 @@ pub struct Cli {
 pub enum Command {
     /// Start the Vox HTTP and gRPC server with the bundled models.
     Serve(ServeArgs),
+    /// Verify the image bundle is complete, without a GPU, and exit.
+    CheckBundle(BundleArgs),
     /// Load Parakeet and Kokoro from explicit paths, report readiness and exit.
     CheckModels {
         /// Parakeet model directory.
@@ -86,9 +85,24 @@ pub struct ServeArgs {
     /// Python Vox.
     #[arg(long, env = "VOX_PRELOAD_TURN_DETECTOR")]
     preload_turn_detector: Option<String>,
+    #[command(flatten)]
+    bundle: BundleArgs,
+}
+
+/// The flag locating the bundled models, shared by `serve` and
+/// `check-bundle`.
+#[derive(clap::Args)]
+pub struct BundleArgs {
     /// Directory holding the bundled models.
     #[arg(long, env = "VOX_MODELS", default_value = BUNDLED_MODELS)]
     models: PathBuf,
+}
+
+impl BundleArgs {
+    /// The bundle under the models directory.
+    pub fn bundle(&self) -> Bundle {
+        Bundle::in_directory(&self.models)
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -109,8 +123,8 @@ pub struct Serve {
     pub chatterbox_idle: Option<Duration>,
     /// Bundled models to warm at startup, flags first, then VOX_PRELOAD.
     pub preload: Vec<String>,
-    /// Directory holding the bundled models.
-    pub models: PathBuf,
+    /// The model and worker paths of the bundle.
+    pub bundle: Bundle,
 }
 
 impl ServeArgs {
@@ -141,7 +155,7 @@ impl ServeArgs {
             grpc: (self.grpc_port != 0).then(|| SocketAddr::new(self.bind_host, self.grpc_port)),
             chatterbox_idle: (self.ttl > 0).then(|| Duration::from_secs(self.ttl)),
             preload,
-            models: self.models,
+            bundle: self.bundle.bundle(),
         })
     }
 }
@@ -196,6 +210,23 @@ mod tests {
         assert_eq!(custom.grpc, None);
         assert_eq!(custom.chatterbox_idle, None);
         assert_eq!(custom.preload, ["chatterbox"]);
+    }
+
+    fn bundle_args(args: &[&str]) -> BundleArgs {
+        let cli = Cli::try_parse_from(["vox", "check-bundle"].iter().chain(args)).unwrap();
+        let Command::CheckBundle(args) = cli.command else {
+            unreachable!()
+        };
+        args
+    }
+
+    #[test]
+    fn check_bundle_defaults_to_the_bundled_models_and_takes_a_models_flag() {
+        assert_eq!(bundle_args(&[]).models, PathBuf::from(BUNDLED_MODELS));
+        assert_eq!(
+            bundle_args(&["--models", "/custom"]).models,
+            PathBuf::from("/custom")
+        );
     }
 
     #[test]

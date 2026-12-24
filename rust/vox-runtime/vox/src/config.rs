@@ -2,6 +2,7 @@
 //! environment. It is the only production module that reads environment
 //! variables; everything else receives the typed settings resolved here.
 
+pub mod bundle;
 mod cli;
 mod environment;
 mod rtc;

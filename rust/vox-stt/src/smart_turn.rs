@@ -1,7 +1,7 @@
 //! Smart Turn, the acoustic end-of-turn model, run with ONNX Runtime on the
 //! CPU.
 
-use std::{fs, path::Path, sync::Arc};
+use std::{fs, io, path::Path, sync::Arc};
 
 use brisvox_inference::mel::{WhisperLogMel, FEATURES, FRAMES, N_MELS, WINDOW_SAMPLES};
 use ort::{
@@ -44,12 +44,27 @@ struct Scorer {
 
 impl SmartTurn {
     /// Loads the model from `path`, failing if its digest is not
-    /// [`MODEL_SHA256`].
+    /// [`MODEL_SHA256`]. Every error names `path`.
     pub fn load(path: &Path) -> Result<Self> {
-        let bytes = fs::read(path).map_err(Error::Resource)?;
+        let bytes = fs::read(path).map_err(|error| {
+            Error::Resource(io::Error::new(
+                error.kind(),
+                format!("{}: {error}", path.display()),
+            ))
+        })?;
         if format!("{:x}", Sha256::digest(&bytes)) != MODEL_SHA256 {
-            return Err(Error::Model("Smart Turn checksum mismatch".into()));
+            return Err(Error::Model(format!(
+                "{}: Smart Turn checksum mismatch",
+                path.display()
+            )));
         }
+        Self::from_bytes(&bytes).map_err(|error| match error {
+            Error::Model(reason) => Error::Model(format!("{}: {reason}", path.display())),
+            other => other,
+        })
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let session = Session::builder()
             .map_err(model_error)?
             .with_execution_providers([CPU::default().with_arena_allocator(true).build()])
@@ -60,7 +75,7 @@ impl SmartTurn {
             .map_err(model_error)?
             .with_optimization_level(GraphOptimizationLevel::All)
             .map_err(model_error)?
-            .commit_from_memory(&bytes)
+            .commit_from_memory(bytes)
             .map_err(model_error)?;
         Ok(Self(Arc::new(Mutex::new(Scorer {
             session,
@@ -170,7 +185,26 @@ fn model_error(error: impl std::fmt::Display) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::right_align_audio;
+    use super::{right_align_audio, SmartTurn};
+    use std::path::Path;
+
+    #[test]
+    fn a_model_with_the_wrong_checksum_is_named_in_the_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("smart-turn.onnx");
+        std::fs::write(&path, b"not the model").unwrap();
+        let error = SmartTurn::load(&path).err().unwrap().to_string();
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(error.contains("checksum"), "{error}");
+    }
+
+    #[test]
+    fn a_missing_model_file_is_named_in_the_error() {
+        let error = SmartTurn::load(Path::new("/nonexistent/smart-turn.onnx"))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("/nonexistent/smart-turn.onnx"));
+    }
 
     #[test]
     fn each_score_uses_only_its_own_samples() {

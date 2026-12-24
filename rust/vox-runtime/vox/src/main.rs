@@ -1,12 +1,7 @@
 //! The `vox` binary: serves the bundled speech models over HTTP and gRPC,
 //! checks model assets, and imports Python Vox voices.
 
-use std::{
-    error::Error,
-    path::{Path, PathBuf},
-    process::ExitCode,
-    sync::Arc,
-};
+use std::{error::Error, path::Path, process::ExitCode, sync::Arc};
 
 use clap::Parser;
 use vox::ChatterboxVoice;
@@ -14,9 +9,8 @@ use vox_tts::read_reference_wav;
 
 mod config;
 
+use config::bundle;
 use config::{Chatterbox, Cli, Command, Environment, Server};
-
-const SILERO: &str = "/usr/local/share/vox-stt/silero_vad.onnx";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -47,9 +41,19 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             silero,
             kokoro,
         } => {
-            let vox = start_models(&parakeet, &warmup_wav, &silero, &kokoro, None, None)?;
+            let vox = start_models(
+                bundle::stt_config(&parakeet, &warmup_wav, &silero),
+                bundle::kokoro_config(&kokoro),
+                None,
+                None,
+            )?;
             println!("Parakeet and {} ready", vox.kokoro().capabilities().model);
             vox.shutdown().await;
+            Ok(())
+        }
+        Command::CheckBundle(args) => {
+            args.bundle().check()?;
+            println!("Bundle is complete");
             Ok(())
         }
         Command::Serve(args) => serve(Server::read(args, &environment)?).await,
@@ -62,16 +66,12 @@ async fn serve(settings: Server) -> Result<(), Box<dyn Error>> {
         Some(address) => Some(tokio::net::TcpListener::bind(address).await?),
         None => None,
     };
-    let models = &settings.flags.models;
-    let smart_turn = vox_stt::SmartTurn::load(&models.join("smart-turn.onnx"))?;
+    let smart_turn = vox_stt::SmartTurn::load(settings.flags.bundle.smart_turn())?;
     smart_turn.warm().await?;
     let chatterbox = settings.chatterbox.map(chatterbox_voice).transpose()?;
-    let parakeet = models.join("parakeet");
     let mut vox = start_models(
-        &parakeet,
-        &parakeet.join("source.wav"),
-        Path::new(SILERO),
-        &models.join("kokoro"),
+        settings.flags.bundle.stt_config(),
+        settings.flags.bundle.kokoro_config(),
         chatterbox,
         settings.voice_directory.as_deref(),
     )?;
@@ -148,26 +148,11 @@ fn chatterbox_voice(chatterbox: Chatterbox) -> Result<ChatterboxVoice, vox_tts::
 }
 
 fn start_models(
-    parakeet: &Path,
-    warmup: &Path,
-    silero: &Path,
-    kokoro: &Path,
+    stt: vox_stt::Config,
+    tts: vox_tts::KokoroConfig,
     chatterbox: Option<ChatterboxVoice>,
     voices: Option<&Path>,
 ) -> Result<vox::Vox, Box<dyn Error>> {
-    let stt = vox_stt::Config {
-        cuda_worker: PathBuf::from("/usr/local/bin/vox-stt-cuda-worker"),
-        cuda_device: 0,
-        parakeet_directory: parakeet.into(),
-        silero_model: silero.into(),
-        cuda_warmup_wav: warmup.into(),
-        limits: vox_stt::Limits::default(),
-    };
-    let tts = vox_tts::KokoroConfig {
-        cuda_worker: PathBuf::from("/usr/local/bin/vox-kokoro-cuda-worker"),
-        cuda_device: 0,
-        model_directory: kokoro.into(),
-    };
     Ok(vox::Vox::start_with_voice_storage(
         stt, tts, chatterbox, voices,
     )?)
