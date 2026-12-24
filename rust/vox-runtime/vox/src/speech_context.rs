@@ -9,6 +9,7 @@ mod model_error;
 #[cfg(test)]
 mod model_fixtures;
 mod observations;
+mod reduce;
 mod sample_time;
 mod sounds;
 mod speaker;
