@@ -115,7 +115,11 @@ fn services(
         .add_service(conversation::service(vox.clone(), smart_turn, key.clone()))
         .add_service(audio::health_service(vox.clone(), key.clone()))
         .add_service(models::service(vox.clone(), key.clone()))
-        .add_service(audio::synthesis_service(vox.clone(), key.clone()))
+        .add_service(audio::synthesis_service(
+            vox.clone(),
+            key.clone(),
+            upload_bytes,
+        ))
         .add_service(realtime::service(vox.clone(), key.clone()))
         .add_service(audio::transcription_service(vox, key, upload_bytes))
         .add_optional_service(rtc)

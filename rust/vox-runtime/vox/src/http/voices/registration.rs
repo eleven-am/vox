@@ -17,7 +17,7 @@ use tokio::time::timeout;
 use super::store;
 use crate::{
     http::{ApiError, App},
-    voices::{NewVoice, Registration, MAX_METADATA_BYTES, MAX_SOURCE_BYTES},
+    voices::{source_limit, NewVoice, Registration, MAX_METADATA_BYTES},
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -43,7 +43,7 @@ pub(super) async fn create(
     let form = form.map_err(|_| ApiError::invalid("Expected multipart/form-data"))?;
     let voice = timeout(
         REQUEST_TIMEOUT,
-        read_registration(form, MAX_SOURCE_BYTES.min(app.uploads.byte_limit())),
+        read_registration(form, source_limit(app.uploads.byte_limit())),
     )
     .await
     .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "Voice upload timed out"))??;
@@ -135,41 +135,63 @@ mod tests {
         Multipart::from_request(request, &()).await.unwrap()
     }
 
+    const PYTHON_FIELDS: [(&str, &str); 5] = [
+        ("name", "Reference"),
+        ("audio_sample", "encoded"),
+        ("language", "en-gb"),
+        ("gender", "female"),
+        ("reference_text", "A test phrase."),
+    ];
+
+    async fn registration_error(fields: &[(&str, &str)], audio_bytes: usize) -> ApiError {
+        read_registration(multipart(fields).await, audio_bytes)
+            .await
+            .err()
+            .unwrap()
+    }
+
     #[tokio::test]
-    async fn registration_accepts_python_metadata() {
-        let fields = [
-            ("name", "Reference"),
-            ("audio_sample", "encoded"),
-            ("language", "en-gb"),
-            ("gender", "female"),
-            ("reference_text", "A test phrase."),
-        ];
-        let voice = read_registration(multipart(&fields).await, 7)
+    async fn a_registration_carries_the_python_voice_fields() {
+        let voice = read_registration(multipart(&PYTHON_FIELDS).await, 7)
             .await
             .unwrap();
+        assert_eq!(voice.name, "Reference");
         assert_eq!(voice.audio, b"encoded");
         assert_eq!(voice.language.as_deref(), Some("en-gb"));
         assert_eq!(voice.gender.as_deref(), Some("female"));
         assert_eq!(voice.reference_text.as_deref(), Some("A test phrase."));
-        let error = read_registration(multipart(&fields[1..]).await, 7)
-            .await
-            .err()
-            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_registration_without_a_name_is_invalid() {
+        let error = registration_error(&PYTHON_FIELDS[1..], 7).await;
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
-        let error = read_registration(multipart(&fields).await, 6)
-            .await
-            .err()
-            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_registration_without_an_audio_sample_is_invalid() {
+        let error = registration_error(&[PYTHON_FIELDS[0]], 7).await;
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn an_audio_sample_over_the_limit_is_too_large() {
+        let error = registration_error(&PYTHON_FIELDS, 6).await;
         assert_eq!(error.status, StatusCode::PAYLOAD_TOO_LARGE);
-        let mut extra = fields.to_vec();
-        extra.push(("description", "ignored like Python's form handling"));
-        assert!(read_registration(multipart(&extra).await, 7).await.is_ok());
-        let mut duplicate = fields.to_vec();
+    }
+
+    #[tokio::test]
+    async fn a_repeated_field_is_invalid() {
+        let mut duplicate = PYTHON_FIELDS.to_vec();
         duplicate.push(("language", "fr"));
-        let error = read_registration(multipart(&duplicate).await, 7)
-            .await
-            .err()
-            .unwrap();
+        let error = registration_error(&duplicate, 7).await;
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_field_is_ignored() {
+        let mut extra = PYTHON_FIELDS.to_vec();
+        extra.push(("description", "ignored"));
+        assert!(read_registration(multipart(&extra).await, 7).await.is_ok());
     }
 }

@@ -18,7 +18,7 @@ use axum::{
 use tokio::sync::Semaphore;
 
 use super::{authenticate, check_key, ApiError, App};
-use crate::voices::{Store, MAX_SOURCE_BYTES};
+use crate::voices::{source_limit, Store};
 
 const MULTIPART_OVERHEAD_BYTES: usize = 16 * 1024;
 const CONCURRENT_OPERATIONS: usize = 4;
@@ -34,7 +34,7 @@ struct Access {
 /// slot. Registration bodies are limited to the smaller of the voice source
 /// limit and `upload_bytes`.
 pub(super) fn routes(key: Option<Arc<str>>, upload_bytes: usize) -> Router<App> {
-    let body_bytes = MAX_SOURCE_BYTES.min(upload_bytes) + MULTIPART_OVERHEAD_BYTES;
+    let body_bytes = source_limit(upload_bytes) + MULTIPART_OVERHEAD_BYTES;
     let access = Access {
         key,
         operations: Arc::new(Semaphore::new(CONCURRENT_OPERATIONS)),

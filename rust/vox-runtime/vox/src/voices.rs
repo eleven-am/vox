@@ -13,6 +13,13 @@ pub(crate) use store::Store;
 
 /// Largest voice upload accepted, in bytes.
 pub(crate) const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+
+/// The largest voice upload accepted when uploads are limited to
+/// `upload_bytes`: the smaller of that and [`MAX_SOURCE_BYTES`].
+pub(crate) fn source_limit(upload_bytes: usize) -> usize {
+    MAX_SOURCE_BYTES.min(upload_bytes)
+}
+
 /// Largest value of one text field of a voice, in bytes.
 pub(crate) const MAX_METADATA_BYTES: usize = 1024;
 
