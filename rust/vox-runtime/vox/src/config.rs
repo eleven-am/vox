@@ -1,7 +1,6 @@
 //! Configuration of the `vox` binary: its command line and the process
-//! environment. Apart from test fixtures, this is the only module that reads
-//! environment variables; everything else receives the typed settings
-//! resolved here.
+//! environment. It is the only production module that reads environment
+//! variables; everything else receives the typed settings resolved here.
 
 mod cli;
 mod environment;
