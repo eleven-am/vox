@@ -159,10 +159,6 @@ jobs:
           docker build --platform linux/amd64 --target compatibility-test-binary --tag vox-rust-compatibility:ci --file rust/Dockerfile .
           docker run --rm --entrypoint vox-http-audio-test vox-rust-compatibility:ci --ignored --list |
             grep -Fx 'http_audio_and_live_grpc_share_one_running_vox: test'
-      - name: Verify the Rust bridge with locally staged speech-context models
-        run: |
-          docker build --platform linux/amd64 --target compatibility-context-test --tag vox-rust-context-test:ci --file rust/Dockerfile .
-          docker run --rm --network none vox-rust-context-test:ci
       - name: Build and verify the isolated Chatterbox worker without CUDA
         run: |
           docker build --platform linux/amd64 --target chatterbox-build --tag vox-chatterbox-worker:ci --file rust/Dockerfile .
@@ -186,63 +182,6 @@ jobs:
           }
           check_worker /usr/local/bin/vox-stt-cuda-worker /unused /unused 0 /unused
           check_worker /usr/local/bin/vox-kokoro-cuda-worker /unused 0 /unused
-
-  speech-context:
-    needs: dispatch-scope
-    if: github.event_name != 'workflow_dispatch' || (!inputs.prepare_rtc_sdk_binary && !inputs.publish_rtc_sdk_check)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Build the pinned CPU analyzer assets
-        run: docker build --platform linux/amd64 --target context-smoke --tag vox-context:ci --file rust/Dockerfile .
-      - name: Verify that both analyzers run and emit the v2 contract
-        run: |
-          docker run --rm --network none --entrypoint /bin/bash vox-context:ci -euc '
-            /opt/vox/context/bridge/bin/python - <<\PY
-          import json, os, subprocess, tempfile, wave
-          from vox.speech_context.reducer import offset_context_spans
-          from vox.speech_context.runtime import RUNTIME_SPECS, create_worker_host
-
-          with tempfile.TemporaryDirectory() as work:
-              audio = os.path.join(work, "speech.wav")
-              recorded = os.path.join(work, "espeak.wav")
-              subprocess.run(["espeak-ng", "-w", recorded, "This recording checks the Vox speech context pipeline."], check=True)
-              subprocess.run(["ffmpeg", "-v", "error", "-i", recorded, "-ac", "1", "-ar", "16000", audio], check=True)
-              with wave.open(audio) as stream:
-                  end_ms = 1000 + (stream.getnframes() * 1000 + 15999) // 16000
-              env = dict(os.environ, LD_LIBRARY_PATH="")
-              replies = subprocess.run(
-                  ["/opt/vox/context/bridge/bin/python", "/opt/vox/context/bridge.py"],
-                  input=json.dumps({"path": audio, "offset_ms": 1000}) + "\n",
-                  encoding="utf-8", capture_output=True, timeout=60, env=env,
-              )
-              assert replies.returncode == 0, replies.stderr
-              ready, result = map(json.loads, replies.stdout.splitlines())
-              assert ready == {"ready": True}, ready
-              assert result["status"] == "complete", result
-              assert result["schema_version"] == 2, result
-              for track, fields in (("speaker", ("emotions", "vocal")), ("sounds", ("sounds",))):
-                  host = create_worker_host(RUNTIME_SPECS[track], startup_timeout=12)
-                  try:
-                      reply = host.request({"op": "analyze_compact", "audio_path": audio}, timeout=12)
-                      compact = reply["result"]
-                      raw = compact["_pre_reduction"]
-                      if track == "speaker":
-                          assert any(window["text"].strip() for window in raw["windows"]), raw
-                      else:
-                          assert any(chunk["frame_count"] > 0 and chunk["class_maxima"] for chunk in raw["chunks"]), raw
-                      expected = offset_context_spans(compact, offset_ms=1000)
-                      assert all(result[field] == expected[field] for field in fields), (result, expected)
-                  finally:
-                      host.close()
-              for key in ("emotions", "vocal", "sounds"):
-                  assert isinstance(result[key], list), result
-                  assert all(1000 <= span["start_ms"] < span["end_ms"] <= end_ms for span in result[key]), result
-          PY
-          '
 
   live-grpc-test-image:
     if: github.event_name == 'push' || inputs.publish_live_grpc_v2 || inputs.publish_vox_comparison
@@ -395,6 +334,9 @@ jobs:
             licenses=/usr/local/share/vox/licenses
             sha256sum --check --strict "$licenses/MODELS.SHA256SUMS"
             test "$(find chatterbox -type f | wc -l)" -eq 9
+            for file in sense-voice/model.int8.onnx sense-voice/tokens.txt sounds/model.int8.onnx sounds/class_labels_indices.csv sounds/ontology.json; do
+              test -s "speech-context/$file"
+            done
             test ! -e ./pocket
             test "$(find . -type f \( -name "*.wav" -o -name "*.mp3" -o -name "*.flac" -o -name "*.ogg" \) -print)" = ./parakeet/source.wav
             test -s "$licenses/THIRD_PARTY.md"
@@ -462,14 +404,15 @@ jobs:
       - uses: docker/setup-buildx-action@v3
       - name: Build the isolated compatibility server on Linux
         run: docker buildx build --platform linux/amd64 --target compatibility --load --tag "$IMAGE" --file rust/Dockerfile .
-      - name: Verify the image contains checked model assets and both analyzer environments
+      - name: Verify the image contains checked model assets, the speech-context models and the annotation environment
         run: |
           docker run --rm --network none --entrypoint /bin/bash "$IMAGE" -euc '
             cd /opt/vox/models
             sha256sum --check --strict /usr/local/share/vox/licenses/MODELS.SHA256SUMS
-            test -r "$VOX_SPEECH_CONTEXT_BRIDGE"
+            for file in sense-voice/model.int8.onnx sense-voice/tokens.txt sounds/model.int8.onnx sounds/class_labels_indices.csv sounds/ontology.json; do
+              test -s "speech-context/$file"
+            done
             test -r "$VOX_ANNOTATION_BRIDGE"
-            "$VOX_SPEECH_CONTEXT_PYTHON" -B -c "import numpy, soundfile, soxr"
             "$VOX_ANNOTATION_PYTHON" -B -c "import en_core_web_sm"
           '
       - name: Publish only the isolated compatibility image

@@ -100,29 +100,29 @@ prove full data-channel compatibility with the distinct-credential legacy offer.
   It requests speech context on every call and uses the returned spans in
   the agent. Its recording upload expects JSON `text`.
 
-The isolated `compatibility` image pins and reuses the original SenseVoice
-and YAMNet workers and reducer. Rust captures up to 30 seconds of normalized,
-uncompressed VAD windows for enabled calls. Uncovered gaps between those
-windows are zero-filled, as in Python's chunk assembler, so the timeline is
-preserved but ambient sound during an uncovered gap is not classified.
-No call audio leaves the process boundary except into a private temporary WAV
-read by these local workers. Vox admits one context analysis at a time; it does
-not wait for analysis before barge-in. The final transcript can wait at most
-750 ms for the v2 payload, then reports failed tracks rather than inventing
-classification or blocking further turns. A timed-out live request still
-holds the one analysis slot until the worker replies or is stopped by its
-12-second request deadline; subsequent requests report unavailable context
-during that interval instead of queueing. This is a delivery cap, not an
-endpointing rule. None of the unchanged applications has been run against
-this candidate; measure analysis success rate and first-reply latency on
-their actual calls before enabling the image for them. Recording uploads
-reuse the same analyzer without decoding audio twice. The recorder writes
-only new samples to a private 16 kHz WAV, capped at five minutes (~9.2 MiB).
-The one analyzer slot limits how much staged audio reaches the workers.
-Recording context can wait up to 50 seconds; live calls do not queue behind
-it. A missing or busy analyzer, failed spool, timeout, or recording over the
-cap returns failed tracks without dropping text. Text-form responses reject
-the context option.
+Speech context runs natively inside the Rust server on the CPU, with
+SenseVoice-Small for emotion and vocal events and CED-small for sound tags;
+the standard images ship both models and no Python is involved. Rust captures
+up to 30 seconds of normalized, uncompressed VAD windows for enabled calls.
+Uncovered gaps between those windows are zero-filled, as in Python's chunk
+assembler, so the timeline is preserved but ambient sound during an
+uncovered gap is not classified. No call audio leaves the process. Vox admits
+one context analysis at a time; it does not wait for analysis before
+barge-in. The final transcript can wait at most 750 ms for the v2 payload,
+then reports failed tracks rather than inventing classification or blocking
+further turns. A timed-out live request still holds the one analysis slot
+until the analysis finishes or reaches its 12-second request deadline;
+subsequent requests report unavailable context during that interval instead
+of queueing. This is a delivery cap, not an endpointing rule. None of the
+unchanged applications has been run against this candidate; measure
+analysis success rate and first-reply latency on their actual calls before
+enabling the image for them. Recording uploads reuse the same analyzer
+without decoding audio twice. The recorder writes only new samples to a
+private 16 kHz WAV, capped at five minutes (~9.2 MiB). The one analyzer slot
+limits how much staged audio is analysed at once. Recording context can wait
+up to 50 seconds; live calls do not queue behind it. A missing or busy
+analyzer, failed spool, timeout, or recording over the cap returns failed
+tracks without dropping text. Text-form responses reject the context option.
 
 Rust validates requested conversation models against the installed bundle
 before it opens a session or accepts a response override. For an invalid
