@@ -45,6 +45,16 @@ fn new_voice(name: &str, audio: Vec<u8>) -> NewVoice {
 }
 
 #[tokio::test]
+async fn a_streaming_wav_reference_registers() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(&directory.path().join("store")).unwrap();
+    let mut audio = wav(300, 16_000);
+    audio[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    audio[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+    store.register(new_voice("Streamed", audio)).await.unwrap();
+}
+
+#[tokio::test]
 async fn references_persist_independently_and_delete_revokes_future_lookups() {
     let directory = tempfile::tempdir().unwrap();
     let storage = directory.path().join("store");

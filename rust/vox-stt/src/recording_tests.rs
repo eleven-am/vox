@@ -27,6 +27,60 @@ fn wav(seconds: u32) -> File {
     file
 }
 
+fn streaming_wav(seconds: u32, trailing: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut source = wav(seconds);
+    source.rewind().unwrap();
+    source.read_to_end(&mut bytes).unwrap();
+    bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    bytes[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+    bytes.extend_from_slice(trailing);
+    bytes
+}
+
+#[tokio::test]
+async fn a_streaming_wav_message_decodes_in_full() {
+    let scheduler = Scheduler::start(Limits::default(), || {
+        Ok(|_: &[f32]| panic!("a container decoder must not run Parakeet"))
+    })
+    .unwrap();
+    let admission = scheduler.admit(Work::Recording).unwrap();
+    let wav = RecordingFormat::from_hint("wav");
+    for trailing in [&[][..], &[7][..]] {
+        let samples = decode_audio_chunk(
+            &streaming_wav(1, trailing),
+            admission.hold_slot(),
+            wav,
+            SAMPLE_RATE as usize,
+        )
+        .await
+        .unwrap();
+        assert_eq!(samples.len(), SAMPLE_RATE as usize);
+    }
+}
+
+#[tokio::test]
+async fn a_streaming_wav_upload_is_transcribed_in_full() {
+    let scheduler = Scheduler::start(Limits::default(), || {
+        Ok(|_: &[f32]| {
+            Ok(Recognition {
+                text: "one".into(),
+                tokens: vec!["one".into()],
+                offsets: vec![0],
+                durations: Vec::new(),
+            })
+        })
+    })
+    .unwrap();
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&streaming_wav(2, &[])).unwrap();
+    let admission = scheduler.admit(Work::Recording).unwrap();
+    let summary = transcribe(admission, file, 10_000_000, Default::default(), |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(summary.duration_samples, 2 * u64::from(SAMPLE_RATE));
+}
+
 #[tokio::test]
 async fn encoded_messages_decode_independently_and_reject_excess_samples() {
     let scheduler = Scheduler::start(Limits::default(), || {
