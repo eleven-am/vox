@@ -35,14 +35,11 @@ pub(super) struct App {
 /// set and accepting uploads up to `upload_bytes`.
 ///
 /// Fails when `upload_bytes` is zero or above 16 GiB, or when voice storage
-/// is configured without an API key.
+/// is configured without an API key. `vox serve` reads its limit with
+/// [`parse_upload_limit`] before any listener binds; the check here guards
+/// library callers.
 pub fn router(vox: Arc<Vox>, key: Option<String>, upload_bytes: usize) -> io::Result<Router> {
-    if upload_bytes == 0 || upload_bytes as u64 > MAX_UPLOAD_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Invalid VOX_MAX_UPLOAD_BYTES",
-        ));
-    }
+    check_upload_limit(upload_bytes)?;
     let key = key.and_then(|key| (!key.trim().is_empty()).then(|| Arc::<str>::from(key.trim())));
     if key.is_none() && vox.tts.voice_store().is_some() {
         return Err(io::Error::new(
@@ -62,6 +59,25 @@ pub fn router(vox: Arc<Vox>, key: Option<String>, upload_bytes: usize) -> io::Re
         .fallback(route_not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .with_state(app))
+}
+
+/// Reads the upload limit in bytes from its `VOX_MAX_UPLOAD_BYTES` text.
+/// Fails unless it is a whole number above zero and at most 16 GiB.
+pub fn parse_upload_limit(text: &str) -> io::Result<usize> {
+    let upload_bytes = text.parse().map_err(|_| invalid_upload_limit())?;
+    check_upload_limit(upload_bytes)?;
+    Ok(upload_bytes)
+}
+
+fn check_upload_limit(upload_bytes: usize) -> io::Result<()> {
+    if upload_bytes == 0 || upload_bytes as u64 > MAX_UPLOAD_BYTES {
+        return Err(invalid_upload_limit());
+    }
+    Ok(())
+}
+
+fn invalid_upload_limit() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "Invalid VOX_MAX_UPLOAD_BYTES")
 }
 
 async fn route_not_found() -> ApiError {

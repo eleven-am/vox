@@ -1,5 +1,5 @@
 //! Settings of `vox serve`: its flags joined with the server's environment
-//! variables, checked before any model starts.
+//! variables, all checked before any listener binds or model starts.
 
 use std::{error::Error, path::PathBuf};
 
@@ -55,14 +55,15 @@ impl Server {
     /// Resolves the `serve` flags and the server's environment variables.
     ///
     /// A missing `$VOX_HOME` is created when voice storage uses it. Fails for
-    /// invalid flags or values, for analyzer settings given by halves, and
-    /// for a non-loopback listen address or voice directory without an API
-    /// key.
+    /// invalid flags or values (including the upload limit, CORS origins and
+    /// TURN credentials, which the HTTP and RTC owners check), for analyzer
+    /// settings given by halves, and for a non-loopback listen address or
+    /// voice directory without an API key.
     pub fn read(args: ServeArgs, environment: &Environment) -> Result<Self, Box<dyn Error>> {
         let listed_preload = environment.text("VOX_PRELOAD")?.unwrap_or_default();
         let flags = args.resolve(&listed_preload)?;
         let upload_limit = match environment.text("VOX_MAX_UPLOAD_BYTES")? {
-            Some(value) => value.parse()?,
+            Some(value) => vox::http::parse_upload_limit(&value)?,
             None => vox::http::DEFAULT_UPLOAD_BYTES,
         };
         let api_key = environment
@@ -75,11 +76,13 @@ impl Server {
         }
         let voice_directory = voice_directory(environment, api_key.is_some())?;
         let speech_context = speech_context(environment)?;
+        let cors_origins = environment.unicode("VOX_CORS_ORIGINS").unwrap_or_default();
+        vox::http::check_cors_origins(&cors_origins)?;
         let chatterbox = chatterbox(environment, &flags, voice_directory.is_some())?;
         Ok(Self {
             upload_limit,
             api_key,
-            cors_origins: environment.unicode("VOX_CORS_ORIGINS").unwrap_or_default(),
+            cors_origins,
             voice_directory,
             chatterbox,
             speech_context,

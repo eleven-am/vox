@@ -14,7 +14,9 @@ const API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 
 /// Wraps `router` with the layers every HTTP route shares: CORS for the
 /// comma-separated `allowed_origins` (none when empty, any for `*`) and the
-/// request-ID and access-log middleware. Fails on an invalid origin.
+/// request-ID and access-log middleware. Fails on an invalid origin; `vox
+/// serve` checks its origins with [`check_cors_origins`] before any listener
+/// binds, and the check here guards library callers.
 pub fn with_request_policy(router: Router, allowed_origins: &str) -> io::Result<Router> {
     let router = match cors(allowed_origins)? {
         Some(layer) => router.layer(layer),
@@ -23,14 +25,24 @@ pub fn with_request_policy(router: Router, allowed_origins: &str) -> io::Result<
     Ok(router.layer(middleware::from_fn(request_id)))
 }
 
-fn cors(config: &str) -> io::Result<Option<CorsLayer>> {
-    let origins = config
+/// Checks that the comma-separated `allowed_origins` are valid for
+/// [`with_request_policy`].
+pub fn check_cors_origins(allowed_origins: &str) -> io::Result<()> {
+    origins(allowed_origins).map(drop)
+}
+
+fn origins(config: &str) -> io::Result<Vec<HeaderValue>> {
+    config
         .split(',')
         .map(str::trim)
         .filter(|origin| !origin.is_empty())
         .map(str::parse::<HeaderValue>)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid VOX_CORS_ORIGINS"))?;
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid VOX_CORS_ORIGINS"))
+}
+
+fn cors(config: &str) -> io::Result<Option<CorsLayer>> {
+    let origins = origins(config)?;
     if origins.is_empty() {
         return Ok(None);
     }
