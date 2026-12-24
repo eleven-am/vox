@@ -249,11 +249,24 @@ live budget or the 12-second request deadline, returns failed context tracks. A
 track whose model fails is reported unavailable while the other track is kept.
 Without the directory, requested context is reported as failed.
 
-The sound reducer's frame and peak score thresholds (0.05 and 0.2) were
-calibrated for YAMNet and have not been retuned for CED-small. The benchmark
-data available when CED-small was chosen holds only aggregate results, not
-per-clip scores or labelled audio, and the 13 staged test clips are unlabelled
-beyond four; the thresholds therefore stay until labelled clips can be scored.
+The sound reducer's frame and peak score thresholds (0.15 and 0.25) were tuned
+for CED-small on ESC-50, scoring every clip with the shipped Rust pipeline
+(0.96 s frames, 0.48 s hop, the reducer's top-three rule, run joining and
+ancestor suppression) and sweeping both thresholds offline. Fold 1 (400 clips)
+chose the values; fold 2 (400 clips) held them out. Of each fold's clips, 312
+carry a label the reducer can report; the other 88 (human-voice categories and
+the five with no clean AudioSet class) measure only stray spans. Recall is the
+share of the 312 with a span for a class mapped to the clip's label; false
+spans are spans per clip for classes unrelated to it. The unconstrained best
+recall (0.01 and 0.05) is 0.853 on fold 1 but with 6.3 false spans per clip;
+the earlier YAMNet values (0.05 and 0.2) give 0.792 and 3.06. The chosen pair
+was the one with the fewest false spans that keeps recall at or above 0.75:
+0.750 and 1.88 on fold 1, and 0.683 and 1.89 on fold 2 (0.744 and 3.18 with
+the old values), with 2.2 spans per clip on the 88 unreportable clips (4.2
+before). Raising the thresholds trades recall of brief sounds, which only the
+peak threshold admits, for fewer spurious tags; ESC-50 recordings contain
+background classes beyond their label, so the false-span figures are relative,
+not absolute.
 
 Recording speech context uses the audio already decoded for transcription.
 It stages at most five minutes of mono PCM16 in a private temporary WAV and

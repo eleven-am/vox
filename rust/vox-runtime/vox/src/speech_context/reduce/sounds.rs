@@ -8,13 +8,13 @@ use crate::speech_context::{
 
 /// The lowest score at which a class counts as present in a window.
 ///
-/// Calibrated for YAMNet's score distribution; retune for other taggers.
-const MIN_FRAME_SCORE: f32 = 0.05;
+/// Tuned on labelled ESC-50 clips for CED small; retune for other taggers.
+const MIN_FRAME_SCORE: f32 = 0.15;
 
 /// The score that lets a class present in a single window stand as a sound.
 ///
-/// Calibrated for YAMNet's score distribution; retune for other taggers.
-const PEAK_SCORE: f32 = 0.2;
+/// Tuned on labelled ESC-50 clips for CED small; retune for other taggers.
+const PEAK_SCORE: f32 = 0.25;
 
 const MIN_RUN_WINDOWS: usize = 2;
 const MAX_CLASSES_PER_FRAME: usize = 3;

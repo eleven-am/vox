@@ -120,14 +120,14 @@ fn sound_reduction_requires_repetition_or_one_strong_window() {
             class("/m/weak", "Weak", &[]),
             class("/m/strong", "Strong", &[]),
         ],
-        vec![frame(0, &[0.06, 0.07, 0.0]), frame(480, &[0.08, 0.0, 0.24])],
+        vec![frame(0, &[0.16, 0.17, 0.0]), frame(480, &[0.18, 0.0, 0.34])],
     );
 
     assert_eq!(
         reduced_sounds(&observations, 1440).unwrap(),
         sound_spans(json!([
-            {"label": "repeated", "start_ms": 0, "end_ms": 1440, "score": 0.08},
-            {"label": "strong", "start_ms": 480, "end_ms": 1440, "score": 0.24},
+            {"label": "repeated", "start_ms": 0, "end_ms": 1440, "score": 0.18},
+            {"label": "strong", "start_ms": 480, "end_ms": 1440, "score": 0.34},
         ]))
     );
 }
