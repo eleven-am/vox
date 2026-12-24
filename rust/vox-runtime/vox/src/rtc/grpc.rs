@@ -1,3 +1,5 @@
+//! The gRPC `RtcService`: session bootstrap and the RTC control stream.
+
 use std::{sync::Arc, time::Duration};
 
 use tokio::{sync::mpsc, time::timeout};

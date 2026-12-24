@@ -14,7 +14,6 @@ pub mod http;
 /// Process-wide log output.
 pub mod logging;
 mod models;
-/// WebRTC and PCM conversation sessions.
 pub mod rtc;
 /// Graceful shutdown on termination signals.
 pub mod shutdown;

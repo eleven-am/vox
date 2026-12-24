@@ -1,3 +1,6 @@
+//! Echo cancellation of the reply audio the browser's microphone picks back
+//! up.
+
 use std::sync::Mutex;
 
 use sonora::{config::EchoCanceller, AudioProcessing, Config, StreamConfig};

@@ -1,3 +1,6 @@
+//! STUN and TURN servers for browsers and server peers, with static or
+//! time-limited TURN credentials.
+
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hmac::{Hmac, Mac};
 use sha1::Sha1;

@@ -1,3 +1,5 @@
+//! WebRTC and PCM conversation sessions, controlled over PondSocket or gRPC.
+
 mod bundle;
 mod echo;
 mod grpc;
