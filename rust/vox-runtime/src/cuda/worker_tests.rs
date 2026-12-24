@@ -45,6 +45,7 @@ async fn request_preserves_native_diagnostics_after_abrupt_exit() {
             "#
             .into(),
         ],
+        0,
     )
     .await
     .unwrap();
@@ -63,5 +64,48 @@ async fn request_preserves_native_diagnostics_after_abrupt_exit() {
     assert_eq!(
         tail.back().unwrap(),
         "fatal runtime error: foreign exception"
+    );
+}
+
+#[cfg(unix)]
+async fn failed_startup(measurement: io::Result<DeviceMemory>) -> io::Error {
+    let Err(error) = Worker::start_measuring(
+        Path::new("/bin/sh"),
+        vec!["-c".into(), "printf 'ort abort\\n' >&2; exit 6".into()],
+        0,
+        |_| async { measurement },
+    )
+    .await
+    else {
+        panic!("a worker that exits during startup must fail to start");
+    };
+    error
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_startup_reports_the_exit_and_the_gpu_memory() {
+    let error = failed_startup(Ok(DeviceMemory {
+        free_bytes: 1010 * 1024 * 1024,
+        total_bytes: 16303 * 1024 * 1024,
+    }))
+    .await;
+    let message = error.to_string();
+    assert!(message.contains("exit status: 6"), "{message}");
+    assert!(
+        message.contains("GPU 0 had 1010 MiB free of 16303 MiB"),
+        "{message}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_startup_says_when_the_gpu_memory_could_not_be_measured() {
+    let error = failed_startup(Err(io::Error::other("nvidia-smi is not installed"))).await;
+    let message = error.to_string();
+    assert!(message.contains("exit status: 6"), "{message}");
+    assert!(
+        message.contains("free memory on GPU 0 could not be measured: nvidia-smi is not installed"),
+        "{message}"
     );
 }

@@ -103,6 +103,7 @@ async fn start_worker(config: &KokoroConfig, presence: &WorkerPresence) -> Resul
             config.model_directory.clone().into_os_string(),
             config.cuda_device.to_string().into(),
         ],
+        config.cuda_device,
         presence,
     )
     .await

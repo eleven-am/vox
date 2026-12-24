@@ -106,6 +106,7 @@ impl ChatterboxWorker {
                 config.model_directory.clone().into_os_string(),
                 config.cuda_device.to_string().into(),
             ],
+            config.cuda_device,
             &self.presence,
         )
         .await

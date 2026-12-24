@@ -2,7 +2,8 @@
 //! stopping and reaping it. Its requests live in [`exchange`].
 
 use std::{
-    collections::VecDeque, ffi::OsString, fs, io, path::Path, process::Stdio, time::Duration,
+    collections::VecDeque, ffi::OsString, fs, future::Future, io, path::Path, process::Stdio,
+    time::Duration,
 };
 
 use serde_json::Value;
@@ -14,12 +15,14 @@ use tokio::{
 };
 
 use super::{
+    headroom::{self, DeviceMemory},
     protocol::Reply,
     residency::{self, WorkerPresence},
     stderr::monitor_stderr,
 };
 
 mod exchange;
+mod startup_report;
 
 const STARTUP_DEADLINE: Duration = Duration::from_secs(180);
 const STOP_DEADLINE: Duration = Duration::from_secs(2);
@@ -48,41 +51,53 @@ impl Worker {
     pub async fn start_tracked(
         executable: &Path,
         args: Vec<OsString>,
+        device: u32,
         presence: &WorkerPresence,
     ) -> io::Result<Self> {
-        let mut worker = Self::start(executable, args).await?;
+        let mut worker = Self::start(executable, args, device).await?;
         if let Some(pid) = worker.child.as_ref().and_then(Child::id) {
             worker.resident = Some(presence.attach(pid));
         }
         Ok(worker)
     }
 
-    /// Spawns `executable` and waits for it to become ready.
+    /// Spawns `executable` and waits for it to become ready on CUDA `device`.
     ///
     /// Fails if the worker exits, replies with anything but ready, reports a
     /// CUDA provider that did not register, or misses the startup deadline;
-    /// the process is then stopped and its recent stderr logged.
-    pub async fn start(executable: &Path, args: Vec<OsString>) -> io::Result<Self> {
+    /// the process is then stopped and the device's free and total memory (or why they could not be measured) and its recent stderr
+    /// are logged and carried in the error.
+    pub async fn start(executable: &Path, args: Vec<OsString>, device: u32) -> io::Result<Self> {
+        Self::start_measuring(executable, args, device, headroom::device_memory).await
+    }
+
+    async fn start_measuring<Measure, Measurement>(
+        executable: &Path,
+        args: Vec<OsString>,
+        device: u32,
+        measure: Measure,
+    ) -> io::Result<Self>
+    where
+        Measure: FnOnce(u32) -> Measurement,
+        Measurement: Future<Output = io::Result<DeviceMemory>>,
+    {
         let mut worker = Self::spawn(executable, args)?;
-        let result = timeout(STARTUP_DEADLINE, worker.ready()).await;
-        match result {
+        let (error, failure) = match timeout(STARTUP_DEADLINE, worker.ready()).await {
             Ok(Ok(())) => {
                 worker.clear_profiles();
-                Ok(worker)
+                return Ok(worker);
             }
-            Ok(Err(error)) => {
-                worker.stop().await;
-                worker.drain_stderr().await;
-                worker.log_native_failure("startup failed");
-                Err(error)
-            }
-            Err(error) => {
-                worker.stop().await;
-                worker.drain_stderr().await;
-                worker.log_native_failure("startup timed out");
-                Err(io::Error::new(io::ErrorKind::TimedOut, error))
-            }
-        }
+            Ok(Err(error)) => (error, "startup failed"),
+            Err(elapsed) => (
+                io::Error::new(io::ErrorKind::TimedOut, elapsed),
+                "startup timed out",
+            ),
+        };
+        worker.stop().await;
+        worker.drain_stderr().await;
+        let report = startup_report::describe(device, measure(device).await);
+        worker.log_native_failure(&format!("{failure} ({report})"));
+        Err(io::Error::new(error.kind(), format!("{error}; {report}")))
     }
 
     fn spawn(executable: &Path, args: Vec<OsString>) -> io::Result<Self> {

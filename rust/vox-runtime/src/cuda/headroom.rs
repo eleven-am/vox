@@ -21,6 +21,18 @@ pub struct DeviceMemory {
     pub total_bytes: u64,
 }
 
+impl DeviceMemory {
+    /// Free memory in MiB.
+    pub fn free_mib(&self) -> u64 {
+        self.free_bytes / MIB
+    }
+
+    /// Total memory in MiB.
+    pub fn total_mib(&self) -> u64 {
+        self.total_bytes / MIB
+    }
+}
+
 /// Free and total memory on CUDA `device` as `nvidia-smi` reports it.
 pub async fn device_memory(device: u32) -> io::Result<DeviceMemory> {
     let output = query_gpu(device, "--query-gpu=memory.free,memory.total").await?;
