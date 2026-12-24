@@ -135,7 +135,6 @@ async fn start_worker(config: &Config, presence: &WorkerPresence) -> Result<Work
         vec![
             config.parakeet_directory.clone().into_os_string(),
             config.cuda_warmup_wav.clone().into_os_string(),
-            config.cuda_device.to_string().into(),
         ],
         config.cuda_device,
         presence,

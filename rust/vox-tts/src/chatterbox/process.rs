@@ -102,10 +102,7 @@ impl ChatterboxWorker {
         }
         Worker::start_tracked(
             &config.cuda_worker,
-            vec![
-                config.model_directory.clone().into_os_string(),
-                config.cuda_device.to_string().into(),
-            ],
+            vec![config.model_directory.clone().into_os_string()],
             config.cuda_device,
             &self.presence,
         )

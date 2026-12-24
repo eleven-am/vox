@@ -63,10 +63,14 @@ impl Worker {
 
     /// Spawns `executable` and waits for it to become ready on CUDA `device`.
     ///
+    /// The worker receives `args`, then `device` as its CUDA device index,
+    /// then its private startup directory.
+    ///
     /// Fails if the worker exits, replies with anything but ready, reports a
-    /// CUDA provider that did not register, or misses the startup deadline;
-    /// the process is then stopped and the device's free and total memory (or why they could not be measured) and its recent stderr
-    /// are logged and carried in the error.
+    /// CUDA provider that did not register, or misses the startup deadline.
+    /// The process is then stopped. The device's free and total memory, or why
+    /// they could not be measured, is logged and carried in the error; the
+    /// worker's recent stderr is only logged.
     pub async fn start(executable: &Path, args: Vec<OsString>, device: u32) -> io::Result<Self> {
         Self::start_measuring(executable, args, device, headroom::device_memory).await
     }
@@ -81,7 +85,7 @@ impl Worker {
         Measure: FnOnce(u32) -> Measurement,
         Measurement: Future<Output = io::Result<DeviceMemory>>,
     {
-        let mut worker = Self::spawn(executable, args)?;
+        let mut worker = Self::spawn(executable, args, device)?;
         let (error, failure) = match timeout(STARTUP_DEADLINE, worker.ready()).await {
             Ok(Ok(())) => {
                 worker.clear_profiles();
@@ -93,17 +97,18 @@ impl Worker {
                 "startup timed out",
             ),
         };
-        worker.stop().await;
+        let reaped = worker.stop_and_reap().await;
         worker.drain_stderr().await;
-        let report = startup_report::describe(device, measure(device).await);
+        let report = startup_report::describe(device, measure(device).await, reaped);
         worker.log_native_failure(&format!("{failure} ({report})"));
         Err(io::Error::new(error.kind(), format!("{error}; {report}")))
     }
 
-    fn spawn(executable: &Path, args: Vec<OsString>) -> io::Result<Self> {
+    fn spawn(executable: &Path, args: Vec<OsString>, device: u32) -> io::Result<Self> {
         let startup_files = tempfile::tempdir()?;
         let mut child = Command::new(executable)
             .args(args)
+            .arg(device.to_string())
             .arg(startup_files.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
