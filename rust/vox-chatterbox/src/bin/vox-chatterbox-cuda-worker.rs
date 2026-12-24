@@ -14,6 +14,7 @@ use vox_runtime::cuda::{
     reference::{GenerationParams, ReferenceRequest, read_reference_request},
     require_gpu, write_reply,
 };
+use vox_runtime::pcm::f32_to_i16_lossless;
 
 const MAX_SAMPLES: usize = (MAX_SYNTHESIS_SECONDS * SAMPLE_RATE) as usize;
 
@@ -180,7 +181,7 @@ fn reference_wav(sample_rate: u32, samples: &[f32]) -> Result<Vec<u8>> {
         },
     )?;
     for sample in samples {
-        writer.write_sample((sample * 32768.0).round() as i16)?;
+        writer.write_sample(f32_to_i16_lossless(*sample))?;
     }
     writer.finalize()?;
     Ok(bytes.into_inner())
