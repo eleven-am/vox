@@ -1,10 +1,15 @@
 //! HTTP requests to the voice and speech endpoints, made with curl.
 
-use crate::{KEY, WAV_TEXT};
+use crate::{API_KEY, WAV_TEXT};
 use serde_json::Value;
 use std::path::Path;
 use std::process::Output;
 use tokio::process::Command;
+
+/// The URL of the reference recording of saved voice `id`.
+pub(crate) fn reference_url(base: &str, id: &str) -> String {
+    format!("{base}/audio/voices/{id}/reference")
+}
 
 pub(crate) async fn create(base: &str, sample: &Path, name: &str) -> String {
     let response = register(base, sample, name, true).await;
@@ -53,7 +58,7 @@ pub(crate) struct Reply {
 pub(crate) async fn curl(url: &str, with_key: bool, args: &[&str]) -> Reply {
     let mut curl = Command::new("curl");
     if with_key {
-        curl.args(["-H", KEY]);
+        curl.args(["-H", &format!("Authorization: Bearer {API_KEY}")]);
     }
     let Output {
         status,
