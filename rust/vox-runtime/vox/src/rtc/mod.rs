@@ -15,7 +15,8 @@ use tokio::sync::mpsc;
 use vox_stt::SmartTurn;
 use webrtc::peer_connection::RTCIceCandidateInit;
 
-use self::{protocol::ApplicationEvent, registry::Registry};
+pub use self::ice::{Ice, TurnAuth};
+use self::{peer::Network, protocol::ApplicationEvent, registry::Registry};
 use crate::{conversation::Error, grpc::wire, Vox};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -106,26 +107,37 @@ fn recoverable_code(error: &Error) -> &'static str {
     }
 }
 
+/// Network settings for RTC sessions.
+pub struct Settings {
+    /// UDP address server peers bind for media.
+    pub udp: SocketAddr,
+    /// STUN and TURN servers.
+    pub ice: Ice,
+    /// Logs the WebRTC error kind of each failed peer negotiation step.
+    pub trace_negotiation: bool,
+}
+
 /// WebRTC and PCM conversation sessions, controlled over PondSocket or gRPC.
 pub struct Rtc {
     vox: Arc<Vox>,
     smart_turn: SmartTurn,
     registry: Registry,
-    udp: SocketAddr,
+    network: Network,
 }
 
 impl Rtc {
-    /// Reads the UDP bind address and ICE settings from `VOX_RTC_*`.
-    pub fn from_env(vox: Arc<Vox>, smart_turn: SmartTurn) -> io::Result<Arc<Self>> {
-        let udp = std::env::var("VOX_RTC_UDP_BIND")
-            .unwrap_or_else(|_| "0.0.0.0:0".into())
-            .parse()
-            .map_err(|_| io::Error::other("Invalid VOX_RTC_UDP_BIND"))?;
+    /// Starts RTC sessions with `settings`. Fails when TURN URLs are
+    /// configured without credentials.
+    pub fn new(vox: Arc<Vox>, smart_turn: SmartTurn, settings: Settings) -> io::Result<Arc<Self>> {
+        settings.ice.check()?;
         Ok(Arc::new(Self {
             vox,
             smart_turn,
-            udp,
-            registry: Registry::new(ice::Ice::from_env()?),
+            network: Network {
+                udp: settings.udp,
+                trace_negotiation: settings.trace_negotiation,
+            },
+            registry: Registry::new(settings.ice),
         }))
     }
 

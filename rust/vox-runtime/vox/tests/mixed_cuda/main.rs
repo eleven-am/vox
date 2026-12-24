@@ -39,7 +39,11 @@ async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
         PathBuf::from(env::var_os("VOX_SMART_TURN_TEST_ONNX").expect("missing Smart Turn ONNX"));
     let model = vox_stt::SmartTurn::load(&model).unwrap();
     model.warm().await.unwrap();
-    let vox = Arc::new(Vox::start(stt, tts, None).unwrap());
+    let mut vox = Vox::start(stt, tts, None).unwrap();
+    if env::var_os("VOX_LIVE_GRPC_TRACE_EVIDENCE").is_some_and(|value| value == "1") {
+        vox.trace_interruptions();
+    }
+    let vox = Arc::new(vox);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(serve_listener(vox.clone(), model.clone(), listener, None));

@@ -1,13 +1,22 @@
+//! The Vox speech server: Parakeet recognition, Kokoro and Chatterbox
+//! synthesis, live conversations and saved voices, served over HTTP, gRPC
+//! and WebRTC.
+
 #![forbid(unsafe_code)]
 
 mod annotation;
 mod auth;
 mod conversation;
+/// The gRPC services and their server.
 pub mod grpc;
+/// The HTTP and WebSocket API.
 pub mod http;
+/// Process-wide log output.
 pub mod logging;
 mod models;
+/// WebRTC and PCM conversation sessions.
 pub mod rtc;
+/// Graceful shutdown on termination signals.
 pub mod shutdown;
 mod speech;
 mod speech_context;
@@ -31,7 +40,10 @@ pub fn is_turn_detector(name: &str) -> bool {
     conversation::is_turn_detector(name)
 }
 
+/// The running speech engine: the loaded models, the model catalog, saved
+/// voices and the optional Python analyzers, shared by every transport.
 pub struct Vox {
+    /// Parakeet speech recognition.
     pub stt: Stt,
     tts: SynthesisModels,
     catalog: models::Catalog,
@@ -39,22 +51,35 @@ pub struct Vox {
     memory_probe: tokio::sync::Mutex<()>,
     speech_context: Option<std::sync::Arc<speech_context::Analyzer>>,
     annotation: Option<std::sync::Arc<annotation::Analyzer>>,
+    trace_interruptions: bool,
 }
 
+/// Chatterbox's worker settings and its default reference voice.
 pub struct ChatterboxVoice {
+    /// Worker, model directory, device, idle unload and memory headroom.
     pub config: ChatterboxConfig,
+    /// The voice used when a request names no saved voice.
     pub reference: Option<ReferenceVoice>,
 }
 
+/// Why [`Vox`] could not start.
 #[derive(Debug)]
 pub enum StartError {
+    /// The GPU runtime failed to start.
     Runtime(std::io::Error),
+    /// Parakeet failed to start.
     Recognition(vox_stt::Error),
+    /// Kokoro failed to start.
     Kokoro(vox_tts::Error),
+    /// Chatterbox's configuration was rejected.
     Chatterbox(vox_tts::Error),
+    /// A model's asset files are missing or unreadable.
     Assets(std::io::Error),
+    /// The saved-voice store could not be opened.
     Voices(std::io::Error),
+    /// Voice storage was requested without Chatterbox.
     MissingChatterbox,
+    /// The models were configured on different CUDA devices.
     DeviceMismatch,
 }
 
@@ -78,6 +103,8 @@ impl fmt::Display for StartError {
 impl std::error::Error for StartError {}
 
 impl Vox {
+    /// Starts the models without voice storage; see
+    /// [`Vox::start_with_voice_storage`].
     pub fn start(
         stt: vox_stt::Config,
         kokoro: KokoroConfig,
@@ -86,6 +113,11 @@ impl Vox {
         Self::start_with_voice_storage(stt, kokoro, chatterbox, None)
     }
 
+    /// Checks the models' assets, opens the saved-voice store in
+    /// `voice_directory` when given, and starts Parakeet, Kokoro and, when
+    /// configured, Chatterbox on one GPU runtime. Fails with a [`StartError`]
+    /// naming the part that could not start; voice storage requires
+    /// Chatterbox, and every model must use the same CUDA device.
     pub fn start_with_voice_storage(
         stt: vox_stt::Config,
         kokoro: KokoroConfig,
@@ -134,13 +166,17 @@ impl Vox {
             memory_probe: tokio::sync::Mutex::new(()),
             speech_context: None,
             annotation: None,
+            trace_interruptions: false,
         })
     }
 
+    /// The Kokoro synthesis model.
     pub fn kokoro(&self) -> &Tts<Kokoro> {
         self.tts.kokoro()
     }
 
+    /// Starts the Python speech-context analyzer, running `bridge` with
+    /// `python`. Fails when the analyzer process cannot start.
     pub async fn configure_speech_context(
         &mut self,
         python: std::path::PathBuf,
@@ -150,6 +186,7 @@ impl Vox {
         Ok(())
     }
 
+    /// Stops the models and waits for the analyzers to exit.
     pub async fn shutdown(&self) {
         self.tts.shutdown();
         self.stt.shutdown();
@@ -161,6 +198,14 @@ impl Vox {
         }
     }
 
+    /// Logs the evidence each conversation interruption candidate is decided
+    /// on, with the candidate's age and remaining hold.
+    pub fn trace_interruptions(&mut self) {
+        self.trace_interruptions = true;
+    }
+
+    /// Starts the Python annotation analyzer, running `script` with `python`.
+    /// Fails when the analyzer process cannot start.
     pub async fn configure_annotation(
         &mut self,
         python: std::path::PathBuf,

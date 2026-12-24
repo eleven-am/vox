@@ -1,9 +1,12 @@
+//! The HTTP API's OpenAPI document.
+
 use axum::{http::header, routing::get, Router};
 
 use super::App;
 
 const DOCUMENT: &str = include_str!("openapi.json");
 
+/// The route serving the bundled OpenAPI document at `/openapi.json`.
 pub(super) fn routes() -> Router<App> {
     Router::new().route("/openapi.json", get(schema))
 }

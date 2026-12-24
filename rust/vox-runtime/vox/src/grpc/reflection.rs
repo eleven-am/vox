@@ -1,3 +1,5 @@
+//! gRPC server reflection for the Vox services.
+
 use prost::Message;
 use prost_types::FileDescriptorSet;
 use tonic_reflection::{
@@ -7,6 +9,8 @@ use tonic_reflection::{
 
 const DESCRIPTORS: &[u8] = tonic::include_file_descriptor_set!("vox_descriptor");
 
+/// The gRPC reflection service for Vox's protobuf descriptors; when RTC is
+/// disabled, `RtcService` is left out of the advertised services.
 pub(super) fn service(rtc_enabled: bool) -> ServerReflectionServer<impl ServerReflection> {
     let builder = Builder::configure();
     let builder = if rtc_enabled {

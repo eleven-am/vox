@@ -1,3 +1,5 @@
+//! HTTP routes for the bundled models and the resident-model system views.
+
 use axum::{
     extract::{rejection::JsonRejection, DefaultBodyLimit, Path, State},
     http::{header, StatusCode},
@@ -10,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use super::{ApiError, App};
 use crate::{models::Model, system};
 
+/// The model routes (`/v1/models…`, Ollama-style pull and show) and the
+/// system memory and trim routes.
 pub(super) fn routes() -> Router<App> {
     model_routes().merge(system_routes())
 }
@@ -118,7 +122,7 @@ async fn unload_idle(State(app): State<App>) -> Result<Json<system::UnloadedMode
 async fn trim(
     State(app): State<App>,
     Path(name): Path<String>,
-) -> Result<Json<system::TrimmedModel>, ApiError> {
+) -> Result<Json<crate::models::Completed>, ApiError> {
     let Some(name) = name.strip_suffix("/trim") else {
         return Err(ApiError::new(
             StatusCode::METHOD_NOT_ALLOWED,

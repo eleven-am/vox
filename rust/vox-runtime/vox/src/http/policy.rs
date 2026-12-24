@@ -1,3 +1,5 @@
+//! Layers every HTTP route shares: CORS and the request-ID middleware.
+
 use std::io;
 
 use axum::{
