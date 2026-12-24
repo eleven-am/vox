@@ -22,18 +22,6 @@ const SMALL_FIELD_BYTES: usize = 1024;
 const MULTIPART_OVERHEAD_BYTES: usize = 64 * 1024;
 const MAX_UPLOADS: usize = 2;
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
-const KNOWN_FIELDS: &[&str] = &[
-    "file",
-    "model",
-    "response_format",
-    "language",
-    "timestamp_granularities",
-    "timestamp_granularities[]",
-    "speech_context",
-    "temperature",
-    "stream",
-];
-
 #[derive(Clone)]
 pub(super) struct Uploads {
     slots: Arc<Semaphore>,
@@ -260,38 +248,44 @@ async fn read_upload(mut form: Multipart, limit: usize) -> Result<AudioUpload, A
     let mut temperature = None;
     let mut stream = None;
     while let Some(field) = form.next_field().await.map_err(multipart_error)? {
-        match field.name() {
-            Some("file") if file.is_none() => file = Some(spool(field, limit).await?),
-            Some("model") if model.is_none() => model = Some(small_text(field).await?),
-            Some("response_format") if format.is_none() => format = Some(small_text(field).await?),
-            Some("language") if language.is_none() => language = Some(small_text(field).await?),
-            Some("timestamp_granularities" | "timestamp_granularities[]") => {
-                timestamps.add(&small_text(field).await?)
-            }
-            Some("speech_context") if speech_context.is_none() => {
-                speech_context = Some(form_boolean(&small_text(field).await?)?);
-            }
-            Some("temperature") if temperature.is_none() => {
-                let value = small_text(field)
-                    .await?
-                    .parse::<f32>()
-                    .map_err(|_| ApiError::invalid("Invalid transcription temperature"))?;
-                temperature = Some(value);
-            }
-            Some("stream") if stream.is_none() => {
-                stream = Some(small_text(field).await?);
-                if form_boolean(stream.as_deref().unwrap_or_default())? {
-                    return Err(ApiError::invalid(
-                        "Transcription streaming is not supported on this endpoint",
-                    ));
+        let slot = match field.name() {
+            Some("file") => {
+                if file.is_some() {
+                    return Err(duplicate_field());
                 }
+                file = Some(spool(field, limit).await?);
+                continue;
             }
-            Some(name) if KNOWN_FIELDS.contains(&name) => {
-                return Err(ApiError::invalid("Duplicate transcription field"))
+            Some("timestamp_granularities" | "timestamp_granularities[]") => {
+                timestamps.add(&small_text(field).await?);
+                continue;
             }
-            _ => (),
+            Some("model") => &mut model,
+            Some("response_format") => &mut format,
+            Some("language") => &mut language,
+            Some("speech_context") => &mut speech_context,
+            Some("temperature") => &mut temperature,
+            Some("stream") => &mut stream,
+            _ => continue,
+        };
+        if slot.is_some() {
+            return Err(duplicate_field());
         }
+        *slot = Some(small_text(field).await?);
     }
+    if stream.as_deref().map(form_boolean).transpose()? == Some(true) {
+        return Err(ApiError::invalid(
+            "Transcription streaming is not supported on this endpoint",
+        ));
+    }
+    let speech_context = speech_context.as_deref().map(form_boolean).transpose()?;
+    let temperature = temperature
+        .map(|value| {
+            value
+                .parse::<f32>()
+                .map_err(|_| ApiError::invalid("Invalid transcription temperature"))
+        })
+        .transpose()?;
     let file = file.ok_or_else(|| ApiError::invalid("An audio file is required"))?;
     let format = match format.as_deref() {
         None | Some("json") => AudioFormat::Json,
@@ -321,6 +315,10 @@ async fn read_upload(mut form: Multipart, limit: usize) -> Result<AudioUpload, A
         },
         format,
     })
+}
+
+fn duplicate_field() -> ApiError {
+    ApiError::invalid("Duplicate transcription field")
 }
 
 fn form_boolean(value: &str) -> Result<bool, ApiError> {
