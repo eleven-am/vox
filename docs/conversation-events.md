@@ -223,8 +223,10 @@ VOX_CORS_ORIGINS=http://localhost:8000,https://your-app.example.com
 ```
 
 A minimal native browser client is available at
-`examples/rtc-browser-client.html`. It uses browser WebRTC APIs directly; no npm
-RTC client package is required.
+`examples/rtc-browser-client/`. It uses browser WebRTC APIs directly; no npm
+RTC client package is required. Serve the folder over HTTP(S), because module
+scripts do not load from `file://`: run `python3 -m http.server 8000` from
+inside it to match the `VOX_CORS_ORIGINS` example above.
 
 ### PondSocket
 

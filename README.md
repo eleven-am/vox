@@ -45,7 +45,9 @@ Three transports carry a conversation session:
 
 - **WebRTC:** Vox hosts the browser media connection (mic in, assistant audio
   out) while your backend drives a control stream. A dependency-free client is in
-  [`examples/rtc-browser-client.html`](examples/rtc-browser-client.html).
+  [`examples/rtc-browser-client/`](examples/rtc-browser-client/index.html).
+  Serve the folder over HTTP(S), for example `python3 -m http.server 8000`
+  from inside it, because module scripts do not load from `file://`.
 - **WebSocket** (PondSocket) and **gRPC:** you own microphone capture and
   playback, and audio is PCM16 over the stream.
 

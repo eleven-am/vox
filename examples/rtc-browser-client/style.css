@@ -1,0 +1,160 @@
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+body {
+  margin: 0;
+  padding: 24px;
+  background: Canvas;
+  color: CanvasText;
+}
+main {
+  max-width: 920px;
+  margin: 0 auto;
+  display: grid;
+  gap: 16px;
+}
+section {
+  border: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+  border-radius: 8px;
+  padding: 16px;
+}
+label {
+  display: grid;
+  gap: 6px;
+  font-size: 14px;
+}
+input, textarea, button, select {
+  font: inherit;
+}
+input, textarea, select {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border-radius: 6px;
+  background: Canvas;
+  color: CanvasText;
+}
+textarea {
+  min-height: 80px;
+  resize: vertical;
+}
+button {
+  min-height: 36px;
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border-radius: 6px;
+  background: ButtonFace;
+  color: ButtonText;
+  cursor: pointer;
+}
+button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+}
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.check-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px 12px;
+  align-items: center;
+}
+.check-grid label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+}
+.check-grid input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+}
+.hint {
+  margin: 8px 0 0;
+  color: color-mix(in srgb, CanvasText 65%, transparent);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.meter {
+  display: grid;
+  gap: 6px;
+  min-width: 180px;
+}
+.meter-track {
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: color-mix(in srgb, CanvasText 12%, Canvas);
+}
+.meter-fill {
+  width: 0%;
+  height: 100%;
+  background: color-mix(in srgb, Highlight 75%, CanvasText);
+  transition: width 80ms linear;
+}
+.status-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+}
+.status {
+  border: 1px solid color-mix(in srgb, CanvasText 18%, transparent);
+  border-radius: 6px;
+  padding: 10px;
+  min-height: 54px;
+}
+.status span {
+  display: block;
+  font-size: 12px;
+  color: color-mix(in srgb, CanvasText 68%, transparent);
+}
+.status strong {
+  display: block;
+  margin-top: 4px;
+  font-size: 15px;
+}
+.timeline {
+  display: grid;
+  gap: 6px;
+  max-height: 220px;
+  overflow: auto;
+}
+.timeline div {
+  display: grid;
+  grid-template-columns: 86px 1fr;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, CanvasText 7%, Canvas);
+  font-size: 12px;
+}
+.timeline .warn {
+  background: color-mix(in srgb, Mark 28%, Canvas);
+  color: MarkText;
+}
+.timeline .danger {
+  background: color-mix(in srgb, #d92d20 18%, Canvas);
+}
+pre {
+  min-height: 240px;
+  max-height: 420px;
+  overflow: auto;
+  margin: 0;
+  padding: 12px;
+  border-radius: 6px;
+  background: color-mix(in srgb, CanvasText 8%, Canvas);
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12px;
+  line-height: 1.45;
+}

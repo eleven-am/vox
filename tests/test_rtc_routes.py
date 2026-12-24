@@ -56,14 +56,16 @@ def test_direct_http_signaling_routes_do_not_exist():
 
 
 def test_browser_example_uses_only_pondsocket_for_rtc_signaling():
-    html = (Path(__file__).parents[1] / "examples" / "rtc-browser-client.html").read_text()
+    client = Path(__file__).parents[1] / "examples" / "rtc-browser-client"
+    page = "".join(path.read_text() for path in sorted(client.glob("*.js")))
+    page += (client / "index.html").read_text()
 
-    assert "new EventSource" not in html
-    assert "/offer" not in html
-    assert "/candidates" not in html
-    assert 'sendControlMessage("rtc.offer"' in html
-    assert 'sendControlMessage("rtc.ice_candidate"' in html
-    assert 'event.type === "rtc.answer"' in html
+    assert "new EventSource" not in page
+    assert "/offer" not in page
+    assert "/candidates" not in page
+    assert 'sendControlMessage("rtc.offer"' in page
+    assert 'sendControlMessage("rtc.ice_candidate"' in page
+    assert 'event.type === "rtc.answer"' in page
 
 
 def test_parse_rtc_session_bootstrap_request_defaults_to_browser_events_unchanged():

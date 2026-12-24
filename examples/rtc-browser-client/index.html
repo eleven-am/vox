@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vox RTC Browser Client</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <h1>Vox RTC Browser Client</h1>
+
+    <section class="grid">
+      <label>
+        Vox HTTP base
+        <input id="httpBase" value="https://vox-rust.horus.maix.ovh">
+      </label>
+      <label>
+        Vox API key
+        <input id="apiKey" type="password" autocomplete="off" placeholder="optional unless server requires auth">
+      </label>
+      <label>
+        STT model
+        <input id="sttModel" value="parakeet-stt-onnx:tdt-0.6b-v3">
+      </label>
+      <label>
+        TTS model
+        <input id="ttsModel" value="kokoro-tts-onnx:v1.0">
+      </label>
+      <label>
+        Voice
+        <input id="voice" value="af_heart">
+      </label>
+      <label>
+        ICE policy
+        <select id="icePolicy">
+          <option value="all">All candidates</option>
+          <option value="relay">TURN relay only</option>
+        </select>
+      </label>
+      <label>
+        Turn profile
+        <select id="turnProfile">
+          <option value="default">default</option>
+          <option value="browser_default" selected>browser_default</option>
+          <option value="headset">headset</option>
+          <option value="speakerphone">speakerphone</option>
+          <option value="noisy_room">noisy_room</option>
+        </select>
+      </label>
+      <label>
+        Turn detector
+        <select id="turnDetector">
+          <option value="livekit">LiveKit (Python)</option>
+          <option value="smart-turn">Smart Turn (Rust)</option>
+        </select>
+      </label>
+      <label>
+        <input id="turnPreviews" type="checkbox" disabled> Request Rust turn previews
+      </label>
+    </section>
+
+    <section>
+      <div class="grid">
+        <label>
+          Microphone
+          <select id="micDevice">
+            <option value="">Default microphone</option>
+          </select>
+        </label>
+        <label>
+          Speaker output
+          <select id="outputDevice">
+            <option value="">System default</option>
+          </select>
+        </label>
+        <label>
+          Client audio preset
+          <select id="audioPreset">
+            <option value="voice-aec">Voice AEC</option>
+            <option value="strict-aec">Strict AEC</option>
+            <option value="raw">Raw mic</option>
+            <option value="custom">Custom</option>
+          </select>
+        </label>
+      </div>
+      <div class="check-grid" style="margin-top: 12px;">
+        <label><input id="echoCancellation" type="checkbox" checked> Echo cancellation</label>
+        <label><input id="noiseSuppression" type="checkbox" checked> Noise suppression</label>
+        <label><input id="autoGainControl" type="checkbox" checked> Auto gain control</label>
+        <label><input id="monoInput" type="checkbox" checked> Mono input</label>
+        <label><input id="restrictOwnAudio" type="checkbox"> Restrict own audio</label>
+        <label><input id="suppressLocalAudioPlayback" type="checkbox"> Suppress local playback</label>
+      </div>
+      <div class="actions" style="margin-top: 12px;">
+        <button id="refreshDevicesBtn">Refresh devices</button>
+        <button id="applyAudioBtn" disabled>Reapply mic settings</button>
+      </div>
+      <div class="meter" style="margin-top: 12px;">
+        <span id="micLevelText">Mic level idle</span>
+        <div class="meter-track"><div id="micLevelFill" class="meter-fill"></div></div>
+      </div>
+      <p class="hint" id="audioSupportHint">Browser audio support has not been probed yet.</p>
+    </section>
+
+    <section class="status-grid">
+      <div class="status"><span>Peer</span><strong id="peerState">idle</strong></div>
+      <div class="status"><span>ICE</span><strong id="iceState">idle</strong></div>
+      <div class="status"><span>Data channel</span><strong id="dataChannelState">idle</strong></div>
+      <div class="status"><span>Playback</span><strong id="playbackState">idle</strong></div>
+      <div class="status"><span>Turn</span><strong id="turnState">idle</strong></div>
+      <div class="status"><span>Browser AEC</span><strong id="aecState">unknown</strong></div>
+      <div class="status"><span>Mic</span><strong id="micState">idle</strong></div>
+      <div class="status"><span>Interruptions</span><strong id="interruptCount">0</strong></div>
+      <div class="status"><span>False positives</span><strong id="falsePositiveCount">0</strong></div>
+    </section>
+
+    <section>
+      <div class="actions">
+        <button id="connectBtn">Connect</button>
+        <button id="disconnectBtn" disabled>Disconnect</button>
+      </div>
+      <audio id="assistantAudio" autoplay playsinline controls></audio>
+    </section>
+
+    <section>
+      <label>
+        Assistant text
+        <textarea id="assistantText">Hello. This is Vox speaking over WebRTC. I am going to keep talking long enough for you to test barge in. Start speaking over this audio from the loudspeaker and watch whether Vox sends interruption detected, audio clear, response cancelled, and interrupted state events.</textarea>
+      </label>
+      <div class="actions" style="margin-top: 12px;">
+        <button id="sendTextBtn" disabled>Send response</button>
+        <button id="cancelBtn" disabled>Cancel response</button>
+      </div>
+    </section>
+
+    <section>
+      <label>
+        Client event JSON
+        <textarea id="clientEventPayload">{"event":"render.url","payload":{"url":"https://example.com","label":"Example link"}}</textarea>
+      </label>
+      <div class="actions" style="margin-top: 12px;">
+        <button id="sendControlEventBtn" disabled>Send via control</button>
+        <button id="sendDataEventBtn" disabled>Send via data channel</button>
+      </div>
+      <p class="hint">Use the control button to test backend-to-browser relay. Use the data channel button to test browser-to-backend relay.</p>
+      <pre id="dataEventLog"></pre>
+    </section>
+
+    <section>
+      <div id="timeline" class="timeline"></div>
+    </section>
+
+    <section>
+      <pre id="log"></pre>
+    </section>
+  </main>
+
+  <script type="module" src="main.js"></script>
+</body>
+</html>
