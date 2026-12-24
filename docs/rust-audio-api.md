@@ -432,8 +432,10 @@ on the completed transcript, in session-relative milliseconds. Vox uses
 the same Parakeet result that supplies the committed text. This does not
 run another decode or attach word timings to a preview. The default is off.
 
-For an isolated speaker check, use `examples/rtc-browser-client.html` with
-**Smart Turn (Rust)**. Check that speaker playback completes without mic speech,
+For an isolated speaker check, use `examples/rtc-browser-client/` with
+**Smart Turn (Rust)**. Serve that folder over HTTP(S), for example with
+`python3 -m http.server 8000`, because module scripts do not load from
+`file://`. Check that speaker playback completes without mic speech,
 short interruptions do not clear a response, and real barge-in does. For a
 latency comparison, keep the same backend model, voice and playback path and
 pair previews on/off on the same recorded inputs. Compare last word to first
