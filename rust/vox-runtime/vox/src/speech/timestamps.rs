@@ -1,17 +1,25 @@
+//! Segment and word timings of a transcript in milliseconds from an origin.
+
 use serde::Serialize;
 
 use super::sample_milliseconds;
 use crate::grpc::wire;
 
+/// A transcript segment with its timing and its words.
 #[derive(Clone, Serialize)]
 pub(crate) struct Segment {
+    /// The segment text.
     pub text: String,
+    /// Start, in milliseconds from the origin.
     pub start_ms: i32,
+    /// End, in milliseconds from the origin.
     pub end_ms: i32,
+    /// The timed words.
     pub words: Vec<Word>,
 }
 
 impl Segment {
+    /// The segment timed relative to 16 kHz sample `origin`.
     pub fn from_samples(segment: vox_stt::TranscriptSegment, origin: u64) -> Self {
         Self {
             text: segment.text,
@@ -25,6 +33,7 @@ impl Segment {
         }
     }
 
+    /// The segment as a gRPC message.
     pub fn into_wire(self) -> wire::TranscriptSegment {
         wire::TranscriptSegment {
             text: self.text,
@@ -35,6 +44,7 @@ impl Segment {
     }
 }
 
+/// One word with its timing.
 #[derive(Clone, Serialize)]
 pub(crate) struct Word {
     word: String,
@@ -44,6 +54,7 @@ pub(crate) struct Word {
 }
 
 impl Word {
+    /// The word timed relative to 16 kHz sample `origin`.
     pub fn from_samples(word: vox_stt::TranscriptWord, origin: u64) -> Self {
         Self {
             word: word.text,
@@ -53,6 +64,7 @@ impl Word {
         }
     }
 
+    /// The word as a gRPC message.
     pub fn into_wire(self) -> wire::WordTimestamp {
         wire::WordTimestamp {
             word: self.word,
