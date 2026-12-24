@@ -10,8 +10,11 @@ mod grpc_audio;
 mod live_call;
 mod memory_trim;
 mod model_errors;
+mod model_listing;
 mod pond_control;
 mod realtime_stt;
+mod speech_context;
+mod speech_formats;
 mod transcript_text;
 mod websocket_audio;
 
@@ -19,12 +22,15 @@ use crate::audio_capacity::wait_for_audio_capacity;
 use crate::client_processes::{curl, sdk_transcribe};
 use crate::discovery::{verify_grpc_discovery, verify_http_discovery};
 use crate::environment::required_env;
-use crate::grpc_audio::{authenticated, verify_audio_rpcs};
+use crate::grpc_audio::verify_audio_rpcs;
 use crate::live_call::LiveCall;
-use crate::memory_trim::verify_trim_contract;
+use crate::memory_trim::verify_memory_report;
 use crate::model_errors::{verify_conversation_model_errors, verify_http_model_errors};
+use crate::model_listing::{verify_loaded_models, verify_model_details};
 use crate::pond_control::verify_pond_control;
 use crate::realtime_stt::verify_realtime_stt;
+use crate::speech_context::{verify_long_speech_context, verify_speech_context};
+use crate::speech_formats::verify_speech_formats;
 use crate::transcript_text::normalize;
 use crate::websocket_audio::{
     verify_narration_socket, verify_realtime_socket, verify_recording_socket,
@@ -36,9 +42,6 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::time::timeout;
-use vox::grpc::wire;
-use vox::grpc::wire::health_service_client::HealthServiceClient;
-use vox::grpc::wire::model_service_client::ModelServiceClient;
 use vox_stt::SmartTurn;
 
 pub(crate) const KEY: &str = "local-http-audio-test";
@@ -46,6 +49,11 @@ pub(crate) const UPLOAD_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) const EXPECTED: &str =
     "ask not what your country can do for you ask what you can do for your country";
+
+/// The `Authorization` header carrying [`KEY`] as a bearer token, for curl.
+pub(crate) fn bearer_header() -> String {
+    format!("Authorization: Bearer {KEY}")
+}
 
 #[tokio::test]
 #[ignore = "requires bundled CUDA assets and an isolated NVIDIA GPU"]
@@ -154,134 +162,9 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
     )
     .await
     .expect("PondSocket control regression timed out");
-    let mut health = HealthServiceClient::connect(grpc_url.clone())
-        .await
-        .unwrap();
-    let mut request = tonic::Request::new(wire::HealthRequest {});
-    request
-        .metadata_mut()
-        .insert("x-api-key", KEY.parse().unwrap());
-    assert_eq!(
-        health.health(request).await.unwrap().into_inner().status,
-        "ok"
-    );
-    let loaded = health
-        .list_loaded(authenticated(wire::ListLoadedRequest {}))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(
-        loaded
-            .models
-            .iter()
-            .map(|model| model.name.as_str())
-            .collect::<Vec<_>>(),
-        ["parakeet-stt", "kokoro-tts"]
-    );
-    assert!(loaded.models.iter().all(|model| model.device == "cuda"
-        && model.loaded_at > 0.0
-        && model.last_used >= model.loaded_at
-        && model.ref_count == 0));
-    let loaded_url = format!("{base_url}/v1/models/loaded");
-    let loaded_json: serde_json::Value = serde_json::from_slice(
-        &curl([
-            "-H",
-            "Authorization: Bearer local-http-audio-test",
-            &loaded_url,
-        ])
-        .await,
-    )
-    .unwrap();
-    assert_eq!(
-        loaded_json["models"].as_array().unwrap().len(),
-        loaded.models.len()
-    );
-    for (http, grpc) in loaded_json["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .zip(&loaded.models)
-    {
-        assert_eq!(http["name"], grpc.name);
-        assert_eq!(http["tag"], grpc.tag);
-        assert_eq!(http["type"], grpc.r#type);
-        assert_eq!(http["ref_count"], grpc.ref_count);
-    }
-    let memory_url = format!("{base_url}/v1/system/memory");
-    let memory: serde_json::Value = serde_json::from_slice(
-        &curl([
-            "-H",
-            "Authorization: Bearer local-http-audio-test",
-            &memory_url,
-        ])
-        .await,
-    )
-    .unwrap();
-    assert!(memory["process"]["rss_bytes"].as_u64().unwrap() > 0);
-    assert!(memory["models"].as_array().unwrap().iter().all(|model| {
-        let worker = &model["backend_memory"];
-        let current = worker["rss_bytes"].as_u64().unwrap();
-        let peak = worker["peak_rss_bytes"].as_u64().unwrap();
-        current > 0 && peak >= current
-    }));
-    assert_eq!(memory["active_model_count"], 0);
-    verify_trim_contract(&base_url, &memory).await;
-    let mut models = ModelServiceClient::connect(grpc_url.clone()).await.unwrap();
-    let mut request = tonic::Request::new(wire::ListModelsRequest {});
-    request
-        .metadata_mut()
-        .insert("x-api-key", KEY.parse().unwrap());
-    let listed = models.list(request).await.unwrap().into_inner();
-    let kokoro = listed
-        .models
-        .iter()
-        .find(|model| model.name == "kokoro-tts:v1.0")
-        .unwrap();
-    let shown = models
-        .show(authenticated(wire::ShowRequest {
-            name: "kokoro".into(),
-        }))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(shown.name, "kokoro");
-    assert_eq!(shown.config["device"], "cuda");
-    assert_eq!(shown.layers.len(), 3);
-    assert!(kokoro.size_bytes > 0);
-    assert_eq!(
-        shown.layers.iter().map(|layer| layer.size).sum::<i64>(),
-        kokoro.size_bytes
-    );
-    let model_url = format!("{base_url}/v1/models/kokoro");
-    let body = curl([
-        "-H",
-        "Authorization: Bearer local-http-audio-test",
-        &model_url,
-    ])
-    .await;
-    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(body["name"], shown.name);
-    assert_eq!(body["config"], serde_json::to_value(&shown.config).unwrap());
-    for (http, grpc) in body["layers"].as_array().unwrap().iter().zip(&shown.layers) {
-        assert_eq!(http["filename"], grpc.filename);
-        assert_eq!(http["digest"], grpc.digest);
-        assert_eq!(http["media_type"], grpc.media_type);
-        assert_eq!(http["size"], grpc.size);
-        assert_eq!(
-            grpc.size as u64,
-            std::fs::metadata(assets.join("kokoro").join(&grpc.filename))
-                .unwrap()
-                .len()
-        );
-    }
-    assert_eq!(body["layers"].as_array().unwrap().len(), shown.layers.len());
-    let missing = models
-        .show(authenticated(wire::ShowRequest {
-            name: "kokoro:v2".into(),
-        }))
-        .await
-        .unwrap_err();
-    assert_eq!(missing.code(), tonic::Code::NotFound);
+    verify_loaded_models(&base_url, &grpc_url).await;
+    verify_memory_report(&base_url).await;
+    verify_model_details(&base_url, &grpc_url, &assets.join("kokoro")).await;
     verify_http_model_errors(&base_url, &fixture).await;
     timeout(
         Duration::from_secs(30),
@@ -296,22 +179,7 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
     .await
     .unwrap();
     if with_context {
-        let endpoint = format!("{base_url}/v1/audio/transcriptions");
-        let file = format!("file=@{}", fixture.display());
-        let context = curl([
-            "-H",
-            "Authorization: Bearer local-http-audio-test",
-            "-F",
-            &file,
-            "-F",
-            "speech_context=true",
-            &endpoint,
-        ])
-        .await;
-        let payload: serde_json::Value = serde_json::from_slice(&context).unwrap();
-        assert_eq!(normalize(payload["text"].as_str().unwrap()), EXPECTED);
-        assert_eq!(payload["speech_context"]["schema_version"], 2);
-        assert_eq!(payload["speech_context"]["status"], "complete");
+        verify_speech_context(&base_url, &fixture).await;
     }
 
     let recording = tempfile::tempdir().unwrap();
@@ -326,38 +194,7 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
         .unwrap();
     assert!(status.success());
     if with_context {
-        let endpoint = format!("{base_url}/v1/audio/transcriptions");
-        let file = format!("file=@{}", long_audio.display());
-        let response = curl([
-            "-H",
-            "Authorization: Bearer local-http-audio-test",
-            "-F",
-            &file,
-            "-F",
-            "speech_context=true",
-            &endpoint,
-        ])
-        .await;
-        let payload: serde_json::Value = serde_json::from_slice(&response).unwrap();
-        assert!(
-            normalize(payload["text"].as_str().unwrap())
-                .matches(EXPECTED)
-                .count()
-                >= 2
-        );
-        assert_eq!(payload["speech_context"]["schema_version"], 2);
-        assert_eq!(payload["speech_context"]["status"], "complete");
-        let context = &payload["speech_context"];
-        assert!(
-            ["emotions", "vocal", "sounds"].iter().any(|track| {
-                context[*track].as_array().is_some_and(|spans| {
-                    spans
-                        .iter()
-                        .any(|span| span["end_ms"].as_u64().is_some_and(|end| end > 30_000))
-                })
-            }),
-            "no context segment extends past the former 30-second limit"
-        );
+        verify_long_speech_context(&base_url, &long_audio).await;
     }
     let live_pcm = Command::new("ffmpeg")
         .args(["-nostdin", "-v", "error", "-i"])
@@ -402,9 +239,10 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
     assert_eq!(engine.stt.load().live_sessions, 1);
     let speech_url = format!("{base_url}/v1/audio/speech");
     let transcribe = sdk_transcribe(&base_url, &long_audio, with_annotation);
+    let bearer = bearer_header();
     let synthesize = curl([
         "-H",
-        "Authorization: Bearer local-http-audio-test",
+        &bearer,
         "-H",
         "Content-Type: application/json",
         "-d",
@@ -441,28 +279,7 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
     );
     assert!(wav.len() > 44);
 
-    let mp3 = curl([
-        "-H",
-        "Authorization: Bearer local-http-audio-test",
-        "-H",
-        "Content-Type: application/json",
-        "-d",
-        r#"{"input":"A short MP3 audio clip.","model":"kokoro-tts:v1.0","voice":"af_heart","response_format":"mp3"}"#,
-        &speech_url,
-    ])
-    .await;
-    assert!(mp3.starts_with(b"ID3") || mp3.starts_with(&[0xff]));
-    let pcm = curl([
-        "-H",
-        "Authorization: Bearer local-http-audio-test",
-        "-H",
-        "Content-Type: application/json",
-        "-d",
-        r#"{"input":"A raw audio clip.","response_format":"pcm"}"#,
-        &speech_url,
-    ])
-    .await;
-    assert!(pcm.len() > 200 && pcm.len() % 2 == 0 && pcm.iter().any(|byte| *byte != 0));
+    verify_speech_formats(&speech_url).await;
     verify_narration_socket(&base_url).await;
     verify_recording_socket(&base_url, &fixture).await;
 

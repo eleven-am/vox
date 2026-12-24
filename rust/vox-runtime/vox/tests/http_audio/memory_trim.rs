@@ -1,11 +1,29 @@
-//! Memory trim endpoints keep resident models and reject malformed requests.
+//! The memory report, and the trim endpoints, which keep resident models and
+//! reject malformed requests.
 
+use crate::bearer_header;
 use crate::client_processes::curl;
-use crate::KEY;
 use tokio::process::Command;
 
-pub(crate) async fn verify_trim_contract(base_url: &str, memory: &serde_json::Value) {
-    let bearer = format!("Authorization: Bearer {KEY}");
+/// Checks that the memory report shows the process and each idle worker
+/// resident, then the trim contract against that report.
+pub(crate) async fn verify_memory_report(base_url: &str) {
+    let memory_url = format!("{base_url}/v1/system/memory");
+    let memory: serde_json::Value =
+        serde_json::from_slice(&curl(["-H", &bearer_header(), &memory_url]).await).unwrap();
+    assert!(memory["process"]["rss_bytes"].as_u64().unwrap() > 0);
+    assert!(memory["models"].as_array().unwrap().iter().all(|model| {
+        let worker = &model["backend_memory"];
+        let current = worker["rss_bytes"].as_u64().unwrap();
+        let peak = worker["peak_rss_bytes"].as_u64().unwrap();
+        current > 0 && peak >= current
+    }));
+    assert_eq!(memory["active_model_count"], 0);
+    verify_trim_contract(base_url, &memory).await;
+}
+
+async fn verify_trim_contract(base_url: &str, memory: &serde_json::Value) {
+    let bearer = bearer_header();
     let idle = format!("{base_url}/v1/system/trim");
     let trimmed: serde_json::Value = serde_json::from_slice(
         &curl([

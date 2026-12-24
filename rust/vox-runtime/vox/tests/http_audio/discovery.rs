@@ -1,8 +1,8 @@
 //! Service discovery over gRPC reflection and HTTP.
 
+use crate::bearer_header;
 use crate::client_processes::curl;
 use crate::grpc_audio::authenticated;
-use crate::KEY;
 use tokio::process::Command;
 use tonic_reflection::pb::v1alpha::server_reflection_client::ServerReflectionClient;
 use tonic_reflection::pb::v1alpha::server_reflection_request::MessageRequest;
@@ -73,7 +73,7 @@ pub(crate) async fn verify_http_discovery(address: &str) {
         .unwrap();
     assert!(denied.status.success());
     assert_eq!(denied.stdout, b"401");
-    let bearer = format!("Authorization: Bearer {KEY}");
+    let bearer = bearer_header();
     let document: serde_json::Value =
         serde_json::from_slice(&curl(["-H", &bearer, &url]).await).unwrap();
     assert_eq!(document["openapi"], "3.1.0");
