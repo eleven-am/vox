@@ -80,19 +80,28 @@ impl ControlCommand {
 }
 
 impl ControlEvent {
-    /// A signaling error for `generation`: `session_failed` when the session
-    /// ends, otherwise the [`recoverable_code`] of what went wrong.
+    /// A signaling error for `generation`, coded by [`error_outcome`].
     fn error(error: Error, recoverable: bool, generation: Option<u64>) -> Self {
+        let (code, recoverable) = error_outcome(&error, recoverable);
         Self::Error {
-            code: if recoverable {
-                recoverable_code(&error)
-            } else {
-                "session_failed"
-            },
+            code,
             message: error.message().to_owned(),
             recoverable,
             generation,
         }
+    }
+}
+
+/// The code of a control failure and whether the session remains usable.
+///
+/// A failure the caller reports as ending the session, or a closed session,
+/// which can never carry out a retried command, is a non-recoverable
+/// `session_failed`; any other failure has its [`recoverable_code`].
+fn error_outcome(error: &Error, recoverable: bool) -> (&'static str, bool) {
+    if recoverable && !matches!(error, Error::Closed(_)) {
+        (recoverable_code(error), true)
+    } else {
+        ("session_failed", false)
     }
 }
 

@@ -142,6 +142,12 @@ fn signaling_errors_carry_a_vox_code_and_the_negotiation_generation() {
     );
     assert_eq!(payload["code"], "session_failed");
     assert_eq!(payload["recoverable"], false);
+    let (_, payload) = outgoing(
+        ControlEvent::error(Error::Closed("RTC session closed".into()), true, None),
+        "s1",
+    );
+    assert_eq!(payload["code"], "session_failed");
+    assert_eq!(payload["recoverable"], false);
 }
 
 #[test]

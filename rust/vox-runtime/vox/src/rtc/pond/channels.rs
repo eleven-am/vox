@@ -8,7 +8,7 @@ use pondsocket::{
     EventContext, JoinContext, JoinHandler, LeaveContext,
 };
 use pondsocket_common::PondAssigns;
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::{
     sync::{mpsc, Mutex},
     time::timeout,
@@ -17,7 +17,7 @@ use tokio::{
 use super::{http_status, SEND_TIMEOUT};
 use crate::{
     conversation::Error,
-    rtc::{protocol, recoverable_code, Call, Control, ControlCommand, ControlEvent, Rtc},
+    rtc::{error_outcome, protocol, Call, Control, ControlCommand, ControlEvent, Rtc},
 };
 
 /// The control connections attached to one channel kind.
@@ -196,13 +196,33 @@ impl EventHandler for Receive {
             },
             None => Err(Error::NotFound("Control session is not attached".into())),
         };
-        let error = result.unwrap_err();
-        ctx.reply(
-            "error",
-            json!({
-                "code":recoverable_code(&error), "message":error.message(), "recoverable":true,
-            }),
-        )
-        .await
+        ctx.reply("error", command_error(&result.unwrap_err()))
+            .await
+    }
+}
+
+/// The `error` reply to a command that did not reach its session, coded as
+/// every control failure is by [`error_outcome`].
+fn command_error(error: &Error) -> Value {
+    let (code, recoverable) = error_outcome(error, true);
+    json!({"code":code, "message":error.message(), "recoverable":recoverable})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_for_a_closed_session_reports_the_session_failed() {
+        let reply = command_error(&Error::Closed("Control session is closed".into()));
+        assert_eq!(
+            reply,
+            json!({"code":"session_failed","message":"Control session is closed","recoverable":false})
+        );
+        let reply = command_error(&Error::Busy("Control session queue stalled".into()));
+        assert_eq!(
+            (reply["code"].as_str(), reply["recoverable"].as_bool()),
+            (Some("command_failed"), Some(true))
+        );
     }
 }

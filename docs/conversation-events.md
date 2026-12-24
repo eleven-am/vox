@@ -293,13 +293,16 @@ with the command's `generation_id`, and audio sent before then is dropped. gRPC
 `Converse`, as in Python, requires `session_update` as its first message and ends
 the call otherwise.
 `rtc.signaling_error` carries `code`, `message`, `recoverable` and the
-negotiation `generation`. The code is `session_failed` when the session ends,
+negotiation `generation`. The code is `session_failed`, with `recoverable:
+false`, when the session ends or has already closed, since no retry can reach
+it;
 `command_invalid` when the client must correct its request (a malformed offer
 or candidate, or a stale negotiation generation), and `command_failed` when
 the server could not carry out a valid one (peer setup, ICE configuration, a
 negotiation timeout or a full queue); the session stays open after either.
 A PondSocket control command the server cannot deliver to the session is
-answered with an `error` reply using the same two recoverable codes.
+answered with an `error` reply coded the same way: `session_failed` when the
+session has closed, otherwise one of the two recoverable codes.
 Without a speech-context analyzer, a session that asks for speech context still
 opens; each final transcript then carries the failed payload with `speaker` and
 `sounds` unavailable, as Python does. An empty `response.delta` is rejected as
