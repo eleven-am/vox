@@ -1,0 +1,74 @@
+//! External clients run as processes: curl and the OpenAI Python SDK.
+
+use crate::KEY;
+use std::process::Stdio;
+use tokio::process::Command;
+
+pub(crate) async fn curl<'a>(arguments: impl IntoIterator<Item = &'a str>) -> Vec<u8> {
+    let output = Command::new("curl")
+        .args(["--fail-with-body", "-sS", "--max-time", "180"])
+        .args(arguments)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "curl failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+pub(crate) async fn sdk_transcribe(
+    base_url: &str,
+    recording: &std::path::Path,
+    with_annotation: bool,
+) -> Vec<u8> {
+    let sdk_url = format!("{base_url}/v1");
+    let output = Command::new("python3")
+        .args([
+            "-B",
+            "-c",
+            r#"
+import sys
+from openai import OpenAI
+
+client = OpenAI(base_url=sys.argv[1], api_key=sys.argv[2], timeout=180, max_retries=0)
+with open(sys.argv[3], "rb") as audio:
+    result = client.audio.transcriptions.create(file=audio, model="parakeet-stt:tdt-0.6b-v3")
+with open(sys.argv[3], "rb") as audio:
+    verbose = client.audio.transcriptions.create(
+        file=audio, model="parakeet-stt:tdt-0.6b-v3", language="en",
+        response_format="verbose_json", timestamp_granularities=["word", "segment"], temperature=0.3,
+    )
+assert verbose.text == result.text and verbose.language == "en"
+assert verbose.segments and verbose.words
+assert all(0 <= word.start <= word.end <= verbose.duration for word in verbose.words)
+assert any(word.end > word.start for word in verbose.words)
+assert all(left.end <= right.start for left, right in zip(verbose.words, verbose.words[1:]))
+assert " ".join(word.word for word in verbose.words) == verbose.text
+extras = verbose.model_extra or {}
+if sys.argv[4] == "annotation":
+    assert any("country" in topic for topic in extras.get("topics", [])), extras
+else:
+    assert "topics" not in extras and "entities" not in extras, extras
+print(result.model_dump_json(exclude_unset=True))
+"#,
+            &sdk_url,
+            KEY,
+        ])
+        .arg(recording)
+        .arg(if with_annotation { "annotation" } else { "no-annotation" })
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "OpenAI SDK failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
