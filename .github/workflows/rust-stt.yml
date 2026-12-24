@@ -262,7 +262,7 @@ jobs:
       - name: Build and verify the live gRPC test runner on Linux
         run: |
           docker build --platform linux/amd64 --target live-grpc-test --tag "$LIVE_IMAGE" --file rust/Dockerfile .
-          docker run --rm --entrypoint vox-live-grpc-test "$LIVE_IMAGE" --exact grpc_metrics::delayed_fragment_from_before_the_resumption_is_still_a_cutoff
+          docker run --rm --entrypoint vox-live-grpc-test "$LIVE_IMAGE" --exact live_grpc::outcome::delayed_fragment_from_before_the_resumption_is_still_a_cutoff
           docker run --rm --entrypoint vox-live-grpc-test "$LIVE_IMAGE" --ignored --list |
             grep -Fx 'grpc_final_then_interruption_clears_reply_and_accepts_replacement: test'
       - name: Verify the replay inputs are usable speech
