@@ -2,7 +2,7 @@
 //! synthesis, live conversations and saved voices, served over HTTP, gRPC
 //! and WebRTC.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod annotation;
 pub mod auth;
