@@ -9,7 +9,8 @@ use std::{
 
 use clap::{builder::BoolishValueParser, Parser, Subcommand, ValueEnum};
 
-/// Directory the image bundles Parakeet, Kokoro, Chatterbox and Smart Turn in.
+/// Directory the image bundles Parakeet, Kokoro, Chatterbox, Smart Turn and
+/// the SenseVoice-Small and CED-small speech-context models in.
 pub const BUNDLED_MODELS: &str = "/opt/vox/models";
 
 /// The parsed `vox` command line.

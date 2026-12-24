@@ -43,6 +43,15 @@ fn exposed_listeners_and_voice_directories_require_an_api_key() {
     .unwrap();
     assert_eq!(server.api_key.as_deref(), Some("key"));
     assert_eq!(server.voice_directory, Some(PathBuf::from("/voices")));
+}
+
+#[test]
+fn a_voice_directory_enables_chatterbox() {
+    let server = read(
+        &[],
+        &[("VOX_API_KEY", "key"), ("VOX_VOICE_DIRECTORY", "/voices")],
+    )
+    .unwrap();
     assert!(server.chatterbox.is_some());
 }
 
@@ -158,11 +167,37 @@ fn upload_limits_and_cors_origins_are_checked_before_serving() {
 }
 
 #[test]
-fn speech_context_runs_when_the_models_directory_holds_its_models() {
+fn speech_context_is_off_until_the_models_directory_holds_a_speech_context_directory() {
     let models = tempfile::tempdir().unwrap();
     let flags = ["--models", models.path().to_str().unwrap()];
     assert!(read(&flags, &[]).unwrap().speech_context.is_none());
     let directory = models.path().join("speech-context");
     std::fs::create_dir(&directory).unwrap();
     assert_eq!(read(&flags, &[]).unwrap().speech_context, Some(directory));
+}
+
+#[test]
+fn a_speech_context_entry_that_is_not_a_directory_is_a_startup_error() {
+    let models = tempfile::tempdir().unwrap();
+    let entry = models.path().join("speech-context");
+    std::fs::write(&entry, b"not a directory").unwrap();
+
+    let error = read(&["--models", models.path().to_str().unwrap()], &[])
+        .err()
+        .unwrap();
+
+    assert_eq!(error, format!("{} is not a directory", entry.display()));
+}
+
+#[test]
+fn an_unreadable_speech_context_entry_is_a_startup_error() {
+    let models = tempfile::tempdir().unwrap();
+    let blocked = models.path().join("speech-context");
+    std::os::unix::fs::symlink(&blocked, &blocked).unwrap();
+
+    let error = read(&["--models", models.path().to_str().unwrap()], &[])
+        .err()
+        .unwrap();
+
+    assert!(error.starts_with(&blocked.display().to_string()), "{error}");
 }

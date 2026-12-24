@@ -3,6 +3,7 @@
 
 use std::{
     error::Error,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -80,7 +81,7 @@ impl Server {
             return Err("VOX_API_KEY is required for a non-loopback listen address".into());
         }
         let voice_directory = voice_directory(environment, api_key.as_deref())?;
-        let speech_context = speech_context(&flags.models);
+        let speech_context = speech_context(&flags.models)?;
         let cors_origins = environment.unicode("VOX_CORS_ORIGINS").unwrap_or_default();
         vox::http::check_cors_origins(&cors_origins)?;
         let chatterbox = chatterbox(environment, &flags, voice_directory.is_some())?;
@@ -115,11 +116,17 @@ fn annotation(environment: &Environment) -> Result<Option<Bridge>, Box<dyn Error
     }
 }
 
-/// The speech-context models, which run whenever the models directory holds
-/// them.
-fn speech_context(models: &Path) -> Option<PathBuf> {
+/// The speech-context models directory, which runs speech context whenever
+/// the models directory holds it. Fails when the entry exists but is not a
+/// readable directory.
+fn speech_context(models: &Path) -> Result<Option<PathBuf>, Box<dyn Error>> {
     let directory = models.join(SPEECH_CONTEXT_MODELS);
-    directory.is_dir().then_some(directory)
+    match fs::metadata(&directory) {
+        Ok(metadata) if metadata.is_dir() => Ok(Some(directory)),
+        Ok(_) => Err(format!("{} is not a directory", directory.display()).into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", directory.display()).into()),
+    }
 }
 
 /// Saved-voice directory, as in Python Vox: `VOX_VOICE_DIRECTORY`, otherwise
