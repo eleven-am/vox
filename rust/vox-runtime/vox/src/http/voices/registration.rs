@@ -1,5 +1,5 @@
-//! `POST /v1/audio/voices`: registering a cloned voice from a consented
-//! multipart upload.
+//! `POST /v1/audio/voices`: registering a cloned voice from a multipart
+//! upload.
 
 use std::time::Duration;
 
@@ -34,7 +34,7 @@ pub(super) struct CreatedVoice {
 }
 
 /// Reads the registration form within 30 seconds and saves the voice.
-/// Fails without voice storage, consent, a name or an audio sample.
+/// Fails without voice storage, a name or an audio sample.
 pub(super) async fn create(
     State(app): State<App>,
     form: Result<Multipart, MultipartRejection>,
@@ -64,7 +64,6 @@ async fn read_registration(mut form: Multipart, audio_bytes: usize) -> Result<Ne
     let mut language = None;
     let mut gender = None;
     let mut reference_text = None;
-    let mut consent = None;
     while let Some(mut field) = form.next_field().await.map_err(multipart_error)? {
         let (received, limit) = match field.name() {
             Some("audio_sample") => (&mut audio, audio_bytes),
@@ -72,7 +71,6 @@ async fn read_registration(mut form: Multipart, audio_bytes: usize) -> Result<Ne
             Some("language") => (&mut language, MAX_METADATA_BYTES),
             Some("gender") => (&mut gender, MAX_METADATA_BYTES),
             Some("reference_text") => (&mut reference_text, MAX_METADATA_BYTES),
-            Some("consent_attested") => (&mut consent, MAX_METADATA_BYTES),
             _ => continue,
         };
         if received.is_some() {
@@ -94,11 +92,6 @@ async fn read_registration(mut form: Multipart, audio_bytes: usize) -> Result<Ne
         text(gender)?,
         text(reference_text)?,
     );
-    if consent.as_deref() != Some(b"true".as_slice()) {
-        return Err(ApiError::invalid(
-            "Explicit consent_attested=true is required",
-        ));
-    }
     Ok(NewVoice {
         name: name.ok_or_else(|| ApiError::invalid("Voice name is required"))?,
         audio: audio.ok_or_else(|| ApiError::invalid("An audio_sample is required"))?,
@@ -143,14 +136,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registration_accepts_python_metadata_only_with_consent() {
+    async fn registration_accepts_python_metadata() {
         let fields = [
             ("name", "Reference"),
             ("audio_sample", "encoded"),
             ("language", "en-gb"),
             ("gender", "female"),
             ("reference_text", "A test phrase."),
-            ("consent_attested", "true"),
         ];
         let voice = read_registration(multipart(&fields).await, 7)
             .await
@@ -159,7 +151,7 @@ mod tests {
         assert_eq!(voice.language.as_deref(), Some("en-gb"));
         assert_eq!(voice.gender.as_deref(), Some("female"));
         assert_eq!(voice.reference_text.as_deref(), Some("A test phrase."));
-        let error = read_registration(multipart(&fields[..5]).await, 7)
+        let error = read_registration(multipart(&fields[1..]).await, 7)
             .await
             .err()
             .unwrap();
@@ -172,13 +164,6 @@ mod tests {
         let mut extra = fields.to_vec();
         extra.push(("description", "ignored like Python's form handling"));
         assert!(read_registration(multipart(&extra).await, 7).await.is_ok());
-        let mut refused = fields.to_vec();
-        refused[5] = ("consent_attested", "false");
-        let error = read_registration(multipart(&refused).await, 7)
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(error.status, StatusCode::BAD_REQUEST);
         let mut duplicate = fields.to_vec();
         duplicate.push(("language", "fr"));
         let error = read_registration(multipart(&duplicate).await, 7)

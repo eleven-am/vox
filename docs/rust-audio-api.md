@@ -62,7 +62,7 @@ off; Vox creates a missing `$VOX_HOME`. A Chatterbox request without a voice
 speaks with the default reference, which is also the `reference` voice ID, the
 same ID Python uses. The bundled image ships Chatterbox Turbo's built-in voice as
 `chatterbox/default-voice.wav` in the models directory, and Vox uses it unless
-`VOX_CHATTERBOX_REFERENCE_WAV` names a different consented WAV (mono PCM16, 1 to
+`VOX_CHATTERBOX_REFERENCE_WAV` names a different WAV (mono PCM16, 1 to
 10 seconds). Chatterbox is selectable whenever such a default exists or voice
 storage is configured. A models directory without the file, such as the mounted
 directory of the weights-free `service` image, has no default: without
@@ -345,8 +345,8 @@ and voice instructions are not.
 
 ## Chatterbox voice cloning
 
-`POST /v1/audio/voices` accepts multipart `name`, `audio_sample`,
-`consent_attested=true` and optional `language`, `gender`, and `reference_text`.
+`POST /v1/audio/voices` accepts multipart `name`, `audio_sample` and optional
+`language`, `gender`, and `reference_text`.
 The sample can be a WAV at 8–48 kHz or another supported recording format
 such as FLAC, MP3 or M4A. It must contain 1–30 seconds of audible audio and
 fit within 8 MiB. Upload only a recording you have permission to use for synthesis.
@@ -359,7 +359,7 @@ holds up to 128 voices.
 ```sh
 curl -H "Authorization: Bearer $VOX_API_KEY" \
   -F 'name=My narrator' -F 'audio_sample=@reference.wav;type=audio/wav' \
-  -F 'consent_attested=true' http://127.0.0.1:11435/v1/audio/voices
+  http://127.0.0.1:11435/v1/audio/voices
 ```
 
 `GET /v1/audio/voices?model=chatterbox-tts-turbo:0.1.7` lists voice metadata and
@@ -378,11 +378,10 @@ HTTP selects Kokoro.
 
 To migrate Python saved voices before switching endpoints, use a **private,
 read-only snapshot** of the Python store's `voices/` directory and a separate
-Rust voice directory. Attest only if you have consent for every voice in the
-snapshot. The import needs no GPU and does not change the snapshot:
+Rust voice directory. The import needs no GPU and does not change the snapshot:
 
 ```sh
-vox import-python-voices /snapshot/voices /rust-voices --consent-attested
+vox import-python-voices /snapshot/voices /rust-voices
 ```
 
 The importer preserves the short IDs, original WAV downloads, and metadata.
@@ -395,8 +394,7 @@ and verify representative voices before cutover. The same saved reference
 does not guarantee identical audio between Python and Rust engines.
 
 The HTTP speech voice object follows OpenAI's shape. Voice registration is
-a Vox extension that accepts an explicit consent attestation instead of
-OpenAI's separate consent-recording ID. The registry is shared by clients
+a Vox extension. The registry is shared by clients
 authenticated with this instance's API key; it does not provide tenant
 isolation. Do not mount the SQLite database on a shared multi-writer volume.
 
@@ -486,8 +484,8 @@ encoder response headers, and cancellation before the isolated GPU test.
 
 The ignored Linux `voices` test uses the same three asset variables plus
 `VOX_VOICE_TEST_REFERENCE_A` and `VOX_VOICE_TEST_REFERENCE_B` pointing to
-distinct consented samples. It tests HTTP registration, recreation of the
+distinct samples. It tests HTTP registration, recreation of the
 runtime over the same store, HTTP and live gRPC synthesis, and revocation.
 The isolated `voice-test` image bundles the models and sets the three
-asset paths. Mount the two consented test references read-only; do not put
+asset paths. Mount the two test references read-only; do not put
 them in the image.

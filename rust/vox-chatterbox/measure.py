@@ -126,7 +126,7 @@ def summarize(arm, rows):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("models", type=Path, help="directory with chatterbox/ and kokoro/")
-    parser.add_argument("reference", type=Path, help="one consented mono WAV used by the cloning engine")
+    parser.add_argument("reference", type=Path, help="one mono WAV used by the cloning engine")
     parser.add_argument("output", type=Path, help="new directory for timing logs and listening samples")
     parser.add_argument("--gpu-uuid", required=True, help="visible GPU UUID from nvidia-smi -L")
     args = parser.parse_args()

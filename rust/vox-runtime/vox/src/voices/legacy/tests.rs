@@ -53,16 +53,8 @@ async fn python_import_preserves_ids_metadata_and_original_reference_and_prepare
     let source = root.path().join("python-voices");
     let target = root.path().join("rust-voices");
     let wav = snapshot_voice(&source, "a123b456", "Imported voice", 0.25);
-    assert!(import_python_voices(&source, &target, false).await.is_err());
-    assert!(!target.exists());
-    assert_eq!(
-        import_python_voices(&source, &target, true).await.unwrap(),
-        1
-    );
-    assert_eq!(
-        import_python_voices(&source, &target, true).await.unwrap(),
-        0
-    );
+    assert_eq!(import_python_voices(&source, &target).await.unwrap(), 1);
+    assert_eq!(import_python_voices(&source, &target).await.unwrap(), 0);
     let store = Store::open(&target).unwrap();
     let listed = store.list().await.unwrap();
     assert_eq!(listed.len(), 1);
@@ -95,12 +87,10 @@ async fn a_bad_or_conflicting_voice_rolls_back_every_new_row() {
     let source = root.path().join("python-voices");
     let target = root.path().join("rust-voices");
     snapshot_voice(&source, "b123b456", "Original", 0.25);
-    import_python_voices(&source, &target, true).await.unwrap();
+    import_python_voices(&source, &target).await.unwrap();
     snapshot_voice(&source, "a123b456", "Would be inserted", 0.25);
     snapshot_voice(&source, "b123b456", "Conflict", 0.4);
-    let conflict = import_python_voices(&source, &target, true)
-        .await
-        .unwrap_err();
+    let conflict = import_python_voices(&source, &target).await.unwrap_err();
     assert_eq!(conflict.kind(), io::ErrorKind::AlreadyExists);
     let store = Store::open(&target).unwrap();
     let listed = store.list().await.unwrap();
@@ -108,9 +98,7 @@ async fn a_bad_or_conflicting_voice_rolls_back_every_new_row() {
     assert_eq!(listed[0].name, "Original");
     snapshot_voice(&source, "b123b456", "Original", 0.25);
     snapshot_voice(&source, "c123b456", "Silent", 0.0);
-    let invalid = import_python_voices(&source, &target, true)
-        .await
-        .unwrap_err();
+    let invalid = import_python_voices(&source, &target).await.unwrap_err();
     assert_eq!(invalid.kind(), io::ErrorKind::InvalidData);
     assert_eq!(store.list().await.unwrap().len(), 1);
 }
@@ -120,14 +108,14 @@ async fn import_refuses_overlapping_stores_and_symbolic_reference_files() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("python-voices");
     snapshot_voice(&source, "a123b456", "Source", 0.25);
-    assert!(import_python_voices(&source, &source.join("child"), true)
+    assert!(import_python_voices(&source, &source.join("child"))
         .await
         .is_err());
     let voice = source.join("a123b456");
     fs::rename(voice.join("reference.wav"), voice.join("sample.wav")).unwrap();
     std::os::unix::fs::symlink(voice.join("sample.wav"), voice.join("reference.wav")).unwrap();
     let target = root.path().join("rust-voices");
-    assert!(import_python_voices(&source, &target, true).await.is_err());
+    assert!(import_python_voices(&source, &target).await.is_err());
     assert!(Store::open(&target)
         .unwrap()
         .list()

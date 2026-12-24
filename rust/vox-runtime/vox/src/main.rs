@@ -36,9 +36,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         Command::ImportPythonVoices {
             source,
             destination,
-            consent_attested,
         } => {
-            let count = vox::import_python_voices(&source, &destination, consent_attested).await?;
+            let count = vox::import_python_voices(&source, &destination).await?;
             println!("Imported {count} saved voices.");
             Ok(())
         }

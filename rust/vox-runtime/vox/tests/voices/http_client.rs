@@ -7,7 +7,7 @@ use std::process::Output;
 use tokio::process::Command;
 
 pub(crate) async fn create(base: &str, sample: &Path, name: &str) -> String {
-    let response = register(base, sample, name, true, true).await;
+    let response = register(base, sample, name, true).await;
     assert_eq!(response.code, 200);
     serde_json::from_slice::<Value>(&response.body).unwrap()["id"]
         .as_str()
@@ -15,20 +15,13 @@ pub(crate) async fn create(base: &str, sample: &Path, name: &str) -> String {
         .into()
 }
 
-pub(crate) async fn register(
-    base: &str,
-    sample: &Path,
-    name: &str,
-    authorized: bool,
-    consent: bool,
-) -> Reply {
+pub(crate) async fn register(base: &str, sample: &Path, name: &str, authorized: bool) -> Reply {
     let name = format!("name={name}");
     let audio = format!("audio_sample=@{}", sample.display());
-    let consent = format!("consent_attested={consent}");
     curl(
         &format!("{base}/audio/voices"),
         authorized,
-        &["-F", &name, "-F", &audio, "-F", &consent],
+        &["-F", &name, "-F", &audio],
     )
     .await
 }

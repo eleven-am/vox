@@ -44,7 +44,7 @@ Kokoro model folder under `/models` with the same model fetcher
 used by the Rust Vox bundle.
 
 Use an isolated GPU allocation with one visible NVIDIA GPU; don't run beside
-changing GPU workloads if comparing memory. Use the same consented mono
+changing GPU workloads if comparing memory. Use the same mono
 PCM16 WAV (1–10 seconds, up to 1 MiB) for Chatterbox.
 Kokoro uses its built-in `af_heart` voice.
 
@@ -73,7 +73,7 @@ language model and conditional decoder, and CPU-only assignment in token
 embedding. It reports mixed placement, not a claim that every operator ran
 on CUDA. The logs, JSONL timings, and first successful WAVs stay in the
 provided output directory. Review the WAVs before making any voice-quality
-or latency recommendation. Do not upload consented references or private
+or latency recommendation. Do not upload reference recordings or private
 listening outputs to GitHub or GHCR.
 
 ## Cluster listening check (10 s reference)
@@ -87,7 +87,7 @@ excerpt.
 
 ### Create both voices
 
-1. Record one consented, clean speech sample of 10–12 seconds: one speaker,
+1. Record one clean speech sample of 10–12 seconds: one speaker,
    no music, little room noise, speech throughout. Keep it private; do not
    upload it or any output to GitHub or GHCR.
 2. Make the 10 s file and a 3 s cut of the same recording. An excerpt keeps
@@ -109,7 +109,7 @@ excerpt.
      curl --fail -H "Authorization: Bearer $VOX_API_KEY" \
        -F "name=listening-check-$length" \
        -F "audio_sample=@reference-$length.wav;type=audio/wav" \
-       -F 'language=en' -F 'consent_attested=true' \
+       -F 'language=en' \
        http://127.0.0.1:11435/v1/audio/voices
    done
    ```

@@ -66,13 +66,12 @@
       },
       "post": {
         "operationId": "createVoice",
-        "description": "Requires configured voice storage and explicit consent.",
+        "description": "Requires configured voice storage.",
         "requestBody": {"required": true, "content": {"multipart/form-data": {"schema": {
-          "type": "object", "required": ["name", "audio_sample", "consent_attested"],
+          "type": "object", "required": ["name", "audio_sample"],
           "properties": {
             "name": {"type": "string"},
             "audio_sample": {"$ref": "#/components/schemas/Binary", "description": "Reference WAV or supported encoded audio, 1–30 seconds and at most 8 MiB."},
-            "consent_attested": {"type": "boolean", "const": true},
             "language": {"type": "string"},
             "gender": {"type": "string"},
             "reference_text": {"type": "string", "description": "Stored with the reference; the Chatterbox engine does not condition on this field."}

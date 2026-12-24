@@ -20,7 +20,7 @@ pub(crate) const KEY: &str = "Authorization: Bearer local-voices-acceptance";
 pub(crate) const WAV_TEXT: &str = "The rain has finally stopped. Want to grab a coffee?";
 
 #[tokio::test]
-#[ignore = "requires bundled CUDA assets and two consented reference WAVs on an isolated GPU"]
+#[ignore = "requires bundled CUDA assets and two reference WAVs on an isolated GPU"]
 async fn chatterbox_voices_persist_and_resolve_across_http_and_live_grpc() {
     let assets = PathBuf::from(required_env("VOX_HTTP_TEST_ASSETS"));
     let paths = [
@@ -52,7 +52,7 @@ async fn chatterbox_voices_persist_and_resolve_across_http_and_live_grpc() {
         .await
         .unwrap();
     assert_eq!(
-        vox::import_python_voices(&snapshot, &storage, true)
+        vox::import_python_voices(&snapshot, &storage)
             .await
             .unwrap(),
         1
@@ -88,10 +88,8 @@ async fn chatterbox_voices_persist_and_resolve_across_http_and_live_grpc() {
         .unwrap()
         .iter()
         .any(|entry| entry["id"] == "af_heart"));
-    for (with_key, consent, expected) in [(false, true, 401), (true, false, 400)] {
-        let response = register(&server.http, &paths[0], "Not saved", with_key, consent).await;
-        assert_eq!(response.code, expected);
-    }
+    let response = register(&server.http, &paths[0], "Not saved", false).await;
+    assert_eq!(response.code, 401);
     let first = create(&server.http, &paths[0], "First").await;
     let encoded = private.path().join("encoded-reference.flac");
     assert!(Command::new("ffmpeg")
@@ -112,8 +110,6 @@ async fn chatterbox_voices_persist_and_resolve_across_http_and_live_grpc() {
             "name=Second",
             "-F",
             &audio_field,
-            "-F",
-            "consent_attested=true",
             "-F",
             "language=en-gb",
             "-F",

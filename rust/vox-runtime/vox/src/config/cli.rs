@@ -43,9 +43,6 @@ pub enum Command {
         source: PathBuf,
         /// Voice directory to import into.
         destination: PathBuf,
-        /// Confirms every imported speaker consented to voice cloning.
-        #[arg(long, required = true)]
-        consent_attested: bool,
     },
 }
 

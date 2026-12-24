@@ -39,21 +39,10 @@ struct LegacyMetadata {
 /// Imports every voice of the Python Vox voices directory `source` into the
 /// store at `destination`, returning how many were new.
 ///
-/// Requires `consent_attested`. The import is one transaction: a voice that
-/// is invalid or conflicts with a stored one of the same ID imports nothing.
-/// Voices already stored unchanged are skipped. Fails when the directories
+/// The import is one transaction: a voice that is invalid or conflicts with a
+/// stored one of the same ID imports nothing. Voices already stored unchanged are skipped. Fails when the directories
 /// overlap or a snapshot entry is a symlink or changes while being read.
-pub async fn import_python_voices(
-    source: &Path,
-    destination: &Path,
-    consent_attested: bool,
-) -> io::Result<usize> {
-    if !consent_attested {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Consent for every imported voice must be attested",
-        ));
-    }
+pub async fn import_python_voices(source: &Path, destination: &Path) -> io::Result<usize> {
     let source = source.to_owned();
     let destination = destination.to_owned();
     tokio::task::spawn_blocking(move || import(&source, &destination))
