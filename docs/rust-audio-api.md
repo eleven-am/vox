@@ -17,6 +17,7 @@ not in the server or its HTTP, gRPC and WebRTC contracts:
 | --- | --- |
 | `bundled` | Standard standalone image. Includes Parakeet, Kokoro, Chatterbox Turbo, Silero and Smart Turn. Run `vox serve`. |
 | `compatibility` | Same server and models, plus speech-context and text-annotation workers. Use this target for Readable and Ferret acceptance testing. |
+| `service` | `bundled` without the model weights, including the Chatterbox worker. Mount the models at `/opt/vox/models` and run `vox serve`. |
 | `vox` / `release` | Runtime without the bundled model weights. Mount assets and run `vox serve --models <dir>`. |
 
 The runtime targets run as the non-root user `vox` (UID 10001) and start
