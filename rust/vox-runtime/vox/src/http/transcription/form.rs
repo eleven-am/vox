@@ -58,32 +58,21 @@ pub(super) async fn read_upload(
                 timestamps.add(&small_text(field).await?);
                 continue;
             }
-            Some("model") => &mut model,
-            Some("response_format") => &mut format,
-            Some("language") => &mut language,
-            Some("speech_context") => &mut speech_context,
-            Some("temperature") => &mut temperature,
-            Some("stream") => &mut stream,
+            Some("model") => Slot::Text(&mut model),
+            Some("response_format") => Slot::Text(&mut format),
+            Some("language") => Slot::Text(&mut language),
+            Some("speech_context") => Slot::Boolean(&mut speech_context),
+            Some("temperature") => Slot::Temperature(&mut temperature),
+            Some("stream") => Slot::Boolean(&mut stream),
             _ => continue,
         };
-        if slot.is_some() {
-            return Err(duplicate_field());
+        slot.fill(field).await?;
+        if stream == Some(true) {
+            return Err(ApiError::invalid(
+                "Transcription streaming is not supported on this endpoint",
+            ));
         }
-        *slot = Some(small_text(field).await?);
     }
-    if stream.as_deref().map(form_boolean).transpose()? == Some(true) {
-        return Err(ApiError::invalid(
-            "Transcription streaming is not supported on this endpoint",
-        ));
-    }
-    let speech_context = speech_context.as_deref().map(form_boolean).transpose()?;
-    let temperature = temperature
-        .map(|value| {
-            value
-                .parse::<f32>()
-                .map_err(|_| ApiError::invalid("Invalid transcription temperature"))
-        })
-        .transpose()?;
     let file = file.ok_or_else(|| ApiError::invalid("An audio file is required"))?;
     let format = match format.as_deref() {
         None | Some("json") => AudioFormat::Json,
@@ -113,6 +102,40 @@ pub(super) async fn read_upload(
         },
         format,
     })
+}
+
+/// Where a single-valued form field is kept, parsed as it arrives.
+enum Slot<'a> {
+    Text(&'a mut Option<String>),
+    Boolean(&'a mut Option<bool>),
+    Temperature(&'a mut Option<f32>),
+}
+
+impl Slot<'_> {
+    /// Reads `field` into the slot. Fails when the slot is already filled,
+    /// before reading the field, or when its value does not parse.
+    async fn fill(self, field: Field<'_>) -> Result<(), ApiError> {
+        let filled = match &self {
+            Self::Text(value) => value.is_some(),
+            Self::Boolean(value) => value.is_some(),
+            Self::Temperature(value) => value.is_some(),
+        };
+        if filled {
+            return Err(duplicate_field());
+        }
+        let text = small_text(field).await?;
+        match self {
+            Self::Text(value) => *value = Some(text),
+            Self::Boolean(value) => *value = Some(form_boolean(&text)?),
+            Self::Temperature(value) => {
+                *value = Some(
+                    text.parse()
+                        .map_err(|_| ApiError::invalid("Invalid transcription temperature"))?,
+                )
+            }
+        }
+        Ok(())
+    }
 }
 
 fn duplicate_field() -> ApiError {

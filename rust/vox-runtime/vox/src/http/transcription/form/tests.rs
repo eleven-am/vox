@@ -112,3 +112,24 @@ async fn speech_context_requires_structured_json_and_defaults_off() {
     .unwrap();
     assert_eq!(serialized, serde_json::json!({"text":"One sentence."}));
 }
+
+#[tokio::test]
+async fn invalid_values_are_rejected_as_they_arrive_before_later_fields_are_read() {
+    let stream = "--vox\r\nContent-Disposition: form-data; name=\"stream\"\r\n\r\ntrue\r\n";
+    let error = read_upload(multipart(&format!("{stream}{FILE}")).await, 4)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    let temperature =
+        "--vox\r\nContent-Disposition: form-data; name=\"temperature\"\r\n\r\nwarm\r\n";
+    let model = "--vox\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nparakeet\r\n";
+    let error = read_upload(
+        multipart(&format!("{FILE}{temperature}{model}{model}")).await,
+        5,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(format!("{error:?}").contains("Invalid transcription temperature"));
+}
