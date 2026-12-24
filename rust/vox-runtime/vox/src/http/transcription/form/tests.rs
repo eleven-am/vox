@@ -1,0 +1,114 @@
+use super::*;
+
+use axum::{body::Body, extract::FromRequest};
+use std::io::Read;
+
+async fn multipart(parts: &str) -> Multipart {
+    let body = format!("{parts}--vox--\r\n");
+    let request = axum::http::Request::builder()
+        .header("content-type", "multipart/form-data; boundary=vox")
+        .body(Body::from(body))
+        .unwrap();
+    Multipart::from_request(request, &()).await.unwrap()
+}
+
+const FILE: &str = "--vox\r\nContent-Disposition: form-data; name=\"file\"; filename=\"talk.m4a\"\r\n\r\nhello\r\n";
+
+#[tokio::test]
+async fn multipart_accepts_model_and_format_after_the_file_and_returns_an_owned_seekable_file() {
+    let parts = format!(
+        "{FILE}--vox\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nparakeet-stt:tdt-0.6b-v3\r\n\
+        --vox\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\ntext\r\n"
+    );
+    let mut upload = read_upload(multipart(&parts).await, 5).await.unwrap();
+    assert!(matches!(upload.format, AudioFormat::Text));
+    assert_eq!(upload.recording.model, "parakeet-stt:tdt-0.6b-v3");
+    std::io::Seek::rewind(&mut upload.recording.file).unwrap();
+    let mut bytes = Vec::new();
+    upload.recording.file.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"hello");
+}
+
+#[tokio::test]
+async fn file_limit_applies_before_decode_and_duplicate_files_are_rejected() {
+    let oversized = read_upload(multipart(FILE).await, 4).await.err().unwrap();
+    assert_eq!(oversized.status, StatusCode::PAYLOAD_TOO_LARGE);
+    let duplicate = format!("{FILE}{FILE}");
+    let error = read_upload(multipart(&duplicate).await, 5)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn openai_fields_this_engine_does_not_use_are_ignored_but_duplicates_are_not() {
+    let parts = format!(
+        "{FILE}--vox\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nVox\r\n\
+        --vox\r\nContent-Disposition: form-data; name=\"include[]\"\r\n\r\nlogprobs\r\n\
+        --vox\r\nContent-Disposition: form-data; name=\"chunking_strategy\"\r\n\r\nauto\r\n"
+    );
+    let upload = read_upload(multipart(&parts).await, 5).await.unwrap();
+    assert!(matches!(upload.format, AudioFormat::Json));
+
+    let model = "--vox\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nparakeet\r\n";
+    let duplicate = format!("{FILE}{model}{model}");
+    let error = read_upload(multipart(&duplicate).await, 5)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn verbose_transcription_accepts_repeated_and_array_timestamp_options() {
+    let parts = format!(
+        "{FILE}--vox\r\nContent-Disposition: form-data; name=\"timestamp_granularities[]\"\r\n\r\nword\r\n\
+        --vox\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json\r\n\
+        --vox\r\nContent-Disposition: form-data; name=\"temperature\"\r\n\r\n0.3\r\n\
+        --vox\r\nContent-Disposition: form-data; name=\"timestamp_granularities\"\r\n\r\n[\"segment\"]\r\n"
+    );
+    let upload = read_upload(multipart(&parts).await, 5).await.unwrap();
+    assert!(upload.recording.word_timestamps);
+    assert!(upload.format.includes_segments());
+    assert_eq!(upload.recording.temperature, 0.3);
+}
+
+#[tokio::test]
+async fn verbose_defaults_to_segments_but_plain_json_does_not_request_timings() {
+    let verbose = format!(
+        "{FILE}--vox\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json\r\n"
+    );
+    let upload = read_upload(multipart(&verbose).await, 5).await.unwrap();
+    assert!(upload.format.includes_segments());
+    assert!(!upload.recording.word_timestamps);
+    let json = format!(
+        "{FILE}--vox\r\nContent-Disposition: form-data; name=\"timestamp_granularities[]\"\r\n\r\nword\r\n"
+    );
+    let upload = read_upload(multipart(&json).await, 5).await.unwrap();
+    assert!(matches!(upload.format, AudioFormat::Json));
+    assert!(!upload.format.includes_segments());
+    assert!(!upload.recording.word_timestamps);
+}
+
+#[tokio::test]
+async fn speech_context_requires_structured_json_and_defaults_off() {
+    let upload = read_upload(multipart(FILE).await, 5).await.unwrap();
+    assert!(!upload.recording.speech_context);
+    let context = format!(
+        "{FILE}--vox\r\nContent-Disposition: form-data; name=\"speech_context\"\r\n\r\ntrue\r\n"
+    );
+    let upload = read_upload(multipart(&context).await, 5).await.unwrap();
+    assert!(upload.recording.speech_context);
+    let text = format!(
+        "{context}--vox\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\ntext\r\n"
+    );
+    let error = read_upload(multipart(&text).await, 5).await.err().unwrap();
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    let serialized = serde_json::to_value(crate::speech::Transcript {
+        text: "One sentence.".into(),
+        speech_context: None,
+    })
+    .unwrap();
+    assert_eq!(serialized, serde_json::json!({"text":"One sentence."}));
+}
