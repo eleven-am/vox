@@ -1,7 +1,6 @@
 //! Voice deletion over gRPC requires configuration, authentication and a valid id.
 
-use crate::server::ServerInstance;
-use crate::KEY;
+use crate::server::{with_key, ServerInstance};
 use std::path::Path;
 use tokio::net::TcpListener;
 use vox::grpc::wire;
@@ -35,14 +34,6 @@ pub(crate) async fn verify_grpc_voice_deletion(server: &ServerInstance, assets: 
             .code(),
         tonic::Code::Unauthenticated
     );
-    let with_key = |request| {
-        let mut request = tonic::Request::new(request);
-        request.metadata_mut().insert(
-            "authorization",
-            KEY.split_once(": ").unwrap().1.parse().unwrap(),
-        );
-        request
-    };
     assert_eq!(
         keyed
             .delete_voice(with_key(wire::DeleteVoiceRequest::default()))

@@ -2,11 +2,13 @@
 
 #![cfg(target_os = "linux")]
 
+mod grpc_creation;
 mod grpc_deletion;
 mod http_client;
 mod live_call;
 mod server;
 
+use crate::grpc_creation::verify_grpc_voice_creation;
 use crate::grpc_deletion::verify_grpc_voice_deletion;
 use crate::http_client::{assert_wav, create, curl, register, speech, speech_at_speed};
 use crate::live_call::LiveCall;
@@ -241,6 +243,7 @@ async fn chatterbox_voices_persist_and_resolve_across_http_and_live_grpc() {
     assert!(!imported_audio.is_empty());
     assert_ne!(first_audio, audio);
 
+    verify_grpc_voice_creation(&server, &paths[1]).await;
     verify_grpc_voice_deletion(&server, &assets, &first).await;
     assert_eq!(curl(&download, true, &[]).await.code, 404);
     let rejected = speech(

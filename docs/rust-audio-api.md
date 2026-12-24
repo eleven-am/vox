@@ -73,7 +73,7 @@ already exist; Vox creates the
 directory with mode 0700 and the SQLite database with mode 0600. Keep it
 outside the model bundle and use one Vox instance per local database. A
 configured `VOX_API_KEY` is required even if both listeners use loopback.
-The gRPC voice deletion RPC also requires a configured key when the gRPC
+The gRPC voice creation and deletion RPCs also require a configured key when the gRPC
 listener is embedded without the HTTP router. An empty deletion ID is
 invalid; a missing saved voice is reported as not found.
 
@@ -346,7 +346,10 @@ and voice instructions are not.
 ## Chatterbox voice cloning
 
 `POST /v1/audio/voices` accepts multipart `name`, `audio_sample` and optional
-`language`, `gender`, and `reference_text`.
+`language`, `gender`, and `reference_text`. gRPC `CreateVoice` registers a voice
+through the same operation from `name`, `audio`, `language`, `gender` and
+`reference_text`; it requires `VOX_API_KEY` like `DeleteVoice` and ignores
+`format_hint`, since the decoder detects the container.
 The sample can be a WAV at 8–48 kHz or another supported recording format
 such as FLAC, MP3 or M4A. It must contain 1–30 seconds of audible audio and
 fit within 8 MiB. Upload only a recording you have permission to use for synthesis.
@@ -484,7 +487,7 @@ encoder response headers, and cancellation before the isolated GPU test.
 
 The ignored Linux `voices` test uses the same three asset variables plus
 `VOX_VOICE_TEST_REFERENCE_A` and `VOX_VOICE_TEST_REFERENCE_B` pointing to
-distinct samples. It tests HTTP registration, recreation of the
+distinct samples. It tests HTTP and gRPC registration, recreation of the
 runtime over the same store, HTTP and live gRPC synthesis, and revocation.
 The isolated `voice-test` image bundles the models and sets the three
 asset paths. Mount the two test references read-only; do not put
