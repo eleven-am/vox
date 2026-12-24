@@ -10,7 +10,7 @@ use tokio::{
 };
 
 use super::{presets::PRESETS, KokoroPiece, MAX_IPA};
-use crate::{worker_support::model_error, Error, Result};
+use crate::{Error, Result};
 
 const MAX_IPA_BYTES: u64 = 8192;
 const PHONEMIZE_DEADLINE: Duration = Duration::from_secs(3);
@@ -107,8 +107,7 @@ async fn phonemize(text: &str, language: &str) -> Result<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
-        .spawn()
-        .map_err(model_error)?;
+        .spawn()?;
     let mut input = child.stdin.take().unwrap();
     let mut stdout = child.stdout.take().unwrap().take(MAX_IPA_BYTES + 1);
     let mut output = String::new();
@@ -116,12 +115,11 @@ async fn phonemize(text: &str, language: &str) -> Result<String> {
     tokio::try_join!(
         async move { input.write_all(input_bytes).await },
         stdout.read_to_string(&mut output)
-    )
-    .map_err(model_error)?;
+    )?;
     if output.len() as u64 > MAX_IPA_BYTES {
         return Err(Error::Invalid("phoneme expansion exceeds its buffer limit"));
     }
-    if !child.wait().await.map_err(model_error)?.success() {
+    if !child.wait().await?.success() {
         return Err(Error::Model("eSpeak NG failed to phonemize input".into()));
     }
     Ok(output)

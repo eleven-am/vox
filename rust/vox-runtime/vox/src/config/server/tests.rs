@@ -113,5 +113,24 @@ fn upload_limits_and_preloads_come_from_the_environment() {
     .unwrap();
     assert_eq!(server.upload_limit, 1024);
     assert_eq!(server.flags.preload, ["kokoro", "parakeet"]);
-    assert!(read(&[], &[("VOX_MAX_UPLOAD_BYTES", "big")]).is_err());
+}
+
+#[test]
+fn upload_limits_and_cors_origins_are_checked_before_serving() {
+    for value in ["0", "17179869185", "big"] {
+        assert_eq!(
+            read(&[], &[("VOX_MAX_UPLOAD_BYTES", value)]).err().unwrap(),
+            "Invalid VOX_MAX_UPLOAD_BYTES",
+            "{value}"
+        );
+    }
+    assert_eq!(
+        read(
+            &[],
+            &[("VOX_CORS_ORIGINS", "https://ok.example,bad\norigin")]
+        )
+        .err()
+        .unwrap(),
+        "Invalid VOX_CORS_ORIGINS"
+    );
 }

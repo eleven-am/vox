@@ -38,6 +38,27 @@ async fn a_rejected_turn_end_keeps_the_events_that_follow_it_in_the_packet() {
 }
 
 #[tokio::test]
+async fn a_rejected_turn_end_keeps_the_audio_held_for_the_next_utterance() {
+    let mut decoder = rejecting_decoder();
+    let mut turn = LiveTurn::default();
+    let mut segmenter = segmenter(LiveMode::default());
+    let (output, mut events) = mpsc::channel(4);
+    segmenter.accept(vec![0.0; 1_000], false).unwrap();
+    turn.set_candidate(audio_window(8_000), &mut decoder);
+    apply_events(
+        vec![SegmenterEvent::Ended],
+        &mut turn,
+        &mut decoder,
+        &mut segmenter,
+        &output,
+    )
+    .await
+    .unwrap();
+    assert_eq!(events.try_recv().unwrap(), LiveEvent::UtteranceDiscarded);
+    assert_eq!(segmenter.held_samples(), 1_000);
+}
+
+#[tokio::test]
 async fn a_rejected_rollover_drops_the_rest_of_its_open_utterance() {
     let mut decoder = rejecting_decoder();
     let mut turn = LiveTurn::default();

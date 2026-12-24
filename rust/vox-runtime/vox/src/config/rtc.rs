@@ -11,7 +11,8 @@ use super::Environment;
 ///
 /// URL lists are comma-separated. Static credentials win over a shared
 /// secret, whose credential lifetime defaults to an hour. Fails for an
-/// unparsable bind address or a TTL that is not a positive integer.
+/// unparsable bind address, a TTL that is not a positive integer, or TURN
+/// URLs without credentials.
 pub(super) fn settings(environment: &Environment) -> io::Result<Settings> {
     let udp = environment
         .unicode("VOX_RTC_UDP_BIND")
@@ -46,13 +47,15 @@ fn ice(environment: &Environment) -> io::Result<Ice> {
         }
         _ => None,
     };
-    Ok(Ice {
+    let ice = Ice {
         stun: url_list(environment, "VOX_RTC_STUN_URLS").unwrap_or_default(),
         turn: url_list(environment, "VOX_RTC_TURN_URLS").unwrap_or_default(),
         server_stun: url_list(environment, "VOX_RTC_SERVER_STUN_URLS"),
         server_turn: url_list(environment, "VOX_RTC_SERVER_TURN_URLS"),
         auth,
-    })
+    };
+    ice.check()?;
+    Ok(ice)
 }
 
 fn url_list(environment: &Environment, name: &str) -> Option<Vec<String>> {
@@ -106,6 +109,25 @@ mod tests {
             Some(TurnAuth::Fixed { ref username, .. }) if username == "user"
         ));
         assert!(settings.trace_negotiation);
+    }
+
+    #[test]
+    fn turn_urls_without_credentials_are_rejected_before_serving() {
+        for urls in ["VOX_RTC_TURN_URLS", "VOX_RTC_SERVER_TURN_URLS"] {
+            let error = settings(&Environment::from_pairs([(urls, "turn:relay")]))
+                .err()
+                .unwrap();
+            assert_eq!(
+                error.to_string(),
+                "TURN URLs require static credentials or VOX_RTC_TURN_SECRET"
+            );
+        }
+        let shared = settings(&Environment::from_pairs([
+            ("VOX_RTC_TURN_URLS", "turn:relay"),
+            ("VOX_RTC_TURN_SECRET", "s"),
+        ]))
+        .unwrap();
+        assert_eq!(shared.ice.turn, ["turn:relay"]);
     }
 
     #[test]

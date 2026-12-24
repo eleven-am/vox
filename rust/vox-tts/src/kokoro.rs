@@ -19,7 +19,7 @@ use vox_runtime::{
     Engine, Gpu,
 };
 
-use crate::{worker_support::model_error, Result, Tts};
+use crate::{Error, Result, Tts};
 
 use self::{phonemes::validate_frontend, synthesis::KokoroWorker};
 
@@ -106,7 +106,7 @@ async fn start_worker(config: &KokoroConfig, presence: &WorkerPresence) -> Resul
         presence,
     )
     .await
-    .map_err(model_error)
+    .map_err(Error::from)
 }
 
 #[cfg(all(test, target_os = "linux"))]

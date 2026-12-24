@@ -108,6 +108,12 @@ impl Segmenter {
         self.speech_start
     }
 
+    /// The retained and pending samples of the session's recent audio.
+    #[cfg(test)]
+    pub(super) fn held_samples(&self) -> usize {
+        self.audio.len() + self.pending.len()
+    }
+
     /// Records that an evidence scan was dispatched.
     pub(super) fn record_evidence(&mut self, scan: EvidenceScan) {
         self.evidence.record(scan);

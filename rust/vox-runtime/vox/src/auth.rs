@@ -2,11 +2,26 @@
 
 use subtle::ConstantTimeEq;
 
+/// The configured API key without surrounding whitespace; `None` when it is
+/// unset or blank, which leaves the server open.
+pub fn configured_key(key: Option<&str>) -> Option<&str> {
+    key.and_then(nonempty)
+}
+
+/// Checks that voice storage has the API key it requires, since saved voices
+/// are never served openly; `key` is the configured key, trimmed or not.
+/// `vox serve` calls this while reading its configuration, and the HTTP
+/// router calls it again for library callers.
+pub fn check_voice_storage_key(key: Option<&str>) -> Result<(), &'static str> {
+    configured_key(key)
+        .map(drop)
+        .ok_or("VOX_API_KEY is required for voice storage")
+}
+
 /// The trimmed API key that voice management requires. Fails when no
 /// nonblank key is configured, since saved voices are never served openly.
 pub(crate) fn voice_access_key(key: Option<&str>) -> Result<&str, &'static str> {
-    key.and_then(nonempty)
-        .ok_or("Voice management requires VOX_API_KEY")
+    configured_key(key).ok_or("Voice management requires VOX_API_KEY")
 }
 
 /// Whether an HTTP request may proceed under `key`: it must present the key
@@ -75,6 +90,15 @@ fn nonempty(raw: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_keys_are_trimmed_and_blank_keys_leave_the_server_open() {
+        assert_eq!(configured_key(None), None);
+        assert_eq!(configured_key(Some(" \t ")), None);
+        assert_eq!(configured_key(Some(" key ")), Some("key"));
+        assert!(check_voice_storage_key(Some(" ")).is_err());
+        assert!(check_voice_storage_key(Some("key")).is_ok());
+    }
 
     #[test]
     fn voice_management_requires_a_nonblank_configured_key() {

@@ -1,3 +1,7 @@
+//! BUNDLE offers whose media sections carry their own ICE credentials:
+//! choosing the one transport the answer keeps and checking answers and
+//! candidates against it.
+
 use rtc::sdp::description::{media::MediaDescription, session::SessionDescription};
 use webrtc::peer_connection::{RTCIceCandidateInit, RTCSessionDescription};
 

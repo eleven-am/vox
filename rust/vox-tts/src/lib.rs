@@ -13,9 +13,8 @@ mod kokoro;
 mod reference;
 mod service;
 mod text;
-mod worker_support;
 
-use std::{fmt, future::Future, sync::Arc};
+use std::{fmt, future::Future, io, sync::Arc};
 
 pub use chatterbox::{Chatterbox, ChatterboxConfig, CHATTERBOX_MODEL};
 pub use kokoro::{run_kokoro_worker, Kokoro, KokoroConfig, KOKORO_MODEL};
@@ -81,6 +80,14 @@ impl From<vox_runtime::GpuError> for Error {
             vox_runtime::GpuError::Busy => Self::Busy,
             vox_runtime::GpuError::Closed => Self::Closed,
         }
+    }
+}
+
+/// An I/O failure while running an engine or its worker is an engine
+/// failure.
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Model(error.to_string())
     }
 }
 
@@ -191,6 +198,17 @@ pub struct Pcm {
     pub samples: Vec<f32>,
     /// The samples' rate in Hz.
     pub sample_rate: u32,
+}
+
+impl Pcm {
+    /// Whether engine output `samples` is usable audio: nonempty, within
+    /// `max_samples`, finite and audible.
+    pub(crate) fn valid_samples(samples: &[f32], max_samples: usize) -> bool {
+        !samples.is_empty()
+            && samples.len() <= max_samples
+            && samples.iter().all(|sample| sample.is_finite())
+            && samples.iter().any(|sample| sample.abs() > 0.0001)
+    }
 }
 
 /// What a synthesis reports, in order.

@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod annotation;
-mod auth;
+pub mod auth;
 mod conversation;
 /// The gRPC services and their server.
 pub mod grpc;
@@ -14,7 +14,6 @@ pub mod http;
 /// Process-wide log output.
 pub mod logging;
 mod models;
-/// WebRTC and PCM conversation sessions.
 pub mod rtc;
 /// Graceful shutdown on termination signals.
 pub mod shutdown;

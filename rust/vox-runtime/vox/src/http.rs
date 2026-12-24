@@ -19,9 +19,9 @@ mod voices;
 
 use authentication::{authenticate, check_key};
 use error::ApiError;
-pub use policy::with_request_policy;
-pub use router::router;
+pub use policy::{check_cors_origins, with_request_policy};
 use router::App;
+pub use router::{parse_upload_limit, router};
 
 /// Upload limit used when `VOX_MAX_UPLOAD_BYTES` is not set: 512 MiB.
 pub const DEFAULT_UPLOAD_BYTES: usize = 512 * 1024 * 1024;

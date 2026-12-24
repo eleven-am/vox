@@ -6,8 +6,8 @@ use vox_runtime::cuda::reference::{encode_reference_request, validate_reference}
 
 use super::{Chatterbox, ChatterboxPhrase, CHATTERBOX_MODEL, SAMPLE_RATE};
 use crate::{
-    text::valid_chunk, worker_support::model_error, Capabilities, Error, Pcm, ReferenceVoice,
-    Request, Result, Synthesizer, Voice,
+    text::valid_chunk, Capabilities, Error, Pcm, ReferenceVoice, Request, Result, Synthesizer,
+    Voice,
 };
 
 impl Synthesizer for Chatterbox {
@@ -73,8 +73,7 @@ impl Synthesizer for Chatterbox {
             phrase.reference.sample_rate,
             &phrase.reference.samples,
             phrase.generation,
-        )
-        .map_err(model_error)?;
+        )?;
         let mut worker = self.worker.try_lock().map_err(|_| Error::Busy)?;
         let result = worker.synthesize(&payload).await;
         self.activity.send_replace(worker.config.idle_deadline());

@@ -11,7 +11,7 @@ use vox_runtime::cuda::{
 };
 
 use super::{ChatterboxConfig, LOAD_RETRY_DELAY, MAX_SAMPLES, SAMPLE_RATE, SYNTHESIS_DEADLINE};
-use crate::{worker_support::valid_pcm, Error, Pcm, Result};
+use crate::{Error, Pcm, Result};
 
 /// The worker process and its load, retry and recovery state.
 pub(super) struct ChatterboxWorker {
@@ -128,7 +128,7 @@ impl ChatterboxWorker {
         )
         .await
         {
-            Ok(Ok(mut samples)) if valid_pcm(&samples, MAX_SAMPLES) => {
+            Ok(Ok(mut samples)) if Pcm::valid_samples(&samples, MAX_SAMPLES) => {
                 self.recovery.succeeded();
                 for sample in &mut samples {
                     *sample = sample.clamp(-1.0, 1.0);

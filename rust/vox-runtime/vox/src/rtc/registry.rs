@@ -1,3 +1,6 @@
+//! Bootstrapped RTC sessions awaiting their control connection, and the
+//! limit on attached sessions.
+
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
