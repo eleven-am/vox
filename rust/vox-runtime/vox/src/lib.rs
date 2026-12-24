@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod annotation;
-mod auth;
+pub mod auth;
 mod conversation;
 /// The gRPC services and their server.
 pub mod grpc;

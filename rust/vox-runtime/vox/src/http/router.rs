@@ -36,16 +36,15 @@ pub(super) struct App {
 ///
 /// Fails when `upload_bytes` is zero or above 16 GiB, or when voice storage
 /// is configured without an API key. `vox serve` reads its limit with
-/// [`parse_upload_limit`] before any listener binds; the check here guards
-/// library callers.
+/// [`parse_upload_limit`] and checks its key with
+/// [`check_voice_storage_key`](crate::auth::check_voice_storage_key) before
+/// any listener binds; the checks here guard library callers.
 pub fn router(vox: Arc<Vox>, key: Option<String>, upload_bytes: usize) -> io::Result<Router> {
     check_upload_limit(upload_bytes)?;
-    let key = key.and_then(|key| (!key.trim().is_empty()).then(|| Arc::<str>::from(key.trim())));
-    if key.is_none() && vox.tts.voice_store().is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Voice storage requires a configured API key",
-        ));
+    let key = crate::auth::configured_key(key.as_deref()).map(Arc::<str>::from);
+    if vox.tts.voice_store().is_some() {
+        crate::auth::check_voice_storage_key(key.as_deref())
+            .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
     }
     let app = App {
         vox,

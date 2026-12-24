@@ -66,15 +66,13 @@ impl Server {
             Some(value) => vox::http::parse_upload_limit(&value)?,
             None => vox::http::DEFAULT_UPLOAD_BYTES,
         };
-        let api_key = environment
-            .text("VOX_API_KEY")?
-            .map(|key| key.trim().to_owned())
-            .filter(|key| !key.is_empty());
+        let api_key = vox::auth::configured_key(environment.text("VOX_API_KEY")?.as_deref())
+            .map(str::to_owned);
         let annotation = annotation(environment)?;
         if !flags.http.ip().is_loopback() && api_key.is_none() {
             return Err("VOX_API_KEY is required for a non-loopback listen address".into());
         }
-        let voice_directory = voice_directory(environment, api_key.is_some())?;
+        let voice_directory = voice_directory(environment, api_key.as_deref())?;
         let speech_context = speech_context(environment)?;
         let cors_origins = environment.unicode("VOX_CORS_ORIGINS").unwrap_or_default();
         vox::http::check_cors_origins(&cors_origins)?;
@@ -129,15 +127,13 @@ fn speech_context(environment: &Environment) -> Result<Option<Bridge>, Box<dyn E
 /// `VOX_VOICE_DIRECTORY` is an error. A missing `$VOX_HOME` is created.
 fn voice_directory(
     environment: &Environment,
-    has_key: bool,
+    api_key: Option<&str>,
 ) -> Result<Option<PathBuf>, Box<dyn Error>> {
     if let Some(directory) = environment.os("VOX_VOICE_DIRECTORY") {
-        if !has_key {
-            return Err("VOX_API_KEY is required for voice storage".into());
-        }
+        vox::auth::check_voice_storage_key(api_key)?;
         return Ok(Some(directory.into()));
     }
-    if !has_key {
+    if api_key.is_none() {
         return Ok(None);
     }
     let home = environment
