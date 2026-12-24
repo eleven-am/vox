@@ -30,9 +30,8 @@ pub(super) fn voice_status(error: voices::Error) -> Status {
         voices::Error::Invalid(reason) => Status::invalid_argument(reason),
         voices::Error::ModelSelection(error) => model_selection_status(error),
         voices::Error::Missing => Status::not_found("Unknown voice ID"),
-        voices::Error::Full | voices::Error::Busy => {
-            Status::resource_exhausted("Voice storage capacity is full")
-        }
+        voices::Error::Full => Status::failed_precondition("The voice store is full"),
+        voices::Error::Busy => Status::resource_exhausted("Voice storage is busy"),
         voices::Error::Unavailable => Status::unavailable("Voice storage is unavailable"),
     }
 }
@@ -50,5 +49,26 @@ impl From<conversation::Error> for Status {
             conversation::Error::Unavailable(_) => Status::unavailable(message),
             conversation::Error::Internal(_) => Status::internal(message),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tonic::Code;
+
+    use super::*;
+
+    #[test]
+    fn a_full_voice_store_is_a_failed_precondition() {
+        let status = voice_status(voices::Error::Full);
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        assert_eq!(status.message(), "The voice store is full");
+    }
+
+    #[test]
+    fn a_busy_voice_store_is_retryable_resource_exhaustion() {
+        let status = voice_status(voices::Error::Busy);
+        assert_eq!(status.code(), Code::ResourceExhausted);
+        assert_eq!(status.message(), "Voice storage is busy");
     }
 }

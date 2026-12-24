@@ -20,13 +20,25 @@ use crate::{
     speech, voices, Vox,
 };
 
-/// The synthesis service, requiring `key` when set; creating or deleting a
-/// voice also requires voice storage's API key.
+const VOICE_ENVELOPE_BYTES: usize = 64 * 1024;
+
+/// The synthesis service, requiring `key` when set and accepting voice
+/// samples of at most `upload_bytes`, capped at the voice size limit;
+/// creating or deleting a voice also requires voice storage's API key.
 pub(in crate::grpc) fn synthesis_service(
     vox: Arc<Vox>,
     key: Option<String>,
+    upload_bytes: usize,
 ) -> SynthesisServiceServer<Synthesis> {
     SynthesisServiceServer::new(Synthesis { vox, key })
+        .max_decoding_message_size(request_message_limit(upload_bytes))
+}
+
+/// The largest request message the service decodes: a voice sample within
+/// both the voice size limit and `upload_bytes`, plus the request's other
+/// fields.
+fn request_message_limit(upload_bytes: usize) -> usize {
+    voices::source_limit(upload_bytes) + VOICE_ENVELOPE_BYTES
 }
 
 /// Synthesizes speech and lists, creates and deletes saved voices.
@@ -129,10 +141,7 @@ impl SynthesisService for Synthesis {
     ) -> Result<Response<wire::CreateVoiceResponse>, Status> {
         let request = self.voice_managed(request)?;
         let store = self.voice_store()?;
-        let registration = store
-            .register(new_voice(request)?)
-            .await
-            .map_err(voice_status)?;
+        let registration = store.register(request.into()).await.map_err(voice_status)?;
         Ok(Response::new(wire::CreateVoiceResponse {
             voice: Some(voice_info(registration.voice, false)),
             created_at: registration.created_at,
@@ -165,20 +174,16 @@ fn raw_chunk(audio: vox_tts::Pcm) -> wire::AudioChunk {
     }
 }
 
-/// The voice a `CreateVoice` request describes. Empty optional fields are
-/// unset; audio over the upload limit is invalid.
-fn new_voice(request: wire::CreateVoiceRequest) -> Result<voices::NewVoice, Status> {
-    if request.audio.len() > voices::MAX_SOURCE_BYTES {
-        return Err(Status::invalid_argument("Voice audio is too large"));
+impl From<wire::CreateVoiceRequest> for voices::NewVoice {
+    fn from(request: wire::CreateVoiceRequest) -> Self {
+        Self {
+            name: request.name,
+            audio: request.audio,
+            language: Some(request.language),
+            gender: Some(request.gender),
+            reference_text: Some(request.reference_text),
+        }
     }
-    let optional = |text: String| Some(text).filter(|text| !text.is_empty());
-    Ok(voices::NewVoice {
-        name: request.name,
-        audio: request.audio,
-        language: optional(request.language),
-        gender: optional(request.gender),
-        reference_text: optional(request.reference_text),
-    })
 }
 
 fn voice_info(voice: voices::Metadata, include_model: bool) -> wire::VoiceInfo {
@@ -216,25 +221,35 @@ mod tests {
     }
 
     #[test]
-    fn create_voice_requests_become_new_voices() {
-        let voice = new_voice(wire::CreateVoiceRequest {
+    fn create_voice_requests_move_their_fields_into_new_voices() {
+        let voice = voices::NewVoice::from(wire::CreateVoiceRequest {
             name: "Reference".into(),
             audio: b"encoded".to_vec(),
             language: "en-gb".into(),
+            gender: "female".into(),
+            reference_text: "A phrase.".into(),
             ..Default::default()
-        })
-        .unwrap();
+        });
         assert_eq!(voice.name, "Reference");
         assert_eq!(voice.audio, b"encoded");
         assert_eq!(voice.language.as_deref(), Some("en-gb"));
-        assert_eq!(voice.gender, None);
-        assert_eq!(voice.reference_text, None);
-        let error = new_voice(wire::CreateVoiceRequest {
-            audio: vec![0; voices::MAX_SOURCE_BYTES + 1],
-            ..Default::default()
-        })
-        .err()
-        .unwrap();
-        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(voice.gender.as_deref(), Some("female"));
+        assert_eq!(voice.reference_text.as_deref(), Some("A phrase."));
+    }
+
+    #[test]
+    fn the_request_limit_admits_a_voice_sample_of_the_voice_limit_over_the_tonic_default() {
+        const TONIC_DEFAULT_BYTES: usize = 4 * 1024 * 1024;
+        let limit = request_message_limit(crate::http::DEFAULT_UPLOAD_BYTES);
+        assert!(limit >= voices::MAX_SOURCE_BYTES + VOICE_ENVELOPE_BYTES);
+        assert!(limit > TONIC_DEFAULT_BYTES);
+    }
+
+    #[test]
+    fn the_request_limit_follows_a_smaller_configured_upload_limit() {
+        assert_eq!(
+            request_message_limit(1024 * 1024),
+            1024 * 1024 + VOICE_ENVELOPE_BYTES
+        );
     }
 }

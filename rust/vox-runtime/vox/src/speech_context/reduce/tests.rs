@@ -1,4 +1,4 @@
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use super::{reduce_speech_context, Audio, ReductionError};
 use crate::{
@@ -8,10 +8,6 @@ use crate::{
         observations::{SoundClass, SoundFrame, SoundObservations, SpeakerWindow},
     },
 };
-
-const HUMAN_VOICE: &str = "/m/09l8g";
-const RESPIRATORY_SOUNDS: &str = "/m/09hlz4";
-const SILENCE: &str = "/m/028v0c";
 
 fn window(start_ms: u64, end_ms: u64, emotion: &str, event: &str) -> SpeakerWindow {
     SpeakerWindow {
@@ -53,22 +49,6 @@ fn wire(context: Context) -> Value {
     struct_json(context.into_wire())
 }
 
-fn expected(payload: Value) -> Value {
-    match payload {
-        Value::Number(number) if number.is_f64() => {
-            json!(number.as_f64().map(|score| f64::from(score as f32)))
-        }
-        Value::Array(items) => Value::Array(items.into_iter().map(expected).collect()),
-        Value::Object(fields) => Value::Object(
-            fields
-                .into_iter()
-                .map(|(name, value)| (name, expected(value)))
-                .collect(),
-        ),
-        other => other,
-    }
-}
-
 fn reduced_speaker(windows: &[SpeakerWindow]) -> Result<Value, ReductionError> {
     let context = reduce_speech_context(Some(windows), None, audio(60_000))?;
     Ok(wire(context))
@@ -80,13 +60,6 @@ fn reduced_sounds(
 ) -> Result<Value, ReductionError> {
     let context = reduce_speech_context(None, Some(observations), audio(duration_ms))?;
     Ok(wire(context)["sounds"].clone())
-}
-
-fn sound_spans(spans: Value) -> Value {
-    expected(json!({
-        "schema_version": 2, "status": "partial", "unavailable": ["speaker"], "sounds": spans
-    }))["sounds"]
-        .clone()
 }
 
 mod context;

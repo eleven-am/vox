@@ -59,3 +59,16 @@ fn speaker_reduction_rejects_windows_out_of_time_order() {
         Some(ReductionError::SpeakerWindowsOutOfOrder)
     );
 }
+
+#[test]
+fn speaker_reduction_rejects_a_window_that_does_not_end_after_it_starts() {
+    let windows = [
+        window(0, 100, "SAD", "Speech"),
+        window(200, 200, "SAD", "Speech"),
+    ];
+
+    assert_eq!(
+        reduced_speaker(&windows).err(),
+        Some(ReductionError::SpeakerWindowWithoutDuration { window: 1 })
+    );
+}
