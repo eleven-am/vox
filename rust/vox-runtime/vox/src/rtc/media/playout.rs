@@ -37,6 +37,13 @@ struct Queue {
     awaiting_send: bool,
 }
 
+/// A cleared reply: its playout history and how many queued samples were
+/// dropped without being sent.
+struct Cleared {
+    history: Option<History>,
+    dropped_samples: usize,
+}
+
 /// One 20 ms frame of playout and the reply samples it carries.
 pub(super) struct Frame {
     /// The 48 kHz mono samples to send.
@@ -46,6 +53,21 @@ pub(super) struct Frame {
 }
 
 impl Playout {
+    /// Empties the queue of `response` and stops tracking it; `None` when
+    /// another reply is current or the queue is unavailable.
+    fn clear(&self, response: &str) -> Option<Cleared> {
+        let mut queue = self.state.lock().ok()?;
+        if queue.response.as_deref() != Some(response) {
+            return None;
+        }
+        let previous = std::mem::take(&mut *queue);
+        self.changed.notify_one();
+        Some(Cleared {
+            history: previous.history,
+            dropped_samples: previous.frames.len(),
+        })
+    }
+
     /// Gives up on the frame the stopped sender took: it was never sent, so
     /// the playout history stops tracking the playing span.
     pub(in crate::rtc) fn sender_aborted(&self) {
@@ -195,21 +217,13 @@ impl OutputPlayout for Playout {
     }
 
     fn clear_and_snapshot(&self, response: &str) -> Option<Snapshot> {
-        let history = {
-            let mut queue = self.state.lock().ok()?;
-            if queue.response.as_deref() != Some(response) {
-                return None;
-            }
-            let previous = std::mem::take(&mut *queue);
-            tracing::info!(
-                response,
-                dropped_samples = previous.frames.len(),
-                "RTC reply audio cleared"
-            );
-            self.changed.notify_one();
-            previous.history
-        }?;
-        Some(history.snapshot())
+        let cleared = self.clear(response)?;
+        tracing::info!(
+            response,
+            dropped_samples = cleared.dropped_samples,
+            "RTC reply audio cleared"
+        );
+        Some(cleared.history?.snapshot())
     }
 
     async fn drained(&self, response: &str, through_sequence: u32) {
