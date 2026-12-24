@@ -6,7 +6,7 @@ use super::*;
 fn reduction_rounds_scores_and_offsets_spans_into_the_recording() {
     let observations = sounds(
         vec![class("/m/dog", "Dog", &[])],
-        vec![frame(0, &[0.234567])],
+        vec![frame(0, &[0.334567])],
     );
     let audio = Audio {
         offset_ms: 900,
@@ -17,7 +17,7 @@ fn reduction_rounds_scores_and_offsets_spans_into_the_recording() {
 
     assert_eq!(
         wire(context)["sounds"],
-        sound_spans(json!([{"label": "dog", "start_ms": 900, "end_ms": 1860, "score": 0.2346}]))
+        sound_spans(json!([{"label": "dog", "start_ms": 900, "end_ms": 1860, "score": 0.3346}]))
     );
 }
 
