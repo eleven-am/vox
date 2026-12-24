@@ -16,7 +16,7 @@ not in the server or its HTTP, gRPC and WebRTC contracts:
 | Target | Use |
 | --- | --- |
 | `bundled` | Standard standalone image. Includes Parakeet, Kokoro, Chatterbox Turbo, Silero and Smart Turn. Run `vox serve`. |
-| `compatibility` | Same server and models, plus speech-context and text-annotation workers. Use this target for Readable and Ferret acceptance testing. |
+| `compatibility` | Same server and models, plus the Python text-annotation worker. Use this target for Readable and Ferret acceptance testing. |
 | `service` | `bundled` without the model weights, including the Chatterbox worker. Mount the models at `/opt/vox/models` and run `vox serve`. |
 | `vox` / `release` | Runtime without the bundled model weights. Mount assets and run `vox serve --models <dir>`. |
 
@@ -232,11 +232,28 @@ subtitle formats, and SSE transcription are not supported.
 With the `compatibility` target, verbose HTTP recordings and gRPC transcription
 use Python Vox's entity and topic extraction. gRPC `Annotate` uses the same analyzer.
 It starts on first use, has one CPU request slot, and is separate from the
-live speech-context worker. If the analyzer is unavailable, busy, or over its
+native speech-context analysis. If the analyzer is unavailable, busy, or over its
 text limit, a successful transcription still returns its text and timing
 without entity and topic results. Standalone `Annotate` reports errors explicitly.
 Annotation requests are limited to 64 KiB of text; regular JSON and text
 transcriptions do not use the annotation worker.
+
+Speech context runs inside the server on the CPU, with no Python worker and
+no `VOX_SPEECH_CONTEXT_*` settings. It is on when the models directory holds a
+`speech-context/` directory (`sense-voice/` for SenseVoice-Small emotion and
+vocal events, `sounds/` for CED-small sound tags and the AudioSet ontology);
+the `bundled` and `compatibility` images ship it. The server loads both models
+at startup and fails to start if the directory is incomplete. One analysis runs
+at a time; a turn that arrives while another is analysing, or that misses its
+live budget or the 12-second request deadline, returns failed context tracks. A
+track whose model fails is reported unavailable while the other track is kept.
+Without the directory, requested context is reported as failed.
+
+The sound reducer's frame and peak score thresholds (0.05 and 0.2) were
+calibrated for YAMNet and have not been retuned for CED-small. The benchmark
+data available when CED-small was chosen holds only aggregate results, not
+per-clip scores or labelled audio, and the 13 staged test clips are unlabelled
+beyond four; the thresholds therefore stay until labelled clips can be scored.
 
 Recording speech context uses the audio already decoded for transcription.
 It stages at most five minutes of mono PCM16 in a private temporary WAV and
