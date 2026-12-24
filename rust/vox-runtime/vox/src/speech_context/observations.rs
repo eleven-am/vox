@@ -21,7 +21,7 @@ pub(crate) struct SoundClass {
     pub id: String,
     /// The class's display name.
     pub label: String,
-    /// Ontology IDs of every ancestor of this class, nearest first.
+    /// Ontology IDs of every ancestor of this class, root first, nearest parent last.
     pub ancestor_ids: Vec<String>,
 }
 

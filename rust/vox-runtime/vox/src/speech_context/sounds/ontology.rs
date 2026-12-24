@@ -13,7 +13,7 @@ struct Item {
     child_ids: Vec<String>,
 }
 
-/// The ancestor IDs of every ontology class, nearest first.
+/// The ancestor IDs of every ontology class, root first, nearest parent last.
 pub(super) struct Ancestors {
     by_id: HashMap<String, Vec<String>>,
 }

@@ -1,5 +1,6 @@
 use super::{catalogue, ontology::Ancestors, windowing::frame_ranges, SoundModel};
 use crate::speech_context::{
+    cancellation::Cancellation,
     model_error::ModelError,
     model_fixtures::{model_dir, models_dir, read_clip},
     observations::{SoundClass, SoundObservations},
@@ -161,10 +162,13 @@ fn loading_from_a_directory_without_the_model_names_the_missing_file() {
 }
 
 #[test]
+#[ignore = "requires VOX_CONTEXT_MODELS"]
 fn every_frame_scores_every_class_in_catalogue_order() {
-    let Some(models) = models_dir() else { return };
+    let models = models_dir();
     let model = SoundModel::load(&model_dir(&models, "sounds"), 3).unwrap();
-    let observations = model.observe(&read_clip(&models, "ced/7.wav")).unwrap();
+    let observations = model
+        .observe(&read_clip(&models, "ced/7.wav"), &Cancellation::default())
+        .unwrap();
 
     assert_eq!(observations.classes.len(), 527);
     assert_eq!(observations.frames.len(), 4);
@@ -175,10 +179,13 @@ fn every_frame_scores_every_class_in_catalogue_order() {
 }
 
 #[test]
+#[ignore = "requires VOX_CONTEXT_MODELS"]
 fn a_dog_bark_clip_scores_bark_in_the_top_three_under_dog() {
-    let Some(models) = models_dir() else { return };
+    let models = models_dir();
     let model = SoundModel::load(&model_dir(&models, "sounds"), 3).unwrap();
-    let observations = model.observe(&read_clip(&models, "ced/12.wav")).unwrap();
+    let observations = model
+        .observe(&read_clip(&models, "ced/12.wav"), &Cancellation::default())
+        .unwrap();
     let top = loudest_classes(&observations, 3);
 
     let bark = top
@@ -192,10 +199,13 @@ fn a_dog_bark_clip_scores_bark_in_the_top_three_under_dog() {
 }
 
 #[test]
+#[ignore = "requires VOX_CONTEXT_MODELS"]
 fn a_laughter_clip_scores_a_laughter_class_in_the_top_three() {
-    let Some(models) = models_dir() else { return };
+    let models = models_dir();
     let model = SoundModel::load(&model_dir(&models, "sounds"), 3).unwrap();
-    let observations = model.observe(&read_clip(&models, "ced/4.wav")).unwrap();
+    let observations = model
+        .observe(&read_clip(&models, "ced/4.wav"), &Cancellation::default())
+        .unwrap();
     let laughter = id_of(&observations, "Laughter");
 
     assert!(loudest_classes(&observations, 3)
@@ -204,10 +214,26 @@ fn a_laughter_clip_scores_a_laughter_class_in_the_top_three() {
 }
 
 #[test]
+#[ignore = "requires VOX_CONTEXT_MODELS"]
 fn a_siren_clip_scores_siren_first() {
-    let Some(models) = models_dir() else { return };
+    let models = models_dir();
     let model = SoundModel::load(&model_dir(&models, "sounds"), 3).unwrap();
-    let observations = model.observe(&read_clip(&models, "ced/8.wav")).unwrap();
+    let observations = model
+        .observe(&read_clip(&models, "ced/8.wav"), &Cancellation::default())
+        .unwrap();
 
     assert_eq!(loudest_classes(&observations, 1)[0].label, "Siren");
+}
+
+#[test]
+#[ignore = "requires VOX_CONTEXT_MODELS"]
+fn a_cancelled_analysis_stops_before_scoring() {
+    let models = models_dir();
+    let model = SoundModel::load(&model_dir(&models, "sounds"), 3).unwrap();
+    let cancellation = Cancellation::default();
+    cancellation.cancel();
+    assert!(matches!(
+        model.observe(&read_clip(&models, "ced/7.wav"), &cancellation),
+        Err(ModelError::Cancelled)
+    ));
 }

@@ -3,6 +3,7 @@
 
 mod analyzer;
 mod audio;
+mod cancellation;
 mod context;
 mod model_error;
 #[cfg(test)]

@@ -4,7 +4,7 @@ use std::io;
 
 use vox_stt::{ContextAudio, RecordingContextAudio};
 
-use super::{reduce::Audio, sample_time::SAMPLE_RATE};
+use super::reduce::Audio;
 
 /// Turn audio from a live stream, or a whole recording.
 pub(super) enum AnalysisAudio {
@@ -20,7 +20,7 @@ impl AnalysisAudio {
             Self::Live(audio) => (audio.start_sample, audio.pcm.len() as u64),
             Self::Recording(audio) => (0, audio.samples()),
         };
-        let rate = SAMPLE_RATE as u64;
+        let rate = u64::from(vox_stt::SAMPLE_RATE);
         Audio {
             offset_ms: start.saturating_mul(1000) / rate,
             duration_ms: samples.saturating_mul(1000).div_ceil(rate),
@@ -28,16 +28,37 @@ impl AnalysisAudio {
     }
 
     /// The audio as 16 kHz mono samples in `-1.0..=1.0`; reads a recording's
-    /// file, so call it off the async runtime.
+    /// file, so call it off the async runtime. Fails when a recording is not
+    /// a 16 kHz mono 16-bit WAV.
     pub(super) fn into_samples(self) -> io::Result<Vec<f32>> {
         match self {
             Self::Live(audio) => Ok(audio.pcm.into_iter().map(pcm_sample).collect()),
-            Self::Recording(audio) => hound::WavReader::open(audio.path())
-                .map_err(io::Error::other)?
-                .samples::<i16>()
-                .map(|sample| sample.map(pcm_sample).map_err(io::Error::other))
-                .collect(),
+            Self::Recording(audio) => {
+                let mut reader = hound::WavReader::open(audio.path()).map_err(io::Error::other)?;
+                require_recording_format(reader.spec())?;
+                reader
+                    .samples::<i16>()
+                    .map(|sample| sample.map(pcm_sample).map_err(io::Error::other))
+                    .collect()
+            }
         }
+    }
+}
+
+fn require_recording_format(spec: hound::WavSpec) -> io::Result<()> {
+    let expected = hound::WavSpec {
+        channels: 1,
+        sample_rate: vox_stt::SAMPLE_RATE,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    if spec == expected {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "recording audio is {} Hz, {} channels, {}-bit {:?}; expected 16 kHz mono 16-bit integer PCM",
+            spec.sample_rate, spec.channels, spec.bits_per_sample, spec.sample_format
+        )))
     }
 }
 
@@ -57,6 +78,19 @@ mod tests {
         });
         let timing = audio.timing();
         assert_eq!((timing.offset_ms, timing.duration_ms), (1000, 2));
+    }
+
+    #[test]
+    fn a_recording_in_another_format_is_rejected() {
+        let wrong = |channels, sample_rate| hound::WavSpec {
+            channels,
+            sample_rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        assert!(require_recording_format(wrong(1, 16_000)).is_ok());
+        assert!(require_recording_format(wrong(2, 16_000)).is_err());
+        assert!(require_recording_format(wrong(1, 48_000)).is_err());
     }
 
     #[test]

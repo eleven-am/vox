@@ -12,6 +12,7 @@ use std::path::Path;
 use vox_sensevoice::Recognizer;
 
 use super::{
+    cancellation::Cancellation,
     model_error::{require_file, ModelError},
     observations::SpeakerWindow,
     sample_time::sample_ms,
@@ -36,11 +37,17 @@ impl SpeakerModel {
     }
 
     /// Tags every window of 16 kHz mono `samples_16k`, in time order; no
-    /// samples give no windows.
-    pub(crate) fn windows(&self, samples_16k: &[f32]) -> Result<Vec<SpeakerWindow>, ModelError> {
+    /// samples give no windows. Fails with [`ModelError::Cancelled`] when
+    /// `cancellation` is set before a window starts.
+    pub(crate) fn windows(
+        &self,
+        samples_16k: &[f32],
+        cancellation: &Cancellation,
+    ) -> Result<Vec<SpeakerWindow>, ModelError> {
         windowing::window_ranges(samples_16k.len())
             .into_iter()
             .map(|range| {
+                cancellation.check()?;
                 let tags = tags::parse(&self.recognizer.decode_json(&samples_16k[range.clone()])?)?;
                 Ok(SpeakerWindow {
                     start_ms: sample_ms(range.start),

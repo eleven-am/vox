@@ -1,15 +1,25 @@
 //! The sound classes a tagging model scores: its label file joined with the
 //! AudioSet ontology.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use super::{ontology::Ancestors, CATALOGUE_FILE, ONTOLOGY_FILE};
+use super::ontology::Ancestors;
 use crate::speech_context::{
     model_error::{require_file, ModelError},
     observations::SoundClass,
 };
+
+const LABELS_FILE: &str = "class_labels_indices.csv";
+const ONTOLOGY_FILE: &str = "ontology.json";
+
+/// The classes of a model directory and the label file the engine reads them
+/// from.
+pub(super) struct Catalogue {
+    pub(super) classes: Vec<SoundClass>,
+    pub(super) labels_path: PathBuf,
+}
 
 #[derive(Deserialize)]
 struct Row {
@@ -20,10 +30,14 @@ struct Row {
 
 /// Reads the class catalogue from `directory`: every class of the label file
 /// in index order, each with its ontology ancestors.
-pub(super) fn load(directory: &Path) -> Result<Vec<SoundClass>, ModelError> {
-    let labels = read(&require_file(directory, CATALOGUE_FILE)?)?;
+pub(super) fn load(directory: &Path) -> Result<Catalogue, ModelError> {
+    let labels_path = require_file(directory, LABELS_FILE)?;
     let ontology = read(&require_file(directory, ONTOLOGY_FILE)?)?;
-    build(&labels, &ontology)
+    let classes = build(&read(&labels_path)?, &ontology)?;
+    Ok(Catalogue {
+        classes,
+        labels_path,
+    })
 }
 
 /// Joins the label file `labels_csv` (`index,mid,display_name` rows numbered

@@ -14,14 +14,13 @@ use sherpa_onnx::{AudioTagging, AudioTaggingConfig};
 
 use self::windowing::{frame_ranges, FRAME_SAMPLES};
 use super::{
+    cancellation::Cancellation,
     model_error::{require_file, ModelError},
     observations::{SoundClass, SoundFrame, SoundObservations},
     sample_time::{sample_ms, SAMPLE_RATE},
 };
 
 const MODEL_FILE: &str = "model.int8.onnx";
-const CATALOGUE_FILE: &str = "class_labels_indices.csv";
-const ONTOLOGY_FILE: &str = "ontology.json";
 
 /// The CED-small int8 audio tagger and its class catalogue, loaded once and
 /// shared by every analysis.
@@ -35,26 +34,35 @@ impl SoundModel {
     /// `threads` CPU threads.
     pub(crate) fn load(directory: &Path, threads: usize) -> Result<Self, ModelError> {
         let model = require_file(directory, MODEL_FILE)?;
-        let labels = require_file(directory, CATALOGUE_FILE)?;
-        let classes = catalogue::load(directory)?;
+        let catalogue::Catalogue {
+            classes,
+            labels_path,
+        } = catalogue::load(directory)?;
         let threads = i32::try_from(threads)
             .map_err(|_| ModelError::Invalid("thread count out of range".into()))?;
 
         let mut config = AudioTaggingConfig::default();
         config.model.ced = Some(path_text(&model)?);
         config.model.num_threads = threads;
-        config.labels = Some(path_text(&labels)?);
+        config.labels = Some(path_text(&labels_path)?);
         config.top_k = class_count(&classes)?;
         let tagging = AudioTagging::create(&config).ok_or(ModelError::Engine("CED"))?;
         Ok(Self { tagging, classes })
     }
 
     /// Scores every frame of 16 kHz mono `samples_16k` against the whole
-    /// catalogue; no samples give no frames.
-    pub(crate) fn observe(&self, samples_16k: &[f32]) -> Result<SoundObservations, ModelError> {
+    /// catalogue; no samples give no frames. Fails with
+    /// [`ModelError::Cancelled`] when `cancellation` is set before a frame
+    /// starts.
+    pub(crate) fn observe(
+        &self,
+        samples_16k: &[f32],
+        cancellation: &Cancellation,
+    ) -> Result<SoundObservations, ModelError> {
         let frames = frame_ranges(samples_16k.len())
             .into_iter()
             .map(|range| {
+                cancellation.check()?;
                 Ok(SoundFrame {
                     start_ms: sample_ms(range.start),
                     end_ms: sample_ms(range.end),

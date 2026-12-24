@@ -185,7 +185,8 @@ impl Vox {
         Ok(())
     }
 
-    /// Stops the models and waits for the analyzers to exit.
+    /// Stops the models and cancels the speech-context analysis in flight; the
+    /// annotation analyzer is awaited until it exits.
     pub async fn shutdown(&self) {
         self.tts.shutdown();
         self.stt.shutdown();

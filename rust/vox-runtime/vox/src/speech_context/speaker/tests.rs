@@ -1,5 +1,6 @@
 use super::{tags, windowing::window_ranges, SpeakerModel};
 use crate::speech_context::{
+    cancellation::Cancellation,
     model_error::ModelError,
     model_fixtures::{model_dir, models_dir, read_clip},
     sample_time::sample_ms,
@@ -93,11 +94,12 @@ fn loading_from_a_directory_without_the_model_names_the_missing_file() {
 }
 
 #[test]
+#[ignore = "requires VOX_CONTEXT_MODELS"]
 fn a_speech_clip_is_tagged_window_by_window() {
-    let Some(models) = models_dir() else { return };
+    let models = models_dir();
     let model = SpeakerModel::load(&model_dir(&models, "sense-voice"), 3).unwrap();
     let clip = read_clip(&models, "sense/en.wav");
-    let windows = model.windows(&clip).unwrap();
+    let windows = model.windows(&clip, &Cancellation::default()).unwrap();
 
     assert_eq!(windows.len(), 6);
     assert_eq!((windows[0].start_ms, windows[0].end_ms), (0, 2500));
@@ -110,13 +112,14 @@ fn a_speech_clip_is_tagged_window_by_window() {
 }
 
 #[test]
+#[ignore = "requires VOX_CONTEXT_MODELS"]
 fn a_7_3_second_input_has_the_python_window_timings() {
-    let Some(models) = models_dir() else { return };
+    let models = models_dir();
     let model = SpeakerModel::load(&model_dir(&models, "sense-voice"), 3).unwrap();
     let mut clip = read_clip(&models, "sense/en.wav");
     clip.resize(116_800, 0.0);
     let timings: Vec<_> = model
-        .windows(&clip)
+        .windows(&clip, &Cancellation::default())
         .unwrap()
         .iter()
         .map(|window| (window.start_ms, window.end_ms))
@@ -133,4 +136,31 @@ fn a_7_3_second_input_has_the_python_window_timings() {
             (5000, 7300)
         ]
     );
+}
+
+#[test]
+#[ignore = "requires VOX_CONTEXT_MODELS"]
+fn a_window_too_short_to_tag_does_not_fail_the_track() {
+    let models = models_dir();
+    let model = SpeakerModel::load(&model_dir(&models, "sense-voice"), 3).unwrap();
+    let clip = read_clip(&models, "sense/en.wav");
+    for samples in [800, 4_800] {
+        let windows = model
+            .windows(&clip[..samples], &Cancellation::default())
+            .unwrap_or_else(|error| panic!("{samples} samples: {error}"));
+        assert_eq!(windows.len(), 1, "{samples} samples");
+    }
+}
+
+#[test]
+#[ignore = "requires VOX_CONTEXT_MODELS"]
+fn a_cancelled_analysis_stops_before_tagging() {
+    let models = models_dir();
+    let model = SpeakerModel::load(&model_dir(&models, "sense-voice"), 3).unwrap();
+    let cancellation = Cancellation::default();
+    cancellation.cancel();
+    assert!(matches!(
+        model.windows(&read_clip(&models, "sense/en.wav"), &cancellation),
+        Err(ModelError::Cancelled)
+    ));
 }
