@@ -15,9 +15,7 @@ use vox_runtime::cuda::{
     provider, require_gpu, verify_placement, write_reply, Reply, STARTUP_MARKER,
 };
 
-use crate::{Error, Result};
-
-use crate::worker_support::{model_error, valid_pcm};
+use crate::{Error, Pcm, Result};
 
 use super::{
     phonemes::split_ipa, presets::PRESETS, KokoroPiece, MAX_IPA, MAX_PCM_SAMPLES, SAMPLE_RATE,
@@ -60,7 +58,7 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
         .ok_or(Error::Invalid("expected a nonnegative CUDA device ordinal"))?;
     let engine = load(Path::new(directory), device, Path::new(startup))?;
     eprintln!("{STARTUP_MARKER}");
-    write_reply(output, &Reply::<usize>::Ready).map_err(model_error)?;
+    write_reply(output, &Reply::<usize>::Ready)?;
     serve(input, output, |piece| synthesize(&engine, piece))
 }
 
@@ -80,9 +78,7 @@ fn serve(
     let mut reply = Vec::new();
     loop {
         bytes.clear();
-        let count = Read::take(&mut *input, MAX_COMMAND_BYTES + 1)
-            .read_until(b'\n', &mut bytes)
-            .map_err(model_error)?;
+        let count = Read::take(&mut *input, MAX_COMMAND_BYTES + 1).read_until(b'\n', &mut bytes)?;
         if count == 0 {
             return Ok(());
         }
@@ -98,7 +94,7 @@ fn serve(
             Ok(samples) => samples,
             Err(error) => {
                 let reason = rejection_reason(error)?;
-                write_reply(output, &Reply::<usize>::Rejected { reason }).map_err(model_error)?;
+                write_reply(output, &Reply::<usize>::Rejected { reason })?;
                 continue;
             }
         };
@@ -107,23 +103,22 @@ fn serve(
             &Reply::Output {
                 output: samples.len(),
             },
-        )
-        .map_err(model_error)?;
+        )?;
         reply.clear();
         reply.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
-        output.write_all(&reply).map_err(model_error)?;
-        output.flush().map_err(model_error)?;
+        output.write_all(&reply)?;
+        output.flush()?;
     }
 }
 
 fn model_asset(directory: &Path, filename: &str) -> Result<String> {
     manifest_asset(KOKORO_MANIFEST, filename)
         .verify(directory)
-        .map_err(model_error)
+        .map_err(Error::from)
 }
 
 fn load(directory: &Path, device: u32, startup: &Path) -> Result<OfflineTts> {
-    require_gpu().map_err(model_error)?;
+    require_gpu()?;
     let model = OfflineTtsKokoroModelConfig {
         model: Some(model_asset(directory, "model.onnx")?),
         voices: Some(model_asset(directory, "voices.bin")?),
@@ -143,14 +138,12 @@ fn load(directory: &Path, device: u32, startup: &Path) -> Result<OfflineTts> {
         .pop()
         .ok_or_else(|| Error::Model("invalid Kokoro warm-up".into()))?;
     {
-        config.model.provider =
-            Some(provider(startup, device, CUDA_ARENA_BYTES, true).map_err(model_error)?);
+        config.model.provider = Some(provider(startup, device, CUDA_ARENA_BYTES, true)?);
         let engine = create(&config)?;
         synthesize(&engine, &warmup)?;
     }
-    verify_placement(startup, 1).map_err(model_error)?;
-    config.model.provider =
-        Some(provider(startup, device, CUDA_ARENA_BYTES, false).map_err(model_error)?);
+    verify_placement(startup, 1)?;
+    config.model.provider = Some(provider(startup, device, CUDA_ARENA_BYTES, false)?);
     let engine = create(&config)?;
     synthesize(&engine, &warmup)?;
     Ok(engine)
@@ -217,7 +210,7 @@ fn rendered_samples(audio: Option<(i32, &[f32])>) -> Result<Vec<f32>> {
     match audio {
         None => Err(Error::Rejected("Kokoro returned no audio".into())),
         Some((rate, samples))
-            if rate == SAMPLE_RATE as i32 && valid_pcm(samples, MAX_PCM_SAMPLES) =>
+            if rate == SAMPLE_RATE as i32 && Pcm::valid_samples(samples, MAX_PCM_SAMPLES) =>
         {
             Ok(samples.to_vec())
         }

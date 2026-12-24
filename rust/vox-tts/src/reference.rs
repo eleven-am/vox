@@ -12,13 +12,13 @@ pub use vox_runtime::cuda::reference::MAX_REFERENCE_BYTES;
 /// Reads a reference voice from a WAV file, as [`decode_reference_wav`]
 /// does. Fails if the path is not a regular file within the size limit.
 pub fn read_reference_wav(path: &Path) -> Result<ReferenceVoice> {
-    let metadata = fs::symlink_metadata(path).map_err(crate::worker_support::model_error)?;
+    let metadata = fs::symlink_metadata(path)?;
     if !metadata.file_type().is_file() || metadata.len() > MAX_REFERENCE_BYTES as u64 {
         return Err(Error::Invalid(
             "reference WAV must be a regular file no larger than 512 KiB",
         ));
     }
-    let wav = fs::read(path).map_err(crate::worker_support::model_error)?;
+    let wav = fs::read(path)?;
     decode_reference_wav(&wav)
 }
 

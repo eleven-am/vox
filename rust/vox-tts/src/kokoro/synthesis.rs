@@ -14,7 +14,7 @@ use super::{
     presets::{speaker, DEFAULT, VOICES},
     start_worker, Kokoro, KokoroConfig, KokoroPiece, KOKORO_MODEL, MAX_PCM_SAMPLES, SAMPLE_RATE,
 };
-use crate::{worker_support::valid_pcm, Capabilities, Error, Pcm, Request, Result, Synthesizer};
+use crate::{Capabilities, Error, Pcm, Request, Result, Synthesizer};
 
 const SYNTHESIS_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -116,7 +116,7 @@ impl Synthesizer for Kokoro {
         )
         .await;
         let failure = match output {
-            Ok(Ok(samples)) if valid_pcm(&samples, MAX_PCM_SAMPLES) => {
+            Ok(Ok(samples)) if Pcm::valid_samples(&samples, MAX_PCM_SAMPLES) => {
                 state.recovery.succeeded();
                 return Ok(Pcm {
                     samples: samples
