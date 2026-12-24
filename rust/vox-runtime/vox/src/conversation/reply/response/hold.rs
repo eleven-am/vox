@@ -12,7 +12,10 @@ use super::{
 
 impl Response {
     /// Holds this reply for new user speech; returns whether a hold began.
-    pub(in crate::conversation) fn begin_candidate(&mut self, request: EvidenceRequest) -> bool {
+    pub(in crate::conversation::reply) fn begin_candidate(
+        &mut self,
+        request: EvidenceRequest,
+    ) -> bool {
         if self.candidate.is_some() || !self.interruptible {
             return false;
         }
@@ -21,7 +24,7 @@ impl Response {
     }
 
     /// Continues the held candidate for speech that resumed at `sample`.
-    pub(in crate::conversation) fn continue_held_candidate(
+    pub(in crate::conversation::reply) fn continue_held_candidate(
         &mut self,
         sample: u64,
     ) -> Option<EvidenceRequest> {
@@ -35,12 +38,12 @@ impl Response {
 
     /// Whether `text` is evidence of an interruption rather than an echo of
     /// the reply audio sent so far.
-    pub(in crate::conversation) fn has_evidence(&self, text: &str) -> bool {
+    pub(in crate::conversation::reply) fn has_evidence(&self, text: &str) -> bool {
         strong_non_echo(text, echo_reference(self.sequence, &self.generated))
     }
 
     /// Judges early transcript `text` for the candidate `request` asked about.
-    pub(in crate::conversation) fn observe_interruption_evidence(
+    pub(in crate::conversation::reply) fn observe_interruption_evidence(
         &mut self,
         request: EvidenceRequest,
         source: EvidenceSource,
@@ -60,13 +63,13 @@ impl Response {
     }
 
     /// Takes the reply text the user may have heard, if any audio was sent.
-    pub(in crate::conversation) fn take_echo_reference(&mut self) -> Option<String> {
+    pub(in crate::conversation::reply) fn take_echo_reference(&mut self) -> Option<String> {
         (!echo_reference(self.sequence, &self.generated).is_empty())
             .then(|| std::mem::take(&mut self.generated))
     }
 
     /// Releases the candidate's hold; returns its id if the reply was held.
-    pub(in crate::conversation) fn release_hold(&mut self) -> Option<u64> {
+    pub(in crate::conversation::reply) fn release_hold(&mut self) -> Option<u64> {
         let candidate_id = self.candidate.as_mut()?.release()?;
         self.next_audio = self.next_audio.max(Instant::now());
         Some(candidate_id)

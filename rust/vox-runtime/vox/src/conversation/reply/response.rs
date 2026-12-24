@@ -20,10 +20,8 @@ use sherpa_onnx::LinearResampler;
 use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 use vox_tts::Pcm;
 
-pub(super) use self::{
-    candidate::Candidate,
-    evidence::{strong_non_echo, EarlyEvidence},
-};
+pub(in crate::conversation) use self::evidence::strong_non_echo;
+pub(super) use self::{candidate::Candidate, evidence::EarlyEvidence};
 use crate::grpc::wire::ConversationAudioDelta;
 use crate::synthesis::{OpenedReply, ReplyOutput};
 
@@ -31,7 +29,7 @@ const PLAYOUT_TIMER_GRACE: Duration = Duration::from_millis(5);
 
 /// The response and generation ids a reply is reported under.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct Identity {
+pub(in crate::conversation) struct Identity {
     /// The response id.
     pub response: String,
     /// The generation id.
@@ -61,7 +59,7 @@ pub(super) struct Response {
 }
 
 /// One synthesis event of a reply.
-pub(super) enum Output {
+pub(in crate::conversation) enum Output {
     /// A span of reply text started; its audio follows.
     SpanStarted(String),
     /// Reply audio.
@@ -75,7 +73,7 @@ pub(super) enum Output {
 }
 
 /// A synthesis event tagged with the reply it belongs to.
-pub(super) struct ResponseEvent {
+pub(in crate::conversation) struct ResponseEvent {
     /// The reply the event belongs to.
     pub id: Identity,
     /// What synthesis produced.
@@ -245,5 +243,30 @@ impl Response {
 impl Drop for Response {
     fn drop(&mut self) {
         self.worker.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vox_tts::Pcm;
+
+    use super::test_support::response_with_text;
+
+    #[tokio::test]
+    async fn reply_audio_is_little_endian_pcm16_scaled_by_32767_and_truncated() {
+        let mut response = response_with_text("");
+        let audio = response
+            .encode_audio(Pcm {
+                samples: vec![0.0, 0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 0.25, -0.0001],
+                sample_rate: 24_000,
+            })
+            .unwrap()
+            .unwrap();
+        let expected: Vec<u8> = [0_i16, 16383, -16383, 32767, -32767, 32767, -32767, 8191, -3]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        assert_eq!(audio.audio, expected);
+        assert_eq!((audio.sample_rate, audio.sequence), (24_000, 1));
     }
 }

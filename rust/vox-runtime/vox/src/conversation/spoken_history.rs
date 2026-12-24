@@ -12,7 +12,7 @@ use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 use vox_stt::{Stt, SAMPLE_RATE};
 
 pub(crate) use self::{history::History, snapshot::Snapshot};
-use super::response::Identity;
+use super::reply::Identity;
 use crate::grpc::wire::ConversationResponseSpokenText;
 
 const RESOLUTION_BUDGET: Duration = Duration::from_millis(350);
@@ -118,13 +118,11 @@ pub(super) struct PendingResolution {
 impl PendingResolution {
     /// The resolved event once transcription finishes; never resolves
     /// without a pending job.
-    pub(super) async fn ready(job: Option<&mut Self>) -> Option<ConversationResponseSpokenText> {
+    pub(super) async fn ready(job: Option<&mut Self>) -> ConversationResponseSpokenText {
         match job {
-            Some(job) => Some(
-                (&mut job.ready)
-                    .await
-                    .unwrap_or_else(|_| job.fallback.clone()),
-            ),
+            Some(job) => (&mut job.ready)
+                .await
+                .unwrap_or_else(|_| job.fallback.clone()),
             None => pending().await,
         }
     }

@@ -10,10 +10,14 @@ use std::{
 use sync_wrapper::SyncWrapper;
 use tokio::time::Instant;
 
-use super::{
-    error::Error, events::milliseconds, response, session::Session, session::State, turn::TurnText,
-};
+use super::Session;
 use crate::{
+    conversation::{
+        error::Error,
+        events::{milliseconds, State},
+        reply,
+        turn::TurnText,
+    },
     grpc::wire::{self, converse_server_message::Msg as Event},
     speech::{timestamps::Word, LiveMetadata, LIVE_METADATA_BUDGET},
     speech_context, Vox,
@@ -81,7 +85,7 @@ impl Session {
     /// interruption candidate, then publishes the final transcript, or starts
     /// its enrichment.
     pub(super) async fn finish_turn(&mut self, end_sample: u64) -> Result<(), Error> {
-        if self.response.is_some()
+        if self.reply.is_active()
             || self.turn.retired_reply.is_some()
             || self.turn.text.is_empty()
             || self
@@ -92,30 +96,32 @@ impl Session {
             self.revoke_preview().await?;
         }
         let turn = std::mem::take(&mut self.turn);
-        if let Some(response) = &self.response {
-            if response.candidate.is_some() && response.has_evidence(&turn.text) {
-                self.confirm_interruption(&turn.text).await?;
+        if self.reply.is_active() {
+            if self.reply.is_interrupted_by(&turn.text) {
+                self.reply
+                    .confirm_interruption(&mut self.client, &turn.text)
+                    .await?;
             } else {
-                self.reject_candidate(if turn.text.is_empty() {
+                let reason = if turn.text.is_empty() {
                     "empty_transcript"
                 } else {
                     "insufficient_transcript_evidence"
-                })
-                .await?;
+                };
+                self.reply.reject_candidate(&self.client, reason).await?;
                 return Ok(());
             }
         }
         if turn
             .retired_reply
             .as_ref()
-            .is_some_and(|reply| !response::strong_non_echo(&turn.text, reply))
+            .is_some_and(|retired| !reply::strong_non_echo(&turn.text, retired))
         {
-            return self.transition(State::Idle).await;
+            return self.client.transition(State::Idle).await;
         }
         if turn.text.is_empty() {
-            return self.transition(State::Idle).await;
+            return self.client.transition(State::Idle).await;
         }
-        self.flush_spoken_history().await?;
+        self.reply.flush_spoken_history(&self.client).await?;
         self.deliver_final_transcript(turn, end_sample).await
     }
 
@@ -163,9 +169,9 @@ impl Session {
         &mut self,
         final_text: wire::ConversationTranscriptDone,
     ) -> Result<(), Error> {
-        self.emit(Event::TranscriptDone(final_text)).await?;
-        if !self.turn.is_in_progress() && self.response.is_none() {
-            self.transition(State::Thinking).await?;
+        self.client.emit(Event::TranscriptDone(final_text)).await?;
+        if !self.turn.is_in_progress() && !self.reply.is_active() {
+            self.client.transition(State::Thinking).await?;
         }
         Ok(())
     }

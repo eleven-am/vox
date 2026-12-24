@@ -1,6 +1,6 @@
 //! A reply's playout history frozen when the reply ends.
 
-use crate::{conversation::response::Identity, grpc::wire::ConversationResponseSpokenText};
+use crate::{conversation::reply::Identity, grpc::wire::ConversationResponseSpokenText};
 
 use super::Partial;
 

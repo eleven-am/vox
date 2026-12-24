@@ -148,7 +148,7 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conversation::response::Identity;
+    use crate::conversation::reply::Identity;
 
     fn identity() -> Identity {
         Identity {

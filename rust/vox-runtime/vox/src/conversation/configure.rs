@@ -29,20 +29,32 @@ pub(super) async fn negotiate(
     loop {
         match configure(vox, update).await {
             Ok(configured) => return Ok(Some(configured)),
-            Err(error) if error.client_correctable() => {
-                publish(
-                    output,
-                    command_error("command_invalid", error.message(), ""),
-                )
-                .await?;
-                match next_session_update(commands, output).await? {
-                    Some(next) => update = next,
-                    None => return Ok(None),
-                }
-            }
-            Err(error) => return Err(error),
+            Err(error) => match recover(error, commands, output).await? {
+                Some(next) => update = next,
+                None => return Ok(None),
+            },
         }
     }
+}
+
+/// Answers a failed configuration attempt. A client-correctable `error` is
+/// reported as a recoverable `command_invalid` error and the client's next
+/// `session.update` is returned, or `None` when the client closes first; any
+/// other failure is returned and ends the conversation.
+async fn recover(
+    error: Error,
+    commands: &mut mpsc::Receiver<Option<Command>>,
+    output: &Sink,
+) -> Result<Option<wire::ConversationSessionUpdate>, Error> {
+    if !error.client_correctable() {
+        return Err(error);
+    }
+    publish(
+        output,
+        command_error("command_invalid", error.message(), ""),
+    )
+    .await?;
+    next_session_update(commands, output).await
 }
 
 async fn configure(
@@ -136,5 +148,70 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    async fn queued_update(
+        voice: &str,
+    ) -> (
+        mpsc::Sender<Option<Command>>,
+        mpsc::Receiver<Option<Command>>,
+    ) {
+        let (commands, input) = mpsc::channel(1);
+        commands
+            .send(Some(Command::SessionUpdate(
+                wire::ConversationSessionUpdate {
+                    voice: voice.into(),
+                    ..Default::default()
+                },
+            )))
+            .await
+            .unwrap();
+        (commands, input)
+    }
+
+    #[tokio::test]
+    async fn tts_lifecycle_failures_end_configuration_but_invalid_requests_wait_for_an_update() {
+        for failure in [
+            vox_tts::Error::Closed,
+            vox_tts::Error::WorkerInterrupted("restarted".into()),
+        ] {
+            let message = failure.to_string();
+            let (_commands, mut input) = queued_update("af_heart").await;
+            let (output, mut events) = mpsc::channel(1);
+            let error = recover(Error::from(failure), &mut input, &output)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::Closed(_) | Error::Unavailable(_)),
+                "{error}"
+            );
+            assert_eq!(error.message(), message);
+            assert!(events.try_recv().is_err());
+            assert!(matches!(
+                input.try_recv(),
+                Ok(Some(Command::SessionUpdate(_)))
+            ));
+        }
+        let failure = vox_tts::Error::Invalid("unknown voice");
+        let message = failure.to_string();
+        let (_commands, mut input) = queued_update("af_heart").await;
+        let (output, mut events) = mpsc::channel(1);
+        let next = recover(Error::from(failure), &mut input, &output)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.voice, "af_heart");
+        let Ok(Event::Error(error)) = events.try_recv() else {
+            panic!("expected one command error");
+        };
+        assert_eq!(
+            (
+                error.code.as_str(),
+                error.message.as_str(),
+                error.recoverable
+            ),
+            ("command_invalid", message.as_str(), true)
+        );
+        assert!(events.try_recv().is_err());
     }
 }

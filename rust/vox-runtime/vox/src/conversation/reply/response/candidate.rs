@@ -18,7 +18,7 @@ pub(super) const SPEECH_EVIDENCE_DEADLINE: Duration = Duration::from_millis(2400
 
 /// User speech that may interrupt the active reply, and how long the reply's
 /// audio stays held while evidence arrives.
-pub(in crate::conversation) struct Candidate {
+pub(in crate::conversation::reply) struct Candidate {
     hold_started: Instant,
     has_tentative_speech: bool,
     opening_word: Option<String>,
@@ -66,7 +66,7 @@ impl Candidate {
     }
 
     /// When the hold expires and the reply resumes, or `None` once released.
-    pub(in crate::conversation) fn deadline(&self) -> Option<Instant> {
+    pub(in crate::conversation::reply) fn deadline(&self) -> Option<Instant> {
         let duration = if self.has_tentative_speech {
             SPEECH_EVIDENCE_DEADLINE
         } else if self.speech_end.is_none() && self.opening_word.is_some() {
@@ -78,7 +78,7 @@ impl Candidate {
     }
 
     /// How long the reply has been held at `now`.
-    pub(in crate::conversation) fn hold_age(&self, now: Instant) -> Duration {
+    pub(in crate::conversation::reply) fn hold_age(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.hold_started)
     }
 
@@ -147,12 +147,12 @@ impl Candidate {
     }
 
     /// Records that the candidate's speech stopped at `sample`.
-    pub(in crate::conversation) fn stop_speech(&mut self, sample: u64) {
+    pub(in crate::conversation::reply) fn stop_speech(&mut self, sample: u64) {
         self.speech_end = Some(sample);
     }
 
     /// How long the candidate's speech lasted, or has lasted until `now`.
-    pub(in crate::conversation) fn speech_duration_ms(&self, now: Instant) -> u32 {
+    pub(in crate::conversation::reply) fn speech_duration_ms(&self, now: Instant) -> u32 {
         self.speech_end.map_or_else(
             || {
                 now.saturating_duration_since(self.speech_started)

@@ -3,7 +3,7 @@
 
 /// What early transcript evidence says about a held interruption candidate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::conversation) enum EarlyEvidence {
+pub(in crate::conversation::reply) enum EarlyEvidence {
     /// The user is interrupting; stop the reply.
     Confirm,
     /// The microphone heard the reply itself; resume it.

@@ -9,31 +9,25 @@ mod audio_feed;
 mod configure;
 mod error;
 mod events;
-mod final_transcript;
-mod interruption;
-mod response;
-mod response_commands;
-mod response_lifecycle;
-mod response_start;
+mod reply;
 mod session;
 mod settings;
-mod speech_events;
 /// What the user heard of an interrupted reply.
 pub(crate) mod spoken_history;
 mod turn;
 
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
 use tokio::sync::mpsc;
 use vox_stt::{LiveFormat, LiveSession, SmartTurn};
 
 use self::{
     audio_feed::AudioFeed,
-    events::{publish, Sink},
-    session::{Session, State},
+    events::{publish, Client, Sink},
+    reply::Reply,
+    session::Session,
     settings::Settings,
     spoken_history::Snapshot,
-    turn::TurnText,
 };
 pub(crate) use self::{
     error::Error,
@@ -99,27 +93,11 @@ pub(crate) async fn run(
             _ => Error::Unavailable(error.to_string().into()),
         })?;
     let evidence = input.evidence_control();
-    let trace_interruption = vox.trace_interruptions;
     let mut audio = AudioFeed::new(input);
     let (tts_events, tts) = mpsc::channel(1);
     publish(&output, session_created(&vox, &voice, &settings)?).await?;
-    let mut session = Session {
-        vox,
-        settings,
-        voice,
-        playout,
-        output,
-        evidence,
-        tts_events,
-        state: State::Idle,
-        response: None,
-        spoken: None,
-        pending_transcript: None,
-        generations: HashSet::new(),
-        next_candidate: 0,
-        turn: TurnText::default(),
-        trace_interruption,
-    };
+    let reply = Reply::new(vox.clone(), voice, &settings, playout, evidence, tts_events);
+    let mut session = Session::new(vox, settings, Client::new(output), reply);
     session.drive(commands, &mut audio, stt, tts).await
 }
 
