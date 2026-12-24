@@ -1,17 +1,22 @@
-use std::path::Path;
+//! Turn-preview agent: drafts must be released only by a matching final and aborted on revocation.
 
+use crate::audio_fixture::to_pcm;
+use crate::conversation_stream::{next_reply, next_wire_reply, send_command, start_reply};
+use crate::live_grpc::call::{open_with_preview_mode, play, Commands, Replies};
+use crate::live_grpc::control_speech::control_pcm;
+use crate::transcript_text::normalize;
 use serde_json::json;
-use tokio::{sync::mpsc::Sender, task::JoinHandle, time::sleep};
-use tonic::{transport::Channel, Streaming};
+use std::path::Path;
+use std::time::Duration;
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout, Instant};
+use tonic::transport::Channel;
+use vox::grpc::wire;
+use vox::grpc::wire::conversation_service_client::ConversationServiceClient;
+use vox::grpc::wire::converse_client_message::Msg as Command;
+use vox::grpc::wire::converse_server_message::Msg as Reply;
+use vox_stt::SAMPLE_RATE;
 
-use super::{
-    grpc_metrics::{control_pcm, open_with_preview_mode, play},
-    next_reply, next_wire_reply, normalize, send_command, start_reply, timeout, to_pcm, wire,
-    Command, ConversationServiceClient, Duration, Instant, Reply, SAMPLE_RATE,
-};
-
-type Commands = Sender<wire::ConverseClientMessage>;
-type Replies = Streaming<wire::ConverseServerMessage>;
 const DRAFT_TIME: Duration = Duration::from_millis(1600);
 
 struct Draft {
@@ -155,7 +160,7 @@ async fn revocation_aborts_an_in_flight_draft() {
     assert!(agent.draft.is_none());
 }
 
-pub(super) async fn check(client: &mut ConversationServiceClient<Channel>, root: &Path) -> bool {
+pub(crate) async fn check(client: &mut ConversationServiceClient<Channel>, root: &Path) -> bool {
     let initial = to_pcm(&root.join("original-7127-75947-0034-0.wav"));
     let continuation = control_pcm("Unless we make a different offer.").await;
     let mut passed = true;
