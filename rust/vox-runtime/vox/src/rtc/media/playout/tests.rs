@@ -138,3 +138,38 @@ async fn a_peer_restart_releases_drain_without_crediting_an_abandoned_frame() {
         ""
     );
 }
+
+#[test]
+fn clearing_a_reply_counts_the_queued_samples_it_drops() {
+    let out = Playout::default();
+    out.begin("cancelled");
+    out.enqueue(wire::ConversationAudioDelta {
+        audio: vec![7, 0, 8, 0, 9, 0],
+        sample_rate: RATE,
+        response_id: "cancelled".into(),
+        sequence: 1,
+    })
+    .unwrap();
+    out.frame().unwrap();
+    out.enqueue(wire::ConversationAudioDelta {
+        audio: vec![1, 0, 2, 0],
+        sample_rate: RATE,
+        response_id: "cancelled".into(),
+        sequence: 2,
+    })
+    .unwrap();
+    assert_eq!(
+        out.clear("other").map(|cleared| cleared.dropped_samples),
+        None
+    );
+    assert_eq!(
+        out.clear("cancelled")
+            .map(|cleared| cleared.dropped_samples),
+        Some(2)
+    );
+    assert_eq!(
+        out.clear("cancelled")
+            .map(|cleared| cleared.dropped_samples),
+        None
+    );
+}

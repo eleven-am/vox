@@ -174,7 +174,7 @@
     <section class="grid">
       <label>
         Vox HTTP base
-        <input id="httpBase" value="https://vox.horus.maix.ovh">
+        <input id="httpBase" value="https://vox-rust.horus.maix.ovh">
       </label>
       <label>
         Vox API key
@@ -383,6 +383,7 @@
     let micAnalyser = null;
     let micMeterData = null;
     let rtcStatsTimer = null;
+    const previousInboundAudio = new Map();
     let assistantSpeaking = false;
     let assistantBaseVolume = assistantAudio.volume;
     let duckRestoreTimer = null;
@@ -782,14 +783,13 @@
       if (assistantAudio.srcObject !== remoteStream) {
         assistantAudio.srcObject = remoteStream;
       }
-      await applyOutputDevice().catch((error) => log("speaker.output_error", { message: error.message }));
       assistantAudio.muted = false;
+      await applyOutputDevice().catch((error) => log("speaker.output_error", { message: error.message }));
       await assistantAudio.play().catch(() => {});
     }
 
     function clearAssistantAudio() {
-      assistantAudio.pause();
-      assistantAudio.srcObject = null;
+      assistantAudio.muted = true;
       assistantSpeaking = false;
       restoreAssistantAudio();
       setStatus(playbackStateEl, "cleared");
@@ -819,6 +819,23 @@
       duckRestoreTimer = setTimeout(() => restoreAssistantAudio(), delayMs);
     }
 
+    /**
+     * The average jitter-buffer delay and samples emitted per second of an
+     * inbound audio stat since its previous sample, or nulls on the first one.
+     */
+    function inboundPlayoutRate(stat) {
+      const previous = previousInboundAudio.get(stat.id);
+      previousInboundAudio.set(stat.id, stat);
+      const rate = { averageJitterBufferDelaySeconds: null, emittedSamplesPerSecond: null };
+      if (!previous) return rate;
+      const emitted = stat.jitterBufferEmittedCount - previous.jitterBufferEmittedCount;
+      const seconds = (stat.timestamp - previous.timestamp) / 1000;
+      if (emitted < 0) return rate;
+      if (emitted > 0) rate.averageJitterBufferDelaySeconds = (stat.jitterBufferDelay - previous.jitterBufferDelay) / emitted;
+      if (seconds > 0) rate.emittedSamplesPerSecond = Math.round(emitted / seconds);
+      return rate;
+    }
+
     async function collectRtcStats() {
       if (!pc) return null;
       const report = await pc.getStats();
@@ -846,7 +863,10 @@
             protocol: local && local.protocol
           };
         } else if (stat.type === "inbound-rtp" && stat.kind === "audio") {
+          const playout = inboundPlayoutRate(stat);
           payload.inboundAudio.push({
+            averageJitterBufferDelaySeconds: playout.averageJitterBufferDelaySeconds,
+            emittedSamplesPerSecond: playout.emittedSamplesPerSecond,
             packetsReceived: stat.packetsReceived,
             packetsLost: stat.packetsLost,
             jitter: stat.jitter,
@@ -886,6 +906,7 @@
     function stopRtcStats() {
       if (rtcStatsTimer) clearInterval(rtcStatsTimer);
       rtcStatsTimer = null;
+      previousInboundAudio.clear();
     }
 
     function controlMessageToWire(message) {
@@ -1168,7 +1189,7 @@
       bindDataChannel(pc.createDataChannel("vox-events", { ordered: true }));
       pc.ontrack = (event) => {
         remoteStream = event.streams[0];
-        assistantAudio.srcObject = remoteStream;
+        attachAssistantAudio();
         log("track", { kind: event.track.kind });
         timeline("track", { kind: event.track.kind });
       };
