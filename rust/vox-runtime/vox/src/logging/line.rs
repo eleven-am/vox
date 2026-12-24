@@ -31,6 +31,7 @@ pub(super) struct Lines<W> {
 struct RequestId(String);
 
 impl<W> Lines<W> {
+    /// Lines rendered with `settings`, written to `output`.
     pub(super) fn new(settings: Settings, output: W) -> Self {
         Self {
             settings,

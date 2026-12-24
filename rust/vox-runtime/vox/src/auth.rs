@@ -1,10 +1,17 @@
+//! API-key checks shared by the HTTP, gRPC and RTC transports.
+
 use subtle::ConstantTimeEq;
 
+/// The trimmed API key that voice management requires. Fails when no
+/// nonblank key is configured, since saved voices are never served openly.
 pub(crate) fn voice_access_key(key: Option<&str>) -> Result<&str, &'static str> {
     key.and_then(nonempty)
         .ok_or("Voice management requires VOX_API_KEY")
 }
 
+/// Whether an HTTP request may proceed under `key`: it must present the key
+/// as a bearer token, an `x-api-key` header, or, when it sends neither, an
+/// `api_key` query parameter. Every request is allowed when `key` is `None`.
 pub(crate) fn allowed_http(
     key: Option<&str>,
     headers: &axum::http::HeaderMap,
@@ -34,6 +41,9 @@ pub(crate) fn allowed_http(
     )
 }
 
+/// Whether a bearer `authorization` value or a plain `api_key` matches `key`,
+/// compared in constant time; the bearer token is tried first. Every request
+/// is allowed when `key` is `None`.
 pub(crate) fn allowed(
     key: Option<&str>,
     authorization: Option<&str>,

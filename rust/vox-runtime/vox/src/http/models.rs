@@ -1,3 +1,5 @@
+//! HTTP routes for the bundled models and the resident-model system views.
+
 use axum::{
     extract::{rejection::JsonRejection, DefaultBodyLimit, Path, State},
     http::{header, StatusCode},
@@ -10,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use super::{ApiError, App};
 use crate::{models::Model, system};
 
+/// The model routes (`/v1/models…`, Ollama-style pull and show) and the
+/// system memory and trim routes.
 pub(super) fn routes() -> Router<App> {
     model_routes().merge(system_routes())
 }

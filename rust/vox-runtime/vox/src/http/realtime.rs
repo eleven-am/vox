@@ -1,3 +1,5 @@
+//! The live transcription WebSocket at `/v1/audio/stream`.
+
 use std::{sync::Arc, time::Duration};
 
 use axum::{
@@ -15,6 +17,8 @@ use crate::{speech, streaming, Vox};
 const MAX_FRAME: usize = 512 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Upgrades `/v1/audio/stream` to a WebSocket that transcribes live audio,
+/// sending an `error` event before closing when the session fails.
 pub(super) async fn upgrade(State(app): State<App>, ws: WebSocketUpgrade) -> Response {
     ws.max_message_size(MAX_FRAME)
         .max_frame_size(MAX_FRAME)
@@ -110,6 +114,8 @@ enum ClientCommand {
     End,
 }
 
+/// Sends `event` as a JSON text message. Fails when it cannot be serialized
+/// or the client does not take it in time.
 pub(super) async fn send_json(
     ws: &mut WebSocket,
     event: impl serde::Serialize,
@@ -118,6 +124,8 @@ pub(super) async fn send_json(
     send_message(ws, Message::Text(payload.into())).await
 }
 
+/// Sends `message`, failing with [`speech::Error::Unavailable`] when the
+/// client does not take it in time or the socket is closed.
 pub(super) async fn send_message(
     ws: &mut WebSocket,
     message: Message,
@@ -128,6 +136,7 @@ pub(super) async fn send_message(
         .map_err(|_| speech::Error::Unavailable)
 }
 
+/// Closes the socket normally and waits briefly for the client's close reply.
 pub(super) async fn close_audio_stream(ws: &mut WebSocket) {
     let close = Message::Close(Some(CloseFrame {
         code: close_code::NORMAL,

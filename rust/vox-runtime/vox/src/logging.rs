@@ -8,6 +8,7 @@
 //! Lines go to stdout, crates outside Vox are clamped to `WARNING`, and the
 //! values of credential query parameters are redacted from every line.
 
+/// Log capture for tests.
 #[cfg(test)]
 pub(crate) mod capture;
 mod line;
