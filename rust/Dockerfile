@@ -117,12 +117,14 @@ COPY rust/vox-runtime/src/cuda/chatterbox.sha256 ./chatterbox/model.sha256
 COPY rust/bundle/fetch.sh rust/bundle/THIRD_PARTY.md ./
 RUN bash fetch.sh
 
-FROM vox AS bundled
+FROM vox AS service
 LABEL org.opencontainers.image.source="https://github.com/eleven-am/vox"
 COPY --chmod=755 rust/bundle/chatterbox-worker.sh /usr/local/bin/vox-chatterbox-cuda-worker
 COPY --from=chatterbox-build /work/rust/vox-chatterbox/target/release/vox-chatterbox-cuda-worker /opt/chatterbox/bin/
 COPY --from=chatterbox-runtime /runtime/ /opt/chatterbox/
 COPY --from=chatterbox-runtime /licenses/ /usr/local/share/vox/licenses/
+
+FROM service AS bundled
 COPY --from=bundled-models /opt/vox/models/ /opt/vox/models/
 COPY --from=bundled-models /usr/local/share/vox/licenses/ /usr/local/share/vox/licenses/
 
