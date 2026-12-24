@@ -1,32 +1,112 @@
-//! Offer/answer negotiation, trickle ICE and peer connection events.
+//! The session's peer connection: offer/answer negotiation, trickle ICE,
+//! peer connection events and the media tasks of the current peer.
 
-use std::sync::Arc;
+use std::{future::pending, sync::Arc};
 
 use tokio::{
     sync::mpsc,
+    task::{JoinError, JoinSet},
     time::{timeout, Instant},
 };
 use webrtc::peer_connection::RTCIceCandidateInit;
 
-use super::{browser::receive_browser, Session, CONNECT_TIMEOUT, IO_TIMEOUT};
+use super::{browser::Browser, send, CONNECT_TIMEOUT, IO_TIMEOUT};
 use crate::{
     conversation::Error,
-    grpc::wire,
+    grpc::wire::{self, converse_client_message::Msg as Command},
     rtc::{
         echo::EchoCancellerSession,
-        media,
+        media::{self, Playout},
         peer::{Peer, PeerEvent},
-        ControlEvent,
+        ControlEvent, Rtc,
     },
 };
 
 const MAX_PENDING_CANDIDATES: usize = 256;
 
-impl Session {
+/// The current peer, the candidates waiting for a negotiation not yet
+/// answered, and the media tasks and microphone audio of the current peer.
+pub(super) struct Connection {
+    peer: Option<Peer>,
+    connected: bool,
+    connect_until: Instant,
+    remote_candidates: Vec<(Option<u64>, Option<RTCIceCandidateInit>)>,
+    callbacks: mpsc::Receiver<PeerEvent>,
+    echo: Option<Arc<EchoCancellerSession>>,
+    microphone: bool,
+    media_tasks: JoinSet<Result<(), Error>>,
+    microphone_audio: mpsc::Receiver<Command>,
+    microphone_sender: mpsc::Sender<Command>,
+}
+
+/// What the connection produced for the session loop.
+pub(super) enum ConnectionEvent {
+    /// An event of a peer connection.
+    Peer(PeerEvent),
+    /// Microphone audio of the current peer, as a conversation command.
+    Microphone(Command),
+    /// A media task ended; a failure ends the session.
+    MediaStopped(Result<(), Error>),
+}
+
+impl Connection {
+    /// A connection with no peer, which must connect within the connect timeout.
+    pub(super) fn new() -> Self {
+        let (_, callbacks) = mpsc::channel(1);
+        let (microphone_sender, microphone_audio) = mpsc::channel(16);
+        Self {
+            peer: None,
+            connected: false,
+            connect_until: Instant::now() + CONNECT_TIMEOUT,
+            remote_candidates: Vec::new(),
+            callbacks,
+            echo: None,
+            microphone: false,
+            media_tasks: JoinSet::new(),
+            microphone_audio,
+            microphone_sender,
+        }
+    }
+
+    /// The negotiation generation of the current peer connection, if any.
+    pub(super) fn generation(&self) -> Option<u64> {
+        self.peer.as_ref().and_then(|peer| peer.generation)
+    }
+
+    /// Whether a peer was answered but has not connected yet.
+    pub(super) fn awaiting_connection(&self) -> bool {
+        self.peer.is_some() && !self.connected
+    }
+
+    /// When the session fails if it has not connected.
+    pub(super) fn connect_deadline(&self) -> Instant {
+        self.connect_until
+    }
+
+    /// The next peer event, microphone packet or media task end; microphone
+    /// audio is taken only while `accept_audio`.
+    pub(super) async fn next_event(&mut self, accept_audio: bool) -> ConnectionEvent {
+        tokio::select! {
+            Some(event) = self.callbacks.recv() => ConnectionEvent::Peer(event),
+            Some(result) = self.media_tasks.join_next(), if !self.media_tasks.is_empty() => {
+                ConnectionEvent::MediaStopped(media_result(result))
+            },
+            Some(audio) = self.microphone_audio.recv(), if accept_audio => ConnectionEvent::Microphone(audio),
+            else => pending().await,
+        }
+    }
+
     /// Answers an offer for a new peer, or a restart with a newer generation,
     /// applying the candidates that arrived for it and replacing the previous
-    /// peer and its media tasks.
-    pub(super) async fn offer(&mut self, offer: wire::RtcControlOffer) -> Result<(), Error> {
+    /// peer, its media tasks and its data channel.
+    pub(super) async fn offer(
+        &mut self,
+        rtc: &Rtc,
+        offer: wire::RtcControlOffer,
+        browser: &mut Browser,
+        playout: &Playout,
+        output: &mpsc::Sender<ControlEvent>,
+    ) -> Result<(), Error> {
         let generation = offer.generation;
         match self.peer.as_ref() {
             None if !offer.restart => (),
@@ -38,10 +118,10 @@ impl Session {
         let description = offer
             .offer
             .ok_or_else(|| Error::Invalid("Missing RTC offer".into()))?;
-        let ice = self.rtc.registry.server_ice()?;
+        let ice = rtc.registry.server_ice()?;
         let (callback, callbacks) = mpsc::channel(128);
         let (peer, answer) =
-            Peer::answer(description, generation, ice, self.rtc.network, callback).await?;
+            Peer::answer(description, generation, ice, rtc.network, callback).await?;
         let candidates = std::mem::take(&mut self.remote_candidates);
         for (candidate_generation, candidate) in candidates {
             if candidate_generation == generation {
@@ -56,24 +136,18 @@ impl Session {
         }
         self.media_tasks.abort_all();
         while self.media_tasks.join_next().await.is_some() {}
-        self.playout.sender_aborted();
+        playout.sender_aborted();
         self.callbacks = callbacks;
-        self.data = None;
-        self.data_open = false;
+        browser.detach();
         self.echo = Some(Arc::new(EchoCancellerSession::new()));
         self.microphone = false;
-        let (record, rec) = mpsc::channel(16);
-        self.record = record;
-        self.rec = rec;
-        let (browser_message, browser_messages) = mpsc::channel(16);
-        self.browser_message = browser_message;
-        self.browser_messages = browser_messages;
+        let (microphone_sender, microphone_audio) = mpsc::channel(16);
+        self.microphone_sender = microphone_sender;
+        self.microphone_audio = microphone_audio;
         self.connected = false;
         self.connect_until = Instant::now() + CONNECT_TIMEOUT;
         let previous = self.peer.replace(peer);
-        let published = self
-            .publish(ControlEvent::Answer { answer, generation })
-            .await;
+        let published = send(output, ControlEvent::Answer { answer, generation }).await;
         if let Some(peer) = previous {
             let _ = timeout(IO_TIMEOUT, peer.close()).await;
         }
@@ -114,6 +188,9 @@ impl Session {
     pub(super) async fn peer_event(
         &mut self,
         event: PeerEvent,
+        browser: &mut Browser,
+        playout: &Arc<Playout>,
+        output: &mpsc::Sender<ControlEvent>,
     ) -> Result<Option<&'static str>, Error> {
         let Some(peer) = &self.peer else {
             return Ok(None);
@@ -137,7 +214,7 @@ impl Session {
             PeerEvent::Connected { .. } if !self.connected => {
                 self.connected = true;
                 self.media_tasks.spawn(media::send_audio(
-                    self.playout.clone(),
+                    playout.clone(),
                     peer.output(),
                     peer.ssrc,
                     peer.payload_type,
@@ -146,39 +223,58 @@ impl Session {
             }
             PeerEvent::Connected { .. } => (),
             PeerEvent::Candidate { candidate, .. } => {
-                self.publish(ControlEvent::Candidate {
-                    candidate,
-                    generation,
-                })
+                send(
+                    output,
+                    ControlEvent::Candidate {
+                        candidate,
+                        generation,
+                    },
+                )
                 .await?
             }
             PeerEvent::State { event, state, .. } => {
-                self.publish(ControlEvent::PeerState {
-                    event,
-                    state,
-                    generation,
-                })
+                send(
+                    output,
+                    ControlEvent::PeerState {
+                        event,
+                        state,
+                        generation,
+                    },
+                )
                 .await?
             }
             PeerEvent::Track { track, .. } if !self.microphone => {
                 self.microphone = true;
                 self.media_tasks.spawn(media::receive_audio(
                     track,
-                    self.record.clone(),
+                    self.microphone_sender.clone(),
                     echo.clone(),
                 ));
             }
             PeerEvent::Track { .. } => (),
-            PeerEvent::Data { channel, .. } if self.data.is_none() => {
-                self.media_tasks.spawn(receive_browser(
-                    channel.clone(),
-                    self.browser_message.clone(),
-                ));
-                self.data = Some(channel);
+            PeerEvent::Data { channel, .. } => {
+                if let Some(receiver) = browser.attach(channel) {
+                    self.media_tasks.spawn(receiver);
+                }
             }
-            PeerEvent::Data { .. } => (),
             PeerEvent::Closed { reason, .. } => return Ok(Some(reason)),
         }
         Ok(None)
+    }
+
+    /// Stops the media tasks and closes the current peer.
+    pub(super) async fn close(&mut self) {
+        self.media_tasks.abort_all();
+        if let Some(peer) = self.peer.take() {
+            let _ = timeout(IO_TIMEOUT, peer.close()).await;
+        }
+    }
+}
+
+fn media_result(result: Result<Result<(), Error>, JoinError>) -> Result<(), Error> {
+    match result {
+        Err(error) if error.is_cancelled() => Ok(()),
+        Err(_) => Err(Error::Internal("RTC media task failed".into())),
+        Ok(result) => result,
     }
 }

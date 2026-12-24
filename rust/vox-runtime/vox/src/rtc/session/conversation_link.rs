@@ -1,52 +1,93 @@
 //! The session's conversation: opening it on the first `session.update`,
-//! and routing its events to the control channel, the playout and the
-//! browser's data channel.
+//! queueing commands to it, and receiving its events and its end.
 
-use std::sync::Arc;
+use std::{future::pending, sync::Arc};
 
-use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, task::JoinSet};
 
-use super::{super::protocol, Session};
 use crate::{
     conversation::{self, Error},
     grpc::wire::{
         self, converse_client_message::Msg as Command, converse_server_message::Msg as Event,
     },
-    rtc::{media, ControlEvent},
+    rtc::{
+        media::{self, Playout},
+        ControlEvent, Rtc,
+    },
 };
 
-impl Session {
-    /// Records the flags `session.configured` reports for this update and
-    /// fixes the audio rate a media session's microphone track delivers.
-    pub(super) fn session_update(
+/// The session's conversation task, its command and event queues, and the
+/// flags of the last `session.update` that `session.configured` reports.
+pub(super) struct ConversationLink {
+    input: Option<mpsc::Sender<Option<Command>>>,
+    events: mpsc::Receiver<Event>,
+    task: JoinSet<Result<(), Error>>,
+    speech_context: bool,
+    word_timestamps: bool,
+}
+
+/// What the conversation produced for the session loop.
+pub(super) enum LinkEvent {
+    /// A conversation event.
+    Event(Event),
+    /// The conversation ended, cleanly or with its failure.
+    Ended(Result<(), Error>),
+}
+
+impl ConversationLink {
+    /// A link with no conversation yet.
+    pub(super) fn new() -> Self {
+        Self {
+            input: None,
+            events: mpsc::channel(1).1,
+            task: JoinSet::new(),
+            speech_context: false,
+            word_timestamps: false,
+        }
+    }
+
+    /// The conversation's command queue, once it is open.
+    pub(super) fn input(&self) -> Option<mpsc::Sender<Option<Command>>> {
+        self.input.clone()
+    }
+
+    /// Records the flags `session.configured` reports for `update` and fixes
+    /// the audio rate a media session's microphone track delivers.
+    pub(super) fn update(
         &mut self,
         update: wire::ConversationSessionUpdate,
+        media: bool,
     ) -> wire::ConversationSessionUpdate {
         self.speech_context = update.speech_context;
         self.word_timestamps = update.include_word_timestamps;
-        if self.media {
+        if media {
             browser_settings(update)
         } else {
             update
         }
     }
 
-    /// Starts the session's conversation on its first `session.update`; a
+    /// Starts the conversation on the session's first `session.update`; a
     /// media session gives it the RTC playout.
-    pub(super) fn open_conversation(&mut self, update: wire::ConversationSessionUpdate) {
-        let update = self.session_update(update);
-        let playout = self.media.then(|| {
-            let playout: Arc<dyn conversation::OutputPlayout> = self.playout.clone();
+    pub(super) fn open(
+        &mut self,
+        rtc: &Rtc,
+        update: wire::ConversationSessionUpdate,
+        media: bool,
+        playout: &Arc<Playout>,
+    ) {
+        let update = self.update(update, media);
+        let playout = media.then(|| {
+            let playout: Arc<dyn conversation::OutputPlayout> = playout.clone();
             playout
         });
         let (input, commands) = mpsc::channel(8);
         let (output, events) = mpsc::channel(8);
-        self.conversation_input = Some(input);
-        self.conversation_output = events;
-        self.conversation_task.spawn(conversation::run(
-            self.rtc.vox.clone(),
-            self.rtc.smart_turn.clone(),
+        self.input = Some(input);
+        self.events = events;
+        self.task.spawn(conversation::run(
+            rtc.vox.clone(),
+            rtc.smart_turn.clone(),
             update,
             commands,
             output,
@@ -54,44 +95,38 @@ impl Session {
         ));
     }
 
-    /// Routes one conversation event: `session.created` with this session's
-    /// flags, reply audio to the playout of a media session, and every other
-    /// event to the control channel.
-    pub(super) async fn conversation_event(&mut self, event: Event) -> Result<(), Error> {
-        if let Event::SessionCreated(session) = event {
-            return self
-                .publish(ControlEvent::SessionConfigured {
-                    session,
-                    speech_context: self.speech_context,
-                    word_timestamps: self.word_timestamps,
-                })
-                .await;
-        }
-        if !self.media {
-            return self.publish(ControlEvent::Conversation(event)).await;
-        }
-        match &event {
-            Event::AudioSuspend(hold) => self.playout.suspend(&hold.response_id, hold.candidate_id),
-            Event::AudioResume(hold) => self.playout.resume(&hold.response_id, hold.candidate_id),
-            _ => (),
-        }
-        match event {
-            Event::AudioDelta(audio) => self.playout.enqueue(audio),
-            event => self.publish_conversation(event).await,
+    /// The `session.configured` event for the conversation's `session.created`.
+    pub(super) fn configured(&self, session: wire::ConversationSessionCreated) -> ControlEvent {
+        ControlEvent::SessionConfigured {
+            session,
+            speech_context: self.speech_context,
+            word_timestamps: self.word_timestamps,
         }
     }
 
-    /// Publishes a conversation event on the control channel, mirroring the
-    /// browser-facing ones onto the data channel when enabled.
-    pub(super) async fn publish_conversation(&self, event: Event) -> Result<(), Error> {
-        if self.browser_events {
-            if let Some(event) = protocol::native_event(&event, &self.id) {
-                if let Some(channel) = &self.data {
-                    let _ = channel.try_send_text(&json!(event).to_string()).await;
-                }
-            }
+    /// The next conversation event, or the conversation's end.
+    pub(super) async fn next_event(&mut self) -> LinkEvent {
+        tokio::select! {
+            Some(event) = self.events.recv() => LinkEvent::Event(event),
+            Some(result) = self.task.join_next(), if !self.task.is_empty() => {
+                LinkEvent::Ended(
+                    result
+                        .map_err(|_| Error::Internal("RTC conversation task failed".into()))
+                        .and_then(|ended| ended),
+                )
+            },
+            else => pending().await,
         }
-        self.publish(ControlEvent::Conversation(event)).await
+    }
+
+    /// An event the ended conversation left queued, if any.
+    pub(super) fn queued_event(&mut self) -> Option<Event> {
+        self.events.try_recv().ok()
+    }
+
+    /// Stops the conversation.
+    pub(super) fn abort(&mut self) {
+        self.task.abort_all();
     }
 }
 

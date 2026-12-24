@@ -7,21 +7,15 @@ mod negotiation;
 
 use std::{sync::Arc, time::Duration};
 
-use tokio::{
-    sync::mpsc,
-    task::JoinSet,
-    time::{timeout, Instant},
-};
-use webrtc::{data_channel::DataChannel, peer_connection::RTCIceCandidateInit};
+use serde_json::json;
+use tokio::{sync::mpsc, time::timeout};
 
-use self::{browser::BrowserChannelEvent, conversation_link::reserve_conversation};
-use super::{
-    echo::EchoCancellerSession,
-    media::Playout,
-    peer::{Peer, PeerEvent},
-    registry::Attachment,
-    ControlCommand, ControlEvent, Rtc,
+use self::{
+    browser::{Browser, BrowserChannelEvent},
+    conversation_link::{reserve_conversation, ConversationLink, LinkEvent},
+    negotiation::{Connection, ConnectionEvent},
 };
+use super::{media::Playout, protocol, registry::Attachment, ControlCommand, ControlEvent, Rtc};
 use crate::{
     conversation::{self, Error},
     grpc::wire::{converse_client_message::Msg as Command, converse_server_message::Msg as Event},
@@ -48,49 +42,30 @@ pub(super) async fn run(
     let close_reason = match session.drive(&mut commands).await {
         Ok(reason) => reason,
         Err(status) => {
-            let generation = session.generation();
+            let generation = session.connection.generation();
             let _ = session
                 .publish(ControlEvent::error(status, false, generation))
                 .await;
             "session_failed".into()
         }
     };
-    session.media_tasks.abort_all();
-    session.conversation_task.abort_all();
-    if let Some(peer) = session.peer.take() {
-        let _ = timeout(IO_TIMEOUT, peer.close()).await;
-    }
+    session.conversation.abort();
+    session.connection.close().await;
     let _ = session.publish(ControlEvent::Closed(close_reason)).await;
 }
 
+/// One attached session. It coordinates the peer connection, the browser's
+/// data channel and the conversation, which own their own state.
 struct Session {
     rtc: Arc<Rtc>,
     id: String,
     output: mpsc::Sender<ControlEvent>,
     browser_events: bool,
-    speech_context: bool,
-    word_timestamps: bool,
     media: bool,
-    peer: Option<Peer>,
-    connected: bool,
-    connect_until: Instant,
-    remote_candidates: Vec<(Option<u64>, Option<RTCIceCandidateInit>)>,
-    callbacks: mpsc::Receiver<PeerEvent>,
-    data: Option<Arc<dyn DataChannel>>,
-    data_open: bool,
-    pending_browser: std::collections::VecDeque<String>,
-    pending_browser_bytes: usize,
-    browser_messages: mpsc::Receiver<BrowserChannelEvent>,
-    browser_message: mpsc::Sender<BrowserChannelEvent>,
     playout: Arc<Playout>,
-    echo: Option<Arc<EchoCancellerSession>>,
-    microphone: bool,
-    media_tasks: JoinSet<Result<(), Error>>,
-    rec: mpsc::Receiver<Command>,
-    record: mpsc::Sender<Command>,
-    conversation_input: Option<mpsc::Sender<Option<Command>>>,
-    conversation_output: mpsc::Receiver<Event>,
-    conversation_task: JoinSet<Result<(), conversation::Error>>,
+    connection: Connection,
+    browser: Browser,
+    conversation: ConversationLink,
 }
 
 impl Session {
@@ -101,37 +76,16 @@ impl Session {
         browser_events: bool,
         media: bool,
     ) -> Self {
-        let (_, callbacks) = mpsc::channel(1);
-        let (browser_message, browser_messages) = mpsc::channel(16);
-        let (record, rec) = mpsc::channel(16);
         Self {
             rtc,
             id,
             output,
             browser_events,
-            speech_context: false,
-            word_timestamps: false,
             media,
-            peer: None,
-            connected: false,
-            connect_until: Instant::now() + CONNECT_TIMEOUT,
-            remote_candidates: Vec::new(),
-            callbacks,
-            data: None,
-            data_open: false,
-            pending_browser: Default::default(),
-            pending_browser_bytes: 0,
-            browser_messages,
-            browser_message,
             playout: Arc::new(Playout::default()),
-            echo: None,
-            microphone: false,
-            media_tasks: JoinSet::new(),
-            record,
-            rec,
-            conversation_input: None,
-            conversation_output: mpsc::channel(1).1,
-            conversation_task: JoinSet::new(),
+            connection: Connection::new(),
+            browser: Browser::new(),
+            conversation: ConversationLink::new(),
         }
     }
 
@@ -146,19 +100,21 @@ impl Session {
         let mut browser_writable = tokio::time::interval(Duration::from_millis(20));
         browser_writable.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            let input = self.conversation_input.clone();
+            let input = self.conversation.input();
             tokio::select! {
                 _ = self.output.closed() => return Ok("transport_closed".into()),
-                _ = tokio::time::sleep_until(self.connect_until),
-                    if (self.media && self.peer.is_some() && !self.connected)
-                        || (!self.media && self.conversation_input.is_none()) => {
+                _ = tokio::time::sleep_until(self.connection.connect_deadline()),
+                    if (self.media && self.connection.awaiting_connection())
+                        || (!self.media && input.is_none()) => {
                     return Err(Error::Deadline("RTC connection timed out".into()));
                 },
                 command = commands.recv(), if pending.is_none() => match command {
                     Some(ControlCommand::Close(reason)) => return Ok(if reason.is_empty() { "client_close".into() } else { reason }),
-                    Some(ControlCommand::Conversation(Command::SessionUpdate(update))) if input.is_none() => self.open_conversation(update),
+                    Some(ControlCommand::Conversation(Command::SessionUpdate(update))) if input.is_none() => {
+                        self.conversation.open(&self.rtc, update, self.media, &self.playout);
+                    }
                     Some(ControlCommand::Conversation(Command::SessionUpdate(update))) if input.is_some() => {
-                        pending = Some(Command::SessionUpdate(self.session_update(update)));
+                        pending = Some(Command::SessionUpdate(self.conversation.update(update, self.media)));
                     }
                     Some(ControlCommand::Conversation(command)) if input.is_some() => pending = Some(command),
                     Some(ControlCommand::Conversation(command)) => {
@@ -167,51 +123,45 @@ impl Session {
                         self.publish_conversation(error).await?;
                     }
                     Some(command) => {
-                        let generation = command.generation().or(self.generation());
+                        let generation = command.generation().or(self.connection.generation());
                         if let Err(error) = self.command(command).await {
                             self.publish(ControlEvent::error(error, true, generation)).await?;
                         }
                     }
                     None => return Ok("transport_closed".into()),
                 },
-                Some(event) = self.callbacks.recv() => {
-                    if let Some(reason) = self.peer_event(event).await? {
-                        self.publish(ControlEvent::Disconnected(reason.into())).await?;
-                        return Ok(reason.into());
+                event = self.connection.next_event(pending.is_none()) => match event {
+                    ConnectionEvent::Peer(event) => {
+                        let closed = self.connection.peer_event(event, &mut self.browser, &self.playout, &self.output).await?;
+                        if let Some(reason) = closed {
+                            self.publish(ControlEvent::Disconnected(reason.into())).await?;
+                            return Ok(reason.into());
+                        }
                     }
+                    ConnectionEvent::Microphone(audio) => {
+                        if input.is_some() {
+                            pending = Some(audio);
+                        }
+                    }
+                    ConnectionEvent::MediaStopped(result) => result?,
                 },
-                Some(message) = self.browser_messages.recv() => match message {
-                    BrowserChannelEvent::Open => {
-                        self.data_open = true;
-                        self.flush_browser_event().await?;
-                    }
+                Some(message) = self.browser.next_event() => match message {
+                    BrowserChannelEvent::Open => self.browser.opened().await?,
                     BrowserChannelEvent::Message(event) => self.publish(ControlEvent::FromBrowser(event)).await?,
                     BrowserChannelEvent::Closed => {
                         self.publish(ControlEvent::Disconnected("data_channel_closed".into())).await?;
                         return Ok("data_channel_closed".into());
                     }
                 },
-                _ = browser_writable.tick(), if self.data_open && !self.pending_browser.is_empty() => {
-                    self.flush_browser_event().await?;
-                },
-                Some(event) = self.conversation_output.recv() => self.conversation_event(event).await?,
-                Some(result) = self.conversation_task.join_next(), if !self.conversation_task.is_empty() => {
-                    result.map_err(|_| Error::Internal("RTC conversation task failed".into()))??;
-                    while let Ok(event) = self.conversation_output.try_recv() {
-                        self.conversation_event(event).await?;
-                    }
-                    return Ok("conversation_closed".into());
-                },
-                Some(result) = self.media_tasks.join_next(), if !self.media_tasks.is_empty() => {
-                    match result {
-                        Err(error) if error.is_cancelled() => (),
-                        Err(_) => return Err(Error::Internal("RTC media task failed".into())),
-                        Ok(result) => result?,
-                    }
-                },
-                Some(audio) = self.rec.recv(), if pending.is_none() => {
-                    if input.is_some() {
-                        pending = Some(audio);
+                _ = browser_writable.tick(), if self.browser.has_backlog() => self.browser.flush().await?,
+                event = self.conversation.next_event() => match event {
+                    LinkEvent::Event(event) => self.conversation_event(event).await?,
+                    LinkEvent::Ended(result) => {
+                        result?;
+                        while let Some(event) = self.conversation.queued_event() {
+                            self.conversation_event(event).await?;
+                        }
+                        return Ok("conversation_closed".into());
                     }
                 },
                 permit = reserve_conversation(input.as_ref()), if pending.is_some() => {
@@ -223,14 +173,24 @@ impl Session {
 
     async fn command(&mut self, command: ControlCommand) -> Result<(), Error> {
         match command {
-            ControlCommand::Offer(offer) => self.offer(offer).await,
+            ControlCommand::Offer(offer) => {
+                self.connection
+                    .offer(
+                        &self.rtc,
+                        offer,
+                        &mut self.browser,
+                        &self.playout,
+                        &self.output,
+                    )
+                    .await
+            }
             ControlCommand::Candidate {
                 candidate,
                 generation,
-            } => self.candidate(candidate, generation).await,
+            } => self.connection.candidate(candidate, generation).await,
             ControlCommand::ToBrowser(event) if event.valid() => {
-                self.queue_browser_event(&event)?;
-                self.flush_browser_event().await
+                self.browser.queue(&event)?;
+                self.browser.flush().await
             }
             ControlCommand::ToBrowser(_) => {
                 Err(Error::Invalid("Invalid browser event name".into()))
@@ -242,9 +202,36 @@ impl Session {
         }
     }
 
-    /// The negotiation generation of the current peer connection, if any.
-    fn generation(&self) -> Option<u64> {
-        self.peer.as_ref().and_then(|peer| peer.generation)
+    /// Routes one conversation event: `session.created` as
+    /// `session.configured`, reply audio to the playout of a media session,
+    /// and every other event to the control channel.
+    async fn conversation_event(&mut self, event: Event) -> Result<(), Error> {
+        if let Event::SessionCreated(session) = event {
+            return self.publish(self.conversation.configured(session)).await;
+        }
+        if !self.media {
+            return self.publish(ControlEvent::Conversation(event)).await;
+        }
+        match &event {
+            Event::AudioSuspend(hold) => self.playout.suspend(&hold.response_id, hold.candidate_id),
+            Event::AudioResume(hold) => self.playout.resume(&hold.response_id, hold.candidate_id),
+            _ => (),
+        }
+        match event {
+            Event::AudioDelta(audio) => self.playout.enqueue(audio),
+            event => self.publish_conversation(event).await,
+        }
+    }
+
+    /// Publishes a conversation event on the control channel, mirroring the
+    /// browser-facing ones onto the data channel when enabled.
+    async fn publish_conversation(&self, event: Event) -> Result<(), Error> {
+        if self.browser_events {
+            if let Some(event) = protocol::native_event(&event, &self.id) {
+                self.browser.mirror(&json!(event).to_string()).await;
+            }
+        }
+        self.publish(ControlEvent::Conversation(event)).await
     }
 
     async fn publish(&self, event: ControlEvent) -> Result<(), Error> {
