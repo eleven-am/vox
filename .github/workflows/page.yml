@@ -1,35 +1,12 @@
 name: RTC page and microphone client
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - examples/rtc-browser-client/**
-      - examples/*rust_mic_echo.py
-      - experiments/speech-cuda/vox-compare/**
-      - proto/vox.proto
-      - src/vox/__init__.py
-      - src/vox/grpc/**
-      - .github/workflows/page.yml
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - examples/rtc-browser-client/**
-      - examples/*rust_mic_echo.py
-      - experiments/speech-cuda/vox-compare/**
-      - proto/vox.proto
-      - src/vox/__init__.py
-      - src/vox/grpc/**
-      - .github/workflows/page.yml
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
 
 jobs:
   page:

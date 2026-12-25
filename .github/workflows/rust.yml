@@ -1,27 +1,7 @@
 name: Rust Vox
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - rust/**
-      - proto/vox.proto
-      - src/vox/streaming/assets/silero_vad.onnx
-      - experiments/speech-cuda/fetch-model.sh
-      - experiments/speech-cuda/turn-replay/fixtures.json
-      - LICENSE
-      - .github/workflows/rust.yml
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - rust/**
-      - proto/vox.proto
-      - src/vox/streaming/assets/silero_vad.onnx
-      - experiments/speech-cuda/fetch-model.sh
-      - experiments/speech-cuda/turn-replay/fixtures.json
-      - LICENSE
-      - .github/workflows/rust.yml
+  workflow_call:
   workflow_dispatch:
     inputs:
       publish_live_grpc_v2:
@@ -60,9 +40,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
 
 env:
   SHERPA_ARCHIVE: sherpa-onnx-v2.0.3-cuda-12.x-cudnn-9.x-onnxruntime1.28.2-linux-x64-gpu.tar.bz2
