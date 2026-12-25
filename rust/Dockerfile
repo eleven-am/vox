@@ -123,6 +123,7 @@ COPY --chmod=755 rust/bundle/chatterbox-worker.sh /usr/local/bin/vox-chatterbox-
 COPY --from=chatterbox-build /work/rust/vox-chatterbox/target/release/vox-chatterbox-cuda-worker /opt/chatterbox/bin/
 COPY --from=chatterbox-runtime /runtime/ /opt/chatterbox/
 COPY --from=chatterbox-runtime /licenses/ /usr/local/share/vox/licenses/
+COPY LICENSE /usr/local/share/vox/licenses/Vox-GPL-3.0.txt
 
 FROM service AS bundled
 COPY --from=bundled-models /opt/vox/models/ /opt/vox/models/
