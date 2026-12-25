@@ -16,7 +16,7 @@ fn read(args: &[&str], variables: &[(&str, &str)]) -> Result<Server, String> {
 fn defaults_serve_locally_without_isis_storage_or_analyzers() {
     let server = read(&[], &[]).unwrap();
     assert_eq!(server.upload_limit, vox::http::DEFAULT_UPLOAD_BYTES);
-    assert!(!server.access.is_enforced() && server.voice_directory.is_none());
+    assert!(!server.access.may_store_voices() && server.voice_directory.is_none());
     assert!(server.chatterbox.is_none() && server.annotation.is_none());
     assert!(server.speech_context.is_none() && !server.trace_interruptions);
     assert_eq!(server.cors_origins, "");
@@ -46,7 +46,7 @@ fn exposed_listeners_and_voice_directories_require_isis() {
         &[ISIS, PROXIES, ("VOX_VOICE_DIRECTORY", "/voices")],
     )
     .unwrap();
-    assert!(server.access.is_enforced());
+    assert!(server.access.may_store_voices());
     assert_eq!(server.voice_directory, Some(PathBuf::from("/voices")));
 }
 
@@ -59,13 +59,7 @@ fn exposed_listeners_with_isis_must_name_their_trusted_proxies() {
             missing
         );
     }
-    for list in [
-        ",",
-        "10.244.0.0/24,",
-        " , 10.244.0.0/24",
-        "10.244.0.0",
-        "nowhere",
-    ] {
+    for list in [",", " , ,", "10.244.0.0", "nowhere"] {
         let error = read(
             &["--host", "0.0.0.0"],
             &[ISIS, ("VOX_ISIS_TRUSTED_PROXIES", list)],
@@ -81,6 +75,18 @@ fn exposed_listeners_with_isis_must_name_their_trusted_proxies() {
 }
 
 #[test]
+fn blank_entries_in_the_trusted_proxies_are_ignored() {
+    for list in [
+        "10.244.0.0/24,",
+        " , 10.244.0.0/24",
+        "10.244.0.0/24,,fd00::/8",
+    ] {
+        let variables = [ISIS, ("VOX_ISIS_TRUSTED_PROXIES", list), VOICES];
+        assert!(read(&["--host", "0.0.0.0"], &variables).is_ok(), "{list:?}");
+    }
+}
+
+#[test]
 fn the_retired_api_key_is_refused() {
     for host in [&["--host", "0.0.0.0"][..], &[][..]] {
         assert_eq!(
@@ -88,6 +94,10 @@ fn the_retired_api_key_is_refused() {
             "VOX_API_KEY is retired; set VOX_ISIS_AUDIENCE to require ISIS identities"
         );
     }
+    assert_eq!(
+        read(&[], &[ISIS, ("VOX_API_KEY", "key")]).err().unwrap(),
+        "VOX_API_KEY is retired; remove it, since VOX_ISIS_AUDIENCE already requires ISIS identities"
+    );
     assert!(read(&[], &[("VOX_API_KEY", " ")]).is_ok());
 }
 
@@ -108,7 +118,7 @@ fn isis_settings_are_checked_before_serving() {
         ],
     )
     .unwrap();
-    assert!(server.access.is_enforced());
+    assert!(server.access.may_store_voices());
 }
 
 #[test]

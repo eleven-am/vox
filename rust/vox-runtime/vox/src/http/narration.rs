@@ -22,7 +22,7 @@ use self::{
 };
 use super::{
     realtime::{send_json, send_message},
-    stream_end::end_stream,
+    stream_end::run_until,
     App,
 };
 use crate::{
@@ -47,10 +47,14 @@ pub(super) async fn upgrade(
     ws.max_message_size(MAX_FRAME)
         .max_frame_size(MAX_FRAME)
         .on_upgrade(move |mut ws| async move {
-            let outcome = principal.deadline.limit(run(&mut ws, &app)).await;
-            end_stream(&mut ws, outcome, |error| Event::Error {
-                message: error.message().into(),
-            })
+            run_until(
+                &mut ws,
+                principal.deadline,
+                async |ws| run(ws, &app).await,
+                |error| Event::Error {
+                    message: error.message().into(),
+                },
+            )
             .await;
         })
 }

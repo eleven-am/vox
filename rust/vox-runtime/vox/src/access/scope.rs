@@ -172,6 +172,23 @@ mod tests {
 
     use super::*;
 
+    const fn position(scope: Scope) -> usize {
+        match scope {
+            Scope::Transcribe => 0,
+            Scope::Speak => 1,
+            Scope::VoicesWrite => 2,
+            Scope::Conversation => 3,
+            Scope::ModelsRead => 4,
+            Scope::Admin => 5,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_scope_once() {
+        let positions: Vec<usize> = Scope::ALL.iter().map(|scope| position(*scope)).collect();
+        assert_eq!(positions, (0..Scope::ALL.len()).collect::<Vec<_>>());
+    }
+
     #[test]
     fn every_grpc_method_has_a_rule_and_no_rule_is_stale() {
         let descriptors = FileDescriptorSet::decode(crate::grpc::DESCRIPTORS).unwrap();

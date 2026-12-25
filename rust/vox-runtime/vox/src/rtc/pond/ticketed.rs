@@ -34,7 +34,8 @@ where
             .await
             .map_err(|_| unauthorized())?;
         Access::from_ref(state)
-            .redeem_ticket(&query.ticket.ok_or_else(unauthorized)?)
+            .tickets()
+            .redeem(&query.ticket.ok_or_else(unauthorized)?)
             .map(Self)
             .ok_or_else(unauthorized)
     }
@@ -105,7 +106,7 @@ mod tests {
     async fn a_ticket_opens_the_socket_for_its_owner_once() {
         let access = Access::open();
         let app = socket_route(access.clone());
-        let ticket = access.issue_ticket(owner("alice")).unwrap();
+        let ticket = access.tickets().issue(owner("alice")).unwrap();
         let query = format!("?ticket={}", ticket.value);
         assert_eq!(open(&app, &query).await, (StatusCode::OK, "alice".into()));
         assert_eq!(open(&app, &query).await.0, StatusCode::UNAUTHORIZED);
@@ -115,7 +116,7 @@ mod tests {
     async fn an_expired_ticket_is_refused() {
         let access = Access::open();
         let app = socket_route(access.clone());
-        let ticket = access.issue_ticket(owner("alice")).unwrap();
+        let ticket = access.tickets().issue(owner("alice")).unwrap();
         tokio::time::advance(ticket.ttl + std::time::Duration::from_secs(1)).await;
         let query = format!("?ticket={}", ticket.value);
         assert_eq!(open(&app, &query).await.0, StatusCode::UNAUTHORIZED);

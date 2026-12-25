@@ -73,7 +73,7 @@ With ISIS on, a listener that is not on loopback must also set
 an assertion from any other peer. Use the pod network of the cluster ISIS runs
 in (for example `10.244.0.0/16` on a flannel cluster) or the proxy's own
 address. A session caller's `Origin` is checked against `VOX_CORS_ORIGINS`
-when that is set. Credentialed calls in the examples below go to the
+when that is set; `VOX_CORS_ORIGINS=*` is refused under ISIS. Credentialed calls in the examples below go to the
 ISIS-fronted origin (`https://vox.example`); a loopback server started
 without ISIS takes the same calls with no credential.
 

@@ -8,7 +8,7 @@ use std::{
 
 use isis_sdk::{testing::FakeIssuer, Caller, Credential, IpPrefix, IssuerOptions, SubjectKind};
 
-use super::{Access, Settings};
+use super::{Access, Admission};
 
 /// The audience the fake gate accepts.
 pub(crate) const AUDIENCE: &str = "https://vox.test";
@@ -38,18 +38,17 @@ impl FakeIsis {
 
     async fn configured(proxies: Vec<IpPrefix>, origins: Vec<String>) -> Self {
         let issuer = FakeIssuer::new().unwrap();
-        let settings = Self::settings(&issuer, proxies, origins);
+        let admission = Self::admission(proxies, origins);
         let access = Access::with_issuer(
             issuer.issuer(IssuerOptions::new()).await.unwrap(),
-            &settings,
+            &admission,
         )
         .unwrap();
         Self { issuer, access }
     }
 
-    fn settings(issuer: &FakeIssuer, proxies: Vec<IpPrefix>, origins: Vec<String>) -> Settings {
-        Settings {
-            issuer: issuer.url().to_owned(),
+    fn admission(proxies: Vec<IpPrefix>, origins: Vec<String>) -> Admission {
+        Admission {
             audience: AUDIENCE.to_owned(),
             trusted_proxies: proxies,
             session_origins: origins,
@@ -65,11 +64,7 @@ impl FakeIsis {
             IssuerOptions::new().http_client(Arc::new(self.issuer.clone())),
         )
         .unwrap();
-        Access::with_issuer(
-            issuer,
-            &Self::settings(&self.issuer, Vec::new(), Vec::new()),
-        )
-        .unwrap()
+        Access::with_issuer(issuer, &Self::admission(Vec::new(), Vec::new())).unwrap()
     }
 
     /// An access to this issuer whose clock runs `ahead` of the signer's.
@@ -79,11 +74,7 @@ impl FakeIsis {
             .issuer(IssuerOptions::new().clock(Arc::new(move || SystemTime::now() + ahead)))
             .await
             .unwrap();
-        Access::with_issuer(
-            issuer,
-            &Self::settings(&self.issuer, Vec::new(), Vec::new()),
-        )
-        .unwrap()
+        Access::with_issuer(issuer, &Self::admission(Vec::new(), Vec::new())).unwrap()
     }
 
     /// A caller `subject` holding `scopes`, whose credential expires after

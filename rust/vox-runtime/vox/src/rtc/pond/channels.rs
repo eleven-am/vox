@@ -5,14 +5,14 @@ use std::sync::Arc;
 
 use pondsocket::{
     channel::{EventHandler, LeaveHandler},
-    EventContext, JoinContext, JoinHandler, LeaveContext, User,
+    EventContext, JoinContext, JoinHandler, LeaveContext,
 };
 use pondsocket_common::PondAssigns;
 use serde_json::{json, Value};
 use tokio::{sync::Mutex, time::timeout};
 
 use super::{
-    calls::{Attached, CallKey, Calls},
+    calls::{Attached, CallKey, Calls, SUBJECT_ASSIGN},
     http_status, socket_owner, SEND_TIMEOUT,
 };
 use crate::{
@@ -126,26 +126,10 @@ impl JoinHandler for Join {
     }
 }
 
-/// The channel assign that records whose connection joined.
-const SUBJECT_ASSIGN: &str = "subject";
-
-/// Where the connection of `user` is attached on `channel`.
-fn call_key(channel: &str, user: &User) -> Option<CallKey> {
-    Some(CallKey {
-        subject: user.assigns.get(SUBJECT_ASSIGN)?.as_str()?.to_owned(),
-        channel: channel.to_owned(),
-    })
-}
-
 #[async_trait::async_trait]
 impl LeaveHandler for Leave {
     async fn call(&self, ctx: &mut LeaveContext) -> pondsocket::Result<()> {
-        let Some(key) = call_key(&ctx.channel.name, &ctx.user) else {
-            return Ok(());
-        };
-        if let Some(delivery) = self.0.calls.delivery(&key, &ctx.user.id).await {
-            self.0.calls.remove(&key, &ctx.user.id, &delivery).await;
-        }
+        self.0.calls.detach(&ctx.channel.name, &ctx.user).await;
         Ok(())
     }
 }
@@ -153,10 +137,7 @@ impl LeaveHandler for Leave {
 #[async_trait::async_trait]
 impl EventHandler for Receive {
     async fn call(&self, ctx: &mut EventContext) -> pondsocket::Result<()> {
-        let commands = match call_key(&ctx.channel.name, &ctx.user) {
-            Some(key) => self.0.calls.commands(&key, &ctx.user.id).await,
-            None => None,
-        };
+        let commands = self.0.calls.commands_of(&ctx.channel.name, &ctx.user).await;
         let result: Result<(), Error> = match commands {
             Some(commands) => match protocol::browser_command(
                 &ctx.event.event,

@@ -1,6 +1,7 @@
 //! The PondSocket transport of RTC and PCM conversation control: the HTTP
 //! bootstrap, the ticketed WebSocket upgrade and the two session channels.
 
+mod bootstrap;
 mod calls;
 mod channels;
 mod socket_owner;
@@ -21,13 +22,14 @@ use serde::Deserialize;
 use serde_json::json;
 
 use self::{
+    bootstrap::{OpenError, Opened},
     calls::Calls,
     channels::{Join, Leave, Receive, Routes},
     ticketed::TicketedOwner,
 };
-use super::{Control, Rtc};
+use super::Rtc;
 use crate::{
-    access::{Access, Principal, TicketsFull},
+    access::{Access, Principal},
     conversation::Error,
     http::guard,
 };
@@ -109,24 +111,22 @@ async fn create(
     Extension(principal): Extension<Principal>,
     body: Option<Json<BootstrapRequest>>,
 ) -> Response {
-    let owner = principal.owner();
-    let session = match app.rtc.registry.create(
-        Control::PondSocket,
+    let opened = match bootstrap::open(
+        &app.rtc.registry,
+        app.access.tickets(),
         body.and_then(|body| body.browser_events),
-        &owner,
+        principal.owner(),
     ) {
-        Ok(session) => session,
-        Err(error) => return api_error(http_status(&error), error.message()),
-    };
-    let ticket = match app.access.issue_ticket(owner) {
-        Ok(ticket) => ticket,
-        Err(TicketsFull) => {
+        Ok(opened) => opened,
+        Err(OpenError::Session(error)) => return api_error(http_status(&error), error.message()),
+        Err(OpenError::TicketsFull) => {
             return api_error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many pending socket tickets",
             )
         }
     };
+    let Opened { session, ticket } = opened;
     let ice_servers: Vec<_> = session
         .ice_servers
         .into_iter()

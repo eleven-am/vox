@@ -7,13 +7,6 @@ mod ice;
 mod media;
 mod peer;
 mod pond;
-
-/// The method and path of every route the RTC socket adds to the HTTP
-/// application.
-#[cfg(test)]
-pub(crate) fn socket_routes() -> std::collections::BTreeSet<(String, String)> {
-    crate::http::declared_routes::declared_routes(&pond::routes())
-}
 mod protocol;
 mod registry;
 mod session;
@@ -104,6 +97,13 @@ impl ControlEvent {
             generation,
         }
     }
+}
+
+/// The method and path of every route the RTC socket adds to the HTTP
+/// application.
+#[cfg(test)]
+pub(crate) fn socket_routes() -> std::collections::BTreeSet<(String, String)> {
+    crate::http::declared_routes::declared_routes(&pond::routes())
 }
 
 /// The code of a control failure and whether the session remains usable.

@@ -14,9 +14,15 @@ const KEYS_PROBE: Duration = Duration::from_millis(250);
 /// How Vox reaches ISIS.
 #[derive(Clone, Debug)]
 pub struct Settings {
-    /// The issuer URL, without a trailing slash; its keys are at
-    /// `/.well-known/jwks.json`.
+    /// The issuer URL; its keys are at `/.well-known/jwks.json`.
     pub issuer: String,
+    /// Which callers the issuer's identities are accepted from.
+    pub admission: Admission,
+}
+
+/// Which identities and connections a gate accepts.
+#[derive(Clone, Debug)]
+pub struct Admission {
     /// The public origin Vox is registered under at ISIS, which every
     /// assertion names as its audience.
     pub audience: String,
@@ -71,6 +77,17 @@ fn require_http_url(value: &str) -> Result<(), String> {
     }
 }
 
+/// What Vox expects of the issuer at `location`: its name and keys, which do
+/// not depend on a trailing slash in the configured URL.
+fn issuer_metadata(location: &str) -> IssuerMetadata {
+    let issuer = location.trim_end_matches('/');
+    IssuerMetadata {
+        jwks_uri: format!("{issuer}/.well-known/jwks.json"),
+        issuer: issuer.to_owned(),
+        ..IssuerMetadata::default()
+    }
+}
+
 /// Whether ISIS's signing keys are loaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keys {
@@ -91,52 +108,41 @@ impl Access {
     /// Access for a server on a loopback address with no ISIS: every caller is
     /// admitted as anonymous.
     pub fn open() -> Self {
-        Self::with_mode(Mode::Open)
+        Self::new(Mode::Open)
     }
 
     /// Access that requires an ISIS identity, built without contacting ISIS:
     /// the keys load on first use. Fails naming the setting that is invalid.
     pub fn connect(settings: &Settings) -> Result<Self, SettingsError> {
         require_http_url(&settings.issuer).map_err(SettingsError::Issuer)?;
-        require_http_url(&settings.audience).map_err(SettingsError::Audience)?;
-        let issuer = settings.issuer.trim_end_matches('/');
-        let issuer = Issuer::new(
-            IssuerMetadata {
-                jwks_uri: format!("{issuer}/.well-known/jwks.json"),
-                issuer: issuer.to_owned(),
-                ..IssuerMetadata::default()
-            },
-            IssuerOptions::new(),
-        )
-        .map_err(|error| SettingsError::Issuer(error.to_string()))?;
-        Self::with_issuer(issuer, settings)
+        require_http_url(&settings.admission.audience).map_err(SettingsError::Audience)?;
+        let issuer = Issuer::new(issuer_metadata(&settings.issuer), IssuerOptions::new())
+            .map_err(|error| SettingsError::Issuer(error.to_string()))?;
+        Self::with_issuer(issuer, &settings.admission)
     }
 
     /// Access that requires an identity from `issuer` addressed to
-    /// `settings.audience`, from peers inside `settings.trusted_proxies` and,
-    /// for sessions, from browsers on `settings.session_origins`, when any
-    /// are given. `settings.issuer` is not read.
-    pub fn with_issuer(issuer: Issuer, settings: &Settings) -> Result<Self, SettingsError> {
+    /// `admission.audience`, from peers inside `admission.trusted_proxies`
+    /// and, for sessions, from browsers on `admission.session_origins`, when
+    /// any are given.
+    pub fn with_issuer(issuer: Issuer, admission: &Admission) -> Result<Self, SettingsError> {
         let mut gate = issuer
-            .gate(&settings.audience)
+            .gate(&admission.audience)
             .map_err(|error| SettingsError::Audience(error.to_string()))?;
-        if !settings.trusted_proxies.is_empty() {
+        if !admission.trusted_proxies.is_empty() {
             gate = gate
-                .with_trusted_proxies(settings.trusted_proxies.clone())
+                .with_trusted_proxies(admission.trusted_proxies.clone())
                 .map_err(SettingsError::TrustedProxies)?;
         }
-        if !settings.session_origins.is_empty() {
+        if !admission.session_origins.is_empty() {
             gate = gate
-                .with_session_origins(settings.session_origins.clone())
+                .with_session_origins(admission.session_origins.clone())
                 .map_err(SettingsError::SessionOrigins)?;
         }
-        Ok(Self {
-            mode: Arc::new(Mode::Isis { issuer, gate }),
-            tickets: Tickets::default(),
-        })
+        Ok(Self::new(Mode::Isis { issuer, gate }))
     }
 
-    fn with_mode(mode: Mode) -> Self {
+    fn new(mode: Mode) -> Self {
         Self {
             mode: Arc::new(mode),
             tickets: Tickets::default(),
@@ -144,21 +150,8 @@ impl Access {
     }
 
     /// Whether callers must present an ISIS identity.
-    pub fn is_enforced(&self) -> bool {
+    pub(super) fn is_enforced(&self) -> bool {
         matches!(&*self.mode, Mode::Isis { .. })
-    }
-
-    /// The one rule for saved voices: they are stored only for callers who
-    /// are checked. `configured` says whether voice storage is on; fails
-    /// when it is without ISIS. `vox serve` asks while reading its
-    /// configuration, and the HTTP and gRPC servers ask when they are built,
-    /// so no request ever re-decides it.
-    pub fn check_voice_storage(&self, configured: bool) -> Result<(), &'static str> {
-        if configured && !self.is_enforced() {
-            Err("Voice storage requires ISIS (VOX_ISIS_AUDIENCE)")
-        } else {
-            Ok(())
-        }
     }
 
     /// Whether ISIS's keys are loaded, trying to load them when they are not.
@@ -193,7 +186,10 @@ impl Access {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::access::testing::{FakeIsis, AUDIENCE};
+    use crate::access::{
+        testing::{FakeIsis, AUDIENCE},
+        Scope,
+    };
 
     #[tokio::test]
     async fn keys_are_loaded_until_the_issuer_cannot_be_reached() {
@@ -206,40 +202,53 @@ mod tests {
         assert_eq!(Keys::Loaded.detail(), None);
     }
 
-    #[test]
-    fn voice_storage_needs_an_enforced_identity() {
-        assert!(Access::open().check_voice_storage(false).is_ok());
-        assert_eq!(
-            Access::open().check_voice_storage(true),
-            Err("Voice storage requires ISIS (VOX_ISIS_AUDIENCE)")
-        );
-    }
-
     fn settings(issuer: &str, audience: &str) -> Settings {
         Settings {
             issuer: issuer.into(),
-            audience: audience.into(),
-            trusted_proxies: Vec::new(),
-            session_origins: Vec::new(),
+            admission: Admission {
+                audience: audience.into(),
+                trusted_proxies: Vec::new(),
+                session_origins: Vec::new(),
+            },
         }
     }
 
     #[test]
     fn a_trailing_slash_on_the_issuer_does_not_change_where_it_is_reached() {
-        for issuer in ["https://isis.example", "https://isis.example/"] {
-            assert!(
-                Access::connect(&settings(issuer, AUDIENCE)).is_ok(),
-                "{issuer}"
-            );
-        }
+        let plain = issuer_metadata("https://isis.example");
+        let slashed = issuer_metadata("https://isis.example/");
+        assert_eq!(plain.issuer, slashed.issuer);
+        assert_eq!(plain.jwks_uri, "https://isis.example/.well-known/jwks.json");
+        assert_eq!(plain.jwks_uri, slashed.jwks_uri);
+    }
+
+    #[tokio::test]
+    async fn an_assertion_is_accepted_from_an_issuer_configured_with_a_trailing_slash() {
+        let isis = FakeIsis::new().await;
+        let mut metadata = issuer_metadata(&format!("{}/", isis.issuer.url()));
+        metadata.jwks_uri = isis.issuer.metadata().jwks_uri;
+        let issuer = Issuer::new(
+            metadata,
+            IssuerOptions::new().http_client(Arc::new(isis.issuer.clone())),
+        )
+        .unwrap();
+        let admission = Admission {
+            audience: AUDIENCE.into(),
+            trusted_proxies: Vec::new(),
+            session_origins: Vec::new(),
+        };
+        let access = Access::with_issuer(issuer, &admission).unwrap();
+        let caller = FakeIsis::caller("alice", &[Scope::Speak.name()], None);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-isis-assertion", isis.assertion(&caller).parse().unwrap());
+        let principal = access.admit(&headers, None, Scope::Speak).await.unwrap();
+        assert_eq!(principal.caller.subject, "alice");
     }
 
     #[test]
     fn a_refused_setting_is_named() {
-        let origins = Settings {
-            session_origins: vec!["*".into()],
-            ..settings("https://isis.example", AUDIENCE)
-        };
+        let mut origins = settings("https://isis.example", AUDIENCE);
+        origins.admission.session_origins = vec!["*".into()];
         let named = |settings: &Settings| match Access::connect(settings) {
             Err(error) => error.to_string(),
             Ok(_) => String::new(),

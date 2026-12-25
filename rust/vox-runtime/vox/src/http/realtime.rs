@@ -11,7 +11,7 @@ use axum::{
 };
 use tokio::{sync::mpsc, time::timeout};
 
-use super::{stream_end::end_stream, App};
+use super::{stream_end::run_until, App};
 use crate::{access::Principal, speech, streaming, Vox};
 
 const MAX_FRAME: usize = 512 * 1024;
@@ -27,10 +27,14 @@ pub(super) async fn upgrade(
     ws.max_message_size(MAX_FRAME)
         .max_frame_size(MAX_FRAME)
         .on_upgrade(move |mut ws| async move {
-            let outcome = principal.deadline.limit(run(&mut ws, app.vox)).await;
-            end_stream(&mut ws, outcome, |error| streaming::Event::Error {
-                message: error.message(),
-            })
+            run_until(
+                &mut ws,
+                principal.deadline,
+                async |ws| run(ws, app.vox).await,
+                |error| streaming::Event::Error {
+                    message: error.message(),
+                },
+            )
             .await;
         })
 }

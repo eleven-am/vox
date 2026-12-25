@@ -8,7 +8,7 @@ use std::{
 };
 
 use isis_sdk::{testing::FakeIssuer, Caller, Credential, IssuerOptions, SubjectKind};
-use vox::access::{Access, Scope, Settings};
+use vox::access::{Access, Admission, Scope};
 
 const AUDIENCE: &str = "https://vox.test";
 
@@ -30,15 +30,14 @@ pub(crate) async fn install() {
         return;
     }
     let issuer = FakeIssuer::new().unwrap();
-    let settings = Settings {
-        issuer: issuer.url().to_owned(),
+    let admission = Admission {
         audience: AUDIENCE.to_owned(),
         trusted_proxies: Vec::new(),
         session_origins: Vec::new(),
     };
     let access = Access::with_issuer(
         issuer.issuer(IssuerOptions::new()).await.unwrap(),
-        &settings,
+        &admission,
     )
     .unwrap();
     let _ = ISIS.set(Isis { issuer, access });

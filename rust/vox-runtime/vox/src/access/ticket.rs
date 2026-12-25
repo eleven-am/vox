@@ -10,7 +10,7 @@ use std::{
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::{caller::Owner, Access};
+use super::caller::Owner;
 
 /// How long a socket ticket may be redeemed after it is issued.
 const TICKET_TTL: Duration = Duration::from_secs(60);
@@ -37,28 +37,14 @@ struct Issued {
 
 /// The tickets issued and not yet redeemed or expired.
 #[derive(Clone, Default)]
-pub(super) struct Tickets {
+pub struct Tickets {
     issued: Arc<Mutex<HashMap<String, Issued>>>,
-}
-
-impl Access {
-    /// Issues a socket ticket that opens the RTC socket for `owner`. Fails
-    /// while too many tickets wait to be redeemed.
-    pub fn issue_ticket(&self, owner: Owner) -> Result<Ticket, TicketsFull> {
-        self.tickets.issue(owner)
-    }
-
-    /// Spends a socket ticket, returning whom it was issued to; `None` for a
-    /// ticket that is unknown, expired, or already spent.
-    pub fn redeem_ticket(&self, value: &str) -> Option<Owner> {
-        self.tickets.redeem(value)
-    }
 }
 
 impl Tickets {
     /// Issues a ticket that opens the socket for `owner`. Fails while
     /// [`MAX_OUTSTANDING`] unexpired tickets wait.
-    fn issue(&self, owner: Owner) -> Result<Ticket, TicketsFull> {
+    pub fn issue(&self, owner: Owner) -> Result<Ticket, TicketsFull> {
         let now = Instant::now();
         let mut issued = self.issued.lock().unwrap_or_else(PoisonError::into_inner);
         issued.retain(|_, ticket| now < ticket.expires);
@@ -81,7 +67,7 @@ impl Tickets {
 
     /// Spends `value`, returning whom it was issued to. Fails for a ticket
     /// that is unknown, expired, or already spent.
-    fn redeem(&self, value: &str) -> Option<Owner> {
+    pub fn redeem(&self, value: &str) -> Option<Owner> {
         let issued = self
             .issued
             .lock()

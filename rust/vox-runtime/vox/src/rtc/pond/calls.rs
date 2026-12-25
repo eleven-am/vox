@@ -3,6 +3,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
+use pondsocket::User;
 use tokio::sync::{mpsc, Mutex};
 
 use crate::rtc::ControlCommand;
@@ -14,6 +15,18 @@ use crate::rtc::ControlCommand;
 pub(super) struct CallKey {
     pub(super) subject: String,
     pub(super) channel: String,
+}
+
+/// The channel assign that records whose connection joined.
+pub(super) const SUBJECT_ASSIGN: &str = "subject";
+
+/// Where the connection of `user` is attached on `channel`; `None` for a
+/// connection that joined without recording its subject.
+fn call_key(channel: &str, user: &User) -> Option<CallKey> {
+    Some(CallKey {
+        subject: user.assigns.get(SUBJECT_ASSIGN)?.as_str()?.to_owned(),
+        channel: channel.to_owned(),
+    })
 }
 
 /// The control connection attached to one channel.
@@ -69,6 +82,27 @@ impl Calls {
             .get(key)
             .filter(|attached| attached.user == user)
             .map(|attached| attached.delivery.clone())
+    }
+
+    /// The commands of the session `user` attached to `channel`; `None` when
+    /// that connection is not the one attached for its subject.
+    pub(super) async fn commands_of(
+        &self,
+        channel: &str,
+        user: &User,
+    ) -> Option<mpsc::Sender<ControlCommand>> {
+        self.commands(&call_key(channel, user)?, &user.id).await
+    }
+
+    /// Detaches the connection of `user` from `channel`, leaving every other
+    /// subject's connection on that channel attached.
+    pub(super) async fn detach(&self, channel: &str, user: &User) {
+        let Some(key) = call_key(channel, user) else {
+            return;
+        };
+        if let Some(delivery) = self.delivery(&key, &user.id).await {
+            self.remove(&key, &user.id, &delivery).await;
+        }
     }
 
     /// Whether `delivery` is still the attachment of `key`.
@@ -140,5 +174,38 @@ mod tests {
         assert!(calls.contains(&key("alice")).await);
         calls.remove(&key("alice"), "a1", &delivery).await;
         assert!(!calls.contains(&key("alice")).await);
+    }
+
+    fn user(id: &str, subject: Option<&str>) -> User {
+        let mut user = User {
+            id: id.into(),
+            assigns: Default::default(),
+            presence: None,
+        };
+        if let Some(subject) = subject {
+            user.assigns.insert(SUBJECT_ASSIGN.into(), subject.into());
+        }
+        user
+    }
+
+    #[tokio::test]
+    async fn two_subjects_on_one_channel_name_neither_take_nor_detach_the_other() {
+        let channel = "/conversation/shared";
+        let calls = Calls::default();
+        let mallory = user("m1", Some("mallory"));
+        let alice = user("a1", Some("alice"));
+        calls.attach(key("mallory"), attached("m1")).await.unwrap();
+        calls.attach(key("alice"), attached("a1")).await.unwrap();
+        assert!(calls.commands_of(channel, &alice).await.is_some());
+        assert!(calls
+            .commands_of(channel, &user("m1", Some("alice")))
+            .await
+            .is_none());
+        calls.detach(channel, &mallory).await;
+        assert!(!calls.contains(&key("mallory")).await);
+        assert!(calls.commands_of(channel, &alice).await.is_some());
+        calls.detach(channel, &user("m1", Some("alice"))).await;
+        calls.detach(channel, &user("a1", None)).await;
+        assert!(calls.contains(&key("alice")).await);
     }
 }

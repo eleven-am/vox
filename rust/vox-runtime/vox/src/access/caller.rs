@@ -2,7 +2,7 @@
 
 use std::{fmt, net::IpAddr, time::SystemTime};
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use isis_sdk::{Caller, Credential, SubjectKind};
 
 use super::{deadline::STREAM_CAP, Access, Deadline, Mode, Scope};
@@ -98,11 +98,7 @@ impl Access {
     /// a missing or invalid assertion, [`Refusal::UntrustedSource`] for an
     /// untrusted peer, and [`Refusal::KeysUnavailable`] while the keys are
     /// not loaded.
-    pub async fn verify(
-        &self,
-        headers: &HeaderMap,
-        peer: Option<IpAddr>,
-    ) -> Result<Caller, Refusal> {
+    async fn verify(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> Result<Caller, Refusal> {
         let Mode::Isis { gate, .. } = &*self.mode else {
             return Ok(Caller::new(
                 OPEN_SUBJECT,
@@ -111,9 +107,9 @@ impl Access {
             ));
         };
         gate.verify_from_peer(headers, peer).await.map_err(|error| {
-            let refusal = match gate.refusal(&error).status.as_u16() {
-                503 => Refusal::KeysUnavailable,
-                403 => Refusal::UntrustedSource,
+            let refusal = match gate.refusal(&error).status {
+                StatusCode::SERVICE_UNAVAILABLE => Refusal::KeysUnavailable,
+                StatusCode::FORBIDDEN => Refusal::UntrustedSource,
                 _ => Refusal::Unauthenticated,
             };
             tracing::debug!(%error, "ISIS credential refused");
@@ -123,7 +119,7 @@ impl Access {
 
     /// Checks that `caller` holds `scope`. An open server grants every scope.
     /// Fails with [`Refusal::MissingScope`] otherwise.
-    pub fn require(&self, caller: &Caller, scope: Scope) -> Result<(), Refusal> {
+    fn require(&self, caller: &Caller, scope: Scope) -> Result<(), Refusal> {
         match &*self.mode {
             Mode::Open => Ok(()),
             Mode::Isis { .. } if caller.has_scope(scope.name()) => Ok(()),

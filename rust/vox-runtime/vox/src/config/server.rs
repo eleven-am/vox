@@ -4,7 +4,7 @@
 use std::{error::Error, path::PathBuf, str::FromStr};
 
 use isis_sdk::IpPrefix;
-use vox::access::{Access, Settings, DEFAULT_ISSUER};
+use vox::access::{Access, Admission, Settings, DEFAULT_ISSUER};
 use vox_tts::ChatterboxConfig;
 
 use super::{cli::Serve, cli::ServeArgs, rtc, Environment};
@@ -69,10 +69,7 @@ impl Server {
             Some(value) => vox::http::parse_upload_limit(&value)?,
             None => vox::http::DEFAULT_UPLOAD_BYTES,
         };
-        environment.reject_retired(
-            &["VOX_API_KEY"],
-            "set VOX_ISIS_AUDIENCE to require ISIS identities",
-        )?;
+        environment.reject_retired(&["VOX_API_KEY"], api_key_replacement(environment))?;
         let cors_origins = environment.unicode("VOX_CORS_ORIGINS").unwrap_or_default();
         vox::http::check_cors_origins(&cors_origins)?;
         let access = access(environment, &cors_origins, flags.http.ip().is_loopback())?;
@@ -132,23 +129,42 @@ fn access(
     };
     let settings = Settings {
         issuer: issuer.unwrap_or_else(|| DEFAULT_ISSUER.into()),
-        audience,
-        trusted_proxies,
-        session_origins: cors_origins
-            .split(',')
-            .map(str::trim)
-            .filter(|origin| !origin.is_empty())
-            .map(str::to_owned)
-            .collect(),
+        admission: Admission {
+            audience,
+            trusted_proxies,
+            session_origins: cors_origins
+                .split(',')
+                .map(str::trim)
+                .filter(|origin| !origin.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        },
     };
     Ok(Access::connect(&settings)?)
 }
 
+/// What an operator who still sets `VOX_API_KEY` should do instead.
+fn api_key_replacement(environment: &Environment) -> &'static str {
+    match nonblank(environment, "VOX_ISIS_AUDIENCE") {
+        Ok(Some(_)) => "remove it, since VOX_ISIS_AUDIENCE already requires ISIS identities",
+        _ => "set VOX_ISIS_AUDIENCE to require ISIS identities",
+    }
+}
+
+/// The networks of a comma-separated list, ignoring blank entries. Fails for
+/// an entry that is not a network and for a list naming none.
 fn trusted_proxies(list: &str) -> Result<Vec<IpPrefix>, Box<dyn Error>> {
-    list.split(',')
-        .map(|network| IpPrefix::from_str(network.trim()))
-        .collect::<Result<_, _>>()
-        .map_err(|error| format!("Invalid VOX_ISIS_TRUSTED_PROXIES: {error}").into())
+    let networks = list
+        .split(',')
+        .map(str::trim)
+        .filter(|network| !network.is_empty())
+        .map(IpPrefix::from_str)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Invalid VOX_ISIS_TRUSTED_PROXIES: {error}"))?;
+    if networks.is_empty() {
+        return Err("Invalid VOX_ISIS_TRUSTED_PROXIES: no network is named".into());
+    }
+    Ok(networks)
 }
 
 fn nonblank(environment: &Environment, name: &str) -> Result<Option<String>, Box<dyn Error>> {
@@ -186,7 +202,7 @@ fn voice_directory(
         access.check_voice_storage(true)?;
         return Ok(Some(directory.into()));
     }
-    if !access.is_enforced() {
+    if !access.may_store_voices() {
         return Ok(None);
     }
     let home = environment

@@ -84,8 +84,8 @@ pub async fn serve_with_rtc(
 /// Serves every gRPC service, including RTC, on `listener` with the given
 /// upload limit. Once `shutdown` fires the server stops accepting
 /// connections, response streams still open after the stream grace period
-/// end with `UNAVAILABLE`, and the call returns when the connections close. Fails at once when voice
-/// storage is on without ISIS.
+/// end with `UNAVAILABLE`, and the call returns when the connections close.
+/// Fails at once when voice storage is on without ISIS.
 pub async fn serve_with_rtc_upload_limit(
     vox: Arc<Vox>,
     smart_turn: SmartTurn,
