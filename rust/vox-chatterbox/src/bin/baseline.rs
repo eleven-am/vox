@@ -61,7 +61,7 @@ async fn benchmark<A: Synthesizer>(
             language: Some("en".into()),
             generation: Default::default(),
         };
-        let output_audio = tts.from_text(request, text.into())?;
+        let output_audio = tts.synthesize_text(request, text.into())?;
         let (first, full, samples) =
             tokio::time::timeout(Duration::from_secs(120), collect(output_audio, start)).await??;
         record(arm, output, run, case, first, full, &samples)?;

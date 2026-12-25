@@ -167,7 +167,7 @@ fn realtime_fixture_frame(packet: &[u8], mixed: Option<usize>) -> wire::stream_i
                 },
             )
             .unwrap();
-            for sample in packet.chunks_exact(2) {
+            for sample in packet.as_chunks::<2>().0 {
                 writer
                     .write_sample(i16::from_le_bytes([sample[0], sample[1]]))
                     .unwrap();
@@ -180,7 +180,9 @@ fn realtime_fixture_frame(packet: &[u8], mixed: Option<usize>) -> wire::stream_i
         }
         Some(1) => Msg::Audio(wire::AudioFrame {
             pcm16: packet
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .flat_map(|sample| {
                     [
                         sample[0], sample[1], sample[0], sample[1], sample[0], sample[1],

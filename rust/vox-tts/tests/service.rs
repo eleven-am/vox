@@ -118,7 +118,7 @@ async fn reply_spans_carry_source_text_and_exact_pcm_boundaries() {
     )
     .unwrap();
     let mut stream = tts
-        .from_text(request(), "First sentence. Second sentence.".into())
+        .synthesize_text(request(), "First sentence. Second sentence.".into())
         .unwrap();
     let mut samples = 0;
     for (source, end) in [("First sentence. ", 12_288), ("Second sentence.", 24_576)] {
@@ -210,7 +210,7 @@ async fn slow_reader_does_not_hold_gpu_and_drop_discards_remaining_text() {
     )
     .unwrap();
     let output = tts
-        .from_text(request(), "First sentence. Second sentence.".into())
+        .synthesize_text(request(), "First sentence. Second sentence.".into())
         .unwrap();
     timeout(Duration::from_secs(3), async {
         while calls.load(Ordering::SeqCst) != 1 {
@@ -253,7 +253,7 @@ async fn preset_errors_and_worker_failure_do_not_fabricate_audio() {
     let mut invalid = request();
     invalid.voice = Voice::Preset("missing".into());
     assert!(matches!(tts.open(invalid), Err(Error::Unsupported(_))));
-    let mut output = tts.from_text(request(), "Hello.".into()).unwrap();
+    let mut output = tts.synthesize_text(request(), "Hello.".into()).unwrap();
     assert!(matches!(
         output.next_event().await,
         Ok(Some(Event::SpanStarted { .. }))

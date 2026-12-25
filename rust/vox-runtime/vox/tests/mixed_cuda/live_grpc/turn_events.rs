@@ -100,12 +100,12 @@ pub(crate) async fn read_turn_events(replies: &mut Replies, deadline: Instant) -
             Reply::TurnPreview(event) if events.finals.is_empty() => {
                 events.previews.insert(event.preview_id, event.transcript);
             }
-            Reply::TurnPreviewRevoked(event) if events.finals.is_empty() => {
-                if events.previews.contains_key(&event.preview_id) {
-                    events
-                        .previews_revoked_before_final
-                        .insert(event.preview_id);
-                }
+            Reply::TurnPreviewRevoked(event)
+                if events.finals.is_empty() && events.previews.contains_key(&event.preview_id) =>
+            {
+                events
+                    .previews_revoked_before_final
+                    .insert(event.preview_id);
             }
             _ => (),
         }

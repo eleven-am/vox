@@ -44,7 +44,7 @@ impl Vox {
             .select_requested_model(&req.model, Kind::Tts)
             .map_err(Error::ModelSelection)?;
         self.tts
-            .from_article(
+            .synthesize_article(
                 model,
                 &req.voice,
                 &req.language,

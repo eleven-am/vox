@@ -46,7 +46,9 @@ impl Input {
         let packet_bytes = (rate as usize / 5) * 2;
         for bytes in data.chunks(packet_bytes) {
             let samples: Vec<_> = bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
                 .collect();
             self.input.send_pcm16_at_rate(&samples, rate).await?;
@@ -86,7 +88,7 @@ impl Input {
         }
         let samples = opus.decode(data)?;
         self.input
-            .send_pcm16_at_rate(&samples, vox_stt::SAMPLE_RATE)
+            .send_pcm16_at_rate(samples, vox_stt::SAMPLE_RATE)
             .await?;
         Ok(())
     }

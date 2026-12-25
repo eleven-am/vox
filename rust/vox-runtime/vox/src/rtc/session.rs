@@ -161,7 +161,7 @@ impl Session {
                 },
                 _ = browser_writable.tick(), if self.browser.has_backlog() => self.browser.flush().await?,
                 event = self.conversation.next_event() => match event {
-                    LinkEvent::Event(event) => self.conversation_event(event).await?,
+                    LinkEvent::Event(event) => self.conversation_event(*event).await?,
                     LinkEvent::Ended(result) => {
                         result?;
                         while let Some(event) = self.conversation.queued_event() {

@@ -84,14 +84,16 @@ impl Playout {
 
     /// Queues a reply audio packet; packets of an earlier reply are dropped.
     pub(in crate::rtc) fn enqueue(&self, audio: wire::ConversationAudioDelta) -> Result<(), Error> {
-        if audio.sample_rate != RATE || audio.audio.len() % 2 != 0 {
+        if audio.sample_rate != RATE || !audio.audio.len().is_multiple_of(2) {
             return Err(Error::Invalid(
                 "RTC playout requires 48 kHz mono PCM".into(),
             ));
         }
         let samples = audio
             .audio
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| i16::from_le_bytes([pair[0], pair[1]]));
         let mut queue = self
             .state

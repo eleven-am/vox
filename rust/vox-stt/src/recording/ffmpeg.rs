@@ -150,8 +150,8 @@ impl RecordingDecoder {
             }
             let total = n + remainder;
             let full_bytes = total / 4 * 4;
-            for bytes in self.bytes[..full_bytes].chunks_exact(4) {
-                let sample = f32::from_le_bytes(bytes.try_into().unwrap());
+            for bytes in self.bytes[..full_bytes].as_chunks::<4>().0 {
+                let sample = f32::from_le_bytes(*bytes);
                 if !sample.is_finite() {
                     return Err(Error::InvalidAudio("non-finite sample in recording"));
                 }

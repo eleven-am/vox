@@ -127,7 +127,7 @@ done
         generation: Default::default(),
     };
     let first = tts
-        .from_text(request.clone(), "First request.".into())
+        .synthesize_text(request.clone(), "First request.".into())
         .unwrap();
     timeout(Duration::from_secs(8), async {
         while !directory.path().join("starts").exists() {
@@ -160,7 +160,7 @@ done
     assert!(!tts.evict_idle().await.unwrap());
     drop(first);
     let mut second = tts
-        .from_text(request.clone(), "Second request.".into())
+        .synthesize_text(request.clone(), "Second request.".into())
         .unwrap();
     let completed = timeout(Duration::from_secs(8), async {
         while let Some(event) = second.next_event().await.unwrap() {
@@ -180,7 +180,7 @@ done
     assert!(tts.evict_idle().await.unwrap());
     assert!(tts.resident_worker(false).is_none());
     assert!(!tts.evict_idle().await.unwrap());
-    let mut after_idle = tts.from_text(request, "After idle.".into()).unwrap();
+    let mut after_idle = tts.synthesize_text(request, "After idle.".into()).unwrap();
     timeout(Duration::from_secs(8), async {
         while after_idle.next_event().await.unwrap().is_some() {}
     })

@@ -11,6 +11,8 @@ from fit_endpoint import (
     clips_are_disjoint,
     earliest_release,
     f32,
+    f32_literal,
+    f64_literal,
     fit,
     labeled_pauses,
     load_evidence,
@@ -203,6 +205,19 @@ class FitTests(unittest.TestCase):
         result = rust_source(model, report["max_resume_risk"])
         self.assertIn("pub(crate) const MAX_RESUME_RISK: f32", result)
         self.assertIn("pub(crate) fn risk(", result)
+
+
+class RustLiteralTest(unittest.TestCase):
+    def test_literals_are_the_shortest_that_parse_back_to_the_value(self):
+        self.assertEqual(f64_literal(-2.08311157721980944e00), "-2.0831115772198094")
+        self.assertEqual(float(f64_literal(0.1 + 0.2)), 0.1 + 0.2)
+        self.assertEqual(f64_literal(2.0), "2.0")
+        risk = f32(3.30540715367533267e-05)
+        self.assertEqual(f32(float(f32_literal(risk))), risk)
+        self.assertEqual(f32_literal(risk), "3.305407e-05")
+        with self.assertRaises(ValueError):
+            f64_literal(math.inf)
+        self.assertEqual(f32_literal(f32(1.0)), "1.0")
 
 
 if __name__ == "__main__":

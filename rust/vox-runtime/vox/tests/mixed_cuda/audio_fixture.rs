@@ -32,7 +32,9 @@ pub(crate) fn to_pcm(speech: &PathBuf) -> Vec<i16> {
     assert!(!result.stdout.is_empty());
     result
         .stdout
-        .chunks_exact(2)
-        .map(|pair| i16::from_le_bytes(pair.try_into().unwrap()))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| i16::from_le_bytes(*pair))
         .collect()
 }

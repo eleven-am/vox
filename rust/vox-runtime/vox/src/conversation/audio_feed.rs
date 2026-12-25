@@ -42,14 +42,16 @@ impl AudioFeed {
             return Err("PCM sample rate must match session_update");
         }
         if packet.pcm16.is_empty()
-            || packet.pcm16.len() % 2 != 0
+            || !packet.pcm16.len().is_multiple_of(2)
             || packet.pcm16.len() > sample_rate as usize * 2 / 5
         {
             return Err("expected a complete PCM16 packet of at most 200 ms");
         }
         Ok(packet
             .pcm16
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|p| i16::from_le_bytes([p[0], p[1]]))
             .collect())
     }

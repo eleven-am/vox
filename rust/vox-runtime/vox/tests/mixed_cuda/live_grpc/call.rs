@@ -119,8 +119,10 @@ pub(crate) async fn capture_audio(replies: &mut Replies, at_least: usize) -> (St
             pcm.extend(
                 event
                     .audio
-                    .chunks_exact(2)
-                    .map(|p| i16::from_le_bytes([p[0], p[1]])),
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| i16::from_le_bytes(*pair)),
             );
             if pcm.len() >= at_least && pcm.iter().any(|sample| sample.unsigned_abs() >= 32) {
                 return (response.unwrap(), pcm);
