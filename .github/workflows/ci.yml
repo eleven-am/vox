@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      page: ${{ steps.filter.outputs.page }}
+      python_image: ${{ steps.filter.outputs.python_image }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'push'
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Select the tiers this change touches
+        id: filter
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d
+        with:
+          base: ${{ github.event_name == 'push' && github.ref || '' }}
+          filters: |
+            rust:
+              - 'rust/**'
+              - 'proto/vox.proto'
+              - 'src/vox/streaming/assets/silero_vad.onnx'
+              - 'experiments/speech-cuda/fetch-model.sh'
+              - 'experiments/speech-cuda/turn-replay/fixtures.json'
+              - 'LICENSE'
+              - '.github/workflows/ci.yml'
+              - '.github/workflows/rust.yml'
+            page:
+              - 'examples/rtc-browser-client/**'
+              - 'examples/*rust_mic_echo.py'
+              - 'experiments/speech-cuda/vox-compare/**'
+              - 'proto/vox.proto'
+              - 'src/vox/__init__.py'
+              - 'src/vox/grpc/**'
+              - '.github/workflows/ci.yml'
+              - '.github/workflows/page.yml'
+            python_image:
+              - 'Dockerfile'
+              - 'Dockerfile.spark'
+              - 'docker/**'
+              - 'pyproject.toml'
+              - 'uv.lock'
+              - 'src/**'
+              - 'README.md'
+              - '.github/workflows/ci.yml'
+              - '.github/workflows/docker-build.yml'
+
+  rust:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' && !github.event.pull_request.draft
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/rust.yml
+
+  page:
+    needs: changes
+    if: needs.changes.outputs.page == 'true' && !github.event.pull_request.draft
+    uses: ./.github/workflows/page.yml
+
+  python-image:
+    needs: changes
+    if: needs.changes.outputs.python_image == 'true' && github.event_name == 'pull_request' && !github.event.pull_request.draft
+    uses: ./.github/workflows/docker-build.yml
+
+  ci-ok:
+    if: always()
+    needs: [changes, rust, page, python-image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Pass only when every tier passed or was not needed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          DRAFT: ${{ github.event.pull_request.draft || false }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS"
+          if [[ "$DRAFT" == true ]]; then
+            echo 'A draft runs no tiers, so it cannot pass ci-ok; mark it ready for review' >&2
+            exit 1
+          fi
+          jq -e 'all(.[]; .result == "success" or .result == "skipped")' <<< "$RESULTS" > /dev/null

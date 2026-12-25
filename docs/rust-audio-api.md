@@ -14,7 +14,10 @@ and [Dockerfile](../rust/Dockerfile). Every push to `main` and every pull reques
 that touches the server checks formatting and clippy; a pull request then builds
 the `release` target once for amd64, which runs the tests and checks the model
 bundle, and checks that the GPU acceptance test binaries and the Chatterbox
-worker build. The publishable test images are built on a manual run. The serving targets differ
+worker build. The publishable test images are built on a manual run. The
+[CI workflow](../.github/workflows/ci.yml) decides which of these tiers a change
+needs and reports one `ci-ok` check, which passes only when every needed tier
+passed. The serving targets differ
 in packaging, not in the server or its HTTP, gRPC and WebRTC contracts:
 
 | Target | Use |

@@ -1,25 +1,12 @@
 name: Python image build check
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "Dockerfile"
-      - "Dockerfile.spark"
-      - "docker/**"
-      - "pyproject.toml"
-      - "uv.lock"
-      - "src/**"
-      - "README.md"
-      - ".github/workflows/docker-build.yml"
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
 
 jobs:
   lean:
