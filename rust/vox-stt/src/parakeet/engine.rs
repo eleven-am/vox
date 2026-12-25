@@ -29,7 +29,6 @@ fn model_asset(directory: &Path, filename: &str) -> Result<String> {
 
 /// Loads Parakeet on `device`, proves its placement on the GPU, and checks it
 /// transcribes the warm-up speech and a maximum-size window.
-
 pub(super) fn load(
     directory: &Path,
     warmup: &Path,

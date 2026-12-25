@@ -68,7 +68,7 @@ pub(crate) async fn synthesize(vox: &Vox, usage: Usage, text: String) -> Duratio
     let start = Instant::now();
     let mut stream = vox
         .kokoro()
-        .from_text(
+        .synthesize_text(
             Request {
                 usage,
                 voice: Voice::Default,

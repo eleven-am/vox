@@ -29,7 +29,7 @@ pub(super) struct ConversationLink {
 /// What the conversation produced for the session loop.
 pub(super) enum LinkEvent {
     /// A conversation event.
-    Event(Event),
+    Event(Box<Event>),
     /// The conversation ended, cleanly or with its failure.
     Ended(Result<(), Error>),
 }
@@ -107,7 +107,7 @@ impl ConversationLink {
     /// The next conversation event, or the conversation's end.
     pub(super) async fn next_event(&mut self) -> LinkEvent {
         tokio::select! {
-            Some(event) = self.events.recv() => LinkEvent::Event(event),
+            Some(event) = self.events.recv() => LinkEvent::Event(Box::new(event)),
             Some(result) = self.task.join_next(), if !self.task.is_empty() => {
                 LinkEvent::Ended(
                     result

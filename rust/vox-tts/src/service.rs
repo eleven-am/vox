@@ -171,12 +171,12 @@ impl<A: Synthesizer> Tts<A> {
     }
 
     /// Synthesizes `text` in one request of up to 1 MiB.
-    pub fn from_text(&self, request: Request, text: String) -> Result<Synthesis> {
-        self.from_shared_text(Arc::new(request), text)
+    pub fn synthesize_text(&self, request: Request, text: String) -> Result<Synthesis> {
+        self.synthesize_shared_text(Arc::new(request), text)
     }
 
     /// Synthesizes shared-request `text` in one request of up to 1 MiB.
-    pub fn from_shared_text(&self, request: Arc<Request>, text: String) -> Result<Synthesis> {
+    pub fn synthesize_shared_text(&self, request: Arc<Request>, text: String) -> Result<Synthesis> {
         if text.len() > MAX_INLINE_BYTES || !text.graphemes(true).all(valid_input) {
             return Err(Error::Invalid(
                 "invalid or oversized inline text; use streaming for long inputs",

@@ -72,8 +72,10 @@ fn serve(
         input.read_exact(&mut pcm).map_err(Error::Resource)?;
         audio.clear();
         audio.extend(
-            pcm.chunks_exact(4)
-                .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap())),
+            pcm.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| f32::from_le_bytes(*bytes)),
         );
         let reply = match transcribe(&audio) {
             Ok(output) => Reply::Output { output },

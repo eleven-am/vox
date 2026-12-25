@@ -200,7 +200,9 @@ fn reply_request() -> Request {
 async fn synthesized_after_recovery(tts: &Tts<Kokoro>) {
     timeout(Duration::from_secs(5), async {
         loop {
-            let mut reply = tts.from_text(reply_request(), "Hello.".into()).unwrap();
+            let mut reply = tts
+                .synthesize_text(reply_request(), "Hello.".into())
+                .unwrap();
             loop {
                 match reply.next_event().await {
                     Ok(Some(Event::Completed { .. })) | Ok(None) => return,
@@ -217,7 +219,7 @@ async fn synthesized_after_recovery(tts: &Tts<Kokoro>) {
 }
 
 async fn failed_reply(tts: &Tts<Kokoro>, request: Request) -> Error {
-    let mut reply = tts.from_text(request, "Hello.".into()).unwrap();
+    let mut reply = tts.synthesize_text(request, "Hello.".into()).unwrap();
     timeout(Duration::from_secs(5), async {
         loop {
             match reply.next_event().await {

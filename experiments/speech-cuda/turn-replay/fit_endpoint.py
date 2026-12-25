@@ -431,15 +431,36 @@ def select_latency_policy(baseline, baseline_threshold, fitted, calibration, add
     }
 
 
+def f64_literal(value):
+    """The shortest Rust literal that parses to the f64 `value`."""
+    return float_literal(repr(float(value)))
+
+
+def f32_literal(value):
+    """The shortest Rust literal that parses to the f32 nearest `value`."""
+    target = f32(value)
+    for digits in range(1, 10):
+        text = f"{value:.{digits}g}"
+        if f32(float(text)) == target:
+            return float_literal(text)
+    raise ValueError(f"no f32 literal round-trips {value!r}")
+
+
+def float_literal(text):
+    if not math.isfinite(float(text)):
+        raise ValueError(f"no Rust literal for the non-finite value {text}")
+    return text if any(mark in text for mark in ".eE") else f"{text}.0"
+
+
 def rust_source(model, threshold):
-    prior = "\n".join(f"    {value:.17e}," for value in model.prior)
+    prior = "\n".join(f"    {f64_literal(value)}," for value in model.prior)
     return f"""const PRIOR: [f64; 5] = [
 {prior}
 ];
-const LOG_SCALE: f64 = {model.log_scale:.17e};
-const LOG_SHAPE: f64 = {model.log_shape:.17e};
+const LOG_SCALE: f64 = {f64_literal(model.log_scale)};
+const LOG_SHAPE: f64 = {f64_literal(model.log_shape)};
 
-pub(crate) const MAX_RESUME_RISK: f32 = {threshold:.17e};
+pub(crate) const MAX_RESUME_RISK: f32 = {f32_literal(threshold)};
 
 pub(crate) fn risk(
     smart_turn_score: f32,

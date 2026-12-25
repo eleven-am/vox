@@ -48,7 +48,7 @@ impl Input {
     ) -> Result<Vec<f32>> {
         match self {
             Self::Pcm16 { rate, normalizer } => {
-                if data.len() % 2 != 0 {
+                if !data.len().is_multiple_of(2) {
                     return Err(Error::InvalidAudio(
                         "expected complete PCM16 samples in each frame",
                     ));
@@ -57,8 +57,10 @@ impl Input {
                     return Err(Error::InvalidAudio("PCM frame exceeds its duration limit"));
                 }
                 let pcm: Vec<_> = data
-                    .chunks_exact(2)
-                    .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| i16::from_le_bytes(*pair))
                     .collect();
                 Ok(normalizer.normalize(&pcm, false))
             }

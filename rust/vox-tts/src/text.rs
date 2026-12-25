@@ -151,7 +151,7 @@ fn word_boundary(text: &str, minimum: usize) -> Option<usize> {
                 && !symbol.contains(['\u{a0}', '\u{202f}']))
             .then_some(end)
         })
-        .last()
+        .next_back()
 }
 
 fn ends_sentence(text: &str) -> bool {

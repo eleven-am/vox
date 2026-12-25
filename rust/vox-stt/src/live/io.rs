@@ -104,7 +104,7 @@ impl LiveInput {
         let channels = self.format.channels as usize;
         if !(8_000..=48_000).contains(&rate)
             || interleaved.is_empty()
-            || interleaved.len() % channels != 0
+            || !interleaved.len().is_multiple_of(channels)
             || interleaved.len() / channels > rate as usize * MAX_PACKET_MS / 1000
         {
             return Err(Error::InvalidAudio(

@@ -76,8 +76,10 @@ impl Worker {
             return Err(error);
         }
         Ok(bytes
-            .chunks_exact(4)
-            .map(|sample| f32::from_le_bytes(sample.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|sample| f32::from_le_bytes(*sample))
             .collect())
     }
 

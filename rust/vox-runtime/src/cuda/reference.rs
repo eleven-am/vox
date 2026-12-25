@@ -154,8 +154,10 @@ pub fn read_reference_request(reader: &mut impl BufRead) -> io::Result<Option<Re
     let mut bytes = vec![0; header.sample_count * 4];
     reader.read_exact(&mut bytes)?;
     let samples: Vec<_> = bytes
-        .chunks_exact(4)
-        .map(|pcm| f32::from_le_bytes(pcm.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|pcm| f32::from_le_bytes(*pcm))
         .collect();
     validate_reference(header.sample_rate, &samples)?;
     Ok(Some(ReferenceRequest {

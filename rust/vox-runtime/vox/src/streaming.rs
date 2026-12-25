@@ -106,7 +106,7 @@ pub(crate) fn validate_pcm_frame(
     if bytes == 0 {
         return Ok(configured_rate);
     }
-    if !(8_000..=48_000).contains(&rate) || bytes % 2 != 0 || bytes > rate as usize * 4 {
+    if !(8_000..=48_000).contains(&rate) || !bytes.is_multiple_of(2) || bytes > rate as usize * 4 {
         return Err(speech::Error::Invalid(
             "Expected complete PCM16 frames at 8–48 kHz, at most two seconds per message",
         ));

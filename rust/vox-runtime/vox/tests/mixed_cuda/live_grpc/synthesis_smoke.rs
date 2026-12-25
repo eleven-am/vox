@@ -121,8 +121,10 @@ async fn observe_playout(replies: &mut Replies, generation: &str) -> Playout {
                 playout.observe(now, event.audio.len() / 2);
                 playout.has_speech |= event
                     .audio
-                    .chunks_exact(2)
-                    .any(|sample| i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs() >= 32);
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .any(|sample| i16::from_le_bytes(*sample).unsigned_abs() >= 32);
             }
             Reply::ResponseDone(event) => {
                 assert_eq!(event.generation_id, generation);

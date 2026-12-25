@@ -149,9 +149,10 @@ impl Segmenter {
         let mut pending = std::mem::take(&mut self.pending);
         pending.extend(audio);
         let mut events = Vec::new();
-        let processed = pending.len() / VAD_FRAME * VAD_FRAME;
         let next_frame_start = self.real_samples - pending.len() as u64;
-        for (index, frame) in pending[..processed].chunks_exact(VAD_FRAME).enumerate() {
+        let (frames, _) = pending.as_chunks::<VAD_FRAME>();
+        let processed = frames.len() * VAD_FRAME;
+        for (index, frame) in frames.iter().enumerate() {
             let cursor = next_frame_start + ((index + 1) * VAD_FRAME) as u64;
             self.accept_frame(frame, cursor, &mut events)?;
         }

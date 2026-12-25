@@ -2,17 +2,17 @@
 //! history into the risk that the speaker resumes.
 
 const PRIOR: [f64; 5] = [
-    -2.08311157721980944e+00,
-    -1.55954900277685016e+00,
-    -5.18560177146782819e-01,
-    -3.70944971617292785e-01,
-    5.65249486000840240e-01,
+    -2.0831115772198094,
+    -1.5595490027768502,
+    -0.5185601771467828,
+    -0.3709449716172928,
+    0.5652494860008402,
 ];
-const LOG_SCALE: f64 = -3.67574193788176906e-01;
-const LOG_SHAPE: f64 = 2.29266070092998575e+00;
+const LOG_SCALE: f64 = -0.3675741937881769;
+const LOG_SHAPE: f64 = 2.2926607009299858;
 
 /// The largest resume risk at which a pause ends the turn.
-pub(crate) const MAX_RESUME_RISK: f32 = 3.30540715367533267e-05;
+pub(crate) const MAX_RESUME_RISK: f32 = 3.305407e-05;
 
 /// The calibrated probability that the speaker resumes after a pause that
 /// has lasted `pause_samples`.

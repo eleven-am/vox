@@ -119,7 +119,6 @@ impl Narration<'_> {
                         break;
                     }
                     Some(SynthesisEvent::SpanStarted { .. } | SynthesisEvent::SpanSized { .. }) => {
-                        ()
                     }
                     _ => return Err(Error::Internal),
                 }

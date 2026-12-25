@@ -152,6 +152,25 @@ impl ProcessIdentity {
     }
 }
 
+/// The value of the `name` field of a `/proc/<pid>/status` text, given in kB,
+/// converted to bytes.
+pub fn status_kib(status: &str, name: &str) -> Option<u64> {
+    let value = status.lines().find_map(|line| line.strip_prefix(name))?;
+    let mut fields = value.split_whitespace();
+    let kib = fields.next()?.parse::<u64>().ok()?;
+    (fields.next()? == "kB").then_some(kib.checked_mul(1024)?)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn start_ticks(stat: &str) -> Option<u64> {
+    let (_, values) = stat.rsplit_once(") ")?;
+    let mut values = values.split_whitespace();
+    if matches!(values.next()?, "Z" | "X" | "x") {
+        return None;
+    }
+    values.nth(18)?.parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,23 +224,4 @@ mod tests {
         child.kill().await.unwrap();
         assert!(presence.snapshot(false).is_none());
     }
-}
-
-/// The value of the `name` field of a `/proc/<pid>/status` text, given in kB,
-/// converted to bytes.
-pub fn status_kib(status: &str, name: &str) -> Option<u64> {
-    let value = status.lines().find_map(|line| line.strip_prefix(name))?;
-    let mut fields = value.split_whitespace();
-    let kib = fields.next()?.parse::<u64>().ok()?;
-    (fields.next()? == "kB").then_some(kib.checked_mul(1024)?)
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn start_ticks(stat: &str) -> Option<u64> {
-    let (_, values) = stat.rsplit_once(") ")?;
-    let mut values = values.split_whitespace();
-    if matches!(values.next()?, "Z" | "X" | "x") {
-        return None;
-    }
-    values.nth(18)?.parse().ok()
 }
