@@ -23,3 +23,4 @@ Startup tests the known transcript and checks ORT placement for the encoder, dec
 ## Verification
 
 The [combined Rust Vox build](../Dockerfile) runs workspace tests and checks startup without an NVIDIA device. It does not publish an image or touch a deployed instance. With its pinned CUDA runtime, FFmpeg and `prlimit`, set `VOX_STT_CUDA_TEST_ASSETS` to the verified Parakeet fixture directory and run `cargo test -p vox-stt --release --test cuda -- --ignored --test-threads=1 --nocapture` on an isolated GPU. The public Sherpa sample covers two live sessions, a multibuffer file, overload, end-of-stream, shutdown, and a paced continuation. For the command and asset settings for the two-model acceptance run, see the [Rust Vox guide](../vox-tts/README.md). The mixed-load test now feeds paced audio and requires a silence-delimited completion before closing input. Its timing starts at the fixture's audio end, not a hand-labeled last word.
+
