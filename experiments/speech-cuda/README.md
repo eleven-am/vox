@@ -16,11 +16,11 @@ The probe reports model load, first inference, and the median of ten warm runs b
 
 ## Integrated Vox tests
 
-The [Rust Vox workflow](../../.github/workflows/rust-stt.yml) builds `live-grpc-test`
+The [Rust Vox workflow](../../.github/workflows/rust.yml) builds `live-grpc-test`
 once per replay run. The [Python/Rust replay client](vox-compare/README.md) layers
-onto that tested image; it does not rebuild the server separately. On pushes to
-`codex/rust-turn-replay`, CI validates both paths without publishing. A manual
-run with no inputs runs the core checks only. Select at most one isolated
+onto that tested image; it does not rebuild the server separately. Both are built
+only on a manual run that selects them. A manual run with no inputs runs the core
+checks only. Select at most one isolated
 operation and dispatch it from `codex/rust-turn-replay`. `publish_live_grpc_v2` and
 `publish_vox_comparison` keep their separate test tags; `prepare_rtc_sdk_binary`
 stages a checksummed Linux binary without building replay images or publishing

@@ -22,6 +22,7 @@ jobs:
   version:
     name: Resolve tag
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     outputs:
       tag: ${{ steps.version.outputs.tag }}
     steps:
@@ -64,6 +65,7 @@ jobs:
     name: Build ${{ matrix.image }} (${{ matrix.arch }})
     needs: version
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     continue-on-error: ${{ matrix.experimental || false }}
     strategy:
       fail-fast: false
@@ -178,6 +180,7 @@ jobs:
     name: Publish ${{ matrix.image }} manifest
     needs: [version, build]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     continue-on-error: ${{ matrix.experimental || false }}
     strategy:
       fail-fast: false
@@ -221,10 +224,14 @@ jobs:
           SUFFIX: ${{ matrix.tag_suffix }}
           MOVING: ${{ matrix.moving_tag }}
         run: |
+          sources=()
+          for digest in *; do
+            sources+=("${IMAGE}@sha256:${digest}")
+          done
           docker buildx imagetools create \
             --tag "${IMAGE}:${TAG}${SUFFIX}" \
             --tag "${IMAGE}:${MOVING}" \
-            $(printf "${IMAGE}@sha256:%s " *)
+            "${sources[@]}"
 
       - name: Inspect manifest
         env:

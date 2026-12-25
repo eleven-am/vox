@@ -85,5 +85,5 @@ Notes:
 
 A tag push (`v*`) triggers `publish-ghcr.yml`, which builds and pushes all four
 tags on native runners (amd64 on `ubuntu-24.04`, arm64 on `ubuntu-24.04-arm`).
-`docker-build.yml` builds every variant without pushing on pull requests and
-main pushes that touch Docker-relevant files.
+`docker-build.yml` builds the lean amd64 image without pushing on pull requests
+that touch Docker-relevant files; a manual run builds every variant.

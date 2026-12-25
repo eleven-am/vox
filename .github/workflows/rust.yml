@@ -3,50 +3,25 @@ name: Rust Vox
 on:
   push:
     branches:
-      - codex/rust-turn-replay
+      - main
     paths:
       - rust/**
       - proto/vox.proto
-      - examples/*rust_mic_echo.py
-      - examples/rtc-browser-client/**
-      - examples/rust-browser-acceptance/**
-      - experiments/speech-cuda/fetch-model.sh
-      - experiments/speech-cuda/rust-turn-fixtures.py
-      - experiments/speech-cuda/vox-compare/**
-      - src/vox/__init__.py
-      - src/vox/core/adapter_runtime.py
-      - src/vox/core/atomic_install.py
-      - src/vox/core/errors.py
-      - src/vox/core/ner.py
-      - src/vox/core/worker_host.py
-      - src/vox/audio/codecs.py
-      - src/vox/audio/resampler.py
-      - src/vox/audio/pipeline.py
-      - src/vox/streaming/codecs.py
-      - src/vox/speech_context/**
-      - .github/workflows/rust-stt.yml
-  pull_request:
-    paths:
-      - rust/**
-      - proto/vox.proto
-      - examples/*rust_mic_echo.py
-      - examples/rtc-browser-client/**
-      - examples/rust-browser-acceptance/**
-      - experiments/speech-cuda/fetch-model.sh
-      - experiments/speech-cuda/vox-compare/**
-      - .github/workflows/rust-stt.yml
-      - src/vox/__init__.py
-      - src/vox/core/adapter_runtime.py
-      - src/vox/core/atomic_install.py
-      - src/vox/core/errors.py
-      - src/vox/core/ner.py
-      - src/vox/core/worker_host.py
-      - src/vox/audio/codecs.py
-      - src/vox/audio/resampler.py
-      - src/vox/audio/pipeline.py
-      - src/vox/streaming/codecs.py
-      - src/vox/speech_context/**
       - src/vox/streaming/assets/silero_vad.onnx
+      - experiments/speech-cuda/fetch-model.sh
+      - experiments/speech-cuda/turn-replay/fixtures.json
+      - LICENSE
+      - .github/workflows/rust.yml
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - rust/**
+      - proto/vox.proto
+      - src/vox/streaming/assets/silero_vad.onnx
+      - experiments/speech-cuda/fetch-model.sh
+      - experiments/speech-cuda/turn-replay/fixtures.json
+      - LICENSE
+      - .github/workflows/rust.yml
   workflow_dispatch:
     inputs:
       publish_live_grpc_v2:
@@ -85,8 +60,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  SHERPA_ARCHIVE: sherpa-onnx-v2.0.3-cuda-12.x-cudnn-9.x-onnxruntime1.28.2-linux-x64-gpu.tar.bz2
+  SHERPA_SHA256: 240afaa2788151d03be43da257c90c95400f298b8bc81e6934534cb97a25b483
+
 jobs:
   dispatch-scope:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -104,42 +88,63 @@ jobs:
             exit 1
           fi
 
-  mic-client:
-    needs: dispatch-scope
-    if: github.event_name != 'workflow_dispatch' || (!inputs.prepare_rtc_sdk_binary && !inputs.publish_rtc_sdk_check)
+  rust-lint:
+    if: ${{ !github.event.pull_request.draft && !inputs.prepare_rtc_sdk_binary && !inputs.publish_rtc_sdk_check }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
+    env:
+      SHERPA_ONNX_LIB_DIR: /opt/sherpa/lib
+      LD_LIBRARY_PATH: /opt/sherpa/lib
+      ORT_LIB_PATH: /opt/sherpa/lib
+      ORT_PREFER_DYNAMIC_LINK: "1"
+      ORT_SKIP_DOWNLOAD: "1"
+      CARGO_BUILD_JOBS: "4"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - name: Install the build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libprotobuf-dev libssl-dev pkg-config protobuf-compiler
+      - name: Prepare the sherpa-onnx directory
+        run: sudo mkdir -p /opt/sherpa && sudo chown "$USER" /opt/sherpa
+      - name: Restore sherpa-onnx
+        id: sherpa
+        uses: actions/cache@v4
         with:
-          python-version: '3.13'
-      - name: Verify the private microphone client
-        env:
-          PYTHONPATH: src
+          path: /opt/sherpa
+          key: sherpa-${{ env.SHERPA_SHA256 }}
+      - name: Fetch sherpa-onnx
+        if: steps.sherpa.outputs.cache-hit != 'true'
         run: |
-          python -m pip install --only-binary=:all: 'grpcio>=1.80.0' 'protobuf>=6.31.1,<7' 'httpx>=0.28,<1'
-          python -B -m unittest discover -s examples -p test_rust_mic_echo.py -v
-      - name: Check the browser test client script
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/${SHERPA_ARCHIVE}" \
+            --output "$RUNNER_TEMP/sherpa.tar.bz2"
+          printf '%s  %s\n' "$SHERPA_SHA256" "$RUNNER_TEMP/sherpa.tar.bz2" | sha256sum -c -
+          tar -xjf "$RUNNER_TEMP/sherpa.tar.bz2" -C /opt/sherpa --strip-components=1
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install 1.99 --profile minimal --component clippy,rustfmt && rustup default 1.99
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            rust -> target
+            rust/vox-chatterbox -> target
+      - name: Check formatting
+        working-directory: rust
         run: |
-          for f in examples/rtc-browser-client/*.js; do
-            module="$RUNNER_TEMP/$(basename "$f" .js).mjs"
-            cp "$f" "$module"
-            node --check "$module"
-          done
-      - name: Verify the isolated comparison job manifests and entrypoints
-        run: |
-          python -B -m unittest discover -s experiments/speech-cuda/vox-compare -p test_job.py -v
-          bash -n experiments/speech-cuda/vox-compare/run.sh
-          bash -n experiments/speech-cuda/vox-compare/serve.sh
+          cargo fmt --all --check
+          (cd vox-chatterbox && cargo fmt --check)
+      - name: Lint the workspace
+        working-directory: rust
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Lint the Chatterbox worker
+        working-directory: rust/vox-chatterbox
+        run: cargo clippy --no-default-features --all-targets --locked -- -D warnings
 
-  build:
-    needs: dispatch-scope
-    if: github.event_name != 'workflow_dispatch' || (!inputs.prepare_rtc_sdk_binary && !inputs.publish_rtc_sdk_check)
+  rust-release:
+    needs: rust-lint
+    if: github.event_name != 'push' && !github.event.pull_request.draft
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -188,8 +193,8 @@ jobs:
           check_worker /usr/local/bin/vox-kokoro-cuda-worker /unused 0 /unused
 
   live-grpc-test-image:
-    if: github.event_name == 'push' || inputs.publish_live_grpc_v2 || inputs.publish_vox_comparison
-    needs: [build, mic-client]
+    if: inputs.publish_live_grpc_v2 || inputs.publish_vox_comparison
+    needs: [dispatch-scope, rust-release]
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
@@ -211,7 +216,7 @@ jobs:
       - name: Verify the replay inputs are usable speech
         run: docker run --rm "$LIVE_IMAGE" check-fixtures
       - name: Build and verify the shared replay client on the tested live image
-        if: github.event_name == 'push' || inputs.publish_vox_comparison
+        if: inputs.publish_vox_comparison
         run: |
           docker build --platform linux/amd64 --build-arg VOX_BENCH_BASE="$LIVE_IMAGE" \
             --tag "$COMPARISON_IMAGE" --file experiments/speech-cuda/vox-compare/Dockerfile .
@@ -230,7 +235,7 @@ jobs:
 
   voice-test:
     if: inputs.publish_voice_test
-    needs: [build]
+    needs: [dispatch-scope, rust-release]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -314,7 +319,7 @@ jobs:
 
   bundled-vox:
     if: inputs.publish_bundled_vox || inputs.measure_bundled_vox
-    needs: [build, mic-client]
+    needs: [dispatch-scope, rust-release]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -393,7 +398,7 @@ jobs:
 
   compatibility-vox:
     if: github.event_name == 'workflow_dispatch' && inputs.publish_compatibility_vox
-    needs: [build, mic-client]
+    needs: [dispatch-scope, rust-release]
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
