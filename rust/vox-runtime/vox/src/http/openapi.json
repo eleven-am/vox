@@ -7,7 +7,7 @@
   },
   "security": [{"isis": []}],
   "x-websocket-paths": {
-    "/v1/socket": "PondSocket signaling and conversation control; open it with the ticket query parameter set to the socket_ticket returned by POST /v1/rtc/sessions",
+    "/v1/socket": "PondSocket signaling and conversation control; open it with the ticket query parameter set to the socket_ticket returned by POST /v1/rtc/sessions or POST /v1/socket/tickets",
     "/v1/audio/stream": "Realtime PCM16 transcription",
     "/v1/audio/transcriptions/stream": "Long-form recording upload and transcription",
     "/v1/audio/speech/stream": "Long-form speech synthesis"
@@ -173,6 +173,14 @@
         "type": "object", "properties": {"browser_events": {"type": ["boolean", "null"]}}
       }}}},
       "responses": {"200": {"description": "Session bootstrap", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RtcSession"}}}}, "default": {"$ref": "#/components/responses/Error"}}
+    }},
+    "/v1/socket/tickets": {"post": {
+      "operationId": "createSocketTicket",
+      "description": "Issue a single-use ticket that opens /v1/socket for this caller, without creating an RTC session. PCM conversations use it to join /conversation/{session_id}.",
+      "responses": {
+        "200": {"description": "Socket ticket", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SocketTicket"}}}},
+        "default": {"$ref": "#/components/responses/Error"}
+      }
     }}
   },
   "components": {
@@ -346,6 +354,12 @@
               }}
             }}
           ]}}
+        }
+      },
+      "SocketTicket": {
+        "type": "object", "required": ["socket_ticket", "socket_ticket_ttl_seconds"],
+        "properties": {
+          "socket_ticket": {"type": "string", "description": "Single-use ticket that opens /v1/socket for this caller."}, "socket_ticket_ttl_seconds": {"type": "integer"}
         }
       },
       "RtcSession": {

@@ -94,6 +94,7 @@ pub(crate) const HTTP_ROUTES: &[(&str, &str, Rule)] = &[
     ),
     ("POST", "/v1/rtc/sessions", needs(Scope::Conversation)),
     ("GET", "/v1/socket", Rule::Ticket),
+    ("POST", "/v1/socket/tickets", needs(Scope::Conversation)),
 ];
 
 pub(crate) const GRPC_METHODS: &[(&str, Rule)] = &[

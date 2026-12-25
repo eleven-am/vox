@@ -44,15 +44,15 @@ mod tests {
     use super::*;
     use crate::{access::Deadline, rtc::ice::Ice};
 
-    fn alice() -> Owner {
+    fn owner(subject: &str) -> Owner {
         Owner {
-            subject: "alice".into(),
+            subject: subject.into(),
             deadline: Deadline::unbounded(),
         }
     }
 
     fn open_for_alice(registry: &Registry, tickets: &Tickets) -> Result<Opened, OpenError> {
-        open(registry, tickets, None, alice())
+        open(registry, tickets, None, owner("alice"))
     }
 
     #[tokio::test]
@@ -66,6 +66,6 @@ mod tests {
                 Err(OpenError::Session(Error::Busy(_)))
             ));
         }
-        assert!(tickets.issue(alice()).is_ok());
+        assert!(tickets.issue(owner("bob")).is_ok());
     }
 }

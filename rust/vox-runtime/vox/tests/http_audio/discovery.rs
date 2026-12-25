@@ -75,4 +75,5 @@ pub(crate) async fn verify_http_discovery(address: &str) {
         serde_json::from_slice(&curl(["-H", &credential, &url]).await).unwrap();
     assert_eq!(document["openapi"], "3.1.0");
     assert!(document["paths"]["/v1/rtc/sessions"]["post"].is_object());
+    assert!(document["paths"]["/v1/socket/tickets"]["post"].is_object());
 }

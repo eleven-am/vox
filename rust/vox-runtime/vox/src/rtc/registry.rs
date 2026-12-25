@@ -15,7 +15,7 @@ use super::{ice::Ice, Control};
 use crate::{access::Owner, conversation::Error, grpc::wire};
 
 const ATTACH_TTL: Duration = Duration::from_secs(120);
-const MAX_PENDING: usize = 64;
+pub(super) const MAX_PENDING: usize = 64;
 
 /// Bootstrapped sessions waiting for their control connection, and the
 /// limit of 16 attached sessions.

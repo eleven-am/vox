@@ -59,7 +59,7 @@ the caller as the signed `x-isis-assertion` header; raw `x-isis-*` headers
 are never trusted. HTTP and gRPC check the same scope table: `vox:transcribe`
 (transcription and recording streams), `vox:speak` (speech, voice listing),
 `vox:voices.write` (create, delete and download voices), `vox:conversation`
-(live conversations, RTC sessions), `vox:models.read` (model listing, system
+(live conversations, RTC sessions, socket tickets), `vox:models.read` (model listing, system
 memory, OpenAPI) and `vox:admin` (pull, delete, unload, trim). While ISIS's
 signing keys are not loaded, gated calls answer 503 (gRPC `UNAVAILABLE`) and
 `/health` stays `ok` with `detail: "isis keys not loaded"`. A stream ends when
@@ -79,7 +79,11 @@ without ISIS takes the same calls with no credential.
 
 Browsers cannot send headers on a WebSocket, so `POST /v1/rtc/sessions`
 returns a single-use `socket_ticket` (valid `socket_ticket_ttl_seconds`, 60)
-bound to the caller; open `/v1/socket?ticket=…`. Sessions can be attached
+bound to the caller; open `/v1/socket?ticket=…`. A PCM conversation, which
+needs no RTC session, takes its ticket from `POST /v1/socket/tickets`
+(`vox:conversation`) instead, so it never holds one of the 64 RTC sessions
+waiting to be attached. A caller holds at most 64 unspent tickets.
+Sessions can be attached
 only by the caller that created them. TURN credentials follow coturn's
 REST scheme: the username is `<expiry>:<subject>`, and the expiry is never
 later than the caller's credential. TURN URLs require `VOX_RTC_TURN_SECRET`.

@@ -247,8 +247,17 @@ Connect to the Vox PondSocket gateway and join:
 /v1/socket?ticket={socket_ticket} channel /conversation/{session_id}
 ```
 
-The ticket comes from `POST /v1/rtc/sessions`; a PCM conversation uses the
-ticket and ignores the session it returns. Client events use the same conversation event names. Audio payloads are
+A PCM conversation gets its ticket from `POST /v1/socket/tickets` (scope
+`vox:conversation`), which creates no RTC session:
+
+```json
+{"socket_ticket": "vxt_...", "socket_ticket_ttl_seconds": 60}
+```
+
+The ticket is single-use and bound to the caller, like the one
+`POST /v1/rtc/sessions` returns; `{session_id}` is any id of up to 128 bytes
+that the caller is not already using. A caller may hold at most 64 unspent
+tickets. Client events use the same conversation event names. Audio payloads are
 base64-encoded PCM16.
 
 ### gRPC

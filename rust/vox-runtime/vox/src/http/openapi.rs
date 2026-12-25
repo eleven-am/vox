@@ -79,6 +79,7 @@ mod tests {
                 ("/v1/system/memory", "get"),
                 ("/v1/system/trim", "post"),
                 ("/v1/rtc/sessions", "post"),
+                ("/v1/socket/tickets", "post"),
             ])
         );
         for path in document["x-websocket-paths"].as_object().unwrap().keys() {

@@ -17,6 +17,8 @@ const TICKET_TTL: Duration = Duration::from_secs(60);
 
 const MAX_OUTSTANDING: usize = 1024;
 
+const MAX_OUTSTANDING_PER_OWNER: usize = 64;
+
 /// A socket ticket and how long it stays valid.
 #[derive(Debug)]
 pub struct Ticket {
@@ -26,7 +28,7 @@ pub struct Ticket {
     pub ttl: Duration,
 }
 
-/// Too many tickets are waiting to be redeemed.
+/// Too many tickets, in all or for one caller, are waiting to be redeemed.
 #[derive(Debug)]
 pub struct TicketsFull;
 
@@ -43,12 +45,17 @@ pub struct Tickets {
 
 impl Tickets {
     /// Issues a ticket that opens the socket for `owner`. Fails while
-    /// [`MAX_OUTSTANDING`] unexpired tickets wait.
+    /// [`MAX_OUTSTANDING`] unexpired tickets wait, or
+    /// [`MAX_OUTSTANDING_PER_OWNER`] of them were issued to `owner`'s subject.
     pub fn issue(&self, owner: Owner) -> Result<Ticket, TicketsFull> {
         let now = Instant::now();
         let mut issued = self.issued.lock().unwrap_or_else(PoisonError::into_inner);
         issued.retain(|_, ticket| now < ticket.expires);
-        if issued.len() >= MAX_OUTSTANDING {
+        let owned = issued
+            .values()
+            .filter(|ticket| ticket.owner.subject == owner.subject)
+            .count();
+        if issued.len() >= MAX_OUTSTANDING || owned >= MAX_OUTSTANDING_PER_OWNER {
             return Err(TicketsFull);
         }
         let value = format!("vxt_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -113,10 +120,22 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn outstanding_tickets_are_bounded_until_they_expire() {
         let tickets = Tickets::default();
-        for _ in 0..MAX_OUTSTANDING {
+        for caller in 0..MAX_OUTSTANDING {
+            tickets.issue(owner(&format!("caller{caller}"))).unwrap();
+        }
+        assert!(tickets.issue(owner("alice")).is_err());
+        tokio::time::advance(TICKET_TTL + Duration::from_secs(1)).await;
+        assert!(tickets.issue(owner("alice")).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_caller_cannot_hold_every_ticket() {
+        let tickets = Tickets::default();
+        for _ in 0..MAX_OUTSTANDING_PER_OWNER {
             tickets.issue(owner("alice")).unwrap();
         }
         assert!(tickets.issue(owner("alice")).is_err());
+        assert!(tickets.issue(owner("bob")).is_ok());
         tokio::time::advance(TICKET_TTL + Duration::from_secs(1)).await;
         assert!(tickets.issue(owner("alice")).is_ok());
     }
