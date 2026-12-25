@@ -2,9 +2,6 @@ name: Standalone speech CUDA probes
 
 on:
   push:
-    branches:
-      - codex/speech-cuda-probes
-      - codex/rust-turn-replay
     tags:
       - speech-cuda-probes-v*
       - parakeet-replay-v*

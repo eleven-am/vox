@@ -9,9 +9,13 @@ admission; they do not get the live conversation slots. No cloud API is called.
 
 `codex/rust-turn-replay` is the integration branch. The [Cargo workspace](../rust/Cargo.toml)
 builds one `vox` server with the STT and TTS crates and their worker binaries.
-Build on Linux with the [Rust Vox workflow](../.github/workflows/rust-stt.yml)
-and [Dockerfile](../rust/Dockerfile). The serving targets differ in packaging,
-not in the server or its HTTP, gRPC and WebRTC contracts:
+Build on Linux with the [Rust Vox workflow](../.github/workflows/rust.yml)
+and [Dockerfile](../rust/Dockerfile). Every push to `main` and every pull request
+that touches the server checks formatting and clippy; a pull request then builds
+the `release` target once for amd64, which runs the tests and checks the model
+bundle, and checks that the GPU acceptance test binaries and the Chatterbox
+worker build. The publishable test images are built on a manual run. The serving targets differ
+in packaging, not in the server or its HTTP, gRPC and WebRTC contracts:
 
 | Target | Use |
 | --- | --- |

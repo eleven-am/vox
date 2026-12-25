@@ -1,0 +1,63 @@
+name: RTC page and microphone client
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - examples/rtc-browser-client/**
+      - examples/*rust_mic_echo.py
+      - experiments/speech-cuda/vox-compare/**
+      - proto/vox.proto
+      - src/vox/__init__.py
+      - src/vox/grpc/**
+      - .github/workflows/page.yml
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - examples/rtc-browser-client/**
+      - examples/*rust_mic_echo.py
+      - experiments/speech-cuda/vox-compare/**
+      - proto/vox.proto
+      - src/vox/__init__.py
+      - src/vox/grpc/**
+      - .github/workflows/page.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  page:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Verify the private microphone client
+        env:
+          PYTHONPATH: src
+        run: |
+          python -m pip install --only-binary=:all: 'grpcio>=1.80.0' 'protobuf>=6.31.1,<7' 'httpx>=0.28,<1'
+          python -B -m unittest discover -s examples -p test_rust_mic_echo.py -v
+      - name: Check the browser test client script
+        run: |
+          for f in examples/rtc-browser-client/*.js; do
+            module="$RUNNER_TEMP/$(basename "$f" .js).mjs"
+            cp "$f" "$module"
+            node --check "$module"
+          done
+      - name: Verify the isolated comparison job manifests and entrypoints
+        run: |
+          python -B -m unittest discover -s experiments/speech-cuda/vox-compare -p test_job.py -v
+          bash -n experiments/speech-cuda/vox-compare/run.sh
+          bash -n experiments/speech-cuda/vox-compare/serve.sh

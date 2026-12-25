@@ -1,26 +1,16 @@
-name: Docker build check
+name: Python image build check
 
-# Builds every image variant on GitHub (no push) to confirm they compile.
-# Runs only when Docker-relevant files change, plus on demand.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "Dockerfile"
       - "Dockerfile.spark"
       - "docker/**"
       - "pyproject.toml"
       - "uv.lock"
-      - "Makefile"
-      - ".github/workflows/docker-build.yml"
-  push:
-    branches:
-      - main
-    paths:
-      - "Dockerfile"
-      - "Dockerfile.spark"
-      - "docker/**"
-      - "pyproject.toml"
-      - "uv.lock"
+      - "src/**"
+      - "README.md"
       - ".github/workflows/docker-build.yml"
   workflow_dispatch:
 
@@ -28,13 +18,42 @@ permissions:
   contents: read
 
 concurrency:
-  group: docker-build-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
-  build:
+  lean:
+    name: Build lean (amd64)
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          build-args: |
+            BASE_IMAGE=python:3.12-slim
+            VOX_ACCELERATOR=cpu
+            VOX_INCLUDE_TORCH=0
+            VOX_DEFAULT_DEVICE=cpu
+          push: false
+          cache-from: type=gha,scope=check-lean-amd64
+          cache-to: type=gha,mode=max,scope=check-lean-amd64
+
+  variants:
     name: Build ${{ matrix.image }} (${{ matrix.arch }})
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     continue-on-error: ${{ matrix.experimental || false }}
     strategy:
       fail-fast: false
@@ -50,16 +69,6 @@ jobs:
               VOX_ACCELERATOR=gpu
               VOX_INCLUDE_TORCH=1
               VOX_DEFAULT_DEVICE=auto
-          - image: lean
-            arch: amd64
-            platform: linux/amd64
-            runner: ubuntu-24.04
-            file: Dockerfile
-            build_args: |
-              BASE_IMAGE=python:3.12-slim
-              VOX_ACCELERATOR=cpu
-              VOX_INCLUDE_TORCH=0
-              VOX_DEFAULT_DEVICE=cpu
           - image: lean
             arch: arm64
             platform: linux/arm64
