@@ -3,14 +3,12 @@
 use std::io;
 
 use axum::{
-    http::{header, HeaderName, HeaderValue, Method},
+    http::{header, HeaderValue, Method},
     middleware, Router,
 };
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use super::request_id::{request_id, REQUEST_ID};
-
-const API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 
 /// Wraps `router` with the layers every HTTP route shares: CORS for the
 /// comma-separated `allowed_origins` (none when empty, any for `*`) and the
@@ -55,12 +53,7 @@ fn cors(config: &str) -> io::Result<Option<CorsLayer>> {
         CorsLayer::new()
             .allow_origin(allowed)
             .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
-            .allow_headers([
-                header::AUTHORIZATION,
-                header::CONTENT_TYPE,
-                API_KEY,
-                REQUEST_ID,
-            ])
+            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, REQUEST_ID])
             .expose_headers([REQUEST_ID])
             .max_age(std::time::Duration::from_secs(600)),
     ))
@@ -76,17 +69,18 @@ mod tests {
     };
     use tower::Service;
 
+    use crate::access::testing::FakeIsis;
+
     #[tokio::test]
-    async fn preflight_bypasses_auth_but_actual_browser_requests_still_need_a_key() {
-        let routes = Router::new()
-            .route(
-                "/v1/audio/voices/{voice_id}",
+    async fn preflight_bypasses_admission_but_actual_browser_requests_still_need_a_credential() {
+        let isis = FakeIsis::new().await;
+        let routes = super::super::guard(
+            Router::new().route(
+                "/v1/audio/voices/{id}",
                 delete(|| async { StatusCode::NO_CONTENT }),
-            )
-            .layer(middleware::from_fn_with_state(
-                Some(std::sync::Arc::<str>::from("example")),
-                super::super::authenticate,
-            ));
+            ),
+            isis.access.clone(),
+        );
         let mut service = with_request_policy(routes, " https://client.example ")
             .unwrap()
             .into_service::<Body>();
@@ -158,7 +152,10 @@ mod tests {
                     .method(Method::DELETE)
                     .uri(path)
                     .header(header::ORIGIN, "https://client.example")
-                    .header(header::AUTHORIZATION, "Bearer example")
+                    .header(
+                        "x-isis-assertion",
+                        isis.assertion(&FakeIsis::caller("alice", &["vox:voices.write"], None)),
+                    )
                     .header(REQUEST_ID, "caller-105")
                     .body(Body::empty())
                     .unwrap(),

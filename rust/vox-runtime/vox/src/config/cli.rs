@@ -55,7 +55,7 @@ pub struct ServeArgs {
     /// gRPC port to listen on (0 to disable).
     #[arg(long, default_value_t = 9090)]
     grpc_port: u16,
-    /// Address to bind to. A non-loopback address requires VOX_API_KEY.
+    /// Address to bind to. A non-loopback address requires VOX_ISIS_AUDIENCE.
     #[arg(long = "host", default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
     bind_host: IpAddr,
     /// Device to run on. This build runs on CUDA only.

@@ -17,6 +17,7 @@ use self::{
 };
 use super::{media::Playout, protocol, registry::Attachment, ControlCommand, ControlEvent, Rtc};
 use crate::{
+    access::Owner,
     conversation::{self, Error},
     grpc::wire::{converse_client_message::Msg as Command, converse_server_message::Msg as Event},
 };
@@ -25,7 +26,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Runs one attached session until the client closes it, its peer or
-/// conversation ends, or it fails, then reports `rtc.session.closed`.
+/// conversation ends, its owner's credential expires, or it fails, then reports `rtc.session.closed`.
 pub(super) async fn run(
     rtc: Arc<Rtc>,
     id: String,
@@ -37,8 +38,9 @@ pub(super) async fn run(
         permit: _permit,
         browser_events,
         media,
+        owner,
     } = attachment;
-    let mut session = Session::new(rtc, id, output, browser_events, media);
+    let mut session = Session::new(rtc, id, output, browser_events, media, owner);
     let close_reason = match session.drive(&mut commands).await {
         Ok(reason) => reason,
         Err(status) => {
@@ -62,6 +64,7 @@ struct Session {
     output: mpsc::Sender<ControlEvent>,
     browser_events: bool,
     media: bool,
+    owner: Owner,
     playout: Arc<Playout>,
     connection: Connection,
     browser: Browser,
@@ -75,6 +78,7 @@ impl Session {
         output: mpsc::Sender<ControlEvent>,
         browser_events: bool,
         media: bool,
+        owner: Owner,
     ) -> Self {
         Self {
             rtc,
@@ -82,6 +86,7 @@ impl Session {
             output,
             browser_events,
             media,
+            owner,
             playout: Arc::new(Playout::default()),
             connection: Connection::new(),
             browser: Browser::new(),
@@ -103,6 +108,7 @@ impl Session {
             let input = self.conversation.input();
             tokio::select! {
                 _ = self.output.closed() => return Ok("transport_closed".into()),
+                () = self.owner.deadline.passed() => return Ok("credential_expired".into()),
                 _ = tokio::time::sleep_until(self.connection.connect_deadline()),
                     if (self.media && self.connection.awaiting_connection())
                         || (!self.media && input.is_none()) => {
@@ -181,6 +187,7 @@ impl Session {
                         &mut self.browser,
                         &self.playout,
                         &self.output,
+                        &self.owner,
                     )
                     .await
             }

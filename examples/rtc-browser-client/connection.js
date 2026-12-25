@@ -30,6 +30,7 @@ export async function connect() {
   connectBtn.disabled = true;
   const created = await postJson("/v1/rtc/sessions", {});
   session.sessionId = created.session_id;
+  session.socketTicket = created.socket_ticket;
   log("session", created);
   timeline("session", { session_id: session.sessionId });
 

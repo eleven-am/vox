@@ -1,7 +1,7 @@
 //! The `vox` binary: serves the bundled speech models over HTTP and gRPC,
 //! checks model assets, and imports Python Vox voices.
 
-use std::{error::Error, path::Path, process::ExitCode, sync::Arc};
+use std::{error::Error, net::SocketAddr, path::Path, process::ExitCode, sync::Arc};
 
 use clap::Parser;
 use vox::ChatterboxVoice;
@@ -92,13 +92,18 @@ async fn serve(settings: Server) -> Result<(), Box<dyn Error>> {
     }
     let vox = Arc::new(vox);
     let rtc = vox::rtc::Rtc::new(vox.clone(), smart_turn.clone(), settings.rtc)?;
-    let key = settings.api_key;
+    let access = settings.access;
+    let announcing = access.clone();
+    tokio::spawn(async move { announcing.announce().await });
     let upload_limit = settings.upload_limit;
-    let app = vox::http::with_request_policy(
-        vox::http::router(vox.clone(), key.clone(), upload_limit)?
-            .merge(rtc.router(key.clone()).await?),
+    let app = vox::http::served_app(
+        vox.clone(),
+        &rtc,
+        access.clone(),
+        upload_limit,
         &settings.cors_origins,
-    )?;
+    )
+    .await?;
     let shutdown = vox::shutdown::Shutdown::new();
     let signals = vox::shutdown::termination_signals()?;
     let grpc = async {
@@ -109,19 +114,23 @@ async fn serve(settings: Server) -> Result<(), Box<dyn Error>> {
                 smart_turn,
                 rtc,
                 listener,
-                key,
+                access,
                 upload_limit,
                 shutdown.signal(),
             )
-            .await?;
+            .await
+            .map_err(|error| -> Box<dyn Error> { error })?;
         }
         Ok::<(), Box<dyn Error>>(())
     };
     let http = async {
         tracing::info!("Serving HTTP on {}", http_listener.local_addr()?);
-        axum::serve(http_listener, app)
-            .with_graceful_shutdown(shutdown.signal().requested())
-            .await?;
+        axum::serve(
+            http_listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown.signal().requested())
+        .await?;
         Ok::<(), Box<dyn Error>>(())
     };
     let servers = async { tokio::try_join!(grpc, http).map(|_| ()) };

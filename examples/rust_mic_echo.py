@@ -470,10 +470,8 @@ async def converse(port, long_reply, prefill_ms, *, agent_key=None, previews=Fal
     from rust_mic_echo_macos import VoiceAudio
 
     audio = Audio(asyncio.get_running_loop(), partial(print, flush=True), prefill_ms=prefill_ms)
-    key = os.environ.get("VOX_API_KEY")
-    metadata = (("authorization", f"Bearer {key}"),) if key else ()
     async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
-        call = ConversationServiceStub(channel).Converse(metadata=metadata)
+        call = ConversationServiceStub(channel).Converse()
         try:
             start = wire.ConverseClientMessage(
                 session_update=wire.ConversationSessionUpdate(sample_rate=RATE, turn_previews=previews)

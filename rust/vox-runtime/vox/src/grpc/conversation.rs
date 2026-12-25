@@ -11,13 +11,10 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 use vox_stt::SmartTurn;
 
-use super::{
-    authenticate,
-    wire::{
-        conversation_service_server::{ConversationService, ConversationServiceServer},
-        converse_client_message::Msg as Command,
-        ConverseClientMessage, ConverseServerMessage,
-    },
+use super::wire::{
+    conversation_service_server::{ConversationService, ConversationServiceServer},
+    converse_client_message::Msg as Command,
+    ConverseClientMessage, ConverseServerMessage,
 };
 use crate::{conversation, Vox};
 
@@ -25,17 +22,11 @@ const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const SESSION_UPDATE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONCURRENT_CALLS: usize = 16;
 
-/// The conversation service, requiring `key` when set and running at most
-/// sixteen conversations at once.
-pub(super) fn service(
-    vox: Arc<Vox>,
-    smart_turn: SmartTurn,
-    key: Option<String>,
-) -> ConversationServiceServer<Service> {
+/// The conversation service, running at most sixteen conversations at once.
+pub(super) fn service(vox: Arc<Vox>, smart_turn: SmartTurn) -> ConversationServiceServer<Service> {
     ConversationServiceServer::new(Service {
         vox,
         smart_turn,
-        key,
         calls: Arc::new(Semaphore::new(CONCURRENT_CALLS)),
     })
 }
@@ -44,7 +35,6 @@ pub(super) fn service(
 pub(super) struct Service {
     vox: Arc<Vox>,
     smart_turn: SmartTurn,
-    key: Option<String>,
     calls: Arc<Semaphore>,
 }
 
@@ -56,7 +46,6 @@ impl ConversationService for Service {
         &self,
         request: Request<Streaming<ConverseClientMessage>>,
     ) -> Result<Response<Self::ConverseStream>, Status> {
-        authenticate(request.metadata(), self.key.as_deref())?;
         let permit = self
             .calls
             .clone()

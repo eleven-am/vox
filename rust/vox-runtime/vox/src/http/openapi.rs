@@ -21,27 +21,16 @@ mod tests {
     use axum::{
         body::{to_bytes, Body},
         http::{Request, StatusCode},
-        middleware,
     };
     use serde_json::Value;
     use tower::Service;
 
     #[tokio::test]
-    async fn schema_uses_the_same_authentication_as_other_api_routes() {
+    async fn schema_is_served_as_json() {
         let mut service = Router::new()
             .route("/openapi.json", get(schema))
-            .layer(middleware::from_fn_with_state(
-                Some(std::sync::Arc::<str>::from("example")),
-                super::super::authenticate,
-            ))
             .into_service::<Body>();
         let request = Request::get("/openapi.json").body(Body::empty()).unwrap();
-        let denied = service.call(request).await.unwrap();
-        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
-        let request = Request::get("/openapi.json")
-            .header(header::AUTHORIZATION, "Bearer example")
-            .body(Body::empty())
-            .unwrap();
         let response = service.call(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
@@ -90,15 +79,17 @@ mod tests {
                 ("/v1/system/memory", "get"),
                 ("/v1/system/trim", "post"),
                 ("/v1/rtc/sessions", "post"),
+                ("/v1/socket/tickets", "post"),
             ])
         );
         for path in document["x-websocket-paths"].as_object().unwrap().keys() {
             assert!(!paths.contains_key(path));
         }
-        assert_eq!(
-            document["security"],
-            serde_json::json!([{"bearer": []}, {"headerKey": []}, {"queryKey": []}])
-        );
+        assert_eq!(document["security"], serde_json::json!([{"isis": []}]));
+        let schemes = document["components"]["securitySchemes"]
+            .as_object()
+            .unwrap();
+        assert_eq!(schemes.keys().collect::<Vec<_>>(), ["isis"]);
         assert_eq!(paths["/readyz"]["get"]["security"], serde_json::json!([]));
         let recording = &paths["/v1/audio/transcriptions"]["post"];
         assert!(recording["requestBody"]["content"]["multipart/form-data"].is_object());

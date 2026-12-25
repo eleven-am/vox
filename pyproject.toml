@@ -4,7 +4,7 @@ version = "0.2.137"
 description = "Universal local runtime for STT and TTS models"
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.11"
-license = "Apache-2.0"
+license = "GPL-3.0-only"
 dependencies = [
     "packaging>=24.0",
     "fastapi>=0.115.0",

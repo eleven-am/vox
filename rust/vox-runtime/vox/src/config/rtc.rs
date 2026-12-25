@@ -9,11 +9,19 @@ use super::Environment;
 /// Reads the UDP bind address (default `0.0.0.0:0`), the STUN and TURN
 /// servers and their credentials, and the negotiation trace switch.
 ///
-/// URL lists are comma-separated. Static credentials win over a shared
-/// secret, whose credential lifetime defaults to an hour. Fails for an
-/// unparsable bind address, a TTL that is not a positive integer, or TURN
-/// URLs without credentials.
+/// URL lists are comma-separated. TURN credentials are signed with
+/// `VOX_RTC_TURN_SECRET` and live for `VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS`
+/// (default an hour) or until the caller's session ends. Fails for an
+/// unparsable bind address, a TTL that is not a positive integer, TURN URLs
+/// without a secret, or the retired static `VOX_RTC_TURN_USERNAME` and
+/// `VOX_RTC_TURN_CREDENTIAL`.
 pub(super) fn settings(environment: &Environment) -> io::Result<Settings> {
+    environment
+        .reject_retired(
+            &["VOX_RTC_TURN_USERNAME", "VOX_RTC_TURN_CREDENTIAL"],
+            "Vox signs each caller's TURN credential with VOX_RTC_TURN_SECRET",
+        )
+        .map_err(io::Error::other)?;
     let udp = environment
         .unicode("VOX_RTC_UDP_BIND")
         .unwrap_or_else(|| "0.0.0.0:0".into())
@@ -27,26 +35,17 @@ pub(super) fn settings(environment: &Environment) -> io::Result<Settings> {
 }
 
 fn ice(environment: &Environment) -> io::Result<Ice> {
-    let auth = match (
-        nonempty(environment, "VOX_RTC_TURN_USERNAME"),
-        nonempty(environment, "VOX_RTC_TURN_CREDENTIAL"),
-        nonempty(environment, "VOX_RTC_TURN_SECRET"),
-    ) {
-        (Some(username), Some(credential), _) => Some(TurnAuth::Fixed {
-            username,
-            credential,
-        }),
-        (_, _, Some(secret)) => {
+    let auth = nonempty(environment, "VOX_RTC_TURN_SECRET")
+        .map(|secret| {
             let ttl = nonempty(environment, "VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS")
                 .unwrap_or_else(|| "3600".into())
                 .parse::<u64>()
                 .ok()
                 .filter(|ttl| *ttl > 0)
                 .ok_or_else(|| io::Error::other("Invalid TURN credential TTL"))?;
-            Some(TurnAuth::Shared { secret, ttl })
-        }
-        _ => None,
-    };
+            Ok::<_, io::Error>(TurnAuth { secret, ttl })
+        })
+        .transpose()?;
     let ice = Ice {
         stun: url_list(environment, "VOX_RTC_STUN_URLS").unwrap_or_default(),
         turn: url_list(environment, "VOX_RTC_TURN_URLS").unwrap_or_default(),
@@ -92,12 +91,10 @@ mod tests {
     }
 
     #[test]
-    fn url_lists_drop_blanks_and_static_credentials_win_over_a_secret() {
+    fn url_lists_drop_blanks_and_an_empty_server_list_is_kept() {
         let settings = settings(&Environment::from_pairs([
             ("VOX_RTC_STUN_URLS", " stun:a , ,stun:b"),
             ("VOX_RTC_SERVER_TURN_URLS", ""),
-            ("VOX_RTC_TURN_USERNAME", "user"),
-            ("VOX_RTC_TURN_CREDENTIAL", "pass"),
             ("VOX_RTC_TURN_SECRET", "secret"),
             ("VOX_RTC_TRACE_NEGOTIATION", "1"),
         ]))
@@ -106,21 +103,35 @@ mod tests {
         assert_eq!(settings.ice.server_turn, Some(Vec::new()));
         assert!(matches!(
             settings.ice.auth,
-            Some(TurnAuth::Fixed { ref username, .. }) if username == "user"
+            Some(TurnAuth { ref secret, .. }) if secret == "secret"
         ));
         assert!(settings.trace_negotiation);
     }
 
     #[test]
-    fn turn_urls_without_credentials_are_rejected_before_serving() {
+    fn the_retired_static_turn_credentials_are_refused() {
+        for name in ["VOX_RTC_TURN_USERNAME", "VOX_RTC_TURN_CREDENTIAL"] {
+            let error = settings(&Environment::from_pairs([
+                (name, "static"),
+                ("VOX_RTC_TURN_SECRET", "s"),
+            ]))
+            .err()
+            .unwrap();
+            assert_eq!(
+                error.to_string(),
+                format!("{name} is retired; Vox signs each caller's TURN credential with VOX_RTC_TURN_SECRET")
+            );
+        }
+        assert!(settings(&Environment::from_pairs([("VOX_RTC_TURN_USERNAME", " ")])).is_ok());
+    }
+
+    #[test]
+    fn turn_urls_without_a_secret_are_rejected_before_serving() {
         for urls in ["VOX_RTC_TURN_URLS", "VOX_RTC_SERVER_TURN_URLS"] {
             let error = settings(&Environment::from_pairs([(urls, "turn:relay")]))
                 .err()
                 .unwrap();
-            assert_eq!(
-                error.to_string(),
-                "TURN URLs require static credentials or VOX_RTC_TURN_SECRET"
-            );
+            assert_eq!(error.to_string(), "TURN URLs require VOX_RTC_TURN_SECRET");
         }
         let shared = settings(&Environment::from_pairs([
             ("VOX_RTC_TURN_URLS", "turn:relay"),
@@ -133,10 +144,7 @@ mod tests {
     #[test]
     fn shared_secrets_need_a_positive_ttl_and_binds_must_parse() {
         let shared = settings(&Environment::from_pairs([("VOX_RTC_TURN_SECRET", "s")])).unwrap();
-        assert!(matches!(
-            shared.ice.auth,
-            Some(TurnAuth::Shared { ttl: 3600, .. })
-        ));
+        assert!(matches!(shared.ice.auth, Some(TurnAuth { ttl: 3600, .. })));
         for ttl in ["0", "soon"] {
             let error = settings(&Environment::from_pairs([
                 ("VOX_RTC_TURN_SECRET", "s"),

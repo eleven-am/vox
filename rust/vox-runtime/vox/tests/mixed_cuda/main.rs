@@ -46,7 +46,12 @@ async fn grpc_final_then_interruption_clears_reply_and_accepts_replacement() {
     let vox = Arc::new(vox);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(serve_listener(vox.clone(), model.clone(), listener, None));
+    let server = tokio::spawn(serve_listener(
+        vox.clone(),
+        model.clone(),
+        listener,
+        vox::access::Access::open(),
+    ));
     timeout(LIVE_ACCEPTANCE_TIMEOUT, async {
         let mut client = ConversationServiceClient::connect(format!("http://{address}"))
             .await

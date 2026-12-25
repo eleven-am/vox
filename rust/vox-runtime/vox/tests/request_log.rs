@@ -57,7 +57,7 @@ fn request(path: &str, rid: &str) -> Request<Body> {
         .uri(path)
         .header("x-request-id", rid)
         .header("authorization", "Bearer secret-header")
-        .header("x-api-key", "secret-header")
+        .header("x-isis-assertion", "secret-header")
         .body(Body::empty())
         .unwrap()
 }
@@ -65,7 +65,7 @@ fn request(path: &str, rid: &str) -> Request<Body> {
 #[tokio::test]
 async fn completed_requests_log_one_line_without_probes_queries_or_credentials() {
     log_file();
-    for path in ["/ok?api_key=secret-query", "/health", "/missing"] {
+    for path in ["/ok?ticket=secret-query", "/health", "/missing"] {
         service().oneshot(request(path, "completed")).await.unwrap();
     }
     let lines = lines_for("completed");
@@ -108,14 +108,14 @@ async fn credentials_in_query_strings_are_redacted_from_every_line() {
     tracing::info_span!(target: "vox::test", "request", rid = "redacted").in_scope(|| {
         tracing::warn!(
             target: "vox::http",
-            "fetching https://host/x?api_key=one&keep=yes&ACCESS_TOKEN=two&media%5Ftoken=three#frag"
+            "fetching https://host/x?ticket=one&keep=yes&ACCESS_TOKEN=two&media%5Ftoken=three#frag"
         );
     });
     let lines = lines_for("redacted");
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
         lines[0].ends_with(
-            "https://host/x?api_key=[REDACTED]&keep=yes&ACCESS_TOKEN=[REDACTED]&media%5Ftoken=[REDACTED]#frag"
+            "https://host/x?ticket=[REDACTED]&keep=yes&ACCESS_TOKEN=[REDACTED]&media%5Ftoken=[REDACTED]#frag"
         ),
         "{}",
         lines[0]

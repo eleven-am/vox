@@ -1,6 +1,6 @@
 //! HTTP requests to the voice and speech endpoints, made with curl.
 
-use crate::{API_KEY, WAV_TEXT};
+use crate::{isis, WAV_TEXT};
 use serde_json::Value;
 use std::path::Path;
 use std::process::Output;
@@ -58,7 +58,7 @@ pub(crate) struct Reply {
 pub(crate) async fn curl(url: &str, with_key: bool, args: &[&str]) -> Reply {
     let mut curl = Command::new("curl");
     if with_key {
-        curl.args(["-H", &format!("Authorization: Bearer {API_KEY}")]);
+        curl.args(["-H", &isis::header()]);
     }
     let Output {
         status,

@@ -1,4 +1,4 @@
-//! Voice deletion over gRPC requires configuration, authentication and a valid id.
+//! Voice deletion over gRPC requires ISIS, a credential and a valid id.
 
 use crate::server::{with_key, ServerInstance};
 use std::path::Path;
@@ -14,7 +14,7 @@ pub(crate) async fn verify_grpc_voice_deletion(server: &ServerInstance, assets: 
         server.vox.clone(),
         turn,
         grpc,
-        None,
+        vox::access::Access::open(),
     ));
     let mut unconfigured = SynthesisServiceClient::connect(address).await.unwrap();
     let request = wire::DeleteVoiceRequest { id: id.into() };

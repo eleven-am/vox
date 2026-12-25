@@ -10,7 +10,7 @@ use std::time::Duration;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        State,
+        Extension, State,
     },
     response::Response,
 };
@@ -21,10 +21,14 @@ use self::{
     render::Narration,
 };
 use super::{
-    realtime::{close_audio_stream, send_json, send_message},
+    realtime::{send_json, send_message},
+    stream_end::run_until,
     App,
 };
-use crate::speech::{self, Error};
+use crate::{
+    access::Principal,
+    speech::{self, Error},
+};
 
 const MAX_FRAME: usize = 64 * 1024;
 const MAX_TEXT: usize = 1024 * 1024;
@@ -35,20 +39,23 @@ const OUTPUT_RATE: u32 = 24_000;
 
 /// Upgrades to the narration WebSocket. A failure is reported as an
 /// `error` event before the socket closes.
-pub(super) async fn upgrade(State(app): State<App>, ws: WebSocketUpgrade) -> Response {
+pub(super) async fn upgrade(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    ws: WebSocketUpgrade,
+) -> Response {
     ws.max_message_size(MAX_FRAME)
         .max_frame_size(MAX_FRAME)
         .on_upgrade(move |mut ws| async move {
-            if let Err(error) = run(&mut ws, &app).await {
-                let _ = send_json(
-                    &mut ws,
-                    Event::Error {
-                        message: error.message().into(),
-                    },
-                )
-                .await;
-            }
-            close_audio_stream(&mut ws).await;
+            run_until(
+                &mut ws,
+                principal.deadline,
+                async |ws| run(ws, &app).await,
+                |error| Event::Error {
+                    message: error.message().into(),
+                },
+            )
+            .await;
         })
 }
 

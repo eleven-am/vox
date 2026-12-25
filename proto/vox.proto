@@ -30,6 +30,7 @@ service SynthesisService {
 message HealthRequest {}
 message HealthResponse {
   string status = 1;
+  optional string detail = 2;
 }
 
 message ListLoadedRequest {}

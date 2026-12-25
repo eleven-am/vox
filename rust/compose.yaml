@@ -10,7 +10,8 @@ services:
     volumes:
       - vox-data:/home/vox/.vox
     environment:
-      VOX_API_KEY: ${VOX_API_KEY:?Set VOX_API_KEY; the container listens on 0.0.0.0}
+      VOX_ISIS_AUDIENCE: ${VOX_ISIS_AUDIENCE:?Set VOX_ISIS_AUDIENCE; the container listens on 0.0.0.0}
+      VOX_ISIS_TRUSTED_PROXIES: ${VOX_ISIS_TRUSTED_PROXIES:?Set VOX_ISIS_TRUSTED_PROXIES to the networks the ISIS proxy connects from}
     deploy:
       resources:
         reservations:

@@ -1,12 +1,10 @@
 const image = process.env.VOX_BROWSER_IMAGE;
-const key = process.env.VOX_API_KEY;
 const name = process.env.VOX_BROWSER_JOB;
 const node = process.env.VOX_BROWSER_NODE;
 const reference = process.env.VOX_BROWSER_VOICE_REFERENCE;
 if (!/^ghcr\.io\/eleven-am\/speech-cuda-probes@sha256:[a-f0-9]{64}$/.test(image) ||
-    !/^[a-f0-9]{64}$/.test(key) ||
     !/^vox-browser-test-[a-z0-9]+$/.test(name) || !/^[a-z0-9][a-z0-9.-]+$/.test(node)) {
-    throw new Error("Missing isolated image digest, session key, GPU node, or job identity");
+    throw new Error("Missing isolated image digest, GPU node, or job identity");
 }
 if (reference && reference !== `${name}-voice`) {
     throw new Error("Voice reference must belong to this isolated job");
@@ -33,7 +31,6 @@ console.log(JSON.stringify({
                     image,
                     args: ["serve-bundled", "127.0.0.1:55451"],
                     env: [
-                        { name: "VOX_API_KEY", value: key },
                         { name: "VOX_HTTP_LISTEN", value: "127.0.0.1:55435" },
                         { name: "VOX_RTC_TURN_URLS", value: "turn:172.198.1.55:3478?transport=udp" },
                         { name: "VOX_RTC_SERVER_TURN_URLS", value: "turn:172.198.1.55:3478?transport=udp" },

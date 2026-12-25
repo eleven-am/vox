@@ -1,5 +1,7 @@
 # Third-party models and inference components
 
+Vox itself is licensed GPL-3.0-only; the licence text is `Vox-GPL-3.0.txt`, and the corresponding source is [eleven-am/vox](https://github.com/eleven-am/vox) at the revision in the image's `org.opencontainers.image.revision` label. Vox links [isis-sdk 0.6.0](https://crates.io/crates/isis-sdk/0.6.0), GPL-3.0-only, whose source is published on crates.io.
+
 The model files below are redistributed without further modifications by Vox. Their exact files are listed in `MODELS.SHA256SUMS`. The upstream licenses remain in effect; redistribution does not imply endorsement.
 
 - **Parakeet TDT 0.6B v3** by [NVIDIA](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/legalcode). This image contains [Yiivgeny's Sherpa-ONNX FP16 conversion](https://huggingface.co/Yiivgeny/parakeet-tdt-0.6b-v3-sherpa-onnx-fp16/tree/936b807b9cd28d5811710c3e0c7b1b1c172e80ec). The public-domain speech excerpt `parakeet/source.wav` was prepared by [Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models) from the January 20, 1961 [John F. Kennedy inaugural address](https://commons.wikimedia.org/wiki/File:JFK_inaugural_address.ogg), credited to the John F. Kennedy Presidential Library and Museum. It is included only to validate speech recognition, not as a synthesis voice.

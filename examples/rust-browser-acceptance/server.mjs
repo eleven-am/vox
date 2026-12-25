@@ -238,7 +238,6 @@ class Call {
 
 const calls = new Map();
 const voxHttpBase = process.env.VOX_BROWSER_UPSTREAM ?? "http://127.0.0.1:51435";
-const apiKey = required("VOX_API_KEY");
 const server = createServer((request, response) => {
     serve(request, response).catch(() => response.writeHead(500).end("Harness error"));
 });
@@ -247,7 +246,7 @@ const modes = llmKey === null ? ["barge", "barge-chatterbox", "compare"] : ["off
 for (const mode of modes) {
     const enabled = mode !== "off";
     const gateway = createVoxRtcGateway({
-        path: `/rtc/${mode}`, voxHttpBase, apiKey,
+        path: `/rtc/${mode}`, voxHttpBase,
         onSessionCreated({ session }) {
             const call = new Call(session, enabled, mode);
             calls.set(session, call);
@@ -289,7 +288,7 @@ async function serve(request, response) {
 async function synthesizeSample(response) {
     const upstream = await fetch(`${voxHttpBase}/v1/audio/speech`, {
         method: "POST",
-        headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+        headers: { "content-type": "application/json" },
         body: JSON.stringify({ ...referenceVoice, input: sentence, response_format: "wav", stream: false }),
         signal: AbortSignal.timeout(60000),
     });

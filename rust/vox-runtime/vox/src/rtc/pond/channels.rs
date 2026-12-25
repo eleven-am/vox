@@ -1,7 +1,7 @@
 //! The `/rtc/:id` and `/conversation/:id` channels: attaching one control
 //! connection per session, relaying its commands, and delivering its events.
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use pondsocket::{
     channel::{EventHandler, LeaveHandler},
@@ -9,29 +9,22 @@ use pondsocket::{
 };
 use pondsocket_common::PondAssigns;
 use serde_json::{json, Value};
-use tokio::{
-    sync::{mpsc, Mutex},
-    time::timeout,
-};
+use tokio::{sync::Mutex, time::timeout};
 
-use super::{http_status, SEND_TIMEOUT};
+use super::{
+    calls::{Attached, CallKey, Calls, SUBJECT_ASSIGN},
+    http_status, socket_owner, SEND_TIMEOUT,
+};
 use crate::{
     conversation::Error,
-    rtc::{error_outcome, protocol, Call, Control, ControlCommand, ControlEvent, Rtc},
+    rtc::{error_outcome, protocol, Call, Control, ControlEvent, Rtc},
 };
 
 /// The control connections attached to one channel kind.
 pub(super) struct Routes {
     pub(super) rtc: Arc<Rtc>,
     pub(super) media: bool,
-    pub(super) calls: Mutex<HashMap<String, Attached>>,
-}
-
-/// The control connection attached to one channel.
-pub(super) struct Attached {
-    user: String,
-    commands: mpsc::Sender<ControlCommand>,
-    delivery: Arc<Mutex<()>>,
+    pub(super) calls: Calls,
 }
 
 /// Attaches a control connection to its session.
@@ -52,22 +45,25 @@ impl JoinHandler for Join {
         else {
             return ctx.decline(400, "Invalid session id").await;
         };
-        let name = ctx.channel.name.clone();
+        let Some(owner) = socket_owner::of(ctx.transport.as_ref()).await else {
+            return ctx.decline(401, "Socket has no owner").await;
+        };
+        let key = CallKey {
+            subject: owner.subject.clone(),
+            channel: ctx.channel.name.clone(),
+        };
         let user = ctx.transport.id().to_owned();
         let kind = if self.0.media { "rtc" } else { "conversation" };
-        let delivery = Arc::new(Mutex::new(()));
-        let mut calls = self.0.calls.lock().await;
-        if calls.contains_key(&name) {
-            drop(calls);
+        if self.0.calls.contains(&key).await {
             return ctx.decline(409, "Control channel already attached").await;
         }
         let call = if self.0.media {
-            self.0.rtc.attach(&id, Control::PondSocket)
+            self.0.rtc.attach(&id, Control::PondSocket, &owner)
         } else {
             self.0
                 .rtc
                 .registry
-                .attach_pcm()
+                .attach_pcm(&owner)
                 .map(|attachment| self.0.rtc.start(&id, attachment))
         };
         let Call {
@@ -76,29 +72,29 @@ impl JoinHandler for Join {
         } = match call {
             Ok(call) => call,
             Err(error) => {
-                drop(calls);
                 return ctx
                     .decline(http_status(&error).as_u16(), error.message())
                     .await;
             }
         };
-        calls.insert(
-            name.clone(),
-            Attached {
-                user: user.clone(),
-                commands,
-                delivery: delivery.clone(),
-            },
-        );
-        drop(calls);
+        let delivery = Arc::new(Mutex::new(()));
+        let attached = Attached {
+            user: user.clone(),
+            commands,
+            delivery: delivery.clone(),
+        };
+        if self.0.calls.attach(key.clone(), attached).await.is_err() {
+            return ctx.decline(409, "Control channel already attached").await;
+        }
         let assigns = [
             ("session_id".into(), json!(id)),
             ("kind".into(), json!(kind)),
+            (SUBJECT_ASSIGN.into(), json!(owner.subject)),
         ]
         .into_iter()
         .collect::<PondAssigns>();
         if let Err(error) = ctx.accept(assigns).await {
-            self.0.remove(&name, &user, &delivery).await;
+            self.0.calls.remove(&key, &user, &delivery).await;
             return Err(error);
         }
         let routes = self.0.clone();
@@ -106,7 +102,7 @@ impl JoinHandler for Join {
         tokio::spawn(async move {
             while let Some(event) = events.recv().await {
                 let _delivery = delivery.lock().await;
-                if !routes.is_current(&name, &delivery).await {
+                if !routes.calls.is_current(&key, &delivery).await {
                     break;
                 }
                 if matches!(event, ControlEvent::Closed(_)) && !routes.media {
@@ -124,48 +120,16 @@ impl JoinHandler for Join {
                     break;
                 }
             }
-            routes.remove(&name, &user, &delivery).await;
+            routes.calls.remove(&key, &user, &delivery).await;
         });
         Ok(())
-    }
-}
-
-impl Routes {
-    async fn is_current(&self, name: &str, delivery: &Arc<Mutex<()>>) -> bool {
-        self.calls
-            .lock()
-            .await
-            .get(name)
-            .is_some_and(|attached| Arc::ptr_eq(&attached.delivery, delivery))
-    }
-
-    async fn remove(&self, name: &str, user: &str, delivery: &Arc<Mutex<()>>) {
-        let _delivery = delivery.lock().await;
-        let mut calls = self.calls.lock().await;
-        if calls.get(name).is_some_and(|attached| {
-            attached.user == user && Arc::ptr_eq(&attached.delivery, delivery)
-        }) {
-            calls.remove(name);
-        }
     }
 }
 
 #[async_trait::async_trait]
 impl LeaveHandler for Leave {
     async fn call(&self, ctx: &mut LeaveContext) -> pondsocket::Result<()> {
-        let delivery = self
-            .0
-            .calls
-            .lock()
-            .await
-            .get(&ctx.channel.name)
-            .filter(|attached| attached.user == ctx.user.id)
-            .map(|attached| attached.delivery.clone());
-        if let Some(delivery) = delivery {
-            self.0
-                .remove(&ctx.channel.name, &ctx.user.id, &delivery)
-                .await;
-        }
+        self.0.calls.detach(&ctx.channel.name, &ctx.user).await;
         Ok(())
     }
 }
@@ -173,14 +137,7 @@ impl LeaveHandler for Leave {
 #[async_trait::async_trait]
 impl EventHandler for Receive {
     async fn call(&self, ctx: &mut EventContext) -> pondsocket::Result<()> {
-        let commands = self
-            .0
-            .calls
-            .lock()
-            .await
-            .get(&ctx.channel.name)
-            .filter(|call| call.user == ctx.user.id)
-            .map(|call| call.commands.clone());
+        let commands = self.0.calls.commands_of(&ctx.channel.name, &ctx.user).await;
         let result: Result<(), Error> = match commands {
             Some(commands) => match protocol::browser_command(
                 &ctx.event.event,

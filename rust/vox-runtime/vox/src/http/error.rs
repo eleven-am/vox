@@ -1,6 +1,8 @@
 //! The HTTP error response, `{"detail": ...}` with its status, and how
 //! engine, model and voice errors map onto it.
 
+use std::borrow::Cow;
+
 use axum::{
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -15,13 +17,16 @@ use crate::{models::SelectionError, speech, voices};
 pub(super) struct ApiError {
     /// The response status.
     pub(super) status: StatusCode,
-    message: &'static str,
+    message: Cow<'static, str>,
 }
 
 impl ApiError {
     /// An error answered with `status` and `message`.
-    pub(super) fn new(status: StatusCode, message: &'static str) -> Self {
-        Self { status, message }
+    pub(super) fn new(status: StatusCode, message: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
     }
 
     /// A `400 Bad Request` with `message`.
@@ -86,7 +91,7 @@ impl From<voices::Error> for ApiError {
 
 #[derive(Serialize)]
 struct ErrorBody {
-    detail: &'static str,
+    detail: Cow<'static, str>,
 }
 
 impl IntoResponse for ApiError {

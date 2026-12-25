@@ -1,4 +1,5 @@
 **
+!LICENSE
 !rust/
 !rust/Cargo.toml
 !rust/Cargo.lock

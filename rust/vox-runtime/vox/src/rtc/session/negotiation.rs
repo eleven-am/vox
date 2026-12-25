@@ -12,6 +12,7 @@ use webrtc::peer_connection::RTCIceCandidateInit;
 
 use super::{browser::Browser, send, CONNECT_TIMEOUT, IO_TIMEOUT};
 use crate::{
+    access::Owner,
     conversation::Error,
     grpc::wire::{self, converse_client_message::Msg as Command},
     rtc::{
@@ -106,19 +107,19 @@ impl Connection {
         browser: &mut Browser,
         playout: &Playout,
         output: &mpsc::Sender<ControlEvent>,
+        owner: &Owner,
     ) -> Result<(), Error> {
         let generation = offer.generation;
         match self.peer.as_ref() {
             None if !offer.restart => (),
             Some(peer) if offer.restart && generation.is_some() && generation > peer.generation => {
-                ()
             }
             _ => return Err(Error::Conflict("Invalid RTC negotiation generation".into())),
         }
         let description = offer
             .offer
             .ok_or_else(|| Error::Invalid("Missing RTC offer".into()))?;
-        let ice = rtc.registry.server_ice()?;
+        let ice = rtc.registry.server_ice(owner)?;
         let (callback, callbacks) = mpsc::channel(128);
         let (peer, answer) =
             Peer::answer(description, generation, ice, rtc.network, callback).await?;

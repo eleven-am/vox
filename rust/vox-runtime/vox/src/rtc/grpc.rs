@@ -14,7 +14,7 @@ use super::{
 use crate::{
     conversation::Error,
     grpc::{
-        authenticate,
+        owner_of,
         wire::{
             self, converse_client_message::Msg as Conversation,
             rtc_control_client_message::Msg as Input, rtc_control_server_message::Msg as Output,
@@ -28,13 +28,12 @@ const IO_TIMEOUT: Duration = Duration::from_secs(2);
 /// The gRPC `RtcService`: session bootstrap and the control stream.
 pub(crate) struct Service {
     rtc: Arc<Rtc>,
-    key: Option<String>,
 }
 
 impl Service {
-    /// A service that requires `key`, when set, on every call.
-    pub(super) fn new(rtc: Arc<Rtc>, key: Option<String>) -> Self {
-        Self { rtc, key }
+    /// A service over `rtc`.
+    pub(super) fn new(rtc: Arc<Rtc>) -> Self {
+        Self { rtc }
     }
 }
 
@@ -46,10 +45,10 @@ impl RtcService for Service {
         &self,
         request: Request<wire::RtcCreateSessionRequest>,
     ) -> Result<Response<wire::RtcSessionBootstrap>, Status> {
-        authenticate(request.metadata(), self.key.as_deref())?;
+        let owner = owner_of(&request)?;
         self.rtc
             .registry
-            .create(Control::Grpc, request.into_inner().browser_events)
+            .create(Control::Grpc, request.into_inner().browser_events, &owner)
             .map(Response::new)
             .map_err(Status::from)
     }
@@ -58,7 +57,7 @@ impl RtcService for Service {
         &self,
         request: Request<Streaming<wire::RtcControlClientMessage>>,
     ) -> Result<Response<Self::ControlStream>, Status> {
-        authenticate(request.metadata(), self.key.as_deref())?;
+        let owner = owner_of(&request)?;
         let mut input = request.into_inner();
         let first = timeout(Duration::from_secs(5), input.message())
             .await
@@ -70,7 +69,7 @@ impl RtcService for Service {
         let Call {
             commands,
             mut events,
-        } = self.rtc.attach(&id, Control::Grpc)?;
+        } = self.rtc.attach(&id, Control::Grpc, &owner)?;
         let (output, stream) = mpsc::channel(16);
         tokio::spawn(async move {
             let mut input_open = true;

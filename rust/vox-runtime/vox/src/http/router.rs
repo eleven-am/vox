@@ -3,19 +3,18 @@
 use std::{io, sync::Arc};
 
 use axum::{
-    extract::DefaultBodyLimit,
+    extract::{DefaultBodyLimit, FromRef},
     http::StatusCode,
-    middleware,
     routing::{get, post},
     Router,
 };
 use tokio::sync::Semaphore;
 
 use super::{
-    authenticate, models, narration, openapi, probes, realtime, recording_stream, synthesis,
+    guard, models, narration, openapi, probes, realtime, recording_stream, synthesis,
     transcription, voices, ApiError,
 };
-use crate::Vox;
+use crate::{access::Access, Vox};
 
 const MAX_UPLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_SPEECH_RESPONSES: usize = 4;
@@ -29,32 +28,37 @@ pub(super) struct App {
     pub(super) uploads: transcription::Uploads,
     /// Admission for concurrent speech responses.
     pub(super) speech_responses: Arc<Semaphore>,
+    /// Who may call, and whether ISIS keys are loaded.
+    pub(super) access: Access,
 }
 
-/// The HTTP API serving `vox`, requiring `key` on protected routes when it is
-/// set and accepting uploads up to `upload_bytes`.
+impl FromRef<App> for Access {
+    fn from_ref(app: &App) -> Self {
+        app.access.clone()
+    }
+}
+
+/// The HTTP API serving `vox`, admitting each request through `access` and
+/// accepting uploads up to `upload_bytes`. Health probes and the socket
+/// route, which redeems its own ticket, are the only routes open to callers
+/// without a scope.
 ///
 /// Fails when `upload_bytes` is zero or above 16 GiB, or when voice storage
-/// is configured without an API key. `vox serve` reads its limit with
-/// [`parse_upload_limit`] and checks its key with
-/// [`check_voice_storage_key`](crate::auth::check_voice_storage_key) before
-/// any listener binds; the checks here guard library callers.
-pub fn router(vox: Arc<Vox>, key: Option<String>, upload_bytes: usize) -> io::Result<Router> {
+/// is configured without ISIS. `vox serve` reads its limit with
+/// [`parse_upload_limit`] and checks voice storage before any listener
+/// binds; the checks here guard library callers.
+pub fn router(vox: Arc<Vox>, access: Access, upload_bytes: usize) -> io::Result<Router> {
     check_upload_limit(upload_bytes)?;
-    let key = crate::auth::configured_key(key.as_deref()).map(Arc::<str>::from);
-    if vox.tts.voice_store().is_some() {
-        crate::auth::check_voice_storage_key(key.as_deref())
-            .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
-    }
+    access
+        .check_voice_storage(vox.tts.voice_store().is_some())
+        .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
     let app = App {
         vox,
         uploads: transcription::Uploads::new(upload_bytes),
         speech_responses: Arc::new(Semaphore::new(MAX_SPEECH_RESPONSES)),
+        access: access.clone(),
     };
-    Ok(routes(app.uploads.body_limit())
-        .layer(middleware::from_fn_with_state(key.clone(), authenticate))
-        .merge(voices::routes(key, app.uploads.byte_limit()))
-        .merge(probes::routes())
+    Ok(guard(all_routes(&app.uploads), access)
         .fallback(route_not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .with_state(app))
@@ -87,6 +91,12 @@ async fn method_not_allowed() -> ApiError {
     ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed")
 }
 
+fn all_routes(uploads: &transcription::Uploads) -> Router<App> {
+    routes(uploads.body_limit())
+        .merge(voices::routes(uploads.byte_limit()))
+        .merge(probes::routes())
+}
+
 fn routes(upload_body_limit: usize) -> Router<App> {
     Router::new()
         .merge(openapi::routes())
@@ -113,7 +123,21 @@ mod tests {
     use axum::http::Request;
     use tower::Service;
 
+    use std::collections::BTreeSet;
+
     use super::*;
+    use crate::{access::HTTP_ROUTES, http::declared_routes::declared_routes, rtc::socket_routes};
+
+    #[test]
+    fn the_served_routes_are_exactly_the_routes_the_scope_table_lists() {
+        let mut served = declared_routes(&all_routes(&transcription::Uploads::new(1024)));
+        served.extend(socket_routes());
+        let listed: BTreeSet<(String, String)> = HTTP_ROUTES
+            .iter()
+            .map(|(method, path, _)| ((*method).to_owned(), (*path).to_owned()))
+            .collect();
+        assert_eq!(served, listed);
+    }
 
     #[tokio::test]
     async fn unknown_routes_and_methods_answer_with_a_json_detail() {

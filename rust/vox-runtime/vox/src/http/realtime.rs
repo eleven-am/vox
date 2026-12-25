@@ -4,35 +4,38 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
     extract::{
-        ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade},
-        State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Extension, State,
     },
     response::Response,
 };
 use tokio::{sync::mpsc, time::timeout};
 
-use super::App;
-use crate::{speech, streaming, Vox};
+use super::{stream_end::run_until, App};
+use crate::{access::Principal, speech, streaming, Vox};
 
 const MAX_FRAME: usize = 512 * 1024;
-const IO_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Upgrades `/v1/audio/stream` to a WebSocket that transcribes live audio,
 /// sending an `error` event before closing when the session fails.
-pub(super) async fn upgrade(State(app): State<App>, ws: WebSocketUpgrade) -> Response {
+pub(super) async fn upgrade(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    ws: WebSocketUpgrade,
+) -> Response {
     ws.max_message_size(MAX_FRAME)
         .max_frame_size(MAX_FRAME)
         .on_upgrade(move |mut ws| async move {
-            if let Err(error) = run(&mut ws, app.vox).await {
-                let _ = send_json(
-                    &mut ws,
-                    streaming::Event::Error {
-                        message: error.message(),
-                    },
-                )
-                .await;
-            }
-            close_audio_stream(&mut ws).await;
+            run_until(
+                &mut ws,
+                principal.deadline,
+                async |ws| run(ws, app.vox).await,
+                |error| streaming::Event::Error {
+                    message: error.message(),
+                },
+            )
+            .await;
         })
 }
 
@@ -134,24 +137,6 @@ pub(super) async fn send_message(
         .await
         .map_err(|_| speech::Error::Unavailable)?
         .map_err(|_| speech::Error::Unavailable)
-}
-
-/// Closes the socket normally and waits briefly for the client's close reply.
-pub(super) async fn close_audio_stream(ws: &mut WebSocket) {
-    let close = Message::Close(Some(CloseFrame {
-        code: close_code::NORMAL,
-        reason: "".into(),
-    }));
-    if send_message(ws, close).await.is_ok() {
-        let _ = timeout(IO_TIMEOUT, async {
-            while let Some(Ok(message)) = ws.recv().await {
-                if matches!(message, Message::Close(_)) {
-                    break;
-                }
-            }
-        })
-        .await;
-    }
 }
 
 #[cfg(test)]

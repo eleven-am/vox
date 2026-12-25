@@ -21,17 +21,16 @@ use crate::{
 const MAX_INLINE_RECORDING_BYTES: usize = 64 * 1024 * 1024;
 const RECORDING_ENVELOPE_BYTES: usize = 64 * 1024;
 
-/// The transcription service, requiring `key` when set and accepting
+/// The transcription service, accepting
 /// recordings of at most `upload_bytes`, capped at 64 MiB.
 pub(in crate::grpc) fn transcription_service(
     vox: Arc<Vox>,
-    key: Option<String>,
     upload_bytes: usize,
 ) -> InterceptedService<TranscriptionServiceServer<Transcription>, TranscriptionAdmission> {
     let bytes = inline_recording_limit(upload_bytes);
     let service = TranscriptionServiceServer::new(Transcription { vox, bytes })
         .max_decoding_message_size(bytes + RECORDING_ENVELOPE_BYTES);
-    InterceptedService::new(service, TranscriptionAdmission::new(key))
+    InterceptedService::new(service, TranscriptionAdmission::new())
 }
 
 fn inline_recording_limit(upload_bytes: usize) -> usize {

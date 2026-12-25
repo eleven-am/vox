@@ -1,6 +1,6 @@
 //! A live conversation call that renders speech with a chosen voice.
 
-use crate::{API_KEY, WAV_TEXT};
+use crate::{isis, WAV_TEXT};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -34,7 +34,7 @@ impl LiveCall {
         let mut request = tonic::Request::new(ReceiverStream::new(rx));
         request
             .metadata_mut()
-            .insert("x-api-key", API_KEY.parse().unwrap());
+            .insert("x-isis-assertion", isis::assertion().parse().unwrap());
         let replies = client.converse(request).await.unwrap().into_inner();
         let mut call = Self { commands, replies };
         assert!(matches!(call.next().await, Server::SessionCreated(_)));
