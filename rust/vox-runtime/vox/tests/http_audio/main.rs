@@ -7,6 +7,7 @@ mod client_processes;
 mod discovery;
 mod environment;
 mod grpc_audio;
+mod isis;
 mod live_call;
 mod memory_trim;
 mod model_errors;
@@ -44,15 +45,14 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use vox_stt::SmartTurn;
 
-pub(crate) const KEY: &str = "local-http-audio-test";
 pub(crate) const UPLOAD_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) const EXPECTED: &str =
     "ask not what your country can do for you ask what you can do for your country";
 
-/// The `Authorization` header carrying [`KEY`] as a bearer token, for curl.
-pub(crate) fn bearer_header() -> String {
-    format!("Authorization: Bearer {KEY}")
+/// The header carrying a fresh ISIS assertion, for curl.
+pub(crate) fn credential_header() -> String {
+    isis::header()
 }
 
 #[tokio::test]
@@ -97,6 +97,7 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
             .await
             .unwrap();
     }
+    isis::install().await;
     let engine = std::sync::Arc::new(engine);
     let smart_turn = SmartTurn::load(&assets.join("smart-turn.onnx")).unwrap();
     smart_turn.warm().await.unwrap();
@@ -115,19 +116,26 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
     )
     .unwrap();
     let app = vox::http::with_request_policy(
-        vox::http::router(engine.clone(), Some(KEY.into()), UPLOAD_BYTES)
+        vox::http::router(engine.clone(), isis::access(), UPLOAD_BYTES)
             .unwrap()
-            .merge(rtc.router(Some(KEY.into())).await.unwrap()),
+            .merge(rtc.router(isis::access()).await.unwrap()),
         "https://client.example",
     )
     .unwrap();
-    let http_server = tokio::spawn(async move { axum::serve(http, app).await.unwrap() });
+    let http_server = tokio::spawn(async move {
+        axum::serve(
+            http,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
     let grpc_server = tokio::spawn(vox::grpc::serve_with_rtc_upload_limit(
         engine.clone(),
         smart_turn,
         rtc,
         grpc,
-        Some(KEY.into()),
+        isis::access(),
         UPLOAD_BYTES,
         vox::shutdown::ShutdownSignal::never(),
     ));
@@ -144,18 +152,27 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
             "{route}"
         );
     }
-    let rtc_url = format!("{base_url}/v1/rtc/sessions?api_key={KEY}");
-    let bootstrap = curl(["-X", "POST", rtc_url.as_str()]).await;
-    let bootstrap: serde_json::Value = serde_json::from_slice(&bootstrap).unwrap();
+    let bootstrap = bootstrap_session(&base_url).await;
     assert!(bootstrap["session_id"]
         .as_str()
         .is_some_and(|id| !id.is_empty()));
     assert!(bootstrap["attach_ttl_seconds"]
         .as_u64()
         .is_some_and(|ttl| ttl > 0));
+    let conversation_ticket = bootstrap_session(&base_url).await["socket_ticket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     timeout(
         Duration::from_secs(30),
-        verify_pond_control(&base_url, bootstrap["session_id"].as_str().unwrap()),
+        verify_pond_control(
+            &base_url,
+            bootstrap["session_id"].as_str().unwrap(),
+            [
+                bootstrap["socket_ticket"].as_str().unwrap(),
+                conversation_ticket.as_str(),
+            ],
+        ),
     )
     .await
     .expect("PondSocket control regression timed out");
@@ -236,10 +253,10 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
     assert_eq!(engine.stt.load().live_sessions, 1);
     let speech_url = format!("{base_url}/v1/audio/speech");
     let transcribe = sdk_transcribe(&base_url, &long_audio, with_annotation);
-    let bearer = bearer_header();
+    let credential = credential_header();
     let synthesize = curl([
         "-H",
-        &bearer,
+        &credential,
         "-H",
         "Content-Type: application/json",
         "-d",
@@ -301,4 +318,13 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
     http_server.abort();
     grpc_server.abort();
     engine.shutdown().await;
+}
+
+/// Creates an RTC session as the acceptance caller, returning its bootstrap
+/// with the socket ticket.
+async fn bootstrap_session(base_url: &str) -> serde_json::Value {
+    let url = format!("{base_url}/v1/rtc/sessions");
+    let credential = credential_header();
+    let bootstrap = curl(["-X", "POST", "-H", credential.as_str(), url.as_str()]).await;
+    serde_json::from_slice(&bootstrap).unwrap()
 }

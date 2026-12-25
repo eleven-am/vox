@@ -1,7 +1,7 @@
 //! Service discovery over gRPC reflection and HTTP.
 
-use crate::bearer_header;
 use crate::client_processes::curl;
+use crate::credential_header;
 use crate::grpc_audio::authenticated;
 use tokio::process::Command;
 use tonic_reflection::pb::v1alpha::server_reflection_client::ServerReflectionClient;
@@ -41,10 +41,7 @@ pub(crate) async fn verify_grpc_discovery(address: &str) {
         .unwrap();
     let request = wire::RtcCreateSessionRequest::default();
     assert_eq!(
-        rtc.create_session(request.clone())
-            .await
-            .unwrap_err()
-            .code(),
+        rtc.create_session(request).await.unwrap_err().code(),
         tonic::Code::Unauthenticated
     );
     let rtc_session = rtc
@@ -73,9 +70,9 @@ pub(crate) async fn verify_http_discovery(address: &str) {
         .unwrap();
     assert!(denied.status.success());
     assert_eq!(denied.stdout, b"401");
-    let bearer = bearer_header();
+    let credential = credential_header();
     let document: serde_json::Value =
-        serde_json::from_slice(&curl(["-H", &bearer, &url]).await).unwrap();
+        serde_json::from_slice(&curl(["-H", &credential, &url]).await).unwrap();
     assert_eq!(document["openapi"], "3.1.0");
     assert!(document["paths"]["/v1/rtc/sessions"]["post"].is_object());
 }

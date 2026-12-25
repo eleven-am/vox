@@ -15,8 +15,8 @@ def transport_attributes(sdp):
     return [line for line in sdp.splitlines() if line.startswith(("m=", "a=group:", "a=mid:", "a=setup:", "a=sctp-port:"))]
 
 
-async def check(base_url, use_key, policy):
-    headers = {"Authorization": f"Bearer {use_key}", "Content-Type": "application/json"}
+async def check(base_url, policy):
+    headers = {"Content-Type": "application/json"}
     request = Request(f"{base_url}/v1/rtc/sessions", data=b'{"browser_events":true}', headers=headers)
     with urlopen(request, timeout=5) as response:
         bootstrap = json.load(response)
@@ -104,9 +104,9 @@ async def check(base_url, use_key, policy):
         await asyncio.gather(receive(), finish())
 
     try:
-        endpoint = base_url.replace("http://", "ws://", 1) + "/v1/socket"
+        endpoint = base_url.replace("http://", "ws://", 1) + "/v1/socket?ticket=" + bootstrap["socket_ticket"]
         try:
-            async with asyncio.timeout(18), connect(endpoint, additional_headers=headers) as socket:
+            async with asyncio.timeout(18), connect(endpoint) as socket:
                 await exchange(socket)
         except TimeoutError:
             print(json.dumps({"test": "aiortc", "policy": policy.value, "answered": answer_seen.is_set(),
@@ -130,7 +130,7 @@ async def main():
     failed = []
     for policy in (RTCBundlePolicy.BALANCED, RTCBundlePolicy.MAX_BUNDLE):
         try:
-            await check(sys.argv[1], os.environ["VOX_API_KEY"], policy)
+            await check(sys.argv[1], policy)
         except Exception as error:
             failed.append(f"{policy.value}: {type(error).__name__}: {error}")
     if failed:

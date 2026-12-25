@@ -10,6 +10,7 @@ mod http_deletion;
 mod http_persistence;
 mod http_registration;
 mod http_speech;
+mod isis;
 mod legacy_snapshot;
 mod live_call;
 mod server;
@@ -28,7 +29,6 @@ use crate::live_call::LiveCall;
 use crate::server::{required_env, ServerInstance};
 use std::path::PathBuf;
 
-pub(crate) const API_KEY: &str = "local-voices-acceptance";
 pub(crate) const WAV_TEXT: &str = "The rain has finally stopped. Want to grab a coffee?";
 
 #[tokio::test]

@@ -10,7 +10,7 @@ use axum::{
     body::Bytes,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        State,
+        Extension, State,
     },
     response::Response,
 };
@@ -19,10 +19,11 @@ use vox_stt::{RecordingOptions, RecordingStream};
 
 use self::protocol::{Command, Config, Done, Event};
 use super::{
-    realtime::{close_audio_stream, send_json},
+    realtime::{close_audio_stream, close_expired, send_json},
     App,
 };
 use crate::{
+    access::{Expired, Principal},
     speech::{sample_milliseconds, timestamps::Segment, Error, TranscriptParts, PARAKEET_MODEL},
     Vox,
 };
@@ -32,18 +33,26 @@ const IDLE_LIMIT: Duration = Duration::from_secs(30);
 
 /// Upgrades to the recording stream WebSocket. A failure is reported as an
 /// `error` event before the socket closes.
-pub(super) async fn upgrade(State(app): State<App>, ws: WebSocketUpgrade) -> Response {
+pub(super) async fn upgrade(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    ws: WebSocketUpgrade,
+) -> Response {
     ws.max_message_size(vox_stt::MAX_RECORDING_STREAM_FRAME_BYTES)
         .max_frame_size(vox_stt::MAX_RECORDING_STREAM_FRAME_BYTES)
         .on_upgrade(move |mut ws| async move {
-            if let Err(error) = run(&mut ws, &app).await {
-                let _ = send_json(
-                    &mut ws,
-                    Event::Error {
-                        message: error.message(),
-                    },
-                )
-                .await;
+            match principal.deadline.limit(run(&mut ws, &app)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    let _ = send_json(
+                        &mut ws,
+                        Event::Error {
+                            message: error.message(),
+                        },
+                    )
+                    .await;
+                }
+                Err(Expired) => return close_expired(&mut ws).await,
             }
             close_audio_stream(&mut ws).await;
         })

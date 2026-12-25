@@ -21,14 +21,14 @@ not in the server or its HTTP, gRPC and WebRTC contracts:
 | `vox` / `release` | Runtime without the bundled model weights. Mount assets and run `vox serve --models <dir>`. |
 
 The runtime targets run as the non-root user `vox` (UID 10001) and start
-`vox serve --host 0.0.0.0`, so the container **requires `VOX_API_KEY`**;
+`vox serve --host 0.0.0.0`, so the container **requires `VOX_ISIS_AUDIENCE`**;
 without it the server refuses to start. They expose HTTP on 11435 and gRPC
 on 9090, keep `VOX_HOME` (saved voices) in the volume `/home/vox/.vox`, and
 report container health from `GET /v1/health`. [rust/compose.yaml](../rust/compose.yaml)
 runs the `bundled` target with a GPU, both ports and a named volume:
 
 ```sh
-VOX_API_KEY=… docker compose -f rust/compose.yaml up --build
+VOX_ISIS_AUDIENCE=https://vox.example docker compose -f rust/compose.yaml up --build
 ```
 
 The [Chatterbox worker](../rust/vox-chatterbox/README.md) builds in its own
@@ -41,7 +41,7 @@ tracks the remaining cutover work.
 `vox serve` takes Python Vox's flags: `--port` (HTTP, default 11435),
 `--grpc-port` (default 9090, `0` disables gRPC), `--host` (default
 `127.0.0.1`, where Python binds `0.0.0.0`; a non-loopback address needs
-`VOX_API_KEY`, so the keyless default stays on loopback), `--device` (`auto` or `cuda`; `cpu` and `mps` are refused),
+`VOX_ISIS_AUDIENCE`, so the default without ISIS stays on loopback), `--device` (`auto` or `cuda`; `cpu` and `mps` are refused),
 `--ttl` (Chatterbox idle seconds, default 300, `0` keeps it warm; env
 `VOX_CHATTERBOX_IDLE_SECONDS`), `--preload <model>` (repeatable; env
 `VOX_PRELOAD`), `--preload-vad` and `--preload-turn-detector`. As in Python, an
@@ -50,14 +50,34 @@ unknown `--preload` model or turn detector is logged as a warning and skipped.
 and `--idle-trim-ttl` are accepted for compatibility; all three bundled models
 stay resident. `--models` (env `VOX_MODELS`, default `/opt/vox/models`) names a
 directory with `parakeet/`, `kokoro/`, `chatterbox/` and `smart-turn.onnx`.
-If `--host` is not a loopback address, configure
-`VOX_API_KEY` and terminate TLS on a trusted proxy. Supply it with
-`Authorization: Bearer …` or `X-API-Key`; the same check applies to both
-transports. There is no API for issuing keys.
+Every surface except health requires an ISIS identity. Set
+`VOX_ISIS_AUDIENCE` to the origin Vox is registered under in ISIS;
+`VOX_ISIS_ISSUER` (default `https://isis.maix.ovh`) and
+`VOX_ISIS_TRUSTED_PROXIES` (comma-separated CIDRs the signed assertion may
+arrive from; default any) refine it, and both need the audience. ISIS forwards
+the caller as the signed `x-isis-assertion` header; raw `x-isis-*` headers
+are never trusted. HTTP and gRPC check the same scope table: `vox:transcribe`
+(transcription and recording streams), `vox:speak` (speech, voice listing),
+`vox:voices.write` (create, delete and download voices), `vox:conversation`
+(live conversations, RTC sessions), `vox:models.read` (model listing, system
+memory, OpenAPI) and `vox:admin` (pull, delete, unload, trim). While ISIS's
+signing keys are not loaded, gated calls answer 503 (gRPC `UNAVAILABLE`) and
+`/health` stays `ok` with `detail: "isis keys not loaded"`. A stream ends when
+its credential expires, or after one hour if it has no expiry (HTTP sockets
+close with code 4401, gRPC with `UNAUTHENTICATED`). Without
+`VOX_ISIS_AUDIENCE` nobody is authenticated, so the listeners must be loopback
+and voice storage is off. Terminate TLS on a trusted proxy.
 
-With `VOX_API_KEY` set, stored Chatterbox voices live in
+Browsers cannot send headers on a WebSocket, so `POST /v1/rtc/sessions`
+returns a single-use `socket_ticket` (valid `socket_ticket_ttl_seconds`, 60)
+bound to the caller; open `/v1/socket?ticket=…`. Sessions can be attached
+only by the caller that created them. TURN credentials follow coturn's
+REST scheme: the username is `<expiry>:<subject>`, and the expiry is never
+later than the caller's credential. TURN URLs require `VOX_RTC_TURN_SECRET`.
+
+With ISIS enabled, stored Chatterbox voices live in
 `$VOX_HOME/voices` (default `~/.vox/voices`), as in Python Vox;
-`VOX_VOICE_DIRECTORY` overrides the location. Without a key voice storage is
+`VOX_VOICE_DIRECTORY` overrides the location. Without ISIS voice storage is
 off; Vox creates a missing `$VOX_HOME`. A Chatterbox request without a voice
 speaks with the default reference, which is also the `reference` voice ID, the
 same ID Python uses. The bundled image ships Chatterbox Turbo's built-in voice as
@@ -72,9 +92,9 @@ container replacement. An explicit `VOX_VOICE_DIRECTORY`'s parent must
 already exist; Vox creates the
 directory with mode 0700 and the SQLite database with mode 0600. Keep it
 outside the model bundle and use one Vox instance per local database. A
-configured `VOX_API_KEY` is required even if both listeners use loopback.
-The gRPC voice creation and deletion RPCs also require a configured key when the gRPC
-listener is embedded without the HTTP router. An empty deletion ID is
+configured `VOX_ISIS_AUDIENCE` is required even if both listeners use loopback.
+The gRPC voice RPCs also refuse (`UNAVAILABLE`) when the gRPC
+listener is embedded without ISIS. An empty deletion ID is
 invalid; a missing saved voice is reported as not found.
 
 Chatterbox Turbo handles English text and loads its own CUDA worker on the
@@ -133,10 +153,10 @@ process exits.
 
 ## Discover the API
 
-Fetch `/openapi.json` with the usual API key for the [HTTP contract](../rust/vox-runtime/vox/src/http/openapi.json).
+Fetch `/openapi.json` with a `vox:models.read` identity for the [HTTP contract](../rust/vox-runtime/vox/src/http/openapi.json).
 The document lists WebSocket entry points separately; use the
 [conversation protocol](conversation-events.md) for signaling and event payloads.
-gRPC v1alpha reflection is available without an API key; discovering an RPC
+gRPC v1alpha reflection needs `vox:models.read`; discovering an RPC
 does not authorize calling it.
 
 The assembled HTTP server applies `VOX_CORS_ORIGINS` to both audio and RTC
@@ -294,7 +314,7 @@ the final contains failed context tracks without discarding the transcript.
 
 ## Transcribe a recording over a WebSocket
 
-Connect to `/v1/audio/transcriptions/stream` with the same API key. Send a
+Connect to `/v1/audio/transcriptions/stream` with the same ISIS identity (`vox:transcribe`). Send a
 `config` message, wait for `ready`, and send audio as binary messages. The
 default is mono PCM16 at 16 kHz, with complete samples in every message.
 Set `input_format` to `wav`, `flac`, `mp3`,
@@ -318,7 +338,7 @@ the close code reports the transport shutdown, not the result.
 
 ## Narrate over a WebSocket
 
-Connect to `/v1/audio/speech/stream` with the same API key. Send a `config`
+Connect to `/v1/audio/speech/stream` with the same ISIS identity (`vox:speak`). Send a `config`
 message with optional `model`, `voice`, `language`, `speed`, `chunk_chars` and
 `response_format` (`pcm16`, raw `opus`, or `mp3`). Wait for `ready`, send
 `text` messages, then send `end`. Vox starts synthesis after `end`, sends
@@ -361,7 +381,7 @@ and voice instructions are not.
 `POST /v1/audio/voices` accepts multipart `name`, `audio_sample` and optional
 `language`, `gender`, and `reference_text`. gRPC `CreateVoice` registers a voice
 through the same operation from `name`, `audio`, `language`, `gender` and
-`reference_text`; it requires `VOX_API_KEY` like `DeleteVoice` and ignores
+`reference_text`; it requires ISIS like `DeleteVoice` and ignores
 `format_hint`, since the decoder detects the container.
 The sample can be a WAV at 8–48 kHz or another supported recording format
 such as FLAC, MP3 or M4A. It must contain 1–30 seconds of audible audio and
@@ -373,7 +393,7 @@ text but does not condition on it. The registry
 holds up to 128 voices.
 
 ```sh
-curl -H "Authorization: Bearer $VOX_API_KEY" \
+curl -H "Authorization: Bearer $ISIS_KEY" \
   -F 'name=My narrator' -F 'audio_sample=@reference.wav;type=audio/wav' \
   http://127.0.0.1:11435/v1/audio/voices
 ```
@@ -411,7 +431,7 @@ does not guarantee identical audio between Python and Rust engines.
 
 The HTTP speech voice object follows OpenAI's shape. Voice registration is
 a Vox extension. The registry is shared by clients
-authenticated with this instance's API key; it does not provide tenant
+holding the voice scopes of this instance; it does not provide tenant
 isolation. Do not mount the SQLite database on a shared multi-writer volume.
 
 ## Browser conversation
@@ -424,8 +444,8 @@ native data-channel messages carry events, not audio bytes. See
 [conversation events](conversation-events.md) for signaling and preview
 semantics. Configure `VOX_CORS_ORIGINS` for the cross-origin browser test, and
 `VOX_RTC_UDP_BIND` to choose a server bind address instead of automatic UDP
-addresses and ports. Keep the API key on the application's backend in deployed
-clients.
+addresses and ports. Keep ISIS credentials on the application's backend in deployed
+clients; browsers use the socket ticket returned with the session.
 
 Set `include_word_timestamps` on a conversation session to receive `words`
 on the completed transcript, in session-relative milliseconds. Vox uses
@@ -469,7 +489,7 @@ from openai import OpenAI
 
 client = OpenAI(
     base_url="http://127.0.0.1:11435/v1",
-    api_key=os.environ["VOX_API_KEY"],
+    api_key=os.environ["ISIS_KEY"],
 )
 
 with Path("recording.m4a").open("rb") as audio:

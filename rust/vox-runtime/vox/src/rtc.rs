@@ -19,7 +19,12 @@ use webrtc::peer_connection::RTCIceCandidateInit;
 
 pub use self::ice::{Ice, TurnAuth};
 use self::{peer::Network, protocol::ApplicationEvent, registry::Registry};
-use crate::{conversation::Error, grpc::wire, Vox};
+use crate::{
+    access::{Access, Owner},
+    conversation::Error,
+    grpc::wire,
+    Vox,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Control {
@@ -152,21 +157,22 @@ impl Rtc {
         }))
     }
 
-    /// The PondSocket HTTP routes, requiring `key` when set.
-    pub async fn router(self: &Arc<Self>, key: Option<String>) -> io::Result<axum::Router> {
-        pond::router(self.clone(), key).await
+    /// The PondSocket HTTP routes, admitting callers through `access`:
+    /// sessions are created by an authenticated caller, who receives the
+    /// ticket that opens the socket.
+    pub async fn router(self: &Arc<Self>, access: Access) -> io::Result<axum::Router> {
+        pond::router(self.clone(), access).await
     }
 
-    /// The gRPC `RtcService`, requiring `key` when set.
+    /// The gRPC `RtcService`; the admission layer authenticates its calls.
     pub(crate) fn grpc(
         self: &Arc<Self>,
-        key: Option<String>,
     ) -> wire::rtc_service_server::RtcServiceServer<grpc::Service> {
-        wire::rtc_service_server::RtcServiceServer::new(grpc::Service::new(self.clone(), key))
+        wire::rtc_service_server::RtcServiceServer::new(grpc::Service::new(self.clone()))
     }
 
-    fn attach(self: &Arc<Self>, id: &str, control: Control) -> Result<Call, Error> {
-        Ok(self.start(id, self.registry.attach(id, control)?))
+    fn attach(self: &Arc<Self>, id: &str, control: Control, owner: &Owner) -> Result<Call, Error> {
+        Ok(self.start(id, self.registry.attach(id, control, owner)?))
     }
 
     fn start(self: &Arc<Self>, id: &str, attachment: registry::Attachment) -> Call {

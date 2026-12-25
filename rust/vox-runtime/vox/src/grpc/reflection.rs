@@ -7,7 +7,7 @@ use tonic_reflection::{
     server::Builder,
 };
 
-const DESCRIPTORS: &[u8] = tonic::include_file_descriptor_set!("vox_descriptor");
+pub(crate) const DESCRIPTORS: &[u8] = tonic::include_file_descriptor_set!("vox_descriptor");
 
 /// The gRPC reflection service for Vox's protobuf descriptors; when RTC is
 /// disabled, `RtcService` is left out of the advertised services.

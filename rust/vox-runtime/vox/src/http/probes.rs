@@ -5,7 +5,7 @@ use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::ge
 use super::App;
 use crate::system;
 
-/// The unauthenticated `/health`, `/healthz`, `/v1/health` and `/readyz`
+/// The open `/health`, `/healthz`, `/v1/health` and `/readyz`
 /// routes.
 pub(super) fn routes() -> Router<App> {
     Router::new()
@@ -15,8 +15,8 @@ pub(super) fn routes() -> Router<App> {
         .route("/readyz", get(readiness))
 }
 
-async fn health() -> Json<system::Health> {
-    Json(system::health())
+async fn health(State(app): State<App>) -> Json<system::Health> {
+    Json(system::health(app.access.keys().await))
 }
 
 async fn readiness(State(app): State<App>) -> impl IntoResponse {

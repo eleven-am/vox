@@ -1,8 +1,8 @@
 //! The memory report, and the trim endpoints, which keep resident models and
 //! reject malformed requests.
 
-use crate::bearer_header;
 use crate::client_processes::curl;
+use crate::credential_header;
 use tokio::process::Command;
 
 /// Checks that the memory report shows the process and each idle worker
@@ -10,7 +10,7 @@ use tokio::process::Command;
 pub(crate) async fn verify_memory_report(base_url: &str) {
     let memory_url = format!("{base_url}/v1/system/memory");
     let memory: serde_json::Value =
-        serde_json::from_slice(&curl(["-H", &bearer_header(), &memory_url]).await).unwrap();
+        serde_json::from_slice(&curl(["-H", &credential_header(), &memory_url]).await).unwrap();
     assert!(memory["process"]["rss_bytes"].as_u64().unwrap() > 0);
     assert!(memory["models"].as_array().unwrap().iter().all(|model| {
         let worker = &model["backend_memory"];
@@ -23,12 +23,12 @@ pub(crate) async fn verify_memory_report(base_url: &str) {
 }
 
 async fn verify_trim_contract(base_url: &str, memory: &serde_json::Value) {
-    let bearer = bearer_header();
+    let credential = credential_header();
     let idle = format!("{base_url}/v1/system/trim");
     let trimmed: serde_json::Value = serde_json::from_slice(
         &curl([
             "-H",
-            &bearer,
+            &credential,
             "-H",
             "Content-Type: application/json",
             "-d",
@@ -61,7 +61,8 @@ async fn verify_trim_contract(base_url: &str, memory: &serde_json::Value) {
 
     let nonresident = format!("{base_url}/v1/models/chatterbox/trim");
     let noop: serde_json::Value =
-        serde_json::from_slice(&curl(["-H", &bearer, "-X", "POST", &nonresident]).await).unwrap();
+        serde_json::from_slice(&curl(["-H", &credential, "-X", "POST", &nonresident]).await)
+            .unwrap();
     assert_eq!(noop, serde_json::json!({"status":"success"}));
     for (url, body, expected) in [
         (format!("{base_url}/v1/models/kokoro/trim"), "{}", "400"),
@@ -73,7 +74,7 @@ async fn verify_trim_contract(base_url: &str, memory: &serde_json::Value) {
                 "--max-time",
                 "10",
                 "-H",
-                &bearer,
+                &credential,
                 "-H",
                 "Content-Type: application/json",
                 "-d",

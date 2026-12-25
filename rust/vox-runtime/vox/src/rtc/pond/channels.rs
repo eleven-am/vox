@@ -14,7 +14,7 @@ use tokio::{
     time::timeout,
 };
 
-use super::{http_status, SEND_TIMEOUT};
+use super::{http_status, socket_owner, SEND_TIMEOUT};
 use crate::{
     conversation::Error,
     rtc::{error_outcome, protocol, Call, Control, ControlCommand, ControlEvent, Rtc},
@@ -52,6 +52,9 @@ impl JoinHandler for Join {
         else {
             return ctx.decline(400, "Invalid session id").await;
         };
+        let Some(owner) = socket_owner::of(ctx.transport.as_ref()).await else {
+            return ctx.decline(401, "Socket has no owner").await;
+        };
         let name = ctx.channel.name.clone();
         let user = ctx.transport.id().to_owned();
         let kind = if self.0.media { "rtc" } else { "conversation" };
@@ -62,12 +65,12 @@ impl JoinHandler for Join {
             return ctx.decline(409, "Control channel already attached").await;
         }
         let call = if self.0.media {
-            self.0.rtc.attach(&id, Control::PondSocket)
+            self.0.rtc.attach(&id, Control::PondSocket, &owner)
         } else {
             self.0
                 .rtc
                 .registry
-                .attach_pcm()
+                .attach_pcm(&owner)
                 .map(|attachment| self.0.rtc.start(&id, attachment))
         };
         let Call {

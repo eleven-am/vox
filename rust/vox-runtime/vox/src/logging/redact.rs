@@ -8,7 +8,7 @@ use regex::{Captures, Regex};
 
 const REDACTED: &str = "[REDACTED]";
 const CREDENTIAL_NAMES: [&str; 5] = [
-    "api_key",
+    "ticket",
     "access_token",
     "client_token",
     "media_token",
@@ -46,9 +46,9 @@ mod tests {
     fn credential_values_are_redacted_and_other_parameters_kept() {
         assert_eq!(
             redact_query_credentials(
-                "GET /v1/x?Token=a&keep=b&client%5Ftoken=c&media_token=&api+key=d \"/y?access_token=e\""
+                "GET /v1/x?Token=a&keep=b&client%5Ftoken=c&media_token=&ticket+x=d \"/y?access_token=e\""
             ),
-            "GET /v1/x?Token=[REDACTED]&keep=b&client%5Ftoken=[REDACTED]&media_token=[REDACTED]&api+key=d \"/y?access_token=[REDACTED]\""
+            "GET /v1/x?Token=[REDACTED]&keep=b&client%5Ftoken=[REDACTED]&media_token=[REDACTED]&ticket+x=d \"/y?access_token=[REDACTED]\""
         );
     }
 

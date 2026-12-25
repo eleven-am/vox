@@ -43,7 +43,6 @@ const server = createServer(async (request, response) => {
 const gateway = createVoxRtcGateway({
     path: "/rtc",
     voxHttpBase: upstream,
-    apiKey: process.env.VOX_API_KEY,
     onSessionCreated({ session }) {
         turn?.attach(session);
         session.configure({

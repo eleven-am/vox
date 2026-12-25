@@ -20,7 +20,7 @@ env PYTHONPATH=src uv run --no-project --python 3.13 --no-build \
   --with 'pyobjc-framework-AVFoundation==13.1' python -B examples/rust_mic_echo.py
 ```
 
-Choose a different loopback `--port` if needed. Add `--prefill-ms 120` for a tunnel that delivers audio in bursts. If the isolated server requires a key, supply it via `VOX_API_KEY`, not on the command line. The client sends live mic frames to that server only and does not save audio or transcripts. The current final text appears in the terminal and is sent back to Vox to synthesize. Press Ctrl-C to disconnect.
+Choose a different loopback `--port` if needed. Add `--prefill-ms 120` for a tunnel that delivers audio in bursts. The client connects without credentials, so use a loopback server started without `VOX_ISIS_AUDIENCE`. The client sends live mic frames to that server only and does not save audio or transcripts. The current final text appears in the terminal and is sent back to Vox to synthesize. Press Ctrl-C to disconnect.
 
 On macOS, the client uses AVAudioEngine voice processing for both mic capture and speaker output. It does not open a raw mic if echo cancellation is unavailable. Use the built-in mic and speakers at a normal volume, and let one full reply play while you stay quiet. Vox should not print an additional transcript or report an interruption. Rerun with `--long-reply` to speak over a longer reply. It should go quiet and echo your new words on the same call. If macOS prompts for mic access, grant it to the app you use to run the test.
 

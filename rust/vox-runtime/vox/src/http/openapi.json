@@ -3,11 +3,11 @@
   "info": {
     "title": "Vox",
     "version": "0.1.0",
-    "description": "Rust Vox HTTP API. API keys are required when configured; voice management requires a key and configured storage. Bundled models vary by deployment. WebSocket protocols are listed separately in x-websocket-paths."
+    "description": "Rust Vox HTTP API. Every route except the health probes requires an ISIS identity holding the scope of the operation, unless the server runs open on a loopback address. Voice storage requires ISIS. Bundled models vary by deployment. WebSocket protocols are listed separately in x-websocket-paths."
   },
-  "security": [{"bearer": []}, {"headerKey": []}, {"queryKey": []}],
+  "security": [{"isis": []}],
   "x-websocket-paths": {
-    "/v1/socket": "PondSocket signaling and conversation control",
+    "/v1/socket": "PondSocket signaling and conversation control; open it with the ticket query parameter set to the socket_ticket returned by POST /v1/rtc/sessions",
     "/v1/audio/stream": "Realtime PCM16 transcription",
     "/v1/audio/transcriptions/stream": "Long-form recording upload and transcription",
     "/v1/audio/speech/stream": "Long-form speech synthesis"
@@ -177,9 +177,7 @@
   },
   "components": {
     "securitySchemes": {
-      "bearer": {"type": "http", "scheme": "bearer"},
-      "headerKey": {"type": "apiKey", "in": "header", "name": "x-api-key"},
-      "queryKey": {"type": "apiKey", "in": "query", "name": "api_key"}
+      "isis": {"type": "http", "scheme": "bearer", "description": "An ISIS user key or OAuth access token, checked by the ISIS proxy in front of Vox."}
     },
     "parameters": {
       "ModelName": {"in": "path", "name": "name", "required": true, "schema": {"type": "string"}},
@@ -187,7 +185,7 @@
     },
     "responses": {
       "Health": {"description": "Healthy", "content": {"application/json": {"schema": {
-        "type": "object", "required": ["status"], "properties": {"status": {"const": "ok"}}
+        "type": "object", "required": ["status"], "properties": {"status": {"const": "ok"}, "detail": {"type": "string", "description": "Present while ISIS keys are not loaded."}}
       }}}},
       "Error": {"description": "Request failed", "content": {"application/json": {"schema": {
         "type": "object", "required": ["detail"], "properties": {"detail": {"type": "string"}}
@@ -351,9 +349,10 @@
         }
       },
       "RtcSession": {
-        "type": "object", "required": ["session_id", "expires_at", "attach_ttl_seconds", "ice_servers"],
+        "type": "object", "required": ["session_id", "expires_at", "attach_ttl_seconds", "socket_ticket", "socket_ticket_ttl_seconds", "ice_servers"],
         "properties": {
           "session_id": {"type": "string"}, "expires_at": {"type": "string"}, "attach_ttl_seconds": {"type": "integer"},
+          "socket_ticket": {"type": "string", "description": "Single-use ticket that opens /v1/socket for this caller."}, "socket_ticket_ttl_seconds": {"type": "integer"},
           "ice_servers": {"type": "array", "items": {
             "type": "object", "required": ["urls"],
             "properties": {"urls": {"$ref": "#/components/schemas/StringList"}, "username": {"type": "string"}, "credential": {"type": "string"}}

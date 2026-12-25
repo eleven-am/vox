@@ -1,11 +1,11 @@
-//! STUN and TURN servers for browsers and server peers, with static or
-//! time-limited TURN credentials.
+//! STUN and TURN servers for browsers and server peers, with TURN
+//! credentials issued per caller.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
 
-use crate::{conversation::Error, grpc::wire};
+use crate::{access::Owner, conversation::Error, grpc::wire};
 
 /// The STUN and TURN servers given to browsers and used by the server peer.
 #[derive(Default)]
@@ -18,31 +18,41 @@ pub struct Ice {
     pub server_stun: Option<Vec<String>>,
     /// TURN URLs for the server peer; `None` uses the browser's.
     pub server_turn: Option<Vec<String>>,
-    /// The credentials every TURN URL is used with.
+    /// How TURN credentials are signed; required for TURN URLs.
     pub auth: Option<TurnAuth>,
 }
 
-/// How TURN credentials are issued.
-pub enum TurnAuth {
-    /// One username and credential for every client.
-    Fixed {
-        /// The TURN username.
-        username: String,
-        /// The TURN credential.
-        credential: String,
-    },
-    /// Time-limited credentials signed with a secret shared with the TURN
-    /// server, valid for `ttl` seconds.
-    Shared {
-        /// The shared signing secret.
-        secret: String,
-        /// Seconds each issued credential stays valid; positive.
-        ttl: u64,
-    },
+/// Time-limited TURN credentials signed with a secret shared with the TURN
+/// server. Each belongs to the caller it was issued to: its username is
+/// `<expiry>:<subject>`.
+pub struct TurnAuth {
+    /// The shared signing secret.
+    pub secret: String,
+    /// Seconds each issued credential stays valid; positive.
+    pub ttl: u64,
+}
+
+impl TurnAuth {
+    /// The username and credential of `owner` issued at `now`, valid until
+    /// `ttl` seconds later or the end of the owner's deadline, whichever
+    /// comes first.
+    fn credential(&self, now: u64, owner: &Owner) -> Result<(String, String), Error> {
+        let issued_until = now.saturating_add(self.ttl);
+        let expiry = owner
+            .deadline
+            .unix_seconds()
+            .map_or(issued_until, |deadline| deadline.min(issued_until));
+        let username = format!("{expiry}:{}", owner.subject);
+        let mut mac = Hmac::<Sha1>::new_from_slice(self.secret.as_bytes())
+            .map_err(|_| Error::Internal("invalid TURN credential configuration".into()))?;
+        mac.update(username.as_bytes());
+        let credential = STANDARD.encode(mac.finalize().into_bytes());
+        Ok((username, credential))
+    }
 }
 
 impl Ice {
-    /// Checks that every configured TURN URL has credentials to go with it.
+    /// Checks that every configured TURN URL has a secret to sign credentials.
     /// `vox serve` calls this while reading its configuration, before any
     /// listener binds; [`Rtc::new`](super::Rtc::new) calls it again for
     /// library callers, which can build an `Ice` directly.
@@ -55,21 +65,28 @@ impl Ice {
                     .is_some_and(|urls| !urls.is_empty()))
         {
             return Err(std::io::Error::other(
-                "TURN URLs require static credentials or VOX_RTC_TURN_SECRET",
+                "TURN URLs require VOX_RTC_TURN_SECRET",
             ));
         }
         Ok(())
     }
 
-    /// The ICE servers for the browser, with TURN credentials valid at `now`.
-    pub(super) fn browser(&self, now: u64) -> Result<Vec<wire::RtcIceServer>, Error> {
-        self.servers(now, &self.stun, &self.turn)
+    /// The ICE servers for the browser, with TURN credentials for `owner`
+    /// valid at `now`.
+    pub(super) fn browser(
+        &self,
+        now: u64,
+        owner: &Owner,
+    ) -> Result<Vec<wire::RtcIceServer>, Error> {
+        self.servers(now, owner, &self.stun, &self.turn)
     }
 
-    /// The ICE servers for the server peer, which default to the browser's.
-    pub(super) fn server(&self, now: u64) -> Result<Vec<wire::RtcIceServer>, Error> {
+    /// The ICE servers for the server peer of `owner`'s session, which
+    /// default to the browser's.
+    pub(super) fn server(&self, now: u64, owner: &Owner) -> Result<Vec<wire::RtcIceServer>, Error> {
         self.servers(
             now,
+            owner,
             self.server_stun.as_deref().unwrap_or(&self.stun),
             self.server_turn.as_deref().unwrap_or(&self.turn),
         )
@@ -78,6 +95,7 @@ impl Ice {
     fn servers(
         &self,
         now: u64,
+        owner: &Owner,
         stun: &[String],
         turn: &[String],
     ) -> Result<Vec<wire::RtcIceServer>, Error> {
@@ -89,27 +107,11 @@ impl Ice {
             });
         }
         if !turn.is_empty() {
-            let (username, credential) = match &self.auth {
-                Some(TurnAuth::Fixed {
-                    username,
-                    credential,
-                }) => (username.clone(), credential.clone()),
-                Some(TurnAuth::Shared { secret, ttl }) => {
-                    let username = now.saturating_add(*ttl).to_string();
-                    let mut mac =
-                        Hmac::<Sha1>::new_from_slice(secret.as_bytes()).map_err(|_| {
-                            Error::Internal("invalid TURN credential configuration".into())
-                        })?;
-                    mac.update(username.as_bytes());
-                    let credential = STANDARD.encode(mac.finalize().into_bytes());
-                    (username, credential)
-                }
-                None => {
-                    return Err(Error::Internal(
-                        "TURN credentials are not configured".into(),
-                    ))
-                }
-            };
+            let auth = self
+                .auth
+                .as_ref()
+                .ok_or_else(|| Error::Internal("TURN credentials are not configured".into()))?;
+            let (username, credential) = auth.credential(now, owner)?;
             servers.push(wire::RtcIceServer {
                 urls: turn.to_vec(),
                 username,
@@ -117,5 +119,84 @@ impl Ice {
             });
         }
         Ok(servers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::Deadline;
+
+    const SECRET: &str = "shared-secret";
+
+    fn ice() -> Ice {
+        Ice {
+            turn: vec!["turn:relay".into()],
+            auth: Some(TurnAuth {
+                secret: SECRET.into(),
+                ttl: 3600,
+            }),
+            ..Ice::default()
+        }
+    }
+
+    fn owner(subject: &str, deadline_seconds: Option<u64>) -> Owner {
+        Owner {
+            subject: subject.into(),
+            deadline: Deadline::from_unix_millis(deadline_seconds.map(|seconds| seconds * 1000)),
+        }
+    }
+
+    fn turn_username(ice: &Ice, now: u64, owner: &Owner) -> String {
+        ice.browser(now, owner).unwrap().remove(0).username
+    }
+
+    #[test]
+    fn the_username_carries_the_expiry_and_the_subject() {
+        let username = turn_username(&ice(), 1000, &owner("user_7", None));
+        assert_eq!(username, "4600:user_7");
+    }
+
+    #[test]
+    fn the_credential_ends_with_the_session_deadline_when_that_comes_first() {
+        let username = turn_username(&ice(), 1000, &owner("user_7", Some(1500)));
+        assert_eq!(username, "1500:user_7");
+        let username = turn_username(&ice(), 1000, &owner("user_7", Some(9000)));
+        assert_eq!(username, "4600:user_7");
+    }
+
+    #[test]
+    fn the_credential_is_the_shared_secret_signature_of_the_username() {
+        let server = ice()
+            .browser(1000, &owner("user_7", None))
+            .unwrap()
+            .remove(0);
+        let mut mac = Hmac::<Sha1>::new_from_slice(SECRET.as_bytes()).unwrap();
+        mac.update(server.username.as_bytes());
+        assert_eq!(
+            server.credential,
+            STANDARD.encode(mac.finalize().into_bytes())
+        );
+    }
+
+    #[test]
+    fn each_caller_gets_its_own_login() {
+        let first = ice()
+            .browser(1000, &owner("alice", None))
+            .unwrap()
+            .remove(0);
+        let second = ice().browser(1000, &owner("bob", None)).unwrap().remove(0);
+        assert_ne!(first.username, second.username);
+        assert_ne!(first.credential, second.credential);
+    }
+
+    #[test]
+    fn turn_urls_without_a_secret_are_rejected() {
+        let ice = Ice {
+            turn: vec!["turn:relay".into()],
+            ..Ice::default()
+        };
+        assert!(ice.check().is_err());
+        assert!(ice.browser(0, &owner("alice", None)).is_err());
     }
 }

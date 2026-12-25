@@ -6,40 +6,21 @@ use tokio::{sync::mpsc, time::timeout};
 use tokio_stream::{wrappers::ReceiverStream, Stream};
 use tonic::{Request, Response, Status, Streaming};
 
-use super::{authenticate, wire};
+use super::wire;
 use crate::{speech, streaming, Vox};
 use wire::streaming_service_server::{StreamingService, StreamingServiceServer};
 use wire::{stream_input::Msg as Input, stream_output::Msg as Output};
 
 const MAX_GRPC_FRAME: usize = vox_stt::MAX_LIVE_ENCODED_BYTES + 4096;
 
-/// The gRPC `StreamingService` over `vox`, requiring `key` when set and
-/// accepting frames up to the largest live encoded payload.
-pub(super) fn service(vox: Arc<Vox>, key: Option<String>) -> StreamingServiceServer<Service> {
-    StreamingServiceServer::new(Service { vox, key }).max_decoding_message_size(MAX_GRPC_FRAME)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use prost::Message;
-
-    #[test]
-    fn maximum_encoded_payload_fits_the_transport_with_protobuf_overhead() {
-        let frame = wire::StreamInput {
-            msg: Some(Input::EncodedAudio(wire::EncodedAudioFrame {
-                data: vec![0; vox_stt::MAX_LIVE_ENCODED_BYTES],
-                format: "webm".into(),
-            })),
-        };
-        assert!(frame.encoded_len() > vox_stt::MAX_LIVE_ENCODED_BYTES);
-        assert!(frame.encoded_len() <= MAX_GRPC_FRAME);
-    }
+/// The gRPC `StreamingService` over `vox`, accepting frames up to the largest
+/// live encoded payload.
+pub(super) fn service(vox: Arc<Vox>) -> StreamingServiceServer<Service> {
+    StreamingServiceServer::new(Service { vox }).max_decoding_message_size(MAX_GRPC_FRAME)
 }
 
 pub(super) struct Service {
     vox: Arc<Vox>,
-    key: Option<String>,
 }
 
 #[tonic::async_trait]
@@ -51,7 +32,6 @@ impl StreamingService for Service {
         &self,
         request: Request<Streaming<wire::StreamInput>>,
     ) -> Result<Response<Self::StreamTranscribeStream>, Status> {
-        authenticate(request.metadata(), self.key.as_deref())?;
         let (sender, events) = mpsc::channel(8);
         let vox = self.vox.clone();
         tokio::spawn(async move {
@@ -193,4 +173,22 @@ async fn send(
     .await
     .map_err(|_| speech::Error::Unavailable)?
     .map_err(|_| speech::Error::Unavailable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prost::Message;
+
+    #[test]
+    fn maximum_encoded_payload_fits_the_transport_with_protobuf_overhead() {
+        let frame = wire::StreamInput {
+            msg: Some(Input::EncodedAudio(wire::EncodedAudioFrame {
+                data: vec![0; vox_stt::MAX_LIVE_ENCODED_BYTES],
+                format: "webm".into(),
+            })),
+        };
+        assert!(frame.encoded_len() > vox_stt::MAX_LIVE_ENCODED_BYTES);
+        assert!(frame.encoded_len() <= MAX_GRPC_FRAME);
+    }
 }

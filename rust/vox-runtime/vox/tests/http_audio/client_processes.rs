@@ -1,6 +1,6 @@
 //! External clients run as processes: curl and the OpenAI Python SDK.
 
-use crate::KEY;
+use crate::isis;
 use std::process::Stdio;
 use tokio::process::Command;
 
@@ -35,7 +35,7 @@ pub(crate) async fn sdk_transcribe(
 import sys
 from openai import OpenAI
 
-client = OpenAI(base_url=sys.argv[1], api_key=sys.argv[2], timeout=180, max_retries=0)
+client = OpenAI(base_url=sys.argv[1], api_key="isis", default_headers={"x-isis-assertion": sys.argv[2]}, timeout=180, max_retries=0)
 with open(sys.argv[3], "rb") as audio:
     result = client.audio.transcriptions.create(file=audio, model="parakeet-stt:tdt-0.6b-v3")
 with open(sys.argv[3], "rb") as audio:
@@ -57,7 +57,7 @@ else:
 print(result.model_dump_json(exclude_unset=True))
 "#,
             &sdk_url,
-            KEY,
+            &isis::assertion(),
         ])
         .arg(recording)
         .arg(if with_annotation { "annotation" } else { "no-annotation" })

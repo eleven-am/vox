@@ -1,27 +1,31 @@
 //! The PondSocket transport of RTC and PCM conversation control: the HTTP
-//! bootstrap, the WebSocket upgrade and the two session channels.
+//! bootstrap, the ticketed WebSocket upgrade and the two session channels.
 
 mod channels;
+mod socket_owner;
 
 use std::{collections::HashMap, io, sync::Arc, time::Duration};
 
 use axum::{
-    extract::{DefaultBodyLimit, State, WebSocketUpgrade},
-    http::{HeaderMap, StatusCode, Uri},
+    extract::{DefaultBodyLimit, Extension, Query, State, WebSocketUpgrade},
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use pondsocket::{ConnectionContext, ConnectionHandler, Endpoint, Options, PondSocket};
-use pondsocket_axum::{configure_websocket_upgrade, handle_socket_with_permit, RequestParts};
-use pondsocket_common::PondAssigns;
+use pondsocket_axum::{configure_websocket_upgrade, handle_socket_with_permit};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Mutex;
 
 use self::channels::{Join, Leave, Receive, Routes};
 use super::{Control, Rtc};
-use crate::{auth, conversation::Error};
+use crate::{
+    access::{Access, Principal, TicketsFull},
+    conversation::Error,
+    http::guard,
+};
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -30,13 +34,14 @@ struct App {
     rtc: Arc<Rtc>,
     endpoint: Arc<Endpoint>,
     pond: Arc<PondSocket>,
-    key: Option<Arc<str>>,
+    access: Access,
 }
 
-/// The PondSocket routes: `POST /v1/rtc/sessions` creates an RTC session,
-/// and `GET /v1/socket` upgrades to the socket carrying the `/rtc/:id` and
-/// `/conversation/:id` channels.
-pub(super) async fn router(rtc: Arc<Rtc>, key: Option<String>) -> io::Result<Router> {
+/// The PondSocket routes, admitting callers through `access`:
+/// `POST /v1/rtc/sessions` creates an RTC session for the caller and a
+/// ticket, and `GET /v1/socket?ticket=…` upgrades to the socket carrying the
+/// `/rtc/:id` and `/conversation/:id` channels.
+pub(super) async fn router(rtc: Arc<Rtc>, access: Access) -> io::Result<Router> {
     let pond = PondSocket::new(
         Options {
             max_connections: 64,
@@ -46,10 +51,9 @@ pub(super) async fn router(rtc: Arc<Rtc>, key: Option<String>) -> io::Result<Rou
         None,
     );
     let endpoint = pond
-        .create_endpoint("/", AuthorizedUpgrade)
+        .create_endpoint("/", TicketedUpgrade)
         .await
         .map_err(pond_error)?;
-    let key = key.map(Arc::from);
     for (path, media) in [
         ("/rtc/:session_id", true),
         ("/conversation/:session_id", false),
@@ -70,15 +74,18 @@ pub(super) async fn router(rtc: Arc<Rtc>, key: Option<String>) -> io::Result<Rou
         rtc,
         endpoint,
         pond,
-        key,
+        access: access.clone(),
     };
-    Ok(Router::new()
+    Ok(guard(routes(), access).with_state(app))
+}
+
+fn routes() -> Router<App> {
+    Router::new()
         .route(
             "/v1/rtc/sessions",
             post(create).layer(DefaultBodyLimit::max(4096)),
         )
         .route("/v1/socket", get(upgrade))
-        .with_state(app))
 }
 
 #[derive(Deserialize)]
@@ -86,18 +93,30 @@ struct BootstrapRequest {
     browser_events: Option<bool>,
 }
 
+#[derive(Deserialize)]
+struct SocketQuery {
+    ticket: Option<String>,
+}
+
 async fn create(
     State(app): State<App>,
-    headers: HeaderMap,
-    uri: Uri,
+    Extension(principal): Extension<Principal>,
     body: Option<Json<BootstrapRequest>>,
 ) -> Response {
-    if !auth::allowed_http(app.key.as_deref(), &headers, &uri) {
-        return unauthorized();
-    }
+    let owner = principal.owner();
+    let ticket = match app.access.issue_ticket(owner.clone()) {
+        Ok(ticket) => ticket,
+        Err(TicketsFull) => {
+            return api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many pending socket tickets",
+            )
+        }
+    };
     let session = match app.rtc.registry.create(
         Control::PondSocket,
         body.and_then(|body| body.browser_events),
+        &owner,
     ) {
         Ok(session) => session,
         Err(error) => return api_error(http_status(&error), error.message()),
@@ -116,19 +135,22 @@ async fn create(
     Json(json!({
         "session_id":session.session_id, "expires_at":session.expires_at,
         "attach_ttl_seconds":session.attach_ttl_seconds, "ice_servers":ice_servers,
+        "socket_ticket":ticket.value, "socket_ticket_ttl_seconds":ticket.ttl.as_secs(),
     }))
     .into_response()
 }
 
 async fn upgrade(
     State(app): State<App>,
-    headers: HeaderMap,
-    uri: Uri,
+    Query(query): Query<SocketQuery>,
     websocket: WebSocketUpgrade,
 ) -> Response {
-    if !auth::allowed_http(app.key.as_deref(), &headers, &uri) {
+    let Some(owner) = query
+        .ticket
+        .and_then(|ticket| app.access.redeem_ticket(&ticket))
+    else {
         return unauthorized();
-    }
+    };
     let (websocket, permit) = match configure_websocket_upgrade(websocket, &app.endpoint) {
         Ok(configured) => configured,
         Err(_) => {
@@ -142,10 +164,7 @@ async fn upgrade(
         handle_socket_with_permit(
             app.pond,
             socket,
-            RequestParts {
-                path: "/".into(),
-                ..Default::default()
-            },
+            socket_owner::request_parts(&owner),
             permit,
         )
     })
@@ -165,7 +184,7 @@ fn http_status(error: &Error) -> StatusCode {
 }
 
 fn unauthorized() -> Response {
-    api_error(StatusCode::UNAUTHORIZED, "missing or invalid API key")
+    api_error(StatusCode::UNAUTHORIZED, "missing or invalid socket ticket")
 }
 
 fn api_error(status: StatusCode, message: &str) -> Response {
@@ -176,12 +195,41 @@ fn pond_error(error: pondsocket::PondError) -> io::Error {
     io::Error::other(error.to_string())
 }
 
-struct AuthorizedUpgrade;
+struct TicketedUpgrade;
 
 #[async_trait::async_trait]
-impl ConnectionHandler for AuthorizedUpgrade {
+impl ConnectionHandler for TicketedUpgrade {
     async fn call(&self, ctx: &mut ConnectionContext) -> pondsocket::Result<()> {
-        ctx.accept(PondAssigns::new())?;
-        Ok(())
+        match socket_owner::assigns(&ctx.request.headers) {
+            Some(assigns) => ctx.accept(assigns).map(drop),
+            None => ctx.decline(401, "Socket has no owner"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::access::testing::declared_routes;
+
+    #[test]
+    fn every_route_has_an_access_rule() {
+        let declared = declared_routes(&routes());
+        assert_eq!(
+            declared,
+            BTreeSet::from([
+                ("POST".to_owned(), "/v1/rtc/sessions".to_owned()),
+                ("GET".to_owned(), "/v1/socket".to_owned()),
+            ])
+        );
+        for (method, path) in declared {
+            let method = method.parse().unwrap();
+            assert!(
+                crate::access::http_rule(&method, &path).is_some(),
+                "{method} {path} has no access rule"
+            );
+        }
     }
 }

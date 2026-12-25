@@ -4,8 +4,10 @@
 
 #![forbid(unsafe_code)]
 
+/// Who may call Vox: ISIS identities, scopes, stream deadlines and socket
+/// tickets.
+pub mod access;
 mod annotation;
-pub mod auth;
 mod conversation;
 /// The gRPC services and their server.
 pub mod grpc;

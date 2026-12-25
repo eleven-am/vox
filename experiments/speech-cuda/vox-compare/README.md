@@ -59,7 +59,7 @@ and its independently verified UTF-8 transcript to run a voiced turn:
 `vox-rtc-check <isolated-vox-http-url> <public.wav> <expected.txt>`.
 Use the same short utterance (15 seconds maximum) and reference on both arms.
 The Rust arm must run the image with the speech-context analyzers.
-Supply `VOX_API_KEY` at runtime if the isolated server requires one.
+The isolated server runs on loopback without `VOX_ISIS_AUDIENCE`, so the check sends no credential and opens `/v1/socket` with the ticket from the session.
 
 The existing browser and server SDKs send the WAV over WebRTC, require one
 correct final and complete speech-context v2, then send a fixed Kokoro

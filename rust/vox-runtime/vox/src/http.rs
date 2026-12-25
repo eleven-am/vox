@@ -1,7 +1,7 @@
 //! The HTTP API: OpenAI-compatible speech and transcription endpoints,
 //! streaming sockets, model and voice management, and health probes.
 
-mod authentication;
+mod access;
 mod error;
 mod models;
 mod narration;
@@ -17,7 +17,7 @@ mod synthesis;
 mod transcription;
 mod voices;
 
-use authentication::{authenticate, check_key};
+pub(crate) use access::guard;
 use error::ApiError;
 pub use policy::{check_cors_origins, with_request_policy};
 use router::App;

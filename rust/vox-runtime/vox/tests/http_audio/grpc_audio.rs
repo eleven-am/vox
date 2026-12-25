@@ -2,7 +2,7 @@
 
 use crate::live_call::assert_complete_context;
 use crate::transcript_text::normalize;
-use crate::{EXPECTED, KEY, UPLOAD_BYTES};
+use crate::{isis, EXPECTED, UPLOAD_BYTES};
 use vox::grpc::wire;
 use vox::grpc::wire::synthesis_service_client::SynthesisServiceClient;
 use vox::grpc::wire::transcription_service_client::TranscriptionServiceClient;
@@ -68,7 +68,6 @@ pub(crate) async fn verify_audio_rpcs(
             temperature: 0.3,
             word_timestamps: true,
             speech_context: with_context,
-            ..Default::default()
         }))
         .await
         .unwrap()
@@ -197,6 +196,6 @@ pub(crate) fn authenticated<T>(value: T) -> tonic::Request<T> {
     let mut request = tonic::Request::new(value);
     request
         .metadata_mut()
-        .insert("x-api-key", KEY.parse().unwrap());
+        .insert("x-isis-assertion", isis::assertion().parse().unwrap());
     request
 }

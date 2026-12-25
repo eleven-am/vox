@@ -1,5 +1,5 @@
 //! `/v1/audio/voices`: listing, registering, deleting and downloading saved
-//! voices, with the access rules voice management needs.
+//! voices, with a limit on concurrent voice management.
 
 mod listing;
 mod registration;
@@ -17,62 +17,44 @@ use axum::{
 };
 use tokio::sync::Semaphore;
 
-use super::{authenticate, check_key, ApiError, App};
+use super::{ApiError, App};
 use crate::voices::{source_limit, Store};
 
 const MULTIPART_OVERHEAD_BYTES: usize = 16 * 1024;
 const CONCURRENT_OPERATIONS: usize = 4;
 
-#[derive(Clone)]
-struct Access {
-    key: Option<Arc<str>>,
-    operations: Arc<Semaphore>,
-}
-
-/// The voice routes. Listing needs `key` like other API routes; changing or
-/// downloading a voice always needs a configured key and a free operation
-/// slot. Registration bodies are limited to the smaller of the voice source
-/// limit and `upload_bytes`.
-pub(super) fn routes(key: Option<Arc<str>>, upload_bytes: usize) -> Router<App> {
+/// The voice routes. Registering, deleting and downloading a voice share a
+/// limit of concurrent operations. Registration bodies are limited to the
+/// smaller of the voice source limit and `upload_bytes`.
+pub(super) fn routes(upload_bytes: usize) -> Router<App> {
     let body_bytes = source_limit(upload_bytes) + MULTIPART_OVERHEAD_BYTES;
-    let access = Access {
-        key,
-        operations: Arc::new(Semaphore::new(CONCURRENT_OPERATIONS)),
-    };
+    let operations = Arc::new(Semaphore::new(CONCURRENT_OPERATIONS));
     Router::new()
         .route(
             "/v1/audio/voices",
-            get(listing::list)
-                .layer(middleware::from_fn_with_state(
-                    access.key.clone(),
-                    authenticate,
-                ))
-                .merge(
-                    post(registration::create)
-                        .layer(DefaultBodyLimit::max(body_bytes))
-                        .layer(middleware::from_fn_with_state(access.clone(), authorize)),
-                ),
+            get(listing::list).merge(
+                post(registration::create)
+                    .layer(DefaultBodyLimit::max(body_bytes))
+                    .layer(middleware::from_fn_with_state(operations.clone(), limit)),
+            ),
         )
         .route(
             "/v1/audio/voices/{id}",
             delete(saved_voice::remove)
-                .layer(middleware::from_fn_with_state(access.clone(), authorize)),
+                .layer(middleware::from_fn_with_state(operations.clone(), limit)),
         )
         .route(
             "/v1/audio/voices/{id}/reference",
-            get(saved_voice::reference).layer(middleware::from_fn_with_state(access, authorize)),
+            get(saved_voice::reference).layer(middleware::from_fn_with_state(operations, limit)),
         )
 }
 
-async fn authorize(
-    State(access): State<Access>,
+async fn limit(
+    State(operations): State<Arc<Semaphore>>,
     request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    let key = crate::auth::voice_access_key(access.key.as_deref())
-        .map_err(|message| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?;
-    check_key(Some(key), &request)?;
-    let _operation = access.operations.try_acquire().map_err(|_| {
+    let _operation = operations.try_acquire().map_err(|_| {
         ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "Voice management capacity is full",

@@ -350,19 +350,19 @@ jobs:
             test -x /usr/local/bin/vox-chatterbox-cuda-worker
             test ! -e /usr/local/bin/vox-pocket-cuda-worker
           '
-      - name: Confirm the bundled default command requires an API key
+      - name: Confirm the bundled default command requires ISIS
         run: |
           output="${RUNNER_TEMP}/bundled-no-key.log"
           if timeout 60s docker run --rm --network none --runtime=runc --env NVIDIA_VISIBLE_DEVICES=void "$IMAGE" >"$output" 2>&1; then
-            echo 'The bundled image unexpectedly served 0.0.0.0 without VOX_API_KEY' >&2
+            echo 'The bundled image unexpectedly served 0.0.0.0 without VOX_ISIS_AUDIENCE' >&2
             exit 1
           fi
-          grep -F 'VOX_API_KEY is required for a non-loopback listen address' "$output"
+          grep -F 'VOX_ISIS_AUDIENCE is required for a non-loopback listen address' "$output"
       - name: Confirm the bundled default command requires CUDA offline
         run: |
           output="${RUNNER_TEMP}/bundled-no-cuda.log"
           status=0
-          timeout 60s docker run --rm --network none --runtime=runc --env NVIDIA_VISIBLE_DEVICES=void --env VOX_API_KEY=ci-placeholder-key "$IMAGE" >"$output" 2>&1 || status=$?
+          timeout 60s docker run --rm --network none --runtime=runc --env NVIDIA_VISIBLE_DEVICES=void --env VOX_ISIS_AUDIENCE=https://vox.ci.example "$IMAGE" >"$output" 2>&1 || status=$?
           if [[ "$status" != 1 ]]; then
             echo "Expected a clean CUDA refusal (exit 1), got $status" >&2
             sed -n '1,30p' "$output" >&2

@@ -8,7 +8,7 @@ use vox::grpc::wire::model_service_client::ModelServiceClient;
 
 use crate::client_processes::curl;
 use crate::grpc_audio::authenticated;
-use crate::{bearer_header, KEY};
+use crate::{credential_header, isis};
 
 /// Checks that gRPC health is ok and lists both CUDA engines as loaded and
 /// idle, and that HTTP's loaded models match gRPC's.
@@ -19,7 +19,7 @@ pub(crate) async fn verify_loaded_models(base_url: &str, grpc_url: &str) {
     let mut request = tonic::Request::new(wire::HealthRequest {});
     request
         .metadata_mut()
-        .insert("x-api-key", KEY.parse().unwrap());
+        .insert("x-isis-assertion", isis::assertion().parse().unwrap());
     assert_eq!(
         health.health(request).await.unwrap().into_inner().status,
         "ok"
@@ -43,7 +43,7 @@ pub(crate) async fn verify_loaded_models(base_url: &str, grpc_url: &str) {
         && model.ref_count == 0));
     let loaded_url = format!("{base_url}/v1/models/loaded");
     let loaded_json: serde_json::Value =
-        serde_json::from_slice(&curl(["-H", &bearer_header(), &loaded_url]).await).unwrap();
+        serde_json::from_slice(&curl(["-H", &credential_header(), &loaded_url]).await).unwrap();
     assert_eq!(
         loaded_json["models"].as_array().unwrap().len(),
         loaded.models.len()
@@ -71,7 +71,7 @@ pub(crate) async fn verify_model_details(base_url: &str, grpc_url: &str, kokoro_
     let mut request = tonic::Request::new(wire::ListModelsRequest {});
     request
         .metadata_mut()
-        .insert("x-api-key", KEY.parse().unwrap());
+        .insert("x-isis-assertion", isis::assertion().parse().unwrap());
     let listed = models.list(request).await.unwrap().into_inner();
     let kokoro = listed
         .models
@@ -94,7 +94,7 @@ pub(crate) async fn verify_model_details(base_url: &str, grpc_url: &str, kokoro_
         kokoro.size_bytes
     );
     let model_url = format!("{base_url}/v1/models/kokoro");
-    let body = curl(["-H", &bearer_header(), &model_url]).await;
+    let body = curl(["-H", &credential_header(), &model_url]).await;
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["name"], shown.name);
     assert_eq!(body["config"], serde_json::to_value(&shown.config).unwrap());

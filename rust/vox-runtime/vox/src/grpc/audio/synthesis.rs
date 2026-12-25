@@ -8,8 +8,8 @@ use tonic::{Request, Response, Status};
 use vox_tts::Event;
 
 use crate::{
+    access::Access,
     grpc::{
-        authenticate,
         status::{speech_status, voice_status},
         struct_json_map,
         wire::{
@@ -22,18 +22,17 @@ use crate::{
 
 const VOICE_ENVELOPE_BYTES: usize = 64 * 1024;
 
-/// The synthesis service, requiring `key` when set. Its request messages may
+/// The synthesis service. Its request messages may
 /// carry a voice sample of up to `voices::source_limit(upload_bytes)` bytes,
 /// the smaller of `upload_bytes` and the voice size limit, plus a 64 KiB
 /// envelope; the voice store enforces the exact sample limit when a voice is
-/// created. Creating or deleting a voice also requires voice storage's API
-/// key.
+/// created.
 pub(in crate::grpc) fn synthesis_service(
     vox: Arc<Vox>,
-    key: Option<String>,
+    access: Access,
     upload_bytes: usize,
 ) -> SynthesisServiceServer<Synthesis> {
-    SynthesisServiceServer::new(Synthesis { vox, key })
+    SynthesisServiceServer::new(Synthesis { vox, access })
         .max_decoding_message_size(request_message_limit(upload_bytes))
 }
 
@@ -47,23 +46,14 @@ fn request_message_limit(upload_bytes: usize) -> usize {
 /// Synthesizes speech and lists, creates and deletes saved voices.
 pub(in crate::grpc) struct Synthesis {
     vox: Arc<Vox>,
-    key: Option<String>,
+    access: Access,
 }
 
 impl Synthesis {
-    fn authorized<T>(&self, request: Request<T>) -> Result<T, Status> {
-        authenticate(request.metadata(), self.key.as_deref())?;
-        Ok(request.into_inner())
-    }
-
-    fn voice_managed<T>(&self, request: Request<T>) -> Result<T, Status> {
-        let key =
-            crate::auth::voice_access_key(self.key.as_deref()).map_err(Status::unavailable)?;
-        authenticate(request.metadata(), Some(key))?;
-        Ok(request.into_inner())
-    }
-
     fn voice_store(&self) -> Result<&voices::Store, Status> {
+        self.access
+            .check_voice_storage()
+            .map_err(Status::unavailable)?;
         self.vox
             .tts
             .voice_store()
@@ -79,7 +69,7 @@ impl SynthesisService for Synthesis {
         &self,
         request: Request<wire::SynthesizeRequest>,
     ) -> Result<Response<Self::SynthesizeStream>, Status> {
-        let request = self.authorized(request)?;
+        let request = request.into_inner();
         let generation = crate::synthesis::generation_params(struct_json_map(
             request.params.unwrap_or_default(),
         ))
@@ -123,7 +113,7 @@ impl SynthesisService for Synthesis {
         &self,
         request: Request<wire::ListVoicesRequest>,
     ) -> Result<Response<wire::ListVoicesResponse>, Status> {
-        let request = self.authorized(request)?;
+        let request = request.into_inner();
         let requested = (!request.model.is_empty()).then_some(request.model.as_str());
         let voices = self
             .vox
@@ -142,7 +132,7 @@ impl SynthesisService for Synthesis {
         &self,
         request: Request<wire::CreateVoiceRequest>,
     ) -> Result<Response<wire::CreateVoiceResponse>, Status> {
-        let request = self.voice_managed(request)?;
+        let request = request.into_inner();
         let store = self.voice_store()?;
         let registration = store.register(request.into()).await.map_err(voice_status)?;
         Ok(Response::new(wire::CreateVoiceResponse {
@@ -155,7 +145,7 @@ impl SynthesisService for Synthesis {
         &self,
         request: Request<wire::DeleteVoiceRequest>,
     ) -> Result<Response<wire::DeleteVoiceResponse>, Status> {
-        let request = self.voice_managed(request)?;
+        let request = request.into_inner();
         let store = self.voice_store()?;
         store.delete(&request.id).await.map_err(voice_status)?;
         Ok(Response::new(wire::DeleteVoiceResponse {

@@ -1,6 +1,6 @@
 //! A running Vox serving HTTP and gRPC on local listeners, with the acceptance environment.
 
-use crate::API_KEY;
+use crate::isis;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -51,13 +51,21 @@ impl ServerInstance {
         let grpc = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_address = format!("http://{}/v1", http.local_addr().unwrap());
         let grpc_address = format!("http://{}", grpc.local_addr().unwrap());
-        let key = Some(API_KEY.to_owned());
-        let app = vox::http::router(vox.clone(), key.clone(), 4 * 1024 * 1024).unwrap();
+        isis::install().await;
+        let access = isis::access();
+        let app = vox::http::router(vox.clone(), access.clone(), 4 * 1024 * 1024).unwrap();
         let grpc_vox = vox.clone();
         let listeners = [
-            tokio::spawn(async move { axum::serve(http, app).await.unwrap() }),
             tokio::spawn(async move {
-                vox::grpc::serve_listener(grpc_vox, turn, grpc, key)
+                axum::serve(
+                    http,
+                    app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .await
+                .unwrap()
+            }),
+            tokio::spawn(async move {
+                vox::grpc::serve_listener(grpc_vox, turn, grpc, access)
                     .await
                     .unwrap()
             }),
@@ -79,13 +87,12 @@ impl ServerInstance {
     }
 }
 
-/// `message` as a gRPC request carrying the acceptance API key.
+/// `message` as a gRPC request carrying a fresh acceptance assertion.
 pub(crate) fn with_key<T>(message: T) -> tonic::Request<T> {
     let mut request = tonic::Request::new(message);
-    request.metadata_mut().insert(
-        "authorization",
-        format!("Bearer {API_KEY}").parse().unwrap(),
-    );
+    request
+        .metadata_mut()
+        .insert("x-isis-assertion", isis::assertion().parse().unwrap());
     request
 }
 

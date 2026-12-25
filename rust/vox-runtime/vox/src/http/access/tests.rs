@@ -1,0 +1,190 @@
+use std::time::Duration;
+
+use axum::{
+    body::{to_bytes, Body},
+    extract::Extension,
+    http::{header, Method, Request as HttpRequest, StatusCode},
+    routing::{get, post},
+    Router,
+};
+use tower::Service;
+
+use super::*;
+use crate::access::{testing::FakeIsis, Principal};
+
+const UNLISTED: &str = "/unlisted";
+
+fn routes() -> Router {
+    guard(
+        Router::new()
+            .route(
+                "/v1/audio/speech",
+                post(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/v1/audio/voices",
+                get(|Extension(principal): Extension<Principal>| async move {
+                    principal.caller.subject
+                }),
+            )
+            .route(UNLISTED, get(|| async { StatusCode::NO_CONTENT }))
+            .route("/health", get(|| async { StatusCode::NO_CONTENT })),
+        Access::open(),
+    )
+}
+
+async fn send(
+    access: &Access,
+    method: Method,
+    path: &str,
+    headers: &[(&str, String)],
+) -> (StatusCode, serde_json::Value) {
+    let router = Router::new()
+        .route(
+            "/v1/audio/speech",
+            post(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route("/v1/audio/voices", get(|| async { StatusCode::NO_CONTENT }))
+        .route("/v1/socket", get(|| async { StatusCode::NO_CONTENT }))
+        .route("/health", get(|| async { StatusCode::NO_CONTENT }));
+    let mut service = guard(router, access.clone()).into_service::<Body>();
+    let mut request = HttpRequest::builder().method(method).uri(path);
+    for (name, value) in headers {
+        request = request.header(*name, value);
+    }
+    let response = service
+        .call(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn a_missing_or_invalid_credential_is_refused_before_the_route_runs() {
+    let isis = FakeIsis::new().await;
+    let (status, body) = send(&isis.access, Method::POST, "/v1/audio/speech", &[]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        body,
+        serde_json::json!({"detail":"missing or invalid ISIS credential"})
+    );
+    let invalid = [("x-isis-assertion", "not.a.jwt".to_owned())];
+    let (status, _) = send(&isis.access, Method::POST, "/v1/audio/speech", &invalid).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let bearer = [(header::AUTHORIZATION.as_str(), "Bearer anything".to_owned())];
+    let (status, _) = send(&isis.access, Method::POST, "/v1/audio/speech", &bearer).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_scope_table_decides_what_each_caller_may_do() {
+    let isis = FakeIsis::new().await;
+    let speaker = FakeIsis::caller("alice", &["vox:speak"], None);
+    let assertion = [("x-isis-assertion", isis.assertion(&speaker))];
+    let (status, _) = send(&isis.access, Method::POST, "/v1/audio/speech", &assertion).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = send(&isis.access, Method::GET, "/v1/audio/voices", &assertion).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let transcriber = FakeIsis::caller("bob", &["vox:transcribe"], None);
+    let assertion = [("x-isis-assertion", isis.assertion(&transcriber))];
+    let (status, body) = send(&isis.access, Method::POST, "/v1/audio/speech", &assertion).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        body,
+        serde_json::json!({"detail":"scope vox:speak is required"})
+    );
+}
+
+#[tokio::test]
+async fn raw_isis_headers_without_a_valid_assertion_are_refused() {
+    let isis = FakeIsis::new().await;
+    let spoofed = [
+        ("x-isis-subject", "admin".to_owned()),
+        ("x-isis-scopes", "vox:admin vox:speak".to_owned()),
+        ("x-isis-user", "admin".to_owned()),
+    ];
+    let (status, _) = send(&isis.access, Method::POST, "/v1/audio/speech", &spoofed).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn an_unloaded_key_set_answers_503_for_gated_routes_and_nothing_else() {
+    let isis = FakeIsis::new().await;
+    let speaker = FakeIsis::caller("alice", &["vox:speak"], None);
+    let assertion = [("x-isis-assertion", isis.assertion(&speaker))];
+    let unloaded = isis.unloaded();
+    let (status, _) = send(&unloaded, Method::POST, "/v1/audio/speech", &assertion).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, _) = send(&unloaded, Method::GET, "/health", &[]).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn open_routes_and_the_socket_ticket_route_need_no_credential() {
+    let isis = FakeIsis::new().await;
+    for path in ["/health", "/v1/socket"] {
+        let (status, _) = send(&isis.access, Method::GET, path, &[]).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn an_open_server_admits_everyone_as_anonymous() {
+    let mut service = routes().into_service::<Body>();
+    let response = service
+        .call(
+            HttpRequest::get("/v1/audio/voices")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 64).await.unwrap();
+    assert_eq!(body, "anonymous");
+}
+
+#[tokio::test]
+async fn a_route_the_table_does_not_list_is_not_run() {
+    let mut service = routes().into_service::<Body>();
+    let response = service
+        .call(HttpRequest::get(UNLISTED).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn untrusted_peers_are_refused_even_with_a_valid_assertion() {
+    let trusted: isis_sdk::IpPrefix = "10.244.0.0/24".parse().unwrap();
+    let isis = FakeIsis::trusting(vec![trusted]).await;
+    let speaker = FakeIsis::caller("alice", &["vox:speak"], Some(Duration::from_secs(60)));
+    let mut service = guard(
+        Router::new().route(
+            "/v1/audio/speech",
+            post(|| async { StatusCode::NO_CONTENT }),
+        ),
+        isis.access.clone(),
+    )
+    .into_service::<Body>();
+    for (peer, expected) in [
+        (Some("10.244.0.9:4000"), StatusCode::NO_CONTENT),
+        (Some("192.168.1.9:4000"), StatusCode::FORBIDDEN),
+        (None, StatusCode::FORBIDDEN),
+    ] {
+        let mut request = HttpRequest::post("/v1/audio/speech")
+            .header("x-isis-assertion", isis.assertion(&speaker))
+            .body(Body::empty())
+            .unwrap();
+        if let Some(peer) = peer {
+            let peer: SocketAddr = peer.parse().unwrap();
+            request.extensions_mut().insert(ConnectInfo(peer));
+        }
+        assert_eq!(service.call(request).await.unwrap().status(), expected);
+    }
+}

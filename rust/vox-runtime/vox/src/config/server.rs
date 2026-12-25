@@ -1,8 +1,10 @@
 //! Settings of `vox serve`: its flags joined with the server's environment
 //! variables, all checked before any listener binds or model starts.
 
-use std::{error::Error, path::PathBuf};
+use std::{error::Error, path::PathBuf, str::FromStr};
 
+use isis_sdk::IpPrefix;
+use vox::access::{Access, Settings, DEFAULT_ISSUER};
 use vox_tts::ChatterboxConfig;
 
 use super::{cli::Serve, cli::ServeArgs, rtc, Environment};
@@ -13,8 +15,9 @@ pub struct Server {
     pub flags: Serve,
     /// Largest accepted upload in bytes (`VOX_MAX_UPLOAD_BYTES`).
     pub upload_limit: usize,
-    /// The trimmed `VOX_API_KEY`; `None` when unset or blank.
-    pub api_key: Option<String>,
+    /// Who may call: ISIS when `VOX_ISIS_AUDIENCE` is set, otherwise nobody
+    /// is checked and the listeners are loopback only.
+    pub access: Access,
     /// Allowed browser origins (`VOX_CORS_ORIGINS`), possibly empty.
     pub cors_origins: String,
     /// Saved-voice directory; `None` when voice storage is off.
@@ -55,10 +58,10 @@ impl Server {
     /// Resolves the `serve` flags and the server's environment variables.
     ///
     /// A missing `$VOX_HOME` is created when voice storage uses it. Fails for
-    /// invalid flags or values (including the upload limit, CORS origins and
-    /// TURN credentials, which the HTTP and RTC owners check), for annotation
-    /// settings given by halves, and for a non-loopback listen address or
-    /// voice directory without an API key.
+    /// invalid flags or values (including the upload limit, CORS origins,
+    /// ISIS settings and TURN credentials, which their owners check), for
+    /// annotation settings given by halves, and for a non-loopback listen
+    /// address or voice directory without ISIS.
     pub fn read(args: ServeArgs, environment: &Environment) -> Result<Self, Box<dyn Error>> {
         let listed_preload = environment.text("VOX_PRELOAD")?.unwrap_or_default();
         let flags = args.resolve(&listed_preload)?;
@@ -66,20 +69,19 @@ impl Server {
             Some(value) => vox::http::parse_upload_limit(&value)?,
             None => vox::http::DEFAULT_UPLOAD_BYTES,
         };
-        let api_key = vox::auth::configured_key(environment.text("VOX_API_KEY")?.as_deref())
-            .map(str::to_owned);
+        let access = access(environment)?;
         let annotation = annotation(environment)?;
-        if !flags.http.ip().is_loopback() && api_key.is_none() {
-            return Err("VOX_API_KEY is required for a non-loopback listen address".into());
+        if !flags.http.ip().is_loopback() && !access.is_enforced() {
+            return Err("VOX_ISIS_AUDIENCE is required for a non-loopback listen address".into());
         }
-        let voice_directory = voice_directory(environment, api_key.as_deref())?;
+        let voice_directory = voice_directory(environment, &access)?;
         let speech_context = flags.bundle.speech_context_if_present()?;
         let cors_origins = environment.unicode("VOX_CORS_ORIGINS").unwrap_or_default();
         vox::http::check_cors_origins(&cors_origins)?;
         let chatterbox = chatterbox(environment, &flags, voice_directory.is_some())?;
         Ok(Self {
             upload_limit,
-            api_key,
+            access,
             cors_origins,
             voice_directory,
             chatterbox,
@@ -90,6 +92,48 @@ impl Server {
             flags,
         })
     }
+}
+
+/// ISIS access from `VOX_ISIS_AUDIENCE`, the public origin Vox is registered
+/// under, with `VOX_ISIS_ISSUER` (default [`DEFAULT_ISSUER`]) and the
+/// comma-separated `VOX_ISIS_TRUSTED_PROXIES` networks. Without an audience
+/// no identity is required, and the other two settings are an error.
+fn access(environment: &Environment) -> Result<Access, Box<dyn Error>> {
+    let audience = nonblank(environment, "VOX_ISIS_AUDIENCE")?;
+    let issuer = nonblank(environment, "VOX_ISIS_ISSUER")?;
+    let proxies = nonblank(environment, "VOX_ISIS_TRUSTED_PROXIES")?;
+    let Some(audience) = audience else {
+        if issuer.is_some() || proxies.is_some() {
+            return Err(
+                "VOX_ISIS_ISSUER and VOX_ISIS_TRUSTED_PROXIES need VOX_ISIS_AUDIENCE".into(),
+            );
+        }
+        return Ok(Access::open());
+    };
+    let trusted_proxies = proxies
+        .map(|list| {
+            list.split(',')
+                .map(str::trim)
+                .filter(|network| !network.is_empty())
+                .map(IpPrefix::from_str)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| "Invalid VOX_ISIS_TRUSTED_PROXIES")
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let settings = Settings {
+        issuer: issuer.unwrap_or_else(|| DEFAULT_ISSUER.into()),
+        audience,
+        trusted_proxies,
+    };
+    Ok(Access::connect(settings)?)
+}
+
+fn nonblank(environment: &Environment, name: &str) -> Result<Option<String>, Box<dyn Error>> {
+    Ok(environment
+        .text(name)?
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty()))
 }
 
 fn annotation(environment: &Environment) -> Result<Option<Bridge>, Box<dyn Error>> {
@@ -109,18 +153,18 @@ fn annotation(environment: &Environment) -> Result<Option<Bridge>, Box<dyn Error
 }
 
 /// Saved-voice directory, as in Python Vox: `VOX_VOICE_DIRECTORY`, otherwise
-/// `$VOX_HOME/voices` (default `~/.vox/voices`). Voice storage needs an API
-/// key, so without one the default directory is not used and an explicit
+/// `$VOX_HOME/voices` (default `~/.vox/voices`). Voice storage needs ISIS,
+/// so without it the default directory is not used and an explicit
 /// `VOX_VOICE_DIRECTORY` is an error. A missing `$VOX_HOME` is created.
 fn voice_directory(
     environment: &Environment,
-    api_key: Option<&str>,
+    access: &Access,
 ) -> Result<Option<PathBuf>, Box<dyn Error>> {
     if let Some(directory) = environment.os("VOX_VOICE_DIRECTORY") {
-        vox::auth::check_voice_storage_key(api_key)?;
+        access.check_voice_storage()?;
         return Ok(Some(directory.into()));
     }
-    if api_key.is_none() {
+    if !access.is_enforced() {
         return Ok(None);
     }
     let home = environment

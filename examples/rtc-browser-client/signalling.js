@@ -1,7 +1,7 @@
 /** PondSocket control channel signalling and ICE candidate delivery. */
 
 import { setControlsEnabled } from "./controls.js";
-import { apiKeyInput, httpBaseInput, sttModelInput, ttsModelInput, turnDetectorInput, turnPreviewsInput, turnProfileInput, voiceInput } from "./elements.js";
+import { httpBaseInput, sttModelInput, ttsModelInput, turnDetectorInput, turnPreviewsInput, turnProfileInput, voiceInput } from "./elements.js";
 import { handleWireEvent } from "./events.js";
 import { log, timeline } from "./log.js";
 import { session } from "./session.js";
@@ -193,7 +193,7 @@ export function openControlChannel() {
     session.controlJoined = false;
     session.controlJoinRequested = false;
     const socketUrl = new URL(`${wsBase(httpBaseInput.value)}/v1/socket`);
-    if (apiKeyInput.value.trim()) socketUrl.searchParams.set("api_key", apiKeyInput.value.trim());
+    socketUrl.searchParams.set("ticket", session.socketTicket);
     session.controlSocket = new WebSocket(socketUrl.toString());
     session.controlSocket.onmessage = (event) => {
       const payload = JSON.parse(event.data);

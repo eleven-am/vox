@@ -13,60 +13,94 @@ fn read(args: &[&str], variables: &[(&str, &str)]) -> Result<Server, String> {
 }
 
 #[test]
-fn defaults_serve_locally_without_keys_storage_or_analyzers() {
+fn defaults_serve_locally_without_isis_storage_or_analyzers() {
     let server = read(&[], &[]).unwrap();
     assert_eq!(server.upload_limit, vox::http::DEFAULT_UPLOAD_BYTES);
-    assert!(server.api_key.is_none() && server.voice_directory.is_none());
+    assert!(!server.access.is_enforced() && server.voice_directory.is_none());
     assert!(server.chatterbox.is_none() && server.annotation.is_none());
     assert!(server.speech_context.is_none() && !server.trace_interruptions);
     assert_eq!(server.cors_origins, "");
 }
 
+const ISIS: (&str, &str) = ("VOX_ISIS_AUDIENCE", "https://vox.example");
+
 #[test]
-fn exposed_listeners_and_voice_directories_require_an_api_key() {
+fn exposed_listeners_and_voice_directories_require_isis() {
     assert_eq!(
-        read(&["--host", "0.0.0.0"], &[("VOX_API_KEY", "  ")])
+        read(&["--host", "0.0.0.0"], &[("VOX_ISIS_AUDIENCE", "  ")])
             .err()
             .unwrap(),
-        "VOX_API_KEY is required for a non-loopback listen address"
+        "VOX_ISIS_AUDIENCE is required for a non-loopback listen address"
     );
     assert_eq!(
         read(&[], &[("VOX_VOICE_DIRECTORY", "/voices")])
             .err()
             .unwrap(),
-        "VOX_API_KEY is required for voice storage"
+        "Voice storage requires ISIS (VOX_ISIS_AUDIENCE)"
     );
     let server = read(
         &["--host", "0.0.0.0"],
-        &[("VOX_API_KEY", " key "), ("VOX_VOICE_DIRECTORY", "/voices")],
+        &[ISIS, ("VOX_VOICE_DIRECTORY", "/voices")],
     )
     .unwrap();
-    assert_eq!(server.api_key.as_deref(), Some("key"));
+    assert!(server.access.is_enforced());
     assert_eq!(server.voice_directory, Some(PathBuf::from("/voices")));
 }
 
 #[test]
-fn a_voice_directory_enables_chatterbox() {
+fn the_retired_api_key_no_longer_opens_anything() {
+    assert_eq!(
+        read(&["--host", "0.0.0.0"], &[("VOX_API_KEY", "key")])
+            .err()
+            .unwrap(),
+        "VOX_ISIS_AUDIENCE is required for a non-loopback listen address"
+    );
+    assert!(!read(&[], &[("VOX_API_KEY", "key")])
+        .unwrap()
+        .access
+        .is_enforced());
+}
+
+#[test]
+fn isis_settings_are_checked_before_serving() {
+    assert_eq!(
+        read(&[], &[("VOX_ISIS_ISSUER", "https://isis.example")])
+            .err()
+            .unwrap(),
+        "VOX_ISIS_ISSUER and VOX_ISIS_TRUSTED_PROXIES need VOX_ISIS_AUDIENCE"
+    );
+    assert_eq!(
+        read(
+            &[],
+            &[ISIS, ("VOX_ISIS_TRUSTED_PROXIES", "10.244.0.0/24,nowhere")]
+        )
+        .err()
+        .unwrap(),
+        "Invalid VOX_ISIS_TRUSTED_PROXIES"
+    );
     let server = read(
         &[],
-        &[("VOX_API_KEY", "key"), ("VOX_VOICE_DIRECTORY", "/voices")],
+        &[
+            ISIS,
+            ("VOX_ISIS_TRUSTED_PROXIES", "10.244.0.0/24, fd00::/8"),
+            ("VOX_VOICE_DIRECTORY", "/voices"),
+        ],
     )
     .unwrap();
+    assert!(server.access.is_enforced());
+}
+
+#[test]
+fn a_voice_directory_enables_chatterbox() {
+    let server = read(&[], &[ISIS, ("VOX_VOICE_DIRECTORY", "/voices")]).unwrap();
     assert!(server.chatterbox.is_some());
 }
 
 #[test]
-fn keyed_servers_store_voices_under_a_created_vox_home() {
+fn isis_servers_store_voices_under_a_created_vox_home() {
     let home = tempfile::tempdir().unwrap();
     let vox_home = home.path().join("vox");
-    let server = read(
-        &[],
-        &[
-            ("VOX_API_KEY", "key"),
-            ("VOX_HOME", vox_home.to_str().unwrap()),
-        ],
-    )
-    .unwrap();
+    let server = read(&[], &[ISIS, ("VOX_HOME", vox_home.to_str().unwrap())]).unwrap();
     assert!(vox_home.is_dir());
     assert_eq!(server.voice_directory, Some(vox_home.join("voices")));
 }
