@@ -86,5 +86,3 @@ mod tests {
         assert!(of(&transport).await.is_none());
     }
 }
-
-const  PLANTED_FMT_FAILURE : u8=0;
