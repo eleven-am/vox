@@ -104,7 +104,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Install the build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libprotobuf-dev libssl-dev pkg-config protobuf-compiler
+        timeout-minutes: 5
+        run: |
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30)
+          sudo apt-get "${apt_options[@]}" update
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends cmake libprotobuf-dev libssl-dev pkg-config protobuf-compiler
       - name: Prepare the sherpa-onnx directory
         run: sudo mkdir -p /opt/sherpa && sudo chown "$USER" /opt/sherpa
       - name: Restore sherpa-onnx
