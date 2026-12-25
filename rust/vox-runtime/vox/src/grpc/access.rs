@@ -13,7 +13,7 @@ use tonic::{body::Body, transport::server::TcpConnectInfo, Status};
 use tower::{Layer, Service};
 
 use super::closing::Closing;
-use crate::access::{grpc_rule, Access, Deadline, Owner, Principal, Refusal, Rule};
+use crate::access::{grpc_rule, Access, Deadline, Owner, Principal, Refusal, RefusalKind, Rule};
 
 /// The layer that refuses a call before its service reads the request body
 /// unless the caller holds the scope the table gives its method. An admitted
@@ -85,8 +85,10 @@ where
 async fn admit(access: &Access, request: &mut Request<Body>) -> Result<Deadline, Status> {
     let rule = grpc_rule(request.uri().path())
         .ok_or_else(|| Status::unimplemented("Unknown gRPC method"))?;
-    let Rule::Scope(scope) = rule else {
-        return Ok(Deadline::unbounded());
+    let scope = match rule {
+        Rule::Open => return Ok(Deadline::unbounded()),
+        Rule::Scope(scope) => scope,
+        Rule::Ticket => return Err(Status::internal("Method has no gRPC access rule")),
     };
     let peer = request
         .extensions()
@@ -103,12 +105,11 @@ async fn admit(access: &Access, request: &mut Request<Body>) -> Result<Deadline,
 }
 
 fn refused(refusal: Refusal) -> Status {
-    match refusal {
-        Refusal::Unauthenticated => Status::unauthenticated(refusal.to_string()),
-        Refusal::UntrustedSource | Refusal::MissingScope(_) => {
-            Status::permission_denied(refusal.to_string())
-        }
-        Refusal::KeysUnavailable => Status::unavailable(refusal.to_string()),
+    let message = refusal.to_string();
+    match refusal.kind() {
+        RefusalKind::Unauthenticated => Status::unauthenticated(message),
+        RefusalKind::Forbidden => Status::permission_denied(message),
+        RefusalKind::Unavailable => Status::unavailable(message),
     }
 }
 

@@ -7,6 +7,7 @@ mod client_processes;
 mod discovery;
 mod environment;
 mod grpc_audio;
+#[path = "../support/isis.rs"]
 mod isis;
 mod live_call;
 mod memory_trim;
@@ -49,11 +50,6 @@ pub(crate) const UPLOAD_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) const EXPECTED: &str =
     "ask not what your country can do for you ask what you can do for your country";
-
-/// The header carrying a fresh ISIS assertion, for curl.
-pub(crate) fn credential_header() -> String {
-    isis::header()
-}
 
 #[tokio::test]
 #[ignore = "requires bundled CUDA assets and an isolated NVIDIA GPU"]
@@ -115,12 +111,14 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
         },
     )
     .unwrap();
-    let app = vox::http::with_request_policy(
-        vox::http::router(engine.clone(), isis::access(), UPLOAD_BYTES)
-            .unwrap()
-            .merge(rtc.router(isis::access()).await.unwrap()),
+    let app = vox::http::served_app(
+        engine.clone(),
+        &rtc,
+        isis::access(),
+        UPLOAD_BYTES,
         "https://client.example",
     )
+    .await
     .unwrap();
     let http_server = tokio::spawn(async move {
         axum::serve(
@@ -253,7 +251,7 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
     assert_eq!(engine.stt.load().live_sessions, 1);
     let speech_url = format!("{base_url}/v1/audio/speech");
     let transcribe = sdk_transcribe(&base_url, &long_audio, with_annotation);
-    let credential = credential_header();
+    let credential = isis::header();
     let synthesize = curl([
         "-H",
         &credential,
@@ -324,7 +322,7 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
 /// with the socket ticket.
 async fn bootstrap_session(base_url: &str) -> serde_json::Value {
     let url = format!("{base_url}/v1/rtc/sessions");
-    let credential = credential_header();
+    let credential = isis::header();
     let bootstrap = curl(["-X", "POST", "-H", credential.as_str(), url.as_str()]).await;
     serde_json::from_slice(&bootstrap).unwrap()
 }

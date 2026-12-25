@@ -362,7 +362,7 @@ jobs:
         run: |
           output="${RUNNER_TEMP}/bundled-no-cuda.log"
           status=0
-          timeout 60s docker run --rm --network none --runtime=runc --env NVIDIA_VISIBLE_DEVICES=void --env VOX_ISIS_AUDIENCE=https://vox.ci.example "$IMAGE" >"$output" 2>&1 || status=$?
+          timeout 60s docker run --rm --network none --runtime=runc --env NVIDIA_VISIBLE_DEVICES=void --env VOX_ISIS_AUDIENCE=https://vox.ci.example --env VOX_ISIS_TRUSTED_PROXIES=10.244.0.0/16 "$IMAGE" >"$output" 2>&1 || status=$?
           if [[ "$status" != 1 ]]; then
             echo "Expected a clean CUDA refusal (exit 1), got $status" >&2
             sed -n '1,30p' "$output" >&2

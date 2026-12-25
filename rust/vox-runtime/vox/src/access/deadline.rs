@@ -7,7 +7,7 @@ use std::{
 
 /// The longest a stream runs when its credential does not state an expiry,
 /// and the most it is ever given beyond the start of the request.
-pub const STREAM_CAP: Duration = Duration::from_secs(60 * 60);
+pub(super) const STREAM_CAP: Duration = Duration::from_secs(60 * 60);
 
 /// The moment a stream ends: the earlier of its credential's expiry and
 /// [`STREAM_CAP`] after it began. An open server has no deadline.

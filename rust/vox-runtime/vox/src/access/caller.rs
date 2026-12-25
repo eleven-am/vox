@@ -2,21 +2,22 @@
 
 use std::{fmt, net::IpAddr, time::SystemTime};
 
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::HeaderMap;
 use isis_sdk::{Caller, Credential, SubjectKind};
 
-use super::{Access, Deadline, Mode, Scope, STREAM_CAP};
+use super::{deadline::STREAM_CAP, Access, Deadline, Mode, Scope};
 
 /// The subject of every caller of a server running without ISIS.
-pub const OPEN_SUBJECT: &str = "anonymous";
+const OPEN_SUBJECT: &str = "anonymous";
 
 /// Why a request was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     /// The credential is missing, expired or invalid.
     Unauthenticated,
-    /// The connection did not come from a trusted proxy, or the browser
-    /// origin is not allowed.
+    /// The connection did not come from a trusted proxy, or a signed-in
+    /// browser session sent an `Origin` that is not one of
+    /// `VOX_CORS_ORIGINS` (checked only when that variable is set).
     UntrustedSource,
     /// The caller lacks this scope.
     MissingScope(Scope),
@@ -37,13 +38,25 @@ impl fmt::Display for Refusal {
     }
 }
 
+/// How a transport reports a [`Refusal`]; each transport maps it to its own
+/// status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefusalKind {
+    /// The caller must present a valid credential.
+    Unauthenticated,
+    /// The caller is known but may not do this.
+    Forbidden,
+    /// The caller cannot be checked right now.
+    Unavailable,
+}
+
 impl Refusal {
-    /// The HTTP status that reports this refusal.
-    pub fn http_status(self) -> StatusCode {
+    /// How a transport reports this refusal.
+    pub fn kind(self) -> RefusalKind {
         match self {
-            Self::Unauthenticated => StatusCode::UNAUTHORIZED,
-            Self::UntrustedSource | Self::MissingScope(_) => StatusCode::FORBIDDEN,
-            Self::KeysUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Unauthenticated => RefusalKind::Unauthenticated,
+            Self::UntrustedSource | Self::MissingScope(_) => RefusalKind::Forbidden,
+            Self::KeysUnavailable => RefusalKind::Unavailable,
         }
     }
 }
@@ -98,9 +111,9 @@ impl Access {
             ));
         };
         gate.verify_from_peer(headers, peer).await.map_err(|error| {
-            let refusal = match gate.refusal(&error).status {
-                StatusCode::SERVICE_UNAVAILABLE => Refusal::KeysUnavailable,
-                StatusCode::FORBIDDEN => Refusal::UntrustedSource,
+            let refusal = match gate.refusal(&error).status.as_u16() {
+                503 => Refusal::KeysUnavailable,
+                403 => Refusal::UntrustedSource,
                 _ => Refusal::Unauthenticated,
             };
             tracing::debug!(%error, "ISIS credential refused");

@@ -1,8 +1,8 @@
 //! Service discovery over gRPC reflection and HTTP.
 
 use crate::client_processes::curl;
-use crate::credential_header;
 use crate::grpc_audio::authenticated;
+use crate::isis;
 use tokio::process::Command;
 use tonic_reflection::pb::v1alpha::server_reflection_client::ServerReflectionClient;
 use tonic_reflection::pb::v1alpha::server_reflection_request::MessageRequest;
@@ -70,7 +70,7 @@ pub(crate) async fn verify_http_discovery(address: &str) {
         .unwrap();
     assert!(denied.status.success());
     assert_eq!(denied.stdout, b"401");
-    let credential = credential_header();
+    let credential = isis::header();
     let document: serde_json::Value =
         serde_json::from_slice(&curl(["-H", &credential, &url]).await).unwrap();
     assert_eq!(document["openapi"], "3.1.0");

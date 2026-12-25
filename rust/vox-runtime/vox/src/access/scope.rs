@@ -21,6 +21,16 @@ pub enum Scope {
 }
 
 impl Scope {
+    /// Every scope Vox asks of callers.
+    pub const ALL: [Scope; 6] = [
+        Self::Transcribe,
+        Self::Speak,
+        Self::VoicesWrite,
+        Self::Conversation,
+        Self::ModelsRead,
+        Self::Admin,
+    ];
+
     /// The scope as ISIS grants it, such as `vox:transcribe`.
     pub const fn name(self) -> &'static str {
         match self {

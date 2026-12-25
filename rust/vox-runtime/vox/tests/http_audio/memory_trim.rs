@@ -2,7 +2,7 @@
 //! reject malformed requests.
 
 use crate::client_processes::curl;
-use crate::credential_header;
+use crate::isis;
 use tokio::process::Command;
 
 /// Checks that the memory report shows the process and each idle worker
@@ -10,7 +10,7 @@ use tokio::process::Command;
 pub(crate) async fn verify_memory_report(base_url: &str) {
     let memory_url = format!("{base_url}/v1/system/memory");
     let memory: serde_json::Value =
-        serde_json::from_slice(&curl(["-H", &credential_header(), &memory_url]).await).unwrap();
+        serde_json::from_slice(&curl(["-H", &isis::header(), &memory_url]).await).unwrap();
     assert!(memory["process"]["rss_bytes"].as_u64().unwrap() > 0);
     assert!(memory["models"].as_array().unwrap().iter().all(|model| {
         let worker = &model["backend_memory"];
@@ -23,7 +23,7 @@ pub(crate) async fn verify_memory_report(base_url: &str) {
 }
 
 async fn verify_trim_contract(base_url: &str, memory: &serde_json::Value) {
-    let credential = credential_header();
+    let credential = isis::header();
     let idle = format!("{base_url}/v1/system/trim");
     let trimmed: serde_json::Value = serde_json::from_slice(
         &curl([

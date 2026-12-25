@@ -28,17 +28,23 @@ pub(in crate::grpc) struct Health {
     access: Access,
 }
 
+/// What `Health` answers: `ok`, with a detail while ISIS's keys are not
+/// loaded.
+async fn health_response(access: &Access) -> wire::HealthResponse {
+    let health = system::health(access.keys().await);
+    wire::HealthResponse {
+        status: health.status.into(),
+        detail: health.detail.map(str::to_owned),
+    }
+}
+
 #[tonic::async_trait]
 impl HealthService for Health {
     async fn health(
         &self,
         _request: Request<wire::HealthRequest>,
     ) -> Result<Response<wire::HealthResponse>, Status> {
-        let health = system::health(self.access.keys().await);
-        Ok(Response::new(wire::HealthResponse {
-            status: health.status.into(),
-            detail: health.detail.map(str::to_owned),
-        }))
+        Ok(Response::new(health_response(&self.access).await))
     }
 
     async fn list_loaded(
@@ -65,5 +71,21 @@ impl HealthService for Health {
             })
             .collect();
         Ok(Response::new(wire::ListLoadedResponse { models }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::testing::FakeIsis;
+
+    #[tokio::test]
+    async fn health_is_ok_and_says_when_the_isis_keys_are_not_loaded() {
+        let isis = FakeIsis::new().await;
+        let loaded = health_response(&isis.access).await;
+        assert_eq!((loaded.status.as_str(), loaded.detail), ("ok", None));
+        let unloaded = health_response(&isis.unloaded()).await;
+        assert_eq!(unloaded.status, "ok");
+        assert_eq!(unloaded.detail.as_deref(), Some("isis keys not loaded"));
     }
 }

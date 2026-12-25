@@ -19,11 +19,11 @@ use std::sync::Arc;
 
 use isis_sdk::{Gate, Issuer};
 
-pub use caller::{Owner, Principal, Refusal, OPEN_SUBJECT};
-pub use deadline::{Deadline, Expired, STREAM_CAP};
-pub use gate::{Keys, Settings, DEFAULT_ISSUER};
+pub use caller::{Owner, Principal, Refusal, RefusalKind};
+pub use deadline::{Deadline, Expired};
+pub use gate::{Keys, Settings, SettingsError, DEFAULT_ISSUER};
 pub use scope::{Rule, Scope};
-pub use ticket::{Ticket, TicketsFull, TICKET_TTL};
+pub use ticket::{Ticket, TicketsFull};
 
 #[cfg(test)]
 pub(crate) use scope::HTTP_ROUTES;

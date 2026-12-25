@@ -100,7 +100,7 @@ excerpt.
    ffmpeg -i sample.wav -ac 1 -ss <start-seconds> -t 3 reference-3s.wav
    ```
 
-3. Start the `bundled` image with `VOX_ISIS_AUDIENCE` set and a persistent volume for
+3. Start the `bundled` image with `VOX_ISIS_AUDIENCE` and `VOX_ISIS_TRUSTED_PROXIES` set and a persistent volume for
    `/home/vox/.vox` (see [rust/compose.yaml](../compose.yaml)), then register
    both voices with the same metadata:
 
@@ -110,7 +110,7 @@ excerpt.
        -F "name=listening-check-$length" \
        -F "audio_sample=@reference-$length.wav;type=audio/wav" \
        -F 'language=en' \
-       http://127.0.0.1:11435/v1/audio/voices
+       https://vox.example/v1/audio/voices
    done
    ```
 
@@ -130,7 +130,7 @@ Use these sentences for both voices:
 curl --fail -H "Authorization: Bearer $ISIS_KEY" -H 'Content-Type: application/json' \
   -d '{"model":"chatterbox-tts-turbo:0.1.7","voice":"<voice id>","input":"<sentence>","response_format":"wav"}' \
   -o "<length>-<sentence number>.wav" -w '%{time_starttransfer} %{time_total}\n' \
-  http://127.0.0.1:11435/v1/audio/speech
+  https://vox.example/v1/audio/speech
 ```
 
 Synthesize each sentence once to warm the worker, then once more for the

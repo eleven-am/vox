@@ -70,7 +70,9 @@ RTC sessions can also carry arbitrary JSON application events over a WebRTC data
 channel. Vox relays those JSON payloads between the browser data channel and the
 developer control stream without imposing an application schema.
 
-Application backends create a session with their Vox API key:
+Application backends create a session with their ISIS credential. The ISIS
+proxy in front of Vox forwards the caller as the signed `x-isis-assertion`
+header, and the caller needs the `vox:conversation` scope:
 
 ```http
 POST /v1/rtc/sessions
@@ -89,21 +91,30 @@ Response:
     },
     {
       "urls": ["turn:turn.example.com:3478?transport=udp", "turns:turn.example.com:5349"],
-      "username": "1760000000",
+      "username": "1760000000:<subject>",
       "credential": "<short-lived credential>"
     }
-  ]
+  ],
+  "socket_ticket": "vxt_...",
+  "socket_ticket_ttl_seconds": 60
 }
 ```
 
+The TURN username is `<expiry>:<subject>`: the expiry never passes the
+caller's own credential, and the credential is signed for exactly that
+username. `socket_ticket` is a single-use secret, bound to the caller who
+created the session, that opens `/v1/socket` once within
+`socket_ticket_ttl_seconds`; a browser WebSocket cannot send ISIS headers.
+
 The session identifier is an ephemeral routing identifier, not a browser
-credential. The developer backend keeps the Vox API key private and attaches to
-the session over exactly one authenticated control transport.
+credential. Only the caller that created the session can attach to it, over
+exactly one control transport. The developer backend keeps its ISIS credential
+private; the browser holds nothing but the session's ICE servers.
 
 Application backends use PondSocket:
 
 ```text
-/v1/socket channel /rtc/{session_id}
+/v1/socket?ticket={socket_ticket} channel /rtc/{session_id}
 ```
 
 The first SDP offer, every browser ICE candidate, explicit browser
@@ -233,10 +244,11 @@ inside it to match the `VOX_CORS_ORIGINS` example above.
 Connect to the Vox PondSocket gateway and join:
 
 ```text
-/v1/socket channel /conversation/{session_id}
+/v1/socket?ticket={socket_ticket} channel /conversation/{session_id}
 ```
 
-Client events use the same conversation event names. Audio payloads are
+The ticket comes from `POST /v1/rtc/sessions`; a PCM conversation uses the
+ticket and ignores the session it returns. Client events use the same conversation event names. Audio payloads are
 base64-encoded PCM16.
 
 ### gRPC

@@ -21,14 +21,14 @@ not in the server or its HTTP, gRPC and WebRTC contracts:
 | `vox` / `release` | Runtime without the bundled model weights. Mount assets and run `vox serve --models <dir>`. |
 
 The runtime targets run as the non-root user `vox` (UID 10001) and start
-`vox serve --host 0.0.0.0`, so the container **requires `VOX_ISIS_AUDIENCE`**;
+`vox serve --host 0.0.0.0`, so the container **requires `VOX_ISIS_AUDIENCE` and `VOX_ISIS_TRUSTED_PROXIES`**;
 without it the server refuses to start. They expose HTTP on 11435 and gRPC
 on 9090, keep `VOX_HOME` (saved voices) in the volume `/home/vox/.vox`, and
 report container health from `GET /v1/health`. [rust/compose.yaml](../rust/compose.yaml)
 runs the `bundled` target with a GPU, both ports and a named volume:
 
 ```sh
-VOX_ISIS_AUDIENCE=https://vox.example docker compose -f rust/compose.yaml up --build
+VOX_ISIS_AUDIENCE=https://vox.example VOX_ISIS_TRUSTED_PROXIES=10.244.0.0/16 docker compose -f rust/compose.yaml up --build
 ```
 
 The [Chatterbox worker](../rust/vox-chatterbox/README.md) builds in its own
@@ -41,7 +41,7 @@ tracks the remaining cutover work.
 `vox serve` takes Python Vox's flags: `--port` (HTTP, default 11435),
 `--grpc-port` (default 9090, `0` disables gRPC), `--host` (default
 `127.0.0.1`, where Python binds `0.0.0.0`; a non-loopback address needs
-`VOX_ISIS_AUDIENCE`, so the default without ISIS stays on loopback), `--device` (`auto` or `cuda`; `cpu` and `mps` are refused),
+`VOX_ISIS_AUDIENCE` and `VOX_ISIS_TRUSTED_PROXIES`, so the default without ISIS stays on loopback), `--device` (`auto` or `cuda`; `cpu` and `mps` are refused),
 `--ttl` (Chatterbox idle seconds, default 300, `0` keeps it warm; env
 `VOX_CHATTERBOX_IDLE_SECONDS`), `--preload <model>` (repeatable; env
 `VOX_PRELOAD`), `--preload-vad` and `--preload-turn-detector`. As in Python, an
@@ -54,7 +54,7 @@ Every surface except health requires an ISIS identity. Set
 `VOX_ISIS_AUDIENCE` to the origin Vox is registered under in ISIS;
 `VOX_ISIS_ISSUER` (default `https://isis.maix.ovh`) and
 `VOX_ISIS_TRUSTED_PROXIES` (comma-separated CIDRs the signed assertion may
-arrive from; default any) refine it, and both need the audience. ISIS forwards
+arrive from) refine it, and both need the audience. ISIS forwards
 the caller as the signed `x-isis-assertion` header; raw `x-isis-*` headers
 are never trusted. HTTP and gRPC check the same scope table: `vox:transcribe`
 (transcription and recording streams), `vox:speak` (speech, voice listing),
@@ -67,6 +67,15 @@ its credential expires, or after one hour if it has no expiry (HTTP sockets
 close with code 4401, gRPC with `UNAUTHENTICATED`). Without
 `VOX_ISIS_AUDIENCE` nobody is authenticated, so the listeners must be loopback
 and voice storage is off. Terminate TLS on a trusted proxy.
+
+With ISIS on, a listener that is not on loopback must also set
+`VOX_ISIS_TRUSTED_PROXIES`, the networks the proxy connects from; Vox refuses
+an assertion from any other peer. Use the pod network of the cluster ISIS runs
+in (for example `10.244.0.0/16` on a flannel cluster) or the proxy's own
+address. A session caller's `Origin` is checked against `VOX_CORS_ORIGINS`
+when that is set. Credentialed calls in the examples below go to the
+ISIS-fronted origin (`https://vox.example`); a loopback server started
+without ISIS takes the same calls with no credential.
 
 Browsers cannot send headers on a WebSocket, so `POST /v1/rtc/sessions`
 returns a single-use `socket_ticket` (valid `socket_ticket_ttl_seconds`, 60)
@@ -395,7 +404,7 @@ holds up to 128 voices.
 ```sh
 curl -H "Authorization: Bearer $ISIS_KEY" \
   -F 'name=My narrator' -F 'audio_sample=@reference.wav;type=audio/wav' \
-  http://127.0.0.1:11435/v1/audio/voices
+  https://vox.example/v1/audio/voices
 ```
 
 `GET /v1/audio/voices?model=chatterbox-tts-turbo:0.1.7` lists voice metadata and
@@ -488,7 +497,7 @@ from pathlib import Path
 from openai import OpenAI
 
 client = OpenAI(
-    base_url="http://127.0.0.1:11435/v1",
+    base_url="https://vox.example/v1",
     api_key=os.environ["ISIS_KEY"],
 )
 

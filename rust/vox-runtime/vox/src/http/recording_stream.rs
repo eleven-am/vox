@@ -18,12 +18,9 @@ use tokio::{sync::mpsc, time::timeout};
 use vox_stt::{RecordingOptions, RecordingStream};
 
 use self::protocol::{Command, Config, Done, Event};
-use super::{
-    realtime::{close_audio_stream, close_expired, send_json},
-    App,
-};
+use super::{realtime::send_json, stream_end::end_stream, App};
 use crate::{
-    access::{Expired, Principal},
+    access::Principal,
     speech::{sample_milliseconds, timestamps::Segment, Error, TranscriptParts, PARAKEET_MODEL},
     Vox,
 };
@@ -41,20 +38,11 @@ pub(super) async fn upgrade(
     ws.max_message_size(vox_stt::MAX_RECORDING_STREAM_FRAME_BYTES)
         .max_frame_size(vox_stt::MAX_RECORDING_STREAM_FRAME_BYTES)
         .on_upgrade(move |mut ws| async move {
-            match principal.deadline.limit(run(&mut ws, &app)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    let _ = send_json(
-                        &mut ws,
-                        Event::Error {
-                            message: error.message(),
-                        },
-                    )
-                    .await;
-                }
-                Err(Expired) => return close_expired(&mut ws).await,
-            }
-            close_audio_stream(&mut ws).await;
+            let outcome = principal.deadline.limit(run(&mut ws, &app)).await;
+            end_stream(&mut ws, outcome, |error| Event::Error {
+                message: error.message(),
+            })
+            .await;
         })
 }
 

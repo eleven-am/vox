@@ -11,7 +11,7 @@ use axum::{
 };
 
 use super::ApiError;
-use crate::access::{http_rule, Access, Refusal, Rule};
+use crate::access::{http_rule, Access, Refusal, RefusalKind, Rule};
 
 /// Puts every route of `router` behind `access`: before a route reads its
 /// body, the caller must hold the scope the table gives it, and the admitted
@@ -36,12 +36,15 @@ async fn admit(
             "Route has no access rule",
         )
     })?;
-    if let Rule::Scope(scope) = rule {
-        let principal = access
-            .admit(request.headers(), peer(&request), scope)
-            .await
-            .map_err(refused)?;
-        request.extensions_mut().insert(principal);
+    match rule {
+        Rule::Scope(scope) => {
+            let principal = access
+                .admit(request.headers(), peer(&request), scope)
+                .await
+                .map_err(refused)?;
+            request.extensions_mut().insert(principal);
+        }
+        Rule::Open | Rule::Ticket => {}
     }
     Ok(next.run(request).await)
 }
@@ -59,7 +62,12 @@ fn peer(request: &Request) -> Option<IpAddr> {
 }
 
 fn refused(refusal: Refusal) -> ApiError {
-    ApiError::new(refusal.http_status(), refusal.to_string())
+    let status = match refusal.kind() {
+        RefusalKind::Unauthenticated => StatusCode::UNAUTHORIZED,
+        RefusalKind::Forbidden => StatusCode::FORBIDDEN,
+        RefusalKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    ApiError::new(status, refusal.to_string())
 }
 
 #[cfg(test)]

@@ -108,11 +108,8 @@ impl<B: Body<Data = Bytes>> Body for Closing<B> {
         if *this.ended {
             return Poll::Ready(None);
         }
-        if let Poll::Ready(frame) = this.body.poll_frame(context) {
-            return Poll::Ready(frame);
-        }
         if this.closing.as_mut().poll(context).is_pending() {
-            return Poll::Pending;
+            return this.body.poll_frame(context);
         }
         *this.ended = true;
         let mut trailers = axum::http::HeaderMap::new();
@@ -210,5 +207,39 @@ mod tests {
         ));
         let waited = tokio::time::timeout(Duration::from_secs(60), next(&mut body)).await;
         assert!(waited.is_err());
+    }
+
+    struct Endless;
+
+    impl Body for Endless {
+        type Data = Bytes;
+        type Error = Status;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
+            Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"busy")))))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_is_always_ready_still_ends_at_its_deadline() {
+        let now = std::time::SystemTime::now();
+        let deadline = Deadline::of(
+            Some(now + Duration::from_secs(5)),
+            now,
+            Duration::from_secs(3600),
+        );
+        let mut body = Box::pin(Closing::until(Endless, deadline));
+        for _ in 0..3 {
+            let frame = poll_fn(|context| body.as_mut().poll_frame(context)).await;
+            assert!(frame.unwrap().unwrap().is_data());
+        }
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let frame = poll_fn(|context| body.as_mut().poll_frame(context)).await;
+        let trailers = frame.unwrap().unwrap().into_trailers().unwrap();
+        assert_eq!(trailers["grpc-status"], "16");
+        assert!(body.is_end_stream());
     }
 }

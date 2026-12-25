@@ -59,7 +59,8 @@ and its independently verified UTF-8 transcript to run a voiced turn:
 `vox-rtc-check <isolated-vox-http-url> <public.wav> <expected.txt>`.
 Use the same short utterance (15 seconds maximum) and reference on both arms.
 The Rust arm must run the image with the speech-context analyzers.
-The isolated server runs on loopback without `VOX_ISIS_AUDIENCE`, so the check sends no credential and opens `/v1/socket` with the ticket from the session.
+The isolated Rust server runs on loopback without `VOX_ISIS_AUDIENCE`. Only `aiortc_check.py` is ready for it: it sends no credential and opens `/v1/socket` with the `socket_ticket` from the session.
+The SDK-based harnesses (`vox-rtc-server` 0.2.8 and =0.3.5, and the gateway in `examples/rust-browser-acceptance`) do not know `socket_ticket` yet and cannot open the Rust socket until an SDK release does.
 
 The existing browser and server SDKs send the WAV over WebRTC, require one
 correct final and complete speech-context v2, then send a fixed Kokoro

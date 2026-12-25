@@ -10,10 +10,10 @@ use std::{
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::caller::Owner;
+use super::{caller::Owner, Access};
 
 /// How long a socket ticket may be redeemed after it is issued.
-pub const TICKET_TTL: Duration = Duration::from_secs(60);
+const TICKET_TTL: Duration = Duration::from_secs(60);
 
 const MAX_OUTSTANDING: usize = 1024;
 
@@ -36,24 +36,29 @@ struct Issued {
 }
 
 /// The tickets issued and not yet redeemed or expired.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct Tickets {
-    ttl: Duration,
     issued: Arc<Mutex<HashMap<String, Issued>>>,
 }
 
-impl Tickets {
-    /// An empty set of tickets that each live for `ttl`.
-    pub(super) fn new(ttl: Duration) -> Self {
-        Self {
-            ttl,
-            issued: Arc::default(),
-        }
+impl Access {
+    /// Issues a socket ticket that opens the RTC socket for `owner`. Fails
+    /// while too many tickets wait to be redeemed.
+    pub fn issue_ticket(&self, owner: Owner) -> Result<Ticket, TicketsFull> {
+        self.tickets.issue(owner)
     }
 
+    /// Spends a socket ticket, returning whom it was issued to; `None` for a
+    /// ticket that is unknown, expired, or already spent.
+    pub fn redeem_ticket(&self, value: &str) -> Option<Owner> {
+        self.tickets.redeem(value)
+    }
+}
+
+impl Tickets {
     /// Issues a ticket that opens the socket for `owner`. Fails while
     /// [`MAX_OUTSTANDING`] unexpired tickets wait.
-    pub(super) fn issue(&self, owner: Owner) -> Result<Ticket, TicketsFull> {
+    fn issue(&self, owner: Owner) -> Result<Ticket, TicketsFull> {
         let now = Instant::now();
         let mut issued = self.issued.lock().unwrap_or_else(PoisonError::into_inner);
         issued.retain(|_, ticket| now < ticket.expires);
@@ -65,18 +70,18 @@ impl Tickets {
             value.clone(),
             Issued {
                 owner,
-                expires: now + self.ttl,
+                expires: now + TICKET_TTL,
             },
         );
         Ok(Ticket {
             value,
-            ttl: self.ttl,
+            ttl: TICKET_TTL,
         })
     }
 
     /// Spends `value`, returning whom it was issued to. Fails for a ticket
     /// that is unknown, expired, or already spent.
-    pub(super) fn redeem(&self, value: &str) -> Option<Owner> {
+    fn redeem(&self, value: &str) -> Option<Owner> {
         let issued = self
             .issued
             .lock()
@@ -100,7 +105,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_ticket_is_spent_once_and_by_its_owner() {
-        let tickets = Tickets::new(TICKET_TTL);
+        let tickets = Tickets::default();
         let ticket = tickets.issue(owner("alice")).unwrap();
         assert_eq!(ticket.ttl, TICKET_TTL);
         assert!(tickets.redeem("vxt_unknown").is_none());
@@ -110,7 +115,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_ticket_expires_after_its_lifetime() {
-        let tickets = Tickets::new(TICKET_TTL);
+        let tickets = Tickets::default();
         let live = tickets.issue(owner("alice")).unwrap();
         let late = tickets.issue(owner("alice")).unwrap();
         tokio::time::advance(TICKET_TTL - Duration::from_secs(1)).await;
@@ -121,7 +126,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn outstanding_tickets_are_bounded_until_they_expire() {
-        let tickets = Tickets::new(TICKET_TTL);
+        let tickets = Tickets::default();
         for _ in 0..MAX_OUTSTANDING {
             tickets.issue(owner("alice")).unwrap();
         }

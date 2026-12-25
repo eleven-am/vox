@@ -10,6 +10,7 @@ mod http_deletion;
 mod http_persistence;
 mod http_registration;
 mod http_speech;
+#[path = "../support/isis.rs"]
 mod isis;
 mod legacy_snapshot;
 mod live_call;

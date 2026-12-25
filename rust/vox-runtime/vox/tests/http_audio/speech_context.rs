@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::client_processes::curl;
 use crate::transcript_text::normalize;
-use crate::{credential_header, EXPECTED};
+use crate::{isis, EXPECTED};
 
 /// Checks that transcribing the `fixture` clip with speech context returns
 /// its text and a complete schema-2 context.
@@ -14,7 +14,7 @@ pub(crate) async fn verify_speech_context(base_url: &str, fixture: &Path) {
     let file = format!("file=@{}", fixture.display());
     let context = curl([
         "-H",
-        &credential_header(),
+        &isis::header(),
         "-F",
         &file,
         "-F",
@@ -35,7 +35,7 @@ pub(crate) async fn verify_long_speech_context(base_url: &str, long_audio: &Path
     let file = format!("file=@{}", long_audio.display());
     let response = curl([
         "-H",
-        &credential_header(),
+        &isis::header(),
         "-F",
         &file,
         "-F",

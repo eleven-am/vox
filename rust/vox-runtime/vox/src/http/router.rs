@@ -3,7 +3,7 @@
 use std::{io, sync::Arc};
 
 use axum::{
-    extract::DefaultBodyLimit,
+    extract::{DefaultBodyLimit, FromRef},
     http::StatusCode,
     routing::{get, post},
     Router,
@@ -32,6 +32,12 @@ pub(super) struct App {
     pub(super) access: Access,
 }
 
+impl FromRef<App> for Access {
+    fn from_ref(app: &App) -> Self {
+        app.access.clone()
+    }
+}
+
 /// The HTTP API serving `vox`, admitting each request through `access` and
 /// accepting uploads up to `upload_bytes`. Health probes and the socket
 /// route, which redeems its own ticket, are the only routes open to callers
@@ -43,11 +49,9 @@ pub(super) struct App {
 /// binds; the checks here guard library callers.
 pub fn router(vox: Arc<Vox>, access: Access, upload_bytes: usize) -> io::Result<Router> {
     check_upload_limit(upload_bytes)?;
-    if vox.tts.voice_store().is_some() {
-        access
-            .check_voice_storage()
-            .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
-    }
+    access
+        .check_voice_storage(vox.tts.voice_store().is_some())
+        .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
     let app = App {
         vox,
         uploads: transcription::Uploads::new(upload_bytes),
@@ -122,31 +126,17 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use crate::access::{testing::declared_routes, HTTP_ROUTES};
+    use crate::{access::HTTP_ROUTES, http::declared_routes::declared_routes, rtc::socket_routes};
 
     #[test]
-    fn every_declared_route_has_an_access_rule_and_the_table_lists_nothing_else() {
-        let declared = declared_routes(&all_routes(&transcription::Uploads::new(1024)));
+    fn the_served_routes_are_exactly_the_routes_the_scope_table_lists() {
+        let mut served = declared_routes(&all_routes(&transcription::Uploads::new(1024)));
+        served.extend(socket_routes());
         let listed: BTreeSet<(String, String)> = HTTP_ROUTES
             .iter()
             .map(|(method, path, _)| ((*method).to_owned(), (*path).to_owned()))
             .collect();
-        assert!(
-            declared.is_subset(&listed),
-            "{:?}",
-            declared.difference(&listed)
-        );
-        let socket_routes = BTreeSet::from([
-            ("POST".to_owned(), "/v1/rtc/sessions".to_owned()),
-            ("GET".to_owned(), "/v1/socket".to_owned()),
-        ]);
-        assert_eq!(
-            listed
-                .difference(&declared)
-                .cloned()
-                .collect::<BTreeSet<_>>(),
-            socket_routes
-        );
+        assert_eq!(served, listed);
     }
 
     #[tokio::test]

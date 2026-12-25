@@ -8,7 +8,6 @@ use tonic::{Request, Response, Status};
 use vox_tts::Event;
 
 use crate::{
-    access::Access,
     grpc::{
         status::{speech_status, voice_status},
         struct_json_map,
@@ -29,10 +28,9 @@ const VOICE_ENVELOPE_BYTES: usize = 64 * 1024;
 /// created.
 pub(in crate::grpc) fn synthesis_service(
     vox: Arc<Vox>,
-    access: Access,
     upload_bytes: usize,
 ) -> SynthesisServiceServer<Synthesis> {
-    SynthesisServiceServer::new(Synthesis { vox, access })
+    SynthesisServiceServer::new(Synthesis { vox })
         .max_decoding_message_size(request_message_limit(upload_bytes))
 }
 
@@ -46,14 +44,10 @@ fn request_message_limit(upload_bytes: usize) -> usize {
 /// Synthesizes speech and lists, creates and deletes saved voices.
 pub(in crate::grpc) struct Synthesis {
     vox: Arc<Vox>,
-    access: Access,
 }
 
 impl Synthesis {
     fn voice_store(&self) -> Result<&voices::Store, Status> {
-        self.access
-            .check_voice_storage()
-            .map_err(Status::unavailable)?;
         self.vox
             .tts
             .voice_store()

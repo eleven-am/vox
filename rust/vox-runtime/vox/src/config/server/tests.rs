@@ -24,6 +24,9 @@ fn defaults_serve_locally_without_isis_storage_or_analyzers() {
 
 const ISIS: (&str, &str) = ("VOX_ISIS_AUDIENCE", "https://vox.example");
 
+const VOICES: (&str, &str) = ("VOX_VOICE_DIRECTORY", "/voices");
+const PROXIES: (&str, &str) = ("VOX_ISIS_TRUSTED_PROXIES", "10.244.0.0/24");
+
 #[test]
 fn exposed_listeners_and_voice_directories_require_isis() {
     assert_eq!(
@@ -40,7 +43,7 @@ fn exposed_listeners_and_voice_directories_require_isis() {
     );
     let server = read(
         &["--host", "0.0.0.0"],
-        &[ISIS, ("VOX_VOICE_DIRECTORY", "/voices")],
+        &[ISIS, PROXIES, ("VOX_VOICE_DIRECTORY", "/voices")],
     )
     .unwrap();
     assert!(server.access.is_enforced());
@@ -48,17 +51,44 @@ fn exposed_listeners_and_voice_directories_require_isis() {
 }
 
 #[test]
-fn the_retired_api_key_no_longer_opens_anything() {
-    assert_eq!(
-        read(&["--host", "0.0.0.0"], &[("VOX_API_KEY", "key")])
-            .err()
-            .unwrap(),
-        "VOX_ISIS_AUDIENCE is required for a non-loopback listen address"
-    );
-    assert!(!read(&[], &[("VOX_API_KEY", "key")])
-        .unwrap()
-        .access
-        .is_enforced());
+fn exposed_listeners_with_isis_must_name_their_trusted_proxies() {
+    let missing = "VOX_ISIS_TRUSTED_PROXIES is required for a non-loopback listen address";
+    for variables in [vec![ISIS], vec![ISIS, ("VOX_ISIS_TRUSTED_PROXIES", "  ")]] {
+        assert_eq!(
+            read(&["--host", "0.0.0.0"], &variables).err().unwrap(),
+            missing
+        );
+    }
+    for list in [
+        ",",
+        "10.244.0.0/24,",
+        " , 10.244.0.0/24",
+        "10.244.0.0",
+        "nowhere",
+    ] {
+        let error = read(
+            &["--host", "0.0.0.0"],
+            &[ISIS, ("VOX_ISIS_TRUSTED_PROXIES", list)],
+        )
+        .err()
+        .unwrap();
+        assert!(
+            error.starts_with("Invalid VOX_ISIS_TRUSTED_PROXIES: "),
+            "{list:?}: {error}"
+        );
+    }
+    assert!(read(&[], &[ISIS, VOICES]).is_ok());
+}
+
+#[test]
+fn the_retired_api_key_is_refused() {
+    for host in [&["--host", "0.0.0.0"][..], &[][..]] {
+        assert_eq!(
+            read(host, &[("VOX_API_KEY", "key")]).err().unwrap(),
+            "VOX_API_KEY is retired; set VOX_ISIS_AUDIENCE to require ISIS identities"
+        );
+    }
+    assert!(read(&[], &[("VOX_API_KEY", " ")]).is_ok());
 }
 
 #[test]
@@ -68,15 +98,6 @@ fn isis_settings_are_checked_before_serving() {
             .err()
             .unwrap(),
         "VOX_ISIS_ISSUER and VOX_ISIS_TRUSTED_PROXIES need VOX_ISIS_AUDIENCE"
-    );
-    assert_eq!(
-        read(
-            &[],
-            &[ISIS, ("VOX_ISIS_TRUSTED_PROXIES", "10.244.0.0/24,nowhere")]
-        )
-        .err()
-        .unwrap(),
-        "Invalid VOX_ISIS_TRUSTED_PROXIES"
     );
     let server = read(
         &[],
@@ -88,6 +109,35 @@ fn isis_settings_are_checked_before_serving() {
     )
     .unwrap();
     assert!(server.access.is_enforced());
+}
+
+#[test]
+fn isis_construction_errors_name_the_setting_to_fix() {
+    let error = read(&[], &[("VOX_ISIS_AUDIENCE", "vox.example")])
+        .err()
+        .unwrap();
+    assert!(error.starts_with("Invalid VOX_ISIS_AUDIENCE: "), "{error}");
+    let error = read(&[], &[ISIS, ("VOX_ISIS_ISSUER", "not a url")])
+        .err()
+        .unwrap();
+    assert!(error.starts_with("Invalid VOX_ISIS_ISSUER: "), "{error}");
+    let error = read(&[], &[ISIS, ("VOX_CORS_ORIGINS", "*")]).err().unwrap();
+    assert!(
+        error.starts_with("Invalid VOX_CORS_ORIGINS for ISIS sessions: "),
+        "{error}"
+    );
+    assert!(read(
+        &[],
+        &[
+            ISIS,
+            VOICES,
+            (
+                "VOX_CORS_ORIGINS",
+                "https://app.example, https://b.example/"
+            )
+        ]
+    )
+    .is_ok());
 }
 
 #[test]

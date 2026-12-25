@@ -96,11 +96,14 @@ async fn serve(settings: Server) -> Result<(), Box<dyn Error>> {
     let announcing = access.clone();
     tokio::spawn(async move { announcing.announce().await });
     let upload_limit = settings.upload_limit;
-    let app = vox::http::with_request_policy(
-        vox::http::router(vox.clone(), access.clone(), upload_limit)?
-            .merge(rtc.router(access.clone()).await?),
+    let app = vox::http::served_app(
+        vox.clone(),
+        &rtc,
+        access.clone(),
+        upload_limit,
         &settings.cors_origins,
-    )?;
+    )
+    .await?;
     let shutdown = vox::shutdown::Shutdown::new();
     let signals = vox::shutdown::termination_signals()?;
     let grpc = async {
@@ -115,7 +118,8 @@ async fn serve(settings: Server) -> Result<(), Box<dyn Error>> {
                 upload_limit,
                 shutdown.signal(),
             )
-            .await?;
+            .await
+            .map_err(|error| -> Box<dyn Error> { error })?;
         }
         Ok::<(), Box<dyn Error>>(())
     };

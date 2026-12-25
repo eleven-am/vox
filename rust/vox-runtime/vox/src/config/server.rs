@@ -69,15 +69,16 @@ impl Server {
             Some(value) => vox::http::parse_upload_limit(&value)?,
             None => vox::http::DEFAULT_UPLOAD_BYTES,
         };
-        let access = access(environment)?;
-        let annotation = annotation(environment)?;
-        if !flags.http.ip().is_loopback() && !access.is_enforced() {
-            return Err("VOX_ISIS_AUDIENCE is required for a non-loopback listen address".into());
-        }
-        let voice_directory = voice_directory(environment, &access)?;
-        let speech_context = flags.bundle.speech_context_if_present()?;
+        environment.reject_retired(
+            &["VOX_API_KEY"],
+            "set VOX_ISIS_AUDIENCE to require ISIS identities",
+        )?;
         let cors_origins = environment.unicode("VOX_CORS_ORIGINS").unwrap_or_default();
         vox::http::check_cors_origins(&cors_origins)?;
+        let access = access(environment, &cors_origins, flags.http.ip().is_loopback())?;
+        let annotation = annotation(environment)?;
+        let voice_directory = voice_directory(environment, &access)?;
+        let speech_context = flags.bundle.speech_context_if_present()?;
         let chatterbox = chatterbox(environment, &flags, voice_directory.is_some())?;
         Ok(Self {
             upload_limit,
@@ -95,10 +96,17 @@ impl Server {
 }
 
 /// ISIS access from `VOX_ISIS_AUDIENCE`, the public origin Vox is registered
-/// under, with `VOX_ISIS_ISSUER` (default [`DEFAULT_ISSUER`]) and the
-/// comma-separated `VOX_ISIS_TRUSTED_PROXIES` networks. Without an audience
-/// no identity is required, and the other two settings are an error.
-fn access(environment: &Environment) -> Result<Access, Box<dyn Error>> {
+/// under, with `VOX_ISIS_ISSUER` (default [`DEFAULT_ISSUER`]), the
+/// comma-separated `VOX_ISIS_TRUSTED_PROXIES` networks, and the browser
+/// origins of `cors_origins` as the origins a signed-in session may send.
+/// Without an audience no identity is required, and the other two settings
+/// are an error. A listener that is not on loopback must name its trusted
+/// proxies.
+fn access(
+    environment: &Environment,
+    cors_origins: &str,
+    loopback: bool,
+) -> Result<Access, Box<dyn Error>> {
     let audience = nonblank(environment, "VOX_ISIS_AUDIENCE")?;
     let issuer = nonblank(environment, "VOX_ISIS_ISSUER")?;
     let proxies = nonblank(environment, "VOX_ISIS_TRUSTED_PROXIES")?;
@@ -108,25 +116,39 @@ fn access(environment: &Environment) -> Result<Access, Box<dyn Error>> {
                 "VOX_ISIS_ISSUER and VOX_ISIS_TRUSTED_PROXIES need VOX_ISIS_AUDIENCE".into(),
             );
         }
+        if !loopback {
+            return Err("VOX_ISIS_AUDIENCE is required for a non-loopback listen address".into());
+        }
         return Ok(Access::open());
     };
-    let trusted_proxies = proxies
-        .map(|list| {
-            list.split(',')
-                .map(str::trim)
-                .filter(|network| !network.is_empty())
-                .map(IpPrefix::from_str)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| "Invalid VOX_ISIS_TRUSTED_PROXIES")
-        })
-        .transpose()?
-        .unwrap_or_default();
+    let trusted_proxies = match proxies {
+        Some(list) => trusted_proxies(&list)?,
+        None if loopback => Vec::new(),
+        None => {
+            return Err(
+                "VOX_ISIS_TRUSTED_PROXIES is required for a non-loopback listen address".into(),
+            )
+        }
+    };
     let settings = Settings {
         issuer: issuer.unwrap_or_else(|| DEFAULT_ISSUER.into()),
         audience,
         trusted_proxies,
+        session_origins: cors_origins
+            .split(',')
+            .map(str::trim)
+            .filter(|origin| !origin.is_empty())
+            .map(str::to_owned)
+            .collect(),
     };
-    Ok(Access::connect(settings)?)
+    Ok(Access::connect(&settings)?)
+}
+
+fn trusted_proxies(list: &str) -> Result<Vec<IpPrefix>, Box<dyn Error>> {
+    list.split(',')
+        .map(|network| IpPrefix::from_str(network.trim()))
+        .collect::<Result<_, _>>()
+        .map_err(|error| format!("Invalid VOX_ISIS_TRUSTED_PROXIES: {error}").into())
 }
 
 fn nonblank(environment: &Environment, name: &str) -> Result<Option<String>, Box<dyn Error>> {
@@ -161,7 +183,7 @@ fn voice_directory(
     access: &Access,
 ) -> Result<Option<PathBuf>, Box<dyn Error>> {
     if let Some(directory) = environment.os("VOX_VOICE_DIRECTORY") {
-        access.check_voice_storage()?;
+        access.check_voice_storage(true)?;
         return Ok(Some(directory.into()));
     }
     if !access.is_enforced() {

@@ -1,13 +1,10 @@
 //! Building the ISIS gate and reporting whether its keys are loaded.
 
-use std::{sync::Arc, time::Duration};
+use std::{fmt, sync::Arc, time::Duration};
 
 use isis_sdk::{Error, IpPrefix, Issuer, IssuerMetadata, IssuerOptions};
 
-use super::{
-    ticket::{Tickets, TICKET_TTL},
-    Access, Mode, Owner, Ticket, TicketsFull,
-};
+use super::{ticket::Tickets, Access, Mode};
 
 /// The ISIS issuer used when `VOX_ISIS_ISSUER` is not set.
 pub const DEFAULT_ISSUER: &str = "https://isis.maix.ovh";
@@ -17,7 +14,8 @@ const KEYS_PROBE: Duration = Duration::from_millis(250);
 /// How Vox reaches ISIS.
 #[derive(Clone, Debug)]
 pub struct Settings {
-    /// The issuer URL; its keys are at `/.well-known/jwks.json`.
+    /// The issuer URL, without a trailing slash; its keys are at
+    /// `/.well-known/jwks.json`.
     pub issuer: String,
     /// The public origin Vox is registered under at ISIS, which every
     /// assertion names as its audience.
@@ -25,6 +23,52 @@ pub struct Settings {
     /// The networks the proxy in front of Vox connects from; empty accepts
     /// any peer.
     pub trusted_proxies: Vec<IpPrefix>,
+    /// The browser origins a signed-in session may send; empty checks none.
+    pub session_origins: Vec<String>,
+}
+
+/// Which setting [`Access::connect`] refused.
+#[derive(Debug)]
+pub enum SettingsError {
+    /// The issuer is not an absolute `http` or `https` URL, or ISIS refused it.
+    Issuer(String),
+    /// The audience is not an absolute `http` or `https` origin, or ISIS
+    /// refused it.
+    Audience(String),
+    /// The trusted proxy networks are invalid.
+    TrustedProxies(Error),
+    /// The session origins are invalid.
+    SessionOrigins(Error),
+}
+
+impl fmt::Display for SettingsError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Issuer(error) => write!(formatter, "Invalid VOX_ISIS_ISSUER: {error}"),
+            Self::Audience(error) => write!(formatter, "Invalid VOX_ISIS_AUDIENCE: {error}"),
+            Self::TrustedProxies(error) => {
+                write!(formatter, "Invalid VOX_ISIS_TRUSTED_PROXIES: {error}")
+            }
+            Self::SessionOrigins(error) => {
+                write!(
+                    formatter,
+                    "Invalid VOX_CORS_ORIGINS for ISIS sessions: {error}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SettingsError {}
+
+fn require_http_url(value: &str) -> Result<(), String> {
+    let rest = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"));
+    match rest {
+        Some(rest) if !rest.is_empty() && !rest.contains(char::is_whitespace) => Ok(()),
+        _ => Err(format!("{value:?} is not an absolute http or https URL")),
+    }
 }
 
 /// Whether ISIS's signing keys are loaded.
@@ -51,40 +95,51 @@ impl Access {
     }
 
     /// Access that requires an ISIS identity, built without contacting ISIS:
-    /// the keys load on first use. Fails when the settings are invalid.
-    pub fn connect(settings: Settings) -> Result<Self, Error> {
+    /// the keys load on first use. Fails naming the setting that is invalid.
+    pub fn connect(settings: &Settings) -> Result<Self, SettingsError> {
+        require_http_url(&settings.issuer).map_err(SettingsError::Issuer)?;
+        require_http_url(&settings.audience).map_err(SettingsError::Audience)?;
+        let issuer = settings.issuer.trim_end_matches('/');
         let issuer = Issuer::new(
             IssuerMetadata {
-                jwks_uri: format!(
-                    "{}/.well-known/jwks.json",
-                    settings.issuer.trim_end_matches('/')
-                ),
-                issuer: settings.issuer,
+                jwks_uri: format!("{issuer}/.well-known/jwks.json"),
+                issuer: issuer.to_owned(),
                 ..IssuerMetadata::default()
             },
             IssuerOptions::new(),
-        )?;
-        Self::new(issuer, &settings.audience, settings.trusted_proxies)
+        )
+        .map_err(|error| SettingsError::Issuer(error.to_string()))?;
+        Self::with_issuer(issuer, settings)
     }
 
     /// Access that requires an identity from `issuer` addressed to
-    /// `audience`, from peers inside `trusted_proxies` when any are given.
-    pub fn new(
-        issuer: Issuer,
-        audience: &str,
-        trusted_proxies: Vec<IpPrefix>,
-    ) -> Result<Self, Error> {
-        let mut gate = issuer.gate(audience)?;
-        if !trusted_proxies.is_empty() {
-            gate = gate.with_trusted_proxies(trusted_proxies)?;
+    /// `settings.audience`, from peers inside `settings.trusted_proxies` and,
+    /// for sessions, from browsers on `settings.session_origins`, when any
+    /// are given. `settings.issuer` is not read.
+    pub fn with_issuer(issuer: Issuer, settings: &Settings) -> Result<Self, SettingsError> {
+        let mut gate = issuer
+            .gate(&settings.audience)
+            .map_err(|error| SettingsError::Audience(error.to_string()))?;
+        if !settings.trusted_proxies.is_empty() {
+            gate = gate
+                .with_trusted_proxies(settings.trusted_proxies.clone())
+                .map_err(SettingsError::TrustedProxies)?;
         }
-        Ok(Self::with_mode(Mode::Isis { issuer, gate }))
+        if !settings.session_origins.is_empty() {
+            gate = gate
+                .with_session_origins(settings.session_origins.clone())
+                .map_err(SettingsError::SessionOrigins)?;
+        }
+        Ok(Self {
+            mode: Arc::new(Mode::Isis { issuer, gate }),
+            tickets: Tickets::default(),
+        })
     }
 
     fn with_mode(mode: Mode) -> Self {
         Self {
             mode: Arc::new(mode),
-            tickets: Tickets::new(TICKET_TTL),
+            tickets: Tickets::default(),
         }
     }
 
@@ -93,15 +148,16 @@ impl Access {
         matches!(&*self.mode, Mode::Isis { .. })
     }
 
-    /// Checks that saved voices have the identity they require: they are
-    /// never served to callers who are not checked. `vox serve` calls this
-    /// while reading its configuration, and the HTTP router calls it again
-    /// for library callers.
-    pub fn check_voice_storage(&self) -> Result<(), &'static str> {
-        if self.is_enforced() {
-            Ok(())
-        } else {
+    /// The one rule for saved voices: they are stored only for callers who
+    /// are checked. `configured` says whether voice storage is on; fails
+    /// when it is without ISIS. `vox serve` asks while reading its
+    /// configuration, and the HTTP and gRPC servers ask when they are built,
+    /// so no request ever re-decides it.
+    pub fn check_voice_storage(&self, configured: bool) -> Result<(), &'static str> {
+        if configured && !self.is_enforced() {
             Err("Voice storage requires ISIS (VOX_ISIS_AUDIENCE)")
+        } else {
+            Ok(())
         }
     }
 
@@ -132,14 +188,64 @@ impl Access {
             ),
         }
     }
+}
 
-    /// Issues a socket ticket that opens the RTC socket for `owner`.
-    pub fn issue_ticket(&self, owner: Owner) -> Result<Ticket, TicketsFull> {
-        self.tickets.issue(owner)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::testing::{FakeIsis, AUDIENCE};
+
+    #[tokio::test]
+    async fn keys_are_loaded_until_the_issuer_cannot_be_reached() {
+        let isis = FakeIsis::new().await;
+        assert_eq!(isis.access.keys().await, Keys::Loaded);
+        assert_eq!(Access::open().keys().await, Keys::Loaded);
+        let unloaded = isis.unloaded();
+        assert_eq!(unloaded.keys().await, Keys::NotLoaded);
+        assert_eq!(Keys::NotLoaded.detail(), Some("isis keys not loaded"));
+        assert_eq!(Keys::Loaded.detail(), None);
     }
 
-    /// Spends a socket ticket, returning whom it was issued to.
-    pub fn redeem_ticket(&self, value: &str) -> Option<Owner> {
-        self.tickets.redeem(value)
+    #[test]
+    fn voice_storage_needs_an_enforced_identity() {
+        assert!(Access::open().check_voice_storage(false).is_ok());
+        assert_eq!(
+            Access::open().check_voice_storage(true),
+            Err("Voice storage requires ISIS (VOX_ISIS_AUDIENCE)")
+        );
+    }
+
+    fn settings(issuer: &str, audience: &str) -> Settings {
+        Settings {
+            issuer: issuer.into(),
+            audience: audience.into(),
+            trusted_proxies: Vec::new(),
+            session_origins: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_trailing_slash_on_the_issuer_does_not_change_where_it_is_reached() {
+        for issuer in ["https://isis.example", "https://isis.example/"] {
+            assert!(
+                Access::connect(&settings(issuer, AUDIENCE)).is_ok(),
+                "{issuer}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_setting_is_named() {
+        let origins = Settings {
+            session_origins: vec!["*".into()],
+            ..settings("https://isis.example", AUDIENCE)
+        };
+        let named = |settings: &Settings| match Access::connect(settings) {
+            Err(error) => error.to_string(),
+            Ok(_) => String::new(),
+        };
+        assert!(named(&settings("https://isis.example", "nonsense"))
+            .starts_with("Invalid VOX_ISIS_AUDIENCE: "));
+        assert!(named(&origins).starts_with("Invalid VOX_CORS_ORIGINS for ISIS sessions: "));
     }
 }

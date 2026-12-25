@@ -141,3 +141,69 @@ async fn a_stream_ends_unauthenticated_when_the_credential_expires() {
     let trailers = frame.into_trailers().unwrap();
     assert_eq!(trailers["grpc-status"], "16");
 }
+
+#[tokio::test]
+async fn assertions_that_do_not_verify_are_refused_unauthenticated() {
+    let isis = FakeIsis::new().await;
+    let speaker = FakeIsis::caller("alice", &["vox:speak"], None);
+    let late = isis.running_ahead(Duration::from_secs(120)).await;
+    for (name, access, assertion) in [
+        (
+            "signed by another key",
+            isis.access.clone(),
+            FakeIsis::assertion_from_another_key(&speaker),
+        ),
+        (
+            "for another audience",
+            isis.access.clone(),
+            isis.assertion_for_another_audience(&speaker),
+        ),
+        ("expired", late, isis.assertion(&speaker)),
+    ] {
+        assert_eq!(
+            grpc_status(access, SPEAK, Some(assertion)).await,
+            "16",
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn spoofed_isis_headers_without_an_assertion_are_refused_unauthenticated() {
+    let isis = FakeIsis::new().await;
+    let mut request = call(SPEAK, None);
+    for (name, value) in [
+        ("x-isis-subject", "admin"),
+        ("x-isis-scopes", "vox:admin vox:speak"),
+        ("x-isis-user", "admin"),
+    ] {
+        request.headers_mut().insert(name, value.parse().unwrap());
+    }
+    let response = service(isis.access.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.headers()["grpc-status"], "16");
+    assert!(response.headers().get("x-admitted").is_none());
+}
+
+#[tokio::test]
+async fn peers_outside_the_trusted_proxies_are_refused_permission_denied() {
+    let trusted: isis_sdk::IpPrefix = "10.244.0.0/24".parse().unwrap();
+    let isis = FakeIsis::trusting(vec![trusted]).await;
+    let speaker = FakeIsis::caller("alice", &["vox:speak"], None);
+    for (peer, expected) in [
+        (Some("10.244.0.9:4000"), "0"),
+        (Some("192.168.1.9:4000"), "7"),
+        (None, "7"),
+    ] {
+        let mut request = call(SPEAK, Some(isis.assertion(&speaker)));
+        request.extensions_mut().insert(TcpConnectInfo {
+            local_addr: None,
+            remote_addr: peer.map(|peer| peer.parse().unwrap()),
+        });
+        let response = service(isis.access.clone()).oneshot(request).await.unwrap();
+        let status = response
+            .headers()
+            .get("grpc-status")
+            .map_or("0", |status| status.to_str().unwrap());
+        assert_eq!(status, expected, "{peer:?}");
+    }
+}

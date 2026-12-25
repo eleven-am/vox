@@ -49,6 +49,18 @@ impl Environment {
         self.text(name).ok().flatten()
     }
 
+    /// Fails naming the first of `retired` that is set to a non-blank value,
+    /// with `instead` saying what replaces it.
+    pub fn reject_retired(&self, retired: &[&str], instead: &str) -> Result<(), String> {
+        match retired.iter().find(|name| {
+            self.unicode(name)
+                .is_some_and(|value| !value.trim().is_empty())
+        }) {
+            Some(name) => Err(format!("{name} is retired; {instead}")),
+            None => Ok(()),
+        }
+    }
+
     /// Whether `name` is set to exactly `1`.
     pub fn flag(&self, name: &str) -> bool {
         self.os(name).is_some_and(|value| value == "1")

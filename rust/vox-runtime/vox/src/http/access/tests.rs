@@ -188,3 +188,62 @@ async fn untrusted_peers_are_refused_even_with_a_valid_assertion() {
         assert_eq!(service.call(request).await.unwrap().status(), expected);
     }
 }
+
+#[tokio::test]
+async fn assertions_that_do_not_verify_are_refused_with_401() {
+    let isis = FakeIsis::new().await;
+    let speaker = FakeIsis::caller("alice", &["vox:speak"], None);
+    let late = isis.running_ahead(Duration::from_secs(120)).await;
+    for (name, access, assertion) in [
+        (
+            "signed by another key",
+            &isis.access,
+            FakeIsis::assertion_from_another_key(&speaker),
+        ),
+        (
+            "for another audience",
+            &isis.access,
+            isis.assertion_for_another_audience(&speaker),
+        ),
+        ("expired", &late, isis.assertion(&speaker)),
+    ] {
+        let headers = [("x-isis-assertion", assertion)];
+        let (status, _) = send(access, Method::POST, "/v1/audio/speech", &headers).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{name}");
+    }
+    let valid = [("x-isis-assertion", isis.assertion(&speaker))];
+    let (status, _) = send(&isis.access, Method::POST, "/v1/audio/speech", &valid).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn a_session_must_come_from_a_configured_origin() {
+    let isis = FakeIsis::allowing_origins(&["https://app.example"]).await;
+    let session = FakeIsis::session("alice", &["vox:speak"]);
+    let key = FakeIsis::caller("bob", &["vox:speak"], None);
+    let with = |caller, origin: Option<&str>| {
+        let mut headers = vec![("x-isis-assertion", isis.assertion(caller))];
+        if let Some(origin) = origin {
+            headers.push(("origin", origin.to_owned()));
+        }
+        headers
+    };
+    for (caller, origin, expected) in [
+        (
+            &session,
+            Some("https://app.example"),
+            StatusCode::NO_CONTENT,
+        ),
+        (&session, None, StatusCode::NO_CONTENT),
+        (
+            &session,
+            Some("https://evil.example"),
+            StatusCode::FORBIDDEN,
+        ),
+        (&key, Some("https://evil.example"), StatusCode::NO_CONTENT),
+    ] {
+        let headers = with(caller, origin);
+        let (status, _) = send(&isis.access, Method::POST, "/v1/audio/speech", &headers).await;
+        assert_eq!(status, expected, "{origin:?}");
+    }
+}

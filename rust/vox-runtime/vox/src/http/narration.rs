@@ -21,11 +21,12 @@ use self::{
     render::Narration,
 };
 use super::{
-    realtime::{close_audio_stream, close_expired, send_json, send_message},
+    realtime::{send_json, send_message},
+    stream_end::end_stream,
     App,
 };
 use crate::{
-    access::{Expired, Principal},
+    access::Principal,
     speech::{self, Error},
 };
 
@@ -46,20 +47,11 @@ pub(super) async fn upgrade(
     ws.max_message_size(MAX_FRAME)
         .max_frame_size(MAX_FRAME)
         .on_upgrade(move |mut ws| async move {
-            match principal.deadline.limit(run(&mut ws, &app)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    let _ = send_json(
-                        &mut ws,
-                        Event::Error {
-                            message: error.message().into(),
-                        },
-                    )
-                    .await;
-                }
-                Err(Expired) => return close_expired(&mut ws).await,
-            }
-            close_audio_stream(&mut ws).await;
+            let outcome = principal.deadline.limit(run(&mut ws, &app)).await;
+            end_stream(&mut ws, outcome, |error| Event::Error {
+                message: error.message().into(),
+            })
+            .await;
         })
 }
 

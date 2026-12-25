@@ -4,22 +4,18 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
     extract::{
-        ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade},
+        ws::{Message, WebSocket, WebSocketUpgrade},
         Extension, State,
     },
     response::Response,
 };
 use tokio::{sync::mpsc, time::timeout};
 
-use super::App;
-use crate::{
-    access::{Expired, Principal},
-    speech, streaming, Vox,
-};
+use super::{stream_end::end_stream, App};
+use crate::{access::Principal, speech, streaming, Vox};
 
 const MAX_FRAME: usize = 512 * 1024;
-const IO_TIMEOUT: Duration = Duration::from_secs(5);
-const CREDENTIAL_EXPIRED: u16 = 4401;
+pub(super) const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Upgrades `/v1/audio/stream` to a WebSocket that transcribes live audio,
 /// sending an `error` event before closing when the session fails.
@@ -31,20 +27,11 @@ pub(super) async fn upgrade(
     ws.max_message_size(MAX_FRAME)
         .max_frame_size(MAX_FRAME)
         .on_upgrade(move |mut ws| async move {
-            match principal.deadline.limit(run(&mut ws, app.vox)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    let _ = send_json(
-                        &mut ws,
-                        streaming::Event::Error {
-                            message: error.message(),
-                        },
-                    )
-                    .await;
-                }
-                Err(Expired) => return close_expired(&mut ws).await,
-            }
-            close_audio_stream(&mut ws).await;
+            let outcome = principal.deadline.limit(run(&mut ws, app.vox)).await;
+            end_stream(&mut ws, outcome, |error| streaming::Event::Error {
+                message: error.message(),
+            })
+            .await;
         })
 }
 
@@ -146,34 +133,6 @@ pub(super) async fn send_message(
         .await
         .map_err(|_| speech::Error::Unavailable)?
         .map_err(|_| speech::Error::Unavailable)
-}
-
-/// Closes the socket normally and waits briefly for the client's close reply.
-pub(super) async fn close_audio_stream(ws: &mut WebSocket) {
-    close_with(ws, close_code::NORMAL, "").await;
-}
-
-/// Closes the socket with code 4401 because the caller's credential expired;
-/// the client reconnects with a fresh one.
-pub(super) async fn close_expired(ws: &mut WebSocket) {
-    close_with(ws, CREDENTIAL_EXPIRED, "credential expired").await;
-}
-
-async fn close_with(ws: &mut WebSocket, code: u16, reason: &'static str) {
-    let close = Message::Close(Some(CloseFrame {
-        code,
-        reason: reason.into(),
-    }));
-    if send_message(ws, close).await.is_ok() {
-        let _ = timeout(IO_TIMEOUT, async {
-            while let Some(Ok(message)) = ws.recv().await {
-                if matches!(message, Message::Close(_)) {
-                    break;
-                }
-            }
-        })
-        .await;
-    }
 }
 
 #[cfg(test)]

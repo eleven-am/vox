@@ -57,6 +57,7 @@ webrtc = "=0.21.3"
 [dev-dependencies]
 isis-sdk = { version = "=0.6.0", features = ["testing"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util", "time"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }
 
 [build-dependencies]
 tonic-prost-build = "=0.14.9"

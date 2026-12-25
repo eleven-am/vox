@@ -12,9 +12,16 @@ use super::Environment;
 /// URL lists are comma-separated. TURN credentials are signed with
 /// `VOX_RTC_TURN_SECRET` and live for `VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS`
 /// (default an hour) or until the caller's session ends. Fails for an
-/// unparsable bind address, a TTL that is not a positive integer, or TURN
-/// URLs without a secret.
+/// unparsable bind address, a TTL that is not a positive integer, TURN URLs
+/// without a secret, or the retired static `VOX_RTC_TURN_USERNAME` and
+/// `VOX_RTC_TURN_CREDENTIAL`.
 pub(super) fn settings(environment: &Environment) -> io::Result<Settings> {
+    environment
+        .reject_retired(
+            &["VOX_RTC_TURN_USERNAME", "VOX_RTC_TURN_CREDENTIAL"],
+            "Vox signs each caller's TURN credential with VOX_RTC_TURN_SECRET",
+        )
+        .map_err(io::Error::other)?;
     let udp = environment
         .unicode("VOX_RTC_UDP_BIND")
         .unwrap_or_else(|| "0.0.0.0:0".into())
@@ -84,7 +91,7 @@ mod tests {
     }
 
     #[test]
-    fn url_lists_drop_blanks_and_the_retired_static_credentials_are_ignored() {
+    fn url_lists_drop_blanks_and_an_empty_server_list_is_kept() {
         let settings = settings(&Environment::from_pairs([
             ("VOX_RTC_STUN_URLS", " stun:a , ,stun:b"),
             ("VOX_RTC_SERVER_TURN_URLS", ""),
@@ -99,6 +106,23 @@ mod tests {
             Some(TurnAuth { ref secret, .. }) if secret == "secret"
         ));
         assert!(settings.trace_negotiation);
+    }
+
+    #[test]
+    fn the_retired_static_turn_credentials_are_refused() {
+        for name in ["VOX_RTC_TURN_USERNAME", "VOX_RTC_TURN_CREDENTIAL"] {
+            let error = settings(&Environment::from_pairs([
+                (name, "static"),
+                ("VOX_RTC_TURN_SECRET", "s"),
+            ]))
+            .err()
+            .unwrap();
+            assert_eq!(
+                error.to_string(),
+                format!("{name} is retired; Vox signs each caller's TURN credential with VOX_RTC_TURN_SECRET")
+            );
+        }
+        assert!(settings(&Environment::from_pairs([("VOX_RTC_TURN_USERNAME", " ")])).is_ok());
     }
 
     #[test]
