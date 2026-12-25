@@ -1,3 +1,6 @@
 [workspace]
 members = ["vox-runtime", "vox-runtime/vox", "vox-sensevoice", "vox-stt", "vox-tts"]
 resolver = "2"
+
+[workspace.package]
+license = "GPL-3.0-only"

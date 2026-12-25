@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.93"
 publish = false
+license.workspace = true
 
 [dependencies]
 hound = "=3.5.1"

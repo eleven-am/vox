@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 publish = false
+license.workspace = true
 
 [dependencies]
 async-stream = "0.3"
