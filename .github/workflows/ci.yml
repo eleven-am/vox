@@ -93,6 +93,11 @@ jobs:
       - name: Pass only when every tier passed or was not needed
         env:
           RESULTS: ${{ toJSON(needs) }}
+          DRAFT: ${{ github.event.pull_request.draft || false }}
         run: |
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS"
+          if [[ "$DRAFT" == true ]]; then
+            echo 'A draft runs no tiers, so it cannot pass ci-ok; mark it ready for review' >&2
+            exit 1
+          fi
           jq -e 'all(.[]; .result == "success" or .result == "skipped")' <<< "$RESULTS" > /dev/null
