@@ -4,13 +4,18 @@
 
 use std::{
     sync::OnceLock,
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use isis_sdk::{testing::FakeIssuer, Caller, Credential, IssuerOptions, SubjectKind};
 use vox::access::{Access, Admission};
 
 const AUDIENCE: &str = "https://vox.test";
+
+/// Covers subprocesses that open later requests after waiting for GPU audio.
+#[allow(dead_code, reason = "only HTTP audio acceptance batches assertions")]
+const SUBPROCESS_ASSERTION_TTL: Duration = Duration::from_secs(5 * 60);
 
 struct Isis {
     issuer: FakeIssuer,
@@ -72,27 +77,27 @@ fn assertion(method: &str, target: &str) -> String {
 }
 
 /// Fresh assertions for a subprocess making several requests in order.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "the voice acceptance binary makes individual requests"
+)]
 pub(crate) fn assertions(
     requests: impl IntoIterator<Item = (&'static str, &'static str)>,
 ) -> String {
     let issuer = &installed().issuer;
-    let caller = acceptance_caller();
+    let expires = (SystemTime::now() + SUBPROCESS_ASSERTION_TTL)
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     let assertions: Vec<_> = requests
         .into_iter()
         .map(|(method, target)| {
-            let mut claims = issuer.standard_claims(AUDIENCE, Duration::from_secs(5 * 60));
-            claims.extend([
-                ("sub".into(), serde_json::json!(caller.subject)),
-                (
-                    "credential".into(),
-                    serde_json::json!(caller.credential.as_str()),
-                ),
-                ("subject_type".into(), serde_json::json!("user")),
-                ("scope".into(), serde_json::json!(caller.scopes.join(" "))),
-                ("htm".into(), serde_json::json!(method)),
-                ("htu".into(), serde_json::json!(public_url(target))),
-            ]);
+            let assertion = assertion(method, target);
+            let payload = assertion.split('.').nth(1).unwrap();
+            let payload = URL_SAFE_NO_PAD.decode(payload).unwrap();
+            let mut claims: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_slice(&payload).unwrap();
+            claims.insert("exp".into(), serde_json::json!(expires));
             issuer
                 .sign(isis_sdk::testing::TYPE_ASSERTION, claims)
                 .unwrap()

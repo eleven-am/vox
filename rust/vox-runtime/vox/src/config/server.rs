@@ -72,7 +72,7 @@ impl Server {
         environment.reject_retired(&["VOX_API_KEY"], api_key_replacement(environment))?;
         let cors_origins = environment.unicode("VOX_CORS_ORIGINS").unwrap_or_default();
         vox::http::check_cors_origins(&cors_origins)?;
-        let access = access(environment, &cors_origins, flags.http.ip().is_loopback())?;
+        let access = access(environment, flags.http.ip().is_loopback())?;
         let annotation = annotation(environment)?;
         let voice_directory = voice_directory(environment, &access)?;
         let speech_context = flags.bundle.speech_context_if_present()?;
@@ -98,11 +98,7 @@ impl Server {
 /// Without an audience no identity is required, and the other two settings
 /// are an error. A listener that is not on loopback must name its trusted
 /// proxies.
-fn access(
-    environment: &Environment,
-    cors_origins: &str,
-    loopback: bool,
-) -> Result<Access, Box<dyn Error>> {
+fn access(environment: &Environment, loopback: bool) -> Result<Access, Box<dyn Error>> {
     let audience = nonblank(environment, "VOX_ISIS_AUDIENCE")?;
     let issuer = nonblank(environment, "VOX_ISIS_ISSUER")?;
     let proxies = nonblank(environment, "VOX_ISIS_TRUSTED_PROXIES")?;
@@ -117,9 +113,6 @@ fn access(
         }
         return Ok(Access::open());
     };
-    if cors_origins.split(',').any(|origin| origin.trim() == "*") {
-        return Err("Invalid VOX_CORS_ORIGINS: wildcard is not allowed with ISIS".into());
-    }
     let trusted_proxies = match proxies {
         Some(list) => trusted_proxies(&list)?,
         None if loopback => Vec::new(),

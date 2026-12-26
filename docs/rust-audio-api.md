@@ -63,11 +63,15 @@ Register one protected ISIS resource at the Vox public origin root. Set
 separate gateway route that bypasses ISIS authorization.
 
 ISIS forwards a signed `x-isis-assertion` for service OAuth credentials
-and personal keys. Vox refuses interactive session credentials. Each
-assertion must include a replay ID and be bound to the request method and
-public URL. Forward the original method and path, including the gRPC method
-path, without stripping a prefix or rewriting it. HTTP and gRPC share one
-replay store. Run one Vox replica because that store is local to the process.
+and personal keys. Interactive sessions receive HTTP 403 (gRPC
+`PERMISSION_DENIED`). Each assertion needs a replay ID and must match the
+request method and public URL. Serve both HTTP and gRPC at the same scheme,
+host, and port configured as `VOX_ISIS_AUDIENCE`. Preserve the original
+method and path, including the gRPC service and method path.
+
+The SDK uses a 30-second clock leeway. Its replay store is local to the
+Vox process and shared by HTTP and gRPC. Run one replica unless the server
+has been configured with a shared atomic store via `IssuerOptions::replay_store`.
 
 | ISIS scope | Operations |
 | --- | --- |
@@ -91,9 +95,9 @@ the keys are unavailable.
 Vox checks the credential when a stream opens. Connected streams can outlive
 its expiry, and each new connection needs a valid credential. Without
 `VOX_ISIS_AUDIENCE`, the listeners must bind to loopback and voice storage is
-off. Set `VOX_CORS_ORIGINS` to explicit browser origins for cross-origin
-requests when ISIS is enabled. The credentialed examples go through the
-ISIS-fronted origin (`https://vox.example`).
+off. `VOX_CORS_ORIGINS` controls browser cross-origin access independently
+of ISIS admission. The credentialed examples go through the ISIS-fronted
+origin (`https://vox.example`).
 
 Browsers cannot send headers on a WebSocket, so `POST /v1/rtc/sessions`
 returns a single-use `socket_ticket` (valid `socket_ticket_ttl_seconds`, 60)

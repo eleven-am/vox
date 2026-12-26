@@ -269,10 +269,6 @@ async fn a_request_bound_assertion_admits_the_matching_grpc_method_once() {
     let caller = FakeIsis::caller("alice", &["vox:speak"], None);
     let bound = isis.bound(&caller, "POST", SPEAK);
     assert_eq!(
-        grpc_status(isis.access.clone(), SPEAK, Some(isis.assertion(&caller))).await,
-        "16"
-    );
-    assert_eq!(
         grpc_status(isis.access.clone(), TRANSCRIBE, Some(bound.clone())).await,
         "16"
     );
@@ -282,4 +278,19 @@ async fn a_request_bound_assertion_admits_the_matching_grpc_method_once() {
         .unwrap();
     assert_eq!(response.headers()["x-admitted"], "true");
     assert_eq!(grpc_status(isis.access, SPEAK, Some(bound)).await, "16");
+}
+
+#[tokio::test]
+async fn grpc_requires_binding_and_a_replay_id_and_refuses_interactive_sessions() {
+    let isis = FakeIsis::new().await;
+    for (fields, assertion) in isis.incomplete_bindings("POST", SPEAK) {
+        assert_eq!(
+            grpc_status(isis.access.clone(), SPEAK, Some(assertion)).await,
+            "16",
+            "{fields:?}",
+        );
+    }
+    let session = FakeIsis::session("alice", &["vox:speak"]);
+    let assertion = isis.bound(&session, "POST", SPEAK);
+    assert_eq!(grpc_status(isis.access, SPEAK, Some(assertion)).await, "7");
 }

@@ -18,6 +18,8 @@ pub enum Refusal {
     Unauthenticated,
     /// The connection did not come from a trusted proxy.
     UntrustedSource,
+    /// An interactive ISIS session is not permitted to call Vox.
+    InteractiveSession,
     /// The caller lacks a scope that grants this capability.
     MissingCapability(Capability),
     /// ISIS signing keys or replay protection are unavailable.
@@ -30,6 +32,9 @@ impl fmt::Display for Refusal {
             Self::Unauthenticated => formatter.write_str("missing or invalid ISIS credential"),
             Self::UntrustedSource => {
                 formatter.write_str("request did not come from a trusted proxy")
+            }
+            Self::InteractiveSession => {
+                formatter.write_str("interactive ISIS sessions are not accepted")
             }
             Self::MissingCapability(capability) => {
                 write!(formatter, "{} is required", capability.requirement())
@@ -56,7 +61,9 @@ impl Refusal {
     pub fn kind(self) -> RefusalKind {
         match self {
             Self::Unauthenticated => RefusalKind::Unauthenticated,
-            Self::UntrustedSource | Self::MissingCapability(_) => RefusalKind::Forbidden,
+            Self::UntrustedSource | Self::InteractiveSession | Self::MissingCapability(_) => {
+                RefusalKind::Forbidden
+            }
             Self::Unavailable => RefusalKind::Unavailable,
         }
     }
@@ -86,7 +93,7 @@ impl Principal {
     }
 }
 
-#[derive(Debug)]
+/// Adapts the gate response to carry the verified request or a refusal status.
 struct AdmissionResponse<B>(Option<Request<B>>);
 
 impl<B> From<String> for AdmissionResponse<B> {
@@ -99,10 +106,10 @@ impl Access {
     /// Verifies and attaches the caller, then checks the operation's capability.
     ///
     /// Fails with [`Refusal::Unauthenticated`] for a missing or invalid
-    /// assertion or an unsupported credential, [`Refusal::UntrustedSource`]
-    /// for an untrusted peer, [`Refusal::Unavailable`] if verification is
-    /// unavailable, or [`Refusal::MissingCapability`] if the caller lacks the
-    /// operation's capability.
+    /// assertion, [`Refusal::UntrustedSource`] for an untrusted peer,
+    /// [`Refusal::InteractiveSession`] for an interactive session,
+    /// [`Refusal::Unavailable`] if verification is unavailable, or
+    /// [`Refusal::MissingCapability`] if the caller lacks the operation's capability.
     pub async fn admit<B: Send + 'static>(
         &self,
         mut request: Request<B>,
@@ -124,7 +131,7 @@ impl Access {
                     .unwrap_or_else(|never| match never {});
                 let (parts, AdmissionResponse(verified)) = response.into_parts();
                 request = verified.ok_or_else(|| {
-                    tracing::debug!(status = %parts.status, "ISIS gate refused request");
+                    tracing::info!(status = %parts.status, "ISIS gate refused request");
                     match parts.status {
                         StatusCode::SERVICE_UNAVAILABLE => Refusal::Unavailable,
                         StatusCode::FORBIDDEN => Refusal::UntrustedSource,
@@ -135,7 +142,10 @@ impl Access {
                     .extensions_mut()
                     .remove::<Caller>()
                     .ok_or(Refusal::Unauthenticated)?;
-                require_service_credential(&caller)?;
+                if !matches!(caller.credential, Credential::UserKey | Credential::Oauth) {
+                    tracing::info!("ISIS gate caller used an interactive session");
+                    return Err(Refusal::InteractiveSession);
+                }
                 if !capability.granted_by(&caller) {
                     return Err(Refusal::MissingCapability(capability));
                 }
@@ -145,22 +155,4 @@ impl Access {
         request.extensions_mut().insert(Principal { caller });
         Ok(request)
     }
-}
-
-fn require_service_credential(caller: &Caller) -> Result<(), Refusal> {
-    if !matches!(caller.credential, Credential::UserKey | Credential::Oauth) {
-        tracing::debug!("ISIS credential type is not accepted");
-        return Err(Refusal::Unauthenticated);
-    }
-    let claims = caller.raw_claims();
-    if ["jti", "htm", "htu"].iter().any(|name| {
-        !claims
-            .get(*name)
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|value| !value.trim().is_empty())
-    }) {
-        tracing::debug!("ISIS assertion lacks a replay ID or request binding");
-        return Err(Refusal::Unauthenticated);
-    }
-    Ok(())
 }

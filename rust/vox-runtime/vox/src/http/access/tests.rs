@@ -189,6 +189,41 @@ async fn an_unloaded_key_set_answers_503_for_gated_routes_and_nothing_else() {
 }
 
 #[tokio::test]
+async fn unavailable_replay_protection_returns_503_with_loaded_keys() {
+    use std::{sync::Arc, time::SystemTime};
+
+    use isis_sdk::{CappedReplayStore, IssuerOptions};
+
+    use crate::access::{testing::AUDIENCE, Admission, Keys};
+
+    let isis = FakeIsis::new().await;
+    let store = CappedReplayStore::new(0, Arc::new(SystemTime::now));
+    let issuer = isis
+        .issuer
+        .issuer(IssuerOptions::new().replay_store(Arc::new(store)))
+        .await
+        .unwrap();
+    let access = Access::with_issuer(
+        issuer,
+        &Admission {
+            audience: AUDIENCE.into(),
+            trusted_proxies: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert_eq!(access.keys().await, Keys::Loaded);
+    let path = "/v1/audio/speech";
+    let speaker = FakeIsis::caller("alice", &["vox:speak"], None);
+    let headers = [("x-isis-assertion", isis.bound(&speaker, "POST", path))];
+    let (status, body) = send(&access, Method::POST, path, &headers).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body,
+        serde_json::json!({"detail":"ISIS verification is unavailable"})
+    );
+}
+
+#[tokio::test]
 async fn open_routes_and_the_socket_ticket_route_need_no_credential() {
     let isis = FakeIsis::new().await;
     for path in ["/health", "/v1/socket"] {
@@ -301,7 +336,7 @@ async fn the_gate_admits_service_and_user_keys_and_refuses_interactive_sessions(
     service.scopes.push("vox:speak".into());
     let path = "/v1/audio/speech";
     for (caller, expected) in [
-        (&session, StatusCode::UNAUTHORIZED),
+        (&session, StatusCode::FORBIDDEN),
         (&key, StatusCode::NO_CONTENT),
         (&service, StatusCode::NO_CONTENT),
     ] {
@@ -381,53 +416,24 @@ async fn a_request_bound_assertion_admits_the_matching_http_operation_once() {
 
 #[tokio::test]
 async fn a_request_requires_binding_and_a_replay_id() {
-    use crate::access::testing::AUDIENCE;
+    let isis = FakeIsis::new().await;
+    let path = "/v1/audio/speech";
+    for (fields, assertion) in isis.incomplete_bindings("POST", path) {
+        let headers = [("x-isis-assertion", assertion)];
+        let (status, _) = send(&isis.access, Method::POST, path, &headers).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{fields:?}");
+    }
+}
 
+#[tokio::test]
+async fn voice_listing_head_requests_need_their_own_method_binding() {
     let isis = FakeIsis::new().await;
     let caller = FakeIsis::caller("alice", &["vox:speak"], None);
-    let path = "/v1/audio/speech";
-    for (claim, value) in [
-        ("jti", None),
-        ("jti", Some(" ")),
-        ("htm", None),
-        ("htu", None),
-    ] {
-        let mut claims = isis
-            .issuer
-            .standard_claims(AUDIENCE, Duration::from_secs(60));
-        claims.extend([
-            ("sub".into(), serde_json::json!("alice")),
-            ("credential".into(), serde_json::json!("user_key")),
-            ("subject_type".into(), serde_json::json!("user")),
-            ("scope".into(), serde_json::json!("vox:speak")),
-            ("htm".into(), serde_json::json!("POST")),
-            ("htu".into(), serde_json::json!(format!("{AUDIENCE}{path}"))),
-        ]);
-        if let Some(value) = value {
-            claims.insert(claim.into(), serde_json::json!(value));
-        } else {
-            claims.remove(claim);
-        }
-        let assertion = isis
-            .issuer
-            .sign(isis_sdk::testing::TYPE_ASSERTION, claims)
-            .unwrap();
-        let (status, _) = send(
-            &isis.access,
-            Method::POST,
-            path,
-            &[("x-isis-assertion", assertion)],
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{claim} {value:?}");
-    }
-    let assertion = isis.assertion(&caller);
-    let (status, _) = send(
-        &isis.access,
-        Method::POST,
-        path,
-        &[("x-isis-assertion", assertion)],
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "unbound");
+    let path = "/v1/audio/voices";
+    let get = [("x-isis-assertion", isis.bound(&caller, "GET", path))];
+    let (status, _) = send(&isis.access, Method::HEAD, path, &get).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let head = [("x-isis-assertion", isis.bound(&caller, "HEAD", path))];
+    let (status, _) = send(&isis.access, Method::HEAD, path, &head).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 }

@@ -96,9 +96,48 @@ impl FakeIsis {
             .unwrap()
     }
 
-    /// A signed assertion without a request binding.
-    pub(crate) fn assertion(&self, caller: &Caller) -> String {
-        self.issuer.assertion_for(AUDIENCE, caller).unwrap()
+    /// Signed fixtures with each required binding claim omitted or empty.
+    pub(crate) fn incomplete_bindings(
+        &self,
+        method: &str,
+        path: &str,
+    ) -> impl Iterator<Item = (Vec<&'static str>, String)> + '_ {
+        let cases = [
+            (vec!["jti"], false),
+            (vec!["jti"], true),
+            (vec!["htm"], false),
+            (vec!["htu"], false),
+            (vec!["htm", "htu"], false),
+        ];
+        let target = format!("{AUDIENCE}{path}");
+        let method = method.to_owned();
+        cases.into_iter().map(move |(fields, empty)| {
+            use serde_json::json;
+
+            let mut claims = self
+                .issuer
+                .standard_claims(AUDIENCE, Duration::from_secs(60));
+            claims.extend([
+                ("sub".into(), json!("alice")),
+                ("credential".into(), json!("user_key")),
+                ("subject_type".into(), json!("user")),
+                ("scope".into(), json!("vox:speak")),
+                ("htm".into(), json!(method)),
+                ("htu".into(), json!(target)),
+            ]);
+            for field in &fields {
+                if empty {
+                    claims.insert((*field).into(), json!(""));
+                } else {
+                    claims.remove(*field);
+                }
+            }
+            let assertion = self
+                .issuer
+                .sign(isis_sdk::testing::TYPE_ASSERTION, claims)
+                .unwrap();
+            (fields, assertion)
+        })
     }
 
     /// An assertion for `caller` addressed to a different audience.

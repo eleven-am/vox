@@ -1536,9 +1536,9 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "isis-sdk"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8731ee408c5e3761388a273d6617131ab24547eb80afc7e99e9428999acc087a"
+checksum = "bcdf2ab5503da522d7239fb6f3118d4bcc6a31261f5c33462d0bc275cb41192c"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",

@@ -131,8 +131,7 @@ fn isis_construction_errors_name_the_setting_to_fix() {
         .err()
         .unwrap();
     assert!(error.starts_with("Invalid VOX_ISIS_ISSUER: "), "{error}");
-    let error = read(&[], &[ISIS, ("VOX_CORS_ORIGINS", "*")]).err().unwrap();
-    assert!(error.starts_with("Invalid VOX_CORS_ORIGINS: "), "{error}");
+    assert!(read(&[], &[ISIS, VOICES, ("VOX_CORS_ORIGINS", "*")]).is_ok());
     assert!(read(
         &[],
         &[
