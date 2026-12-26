@@ -2,9 +2,11 @@ import argparse
 import hashlib
 import http.client
 import json
+import os
 import struct
 import uuid
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from transcript import words
@@ -28,8 +30,11 @@ class RecordingFixture:
     expected_words: list[str]
 
 
-def request(connection, method, route, payload=None, headers=None, capture_limit=1024 * 1024):
-    connection.request(method, route, body=payload, headers=headers or {})
+def request(connection, method, route, payload=None, headers=None, capture_limit=1024 * 1024, *, api_key=None):
+    headers = dict(headers or {})
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    connection.request(method, route, body=payload, headers=headers)
     response = connection.getresponse()
     captured = bytearray()
     while block := response.read(64 * 1024):
@@ -99,25 +104,26 @@ def wav_observation(audio):
     }
 
 
-def observe_http(host, port, fixture):
-    connection = http.client.HTTPConnection(host, port, timeout=HTTP_CAPTURE_TIMEOUT)
+def observe_http(host, port, fixture, *, tls=False, api_key=None):
+    if api_key and not tls:
+        raise ValueError("An API key requires TLS")
+    connection_type = http.client.HTTPSConnection if tls else http.client.HTTPConnection
+    connection = connection_type(host, port, timeout=HTTP_CAPTURE_TIMEOUT)
+    send = partial(request, connection, api_key=api_key)
     try:
         probes = {}
         for route in ("/health", "/healthz", "/v1/health", "/readyz"):
-            status, _, body = request(connection, "GET", route)
+            status, _, body = send("GET", route)
             probes[route] = {"status": status, "body": json.loads(body)}
-        status, _, body = request(connection, "GET", "/v1/models")
+        status, _, body = send("GET", "/v1/models")
         if status != 200:
             raise ValueError(f"HTTP model discovery failed with {status}")
         models = model_discovery(json.loads(body)["models"])
-        status, _, body = request(
-            connection, "GET", "/v1/audio/voices?model=kokoro-tts%3Av1.0"
-        )
+        status, _, body = send("GET", "/v1/audio/voices?model=kokoro-tts%3Av1.0")
         if status != 200:
             raise ValueError(f"HTTP filtered voice discovery failed with {status}")
         voice = preset_discovery(json.loads(body)["voices"])
-        status, headers, audio = request(
-            connection,
+        status, headers, audio = send(
             "POST",
             "/v1/audio/speech",
             json.dumps({"input": SPEECH_TEXT, "model": "kokoro-tts:v1.0", "voice": "af_heart"}),
@@ -131,8 +137,7 @@ def observe_http(host, port, fixture):
             "attachment": headers.get("Content-Disposition"),
             **wav_observation(audio),
         }
-        status, headers, mp3 = request(
-            connection,
+        status, headers, mp3 = send(
             "POST",
             "/v1/audio/speech",
             json.dumps({
@@ -152,7 +157,7 @@ def observe_http(host, port, fixture):
             "filtered_voice": voice,
             "speech": speech,
             "article_speech": {"content_type": headers.get_content_type()},
-            **({"recording": observe_recordings(connection, fixture)} if fixture else {}),
+            **({"recording": observe_recordings(connection, fixture, api_key=api_key)} if fixture else {}),
         }
     finally:
         connection.close()
@@ -200,16 +205,16 @@ def readable_recording_payload(filename, audio, boundary, speech_context):
     return prefix + audio + (suffix + f"\r\n--{boundary}--\r\n").encode()
 
 
-def observe_recordings(connection, fixture):
+def observe_recordings(connection, fixture, *, api_key=None):
     return {
         "audio_sha256": hashlib.sha256(fixture.audio).hexdigest(),
         "reference_sha256": hashlib.sha256(" ".join(fixture.expected_words).encode()).hexdigest(),
-        "plain": observe_recording(connection, fixture, speech_context=False),
-        "with_context": observe_recording(connection, fixture, speech_context=True),
+        "plain": observe_recording(connection, fixture, speech_context=False, api_key=api_key),
+        "with_context": observe_recording(connection, fixture, speech_context=True, api_key=api_key),
     }
 
 
-def observe_recording(connection, fixture, *, speech_context):
+def observe_recording(connection, fixture, *, speech_context, api_key=None):
     boundary = uuid.uuid4().hex
     status, headers, raw = request(
         connection,
@@ -217,6 +222,7 @@ def observe_recording(connection, fixture, *, speech_context):
         "/v1/audio/transcriptions",
         readable_recording_payload(fixture.filename, fixture.audio, boundary, speech_context),
         {"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        api_key=api_key,
     )
     if status != 200 or headers.get_content_type() != "application/json":
         raise ValueError(f"Readable-style transcription did not return JSON with HTTP 200 (status={status})")
@@ -324,13 +330,23 @@ def grpc_recording_observation(response, expected_words):
     }
 
 
-def observe_grpc(address, fixture=None):
+def observe_grpc(address, fixture=None, *, tls=False, api_key=None):
     import grpc
 
     from vox.grpc import vox_pb2 as wire
     from vox.grpc import vox_pb2_grpc as services
 
-    with grpc.insecure_channel(address) as channel:
+    if api_key and not tls:
+        raise ValueError("An API key requires TLS")
+    if tls:
+        credentials = grpc.ssl_channel_credentials()
+        if api_key:
+            credentials = grpc.composite_channel_credentials(credentials, grpc.access_token_call_credentials(api_key))
+        connection = grpc.secure_channel(address, credentials)
+    else:
+        connection = grpc.insecure_channel(address)
+
+    with connection as channel:
         health = services.HealthServiceStub(channel).Health(wire.HealthRequest(), timeout=10)
         models = services.ModelServiceStub(channel).List(wire.ListModelsRequest(), timeout=10)
         synthesis = services.SynthesisServiceStub(channel)
@@ -394,6 +410,7 @@ def main():
     capture.add_argument("--host", default="127.0.0.1")
     capture.add_argument("--http-port", type=int, default=11435)
     capture.add_argument("--grpc-port", type=int, default=9090)
+    capture.add_argument("--tls", action="store_true", help="Use HTTPS and gRPC over TLS")
     capture.add_argument("--fixture", type=Path)
     capture.add_argument("--reference", type=Path, help="UTF-8 expected transcript for the public fixture")
     compare = subcommands.add_parser("compare")
@@ -403,13 +420,18 @@ def main():
     if args.action == "capture":
         if bool(args.fixture) != bool(args.reference):
             parser.error("--fixture and --reference must be used together")
+        api_key = os.environ.get("VOX_CONTRACT_API_KEY")
+        if api_key and not args.tls:
+            parser.error("VOX_CONTRACT_API_KEY requires --tls")
+        if api_key and any(not 33 <= ord(character) <= 126 for character in api_key):
+            parser.error("VOX_CONTRACT_API_KEY must contain only visible ASCII without spaces")
         fixture = None
         if args.fixture:
             filename, audio = load_recording_fixture(args.fixture)
             fixture = RecordingFixture(filename, audio, load_reference(args.reference))
         print(json.dumps({
-            "http": observe_http(args.host, args.http_port, fixture),
-            "grpc": observe_grpc(f"{args.host}:{args.grpc_port}", fixture),
+            "http": observe_http(args.host, args.http_port, fixture, tls=args.tls, api_key=api_key),
+            "grpc": observe_grpc(f"{args.host}:{args.grpc_port}", fixture, tls=args.tls, api_key=api_key),
         }, sort_keys=True))
         return 0
     python, rust = (json.loads(path.read_text()) for path in (args.python, args.rust))

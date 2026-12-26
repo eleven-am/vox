@@ -46,10 +46,23 @@ case/punctuation normalization. The gRPC segments and words must also match
 the reference and have ordered, in-range word timings. The context requests
 must return all three v2 tracks in a complete response. Use a short public
 fixture within the analyzer and recording limits. Reports include input and
-reference hashes, not audio, text, emotions, or sound labels. The probe expects the
-isolated server's private, keyless listener; use the compatibility image
-with configured context analyzers for the Rust arm. This probe does not
-replace checks in the unmodified applications.
+reference hashes. Use the compatibility image with configured context
+analyzers for the Rust arm. This probe does not replace checks in the
+unmodified applications.
+
+To check an isolated ISIS-fronted route, provide its service key through
+`VOX_CONTRACT_API_KEY` and use the route's TLS ports:
+
+```sh
+python -B contract.py capture --tls --host "$vox_host" --http-port 443 --grpc-port 443 \
+  --fixture "$public_recording" --reference "$transcript_reference"
+```
+
+The probe presents the key as a bearer credential to the proxy on both
+transports. It uses normal certificate validation and omits the key from the
+report. The key needs `vox:models.read`, `vox:speak`, and `vox:transcribe`
+for a capture with the recording fixture. A keyless loopback capture can
+still use the default ports.
 
 ## Unchanged SDKs: connection and voiced turn
 

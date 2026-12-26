@@ -17,10 +17,12 @@ from contract import (
     main,
     model_discovery,
     observe_grpc,
+    observe_http,
     observe_recordings,
     preset_discovery,
     readable_recording_payload,
     recording_observation,
+    request,
     wav_observation,
 )
 
@@ -49,6 +51,45 @@ def aligned_grpc_recording(wire):
 
 
 class ContractTest(unittest.TestCase):
+    def test_https_probe_sends_key_in_header_and_keeps_multipart_headers(self):
+        response = Mock(status=200, headers=Mock())
+        response.read.return_value = b""
+        connection = Mock()
+        connection.getresponse.return_value = response
+        headers = {"Content-Type": "multipart/form-data; boundary=fixture"}
+
+        request(connection, "POST", "/v1/audio/transcriptions", b"fixture", headers, api_key="synthetic-key")
+
+        connection.request.assert_called_once_with(
+            "POST", "/v1/audio/transcriptions", body=b"fixture",
+            headers={**headers, "Authorization": "Bearer synthetic-key"},
+        )
+        self.assertNotIn("Authorization", headers)
+
+    def test_api_key_requires_tls_before_opening_connections(self):
+        with patch.dict("os.environ", {"VOX_CONTRACT_API_KEY": "synthetic-key"}), patch(
+            "sys.argv", ["contract", "capture"]
+        ), patch("sys.stderr"), patch("contract.observe_http") as observe:
+            with self.assertRaises(SystemExit) as result:
+                main()
+            self.assertEqual(result.exception.code, 2)
+            observe.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "requires TLS"):
+            observe_http("vox.test", 11435, None, api_key="synthetic-key")
+        with self.assertRaisesRegex(ValueError, "requires TLS"):
+            observe_grpc("vox.test:9090", api_key="synthetic-key")
+
+    def test_grpc_probe_uses_bearer_credentials_on_the_tls_channel(self):
+        with patch("grpc.ssl_channel_credentials") as tls, patch("grpc.access_token_call_credentials") as token, patch(
+            "grpc.composite_channel_credentials"
+        ) as combine, patch("grpc.secure_channel", side_effect=ConnectionError) as channel:
+            with self.assertRaises(ConnectionError):
+                observe_grpc("vox.test:443", tls=True, api_key="synthetic-key")
+            tls.assert_called_once_with()
+            token.assert_called_once_with("synthetic-key")
+            combine.assert_called_once_with(tls.return_value, token.return_value)
+            channel.assert_called_once_with("vox.test:443", combine.return_value)
+
     def test_streamed_wav_preserves_its_observable_format(self):
         prefix = (
             b"RIFF" + b"\xff" * 4 + b"WAVEfmt "
