@@ -15,7 +15,10 @@ mod transport;
 use std::{sync::Arc, time::Duration};
 
 use serde_json::json;
-use tokio::{sync::mpsc, time::timeout};
+use tokio::{
+    sync::{mpsc, OwnedSemaphorePermit},
+    time::timeout,
+};
 
 use self::{
     backlog::Backlog,
@@ -54,7 +57,7 @@ pub(super) async fn run(launch: Launch) {
         route,
     } = launch;
     let Attachment {
-        permit: _permit,
+        permit,
         browser_events,
         media,
         owner,
@@ -80,10 +83,8 @@ pub(super) async fn run(launch: Launch) {
     if uses_data_channel {
         session.teardown_data(result).await;
     } else {
-        session.teardown_socket(result).await;
+        session.teardown_socket(result, permit).await;
     }
-    session.close_previous().await;
-    session.playout.sender_aborted();
 }
 
 struct Session {
@@ -243,15 +244,27 @@ impl Session {
             let _ = self.publish_data(error).await;
         }
         let _ = self.publish_data(closed).await;
-        self.connection.close().await;
+        self.close_media().await;
     }
 
-    async fn teardown_socket(&mut self, result: Result<String, Error>) {
+    async fn close_media(&mut self) {
+        self.connection.close().await;
+        self.close_previous().await;
+        self.playout.sender_aborted();
+    }
+
+    /// Releases the call slot after media teardown and before advertising closure.
+    async fn teardown_socket(
+        &mut self,
+        result: Result<String, Error>,
+        permit: OwnedSemaphorePermit,
+    ) {
         let TerminalEvents { error, closed } = self.terminal_events(result);
         if let Some(error) = error {
             let _ = self.publish_socket(error).await;
         }
-        self.connection.close().await;
+        self.close_media().await;
+        drop(permit);
         let _ = self.publish_socket(closed).await;
     }
 
