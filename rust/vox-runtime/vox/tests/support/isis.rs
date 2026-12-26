@@ -33,7 +33,6 @@ pub(crate) async fn install() {
     let admission = Admission {
         audience: AUDIENCE.to_owned(),
         trusted_proxies: Vec::new(),
-        session_origins: Vec::new(),
     };
     let access = Access::with_issuer(
         issuer.issuer(IssuerOptions::new()).await.unwrap(),
@@ -59,22 +58,29 @@ fn acceptance_caller() -> Caller {
     caller
 }
 
-/// A fresh assertion for the acceptance caller, valid for the minute ISIS
-/// gives one.
-pub(crate) fn assertion() -> String {
+fn public_url(target: &str) -> String {
+    let uri: axum::http::Uri = target.parse().unwrap();
+    format!("{AUDIENCE}{}", uri.path())
+}
+
+/// A fresh assertion for one request to the acceptance server.
+fn assertion(method: &str, target: &str) -> String {
     installed()
         .issuer
-        .assertion_for(AUDIENCE, &acceptance_caller())
+        .assertion_bound_to(AUDIENCE, &acceptance_caller(), method, &public_url(target))
         .unwrap()
 }
 
-/// Distinct assertions for a subprocess making several requests.
+/// Fresh assertions for a subprocess making several requests in order.
 #[allow(dead_code)]
-pub(crate) fn assertions(count: usize) -> String {
+pub(crate) fn assertions(
+    requests: impl IntoIterator<Item = (&'static str, &'static str)>,
+) -> String {
     let issuer = &installed().issuer;
     let caller = acceptance_caller();
-    let assertions: Vec<_> = (0..count)
-        .map(|_| {
+    let assertions: Vec<_> = requests
+        .into_iter()
+        .map(|(method, target)| {
             let mut claims = issuer.standard_claims(AUDIENCE, Duration::from_secs(5 * 60));
             claims.extend([
                 ("sub".into(), serde_json::json!(caller.subject)),
@@ -84,6 +90,8 @@ pub(crate) fn assertions(count: usize) -> String {
                 ),
                 ("subject_type".into(), serde_json::json!("user")),
                 ("scope".into(), serde_json::json!(caller.scopes.join(" "))),
+                ("htm".into(), serde_json::json!(method)),
+                ("htu".into(), serde_json::json!(public_url(target))),
             ]);
             issuer
                 .sign(isis_sdk::testing::TYPE_ASSERTION, claims)
@@ -93,7 +101,16 @@ pub(crate) fn assertions(count: usize) -> String {
     serde_json::to_string(&assertions).unwrap()
 }
 
-/// The `x-isis-assertion` header line carrying a fresh assertion, for curl.
-pub(crate) fn header() -> String {
-    format!("x-isis-assertion: {}", assertion())
+/// The header to forward for this HTTP request.
+pub(crate) fn header(method: &str, target: &str) -> String {
+    format!("x-isis-assertion: {}", assertion(method, target))
+}
+
+/// A gRPC message with an assertion bound to the method that will receive it.
+pub(crate) fn grpc_request<T>(path: &str, value: T) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(value);
+    request
+        .metadata_mut()
+        .insert("x-isis-assertion", assertion("POST", path).parse().unwrap());
+    request
 }

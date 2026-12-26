@@ -14,7 +14,7 @@ pub(crate) async fn verify_speech_context(base_url: &str, fixture: &Path) {
     let file = format!("file=@{}", fixture.display());
     let context = curl([
         "-H",
-        &isis::header(),
+        &isis::header("POST", &endpoint),
         "-F",
         &file,
         "-F",
@@ -35,7 +35,7 @@ pub(crate) async fn verify_long_speech_context(base_url: &str, long_audio: &Path
     let file = format!("file=@{}", long_audio.display());
     let response = curl([
         "-H",
-        &isis::header(),
+        &isis::header("POST", &endpoint),
         "-F",
         &file,
         "-F",

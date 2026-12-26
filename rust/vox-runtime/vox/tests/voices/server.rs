@@ -87,15 +87,6 @@ impl ServerInstance {
     }
 }
 
-/// `message` as a gRPC request carrying a fresh acceptance assertion.
-pub(crate) fn with_key<T>(message: T) -> tonic::Request<T> {
-    let mut request = tonic::Request::new(message);
-    request
-        .metadata_mut()
-        .insert("x-isis-assertion", isis::assertion().parse().unwrap());
-    request
-}
-
 pub(crate) fn required_env(key: &str) -> String {
     std::env::var(key)
         .unwrap_or_else(|_| panic!("Set {key} for isolated Chatterbox voice acceptance"))

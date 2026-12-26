@@ -97,7 +97,7 @@ for codec in ("pcm16", "opus", "mp3"):
             assert closed.rcvd is not None and closed.rcvd.code == 1000, closed
             decoded = subprocess.run(["ffmpeg", "-v", "error", "-i", "pipe:0", "-f", "s16le", "pipe:1"], input=audio, capture_output=True, check=True)
             assert len(decoded.stdout) >= event["audio_duration_ms"] * 48
-"#, base_url, &isis::assertions(128)]).kill_on_drop(true).output().await.unwrap();
+"#, base_url, &isis::assertions([("GET", "/v1/audio/speech/stream"); 128])]).kill_on_drop(true).output().await.unwrap();
     assert!(
         output.status.success(),
         "Speech WebSocket failed: {}",
@@ -203,7 +203,7 @@ with connect(url, additional_headers=headers(), open_timeout=10) as socket:
         raise AssertionError(f'Unexpected message after incomplete PCM: {socket.recv(timeout=10)}')
     except ConnectionClosedOK as closed:
         assert closed.rcvd is not None and closed.rcvd.code == 1000, closed
-"#, base_url, &isis::assertions(8), fixture.to_str().unwrap(), EXPECTED]).kill_on_drop(true).output().await.unwrap();
+"#, base_url, &isis::assertions([("GET", "/v1/audio/transcriptions/stream"); 8]), fixture.to_str().unwrap(), EXPECTED]).kill_on_drop(true).output().await.unwrap();
     assert!(
         output.status.success(),
         "Recording WebSocket failed: {}",
@@ -276,7 +276,7 @@ with connect(url, additional_headers=headers(), open_timeout=10) as socket:
         raise AssertionError(f'Unexpected message after done: {socket.recv(timeout=10)}')
     except ConnectionClosedOK as closed:
         assert closed.rcvd is not None and closed.rcvd.code == 1000, closed
-"#, base_url, &isis::assertions(4), fixture.to_str().unwrap(), EXPECTED, if with_context { "on" } else { "off" }]).kill_on_drop(true).output().await.unwrap();
+"#, base_url, &isis::assertions([("GET", "/v1/audio/stream"); 4]), fixture.to_str().unwrap(), EXPECTED, if with_context { "on" } else { "off" }]).kill_on_drop(true).output().await.unwrap();
     assert!(
         output.status.success(),
         "Realtime WebSocket failed: {}",

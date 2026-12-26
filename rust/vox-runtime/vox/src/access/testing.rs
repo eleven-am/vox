@@ -20,25 +20,15 @@ pub(crate) struct FakeIsis {
 }
 
 impl FakeIsis {
-    /// A fake ISIS whose gate accepts any peer and any origin.
+    /// A fake ISIS whose gate accepts any peer.
     pub(crate) async fn new() -> Self {
-        Self::configured(Vec::new(), Vec::new()).await
+        Self::trusting(Vec::new()).await
     }
 
     /// A fake ISIS whose gate accepts only peers inside `proxies`.
     pub(crate) async fn trusting(proxies: Vec<IpPrefix>) -> Self {
-        Self::configured(proxies, Vec::new()).await
-    }
-
-    /// A fake ISIS whose gate accepts signed-in sessions only from `origins`.
-    pub(crate) async fn allowing_origins(origins: &[&str]) -> Self {
-        let origins = origins.iter().map(|origin| (*origin).to_owned()).collect();
-        Self::configured(Vec::new(), origins).await
-    }
-
-    async fn configured(proxies: Vec<IpPrefix>, origins: Vec<String>) -> Self {
         let issuer = FakeIssuer::new().unwrap();
-        let admission = Self::admission(proxies, origins);
+        let admission = Self::admission(proxies);
         let access = Access::with_issuer(
             issuer.issuer(IssuerOptions::new()).await.unwrap(),
             &admission,
@@ -47,11 +37,10 @@ impl FakeIsis {
         Self { issuer, access }
     }
 
-    fn admission(proxies: Vec<IpPrefix>, origins: Vec<String>) -> Admission {
+    fn admission(proxies: Vec<IpPrefix>) -> Admission {
         Admission {
             audience: AUDIENCE.to_owned(),
             trusted_proxies: proxies,
-            session_origins: origins,
         }
     }
 
@@ -64,7 +53,7 @@ impl FakeIsis {
             IssuerOptions::new().http_client(Arc::new(self.issuer.clone())),
         )
         .unwrap();
-        Access::with_issuer(issuer, &Self::admission(Vec::new(), Vec::new())).unwrap()
+        Access::with_issuer(issuer, &Self::admission(Vec::new())).unwrap()
     }
 
     /// An access to this issuer whose clock runs `ahead` of the signer's.
@@ -74,7 +63,7 @@ impl FakeIsis {
             .issuer(IssuerOptions::new().clock(Arc::new(move || SystemTime::now() + ahead)))
             .await
             .unwrap();
-        Access::with_issuer(issuer, &Self::admission(Vec::new(), Vec::new())).unwrap()
+        Access::with_issuer(issuer, &Self::admission(Vec::new())).unwrap()
     }
 
     /// A caller `subject` holding `scopes`, whose credential expires after
@@ -100,7 +89,14 @@ impl FakeIsis {
         caller
     }
 
-    /// The signed assertion ISIS would forward for `caller`.
+    /// An assertion for `caller` bound to this method and path.
+    pub(crate) fn bound(&self, caller: &Caller, method: &str, path: &str) -> String {
+        self.issuer
+            .assertion_bound_to(AUDIENCE, caller, method, &format!("{AUDIENCE}{path}"))
+            .unwrap()
+    }
+
+    /// A signed assertion without a request binding.
     pub(crate) fn assertion(&self, caller: &Caller) -> String {
         self.issuer.assertion_for(AUDIENCE, caller).unwrap()
     }

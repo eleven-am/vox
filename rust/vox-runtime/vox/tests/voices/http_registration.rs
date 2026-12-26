@@ -35,6 +35,7 @@ pub(crate) async fn register_two_voices(
         .success());
     let audio_field = format!("audio_sample=@{};type=audio/flac", encoded.display());
     let second = curl(
+        "POST",
         &format!("{}/audio/voices", server.http),
         true,
         &[

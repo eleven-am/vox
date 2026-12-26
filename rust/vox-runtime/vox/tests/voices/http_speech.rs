@@ -16,7 +16,7 @@ pub(crate) async fn verify_http_speech(server: &ServerInstance, voices: &Registe
     assert_wav(&second_speech);
     assert_ne!(first_speech.body, second_speech.body);
     let unload_url = format!("{}/models/unload_idle", server.http);
-    let unload = curl(&unload_url, true, &["-X", "POST"]).await;
+    let unload = curl("POST", &unload_url, true, &[]).await;
     assert_eq!(unload.code, 200);
     let unloaded: Value = serde_json::from_slice(&unload.body).unwrap();
     assert_eq!(unloaded["unloaded"], json!([CHATTERBOX_MODEL]));

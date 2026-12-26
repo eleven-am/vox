@@ -154,7 +154,11 @@ mod tests {
                     .header(header::ORIGIN, "https://client.example")
                     .header(
                         "x-isis-assertion",
-                        isis.assertion(&FakeIsis::caller("alice", &["vox:admin"], None)),
+                        isis.bound(
+                            &FakeIsis::caller("alice", &["vox:admin"], None),
+                            "DELETE",
+                            path,
+                        ),
                     )
                     .header(REQUEST_ID, "caller-105")
                     .body(Body::empty())

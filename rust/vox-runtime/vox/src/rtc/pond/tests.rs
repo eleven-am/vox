@@ -32,7 +32,11 @@ async fn socket_tickets_are_issued_beyond_the_rtc_session_limit() {
     let isis = FakeIsis::new().await;
     let caller = FakeIsis::caller("alice", &["vox:converse"], None);
     for _ in 0..=MAX_PENDING {
-        let (status, body) = post_ticket(&isis, Some(isis.assertion(&caller))).await;
+        let (status, body) = post_ticket(
+            &isis,
+            Some(isis.bound(&caller, "POST", "/v1/socket/tickets")),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["socket_ticket_ttl_seconds"], 60);
         let ticket = body["socket_ticket"].as_str().unwrap();
@@ -47,7 +51,11 @@ async fn a_socket_ticket_needs_the_conversation_scope() {
     let (status, _) = post_ticket(&isis, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let speaker = FakeIsis::caller("bob", &["vox:speak"], None);
-    let (status, body) = post_ticket(&isis, Some(isis.assertion(&speaker))).await;
+    let (status, body) = post_ticket(
+        &isis,
+        Some(isis.bound(&speaker, "POST", "/v1/socket/tickets")),
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body, json!({"detail":"scope vox:converse is required"}));
 }
@@ -64,15 +72,19 @@ async fn a_ticketed_rtc_owner_outlives_the_minting_credential() {
     let isis = FakeIsis::new().await;
     let caller = FakeIsis::caller("alice", &["vox:converse"], Some(Duration::from_secs(2)));
     let credential_expiry = caller.credential_expires.unwrap();
-    let (parts, ()) = Request::post("/v1/rtc/sessions")
-        .header("x-isis-assertion", isis.assertion(&caller))
+    let path = "/v1/rtc/sessions";
+    let request = Request::post(path)
+        .header("x-isis-assertion", isis.bound(&caller, "POST", path))
         .body(())
-        .unwrap()
-        .into_parts();
-    let principal = isis
+        .unwrap();
+    let admitted = isis
         .access
-        .admit(&parts, None, Capability::Converse)
+        .admit(request, |_| None, Capability::Converse)
         .await
+        .unwrap();
+    let principal = admitted
+        .extensions()
+        .get::<crate::access::Principal>()
         .unwrap();
     let registry = Registry::new(Ice::default());
     let opened = bootstrap::open(&registry, isis.access.tickets(), None, principal.owner())

@@ -57,15 +57,17 @@ unknown `--preload` model or turn detector is logged as a warning and skipped.
 and `--idle-trim-ttl` are accepted for compatibility; all three bundled models
 stay resident. `--models` (env `VOX_MODELS`, default `/opt/vox/models`) names a
 directory with `parakeet/`, `kokoro/`, `chatterbox/` and `smart-turn.onnx`.
-Every surface except health requires an ISIS identity. Set
-`VOX_ISIS_AUDIENCE` to the origin Vox is registered under in ISIS;
-`VOX_ISIS_ISSUER` (default `https://isis.maix.ovh`) and
-`VOX_ISIS_TRUSTED_PROXIES` (comma-separated CIDRs the signed assertion may
-arrive from) refine it, and both need the audience. ISIS forwards
-the caller as the signed `x-isis-assertion` header. Keep the public request
-method and path when forwarding to Vox so it can verify request-bound
-assertions. Vox accepts each assertion ID once. HTTP and gRPC use the same
-capability checks.
+Register one protected ISIS resource at the Vox public origin root. Set
+`VOX_ISIS_AUDIENCE` to that exact origin and `VOX_ISIS_ISSUER` to the issuer
+(default `https://isis.maix.ovh`). Put the public health endpoints on a
+separate gateway route that bypasses ISIS authorization.
+
+ISIS forwards a signed `x-isis-assertion` for service OAuth credentials
+and personal keys. Vox refuses interactive session credentials. Each
+assertion must include a replay ID and be bound to the request method and
+public URL. Forward the original method and path, including the gRPC method
+path, without stripping a prefix or rewriting it. HTTP and gRPC share one
+replay store. Run one Vox replica because that store is local to the process.
 
 | ISIS scope | Operations |
 | --- | --- |
@@ -75,21 +77,23 @@ capability checks.
 | `vox:admin` | Voice creation, deletion and reference download, model mutations and system trim |
 | Any of the four | Model listing, details and loaded status, system memory, OpenAPI and gRPC reflection |
 
-While ISIS's signing keys are unavailable, gated calls answer 503 (gRPC
-`UNAVAILABLE`) and `/health` stays open with `detail: "isis keys not loaded"`.
+`VOX_ISIS_TRUSTED_PROXIES` must list the Envoy Gateway peer networks
+as comma-separated CIDRs when a listener binds off loopback. Use the
+gateway pod or service addresses Vox actually sees. Terminate TLS at the
+gateway.
+
+Vox discovers ISIS on startup. If discovery is unavailable, Vox uses
+`/.well-known/jwks.json` at the configured issuer. When signing keys or replay
+protection are unavailable, gated calls answer 503 (gRPC `UNAVAILABLE`).
+`/health` stays public and reports `detail: "isis keys not loaded"` when
+the keys are unavailable.
+
 Vox checks the credential when a stream opens. Connected streams can outlive
 its expiry, and each new connection needs a valid credential. Without
-`VOX_ISIS_AUDIENCE` nobody is authenticated, so the listeners must be loopback
-and voice storage is off. Terminate TLS on a trusted proxy.
-
-With ISIS on, a listener that is not on loopback must also set
-`VOX_ISIS_TRUSTED_PROXIES`, the networks the proxy connects from; Vox refuses
-an assertion from any other peer. Use the pod network of the cluster ISIS runs
-in (for example `10.244.0.0/16` on a flannel cluster) or the proxy's own
-address. A session caller's `Origin` is checked against `VOX_CORS_ORIGINS`
-when that is set; `VOX_CORS_ORIGINS=*` is refused under ISIS. Credentialed calls in the examples below go to the
-ISIS-fronted origin (`https://vox.example`); a loopback server started
-without ISIS takes the same calls with no credential.
+`VOX_ISIS_AUDIENCE`, the listeners must bind to loopback and voice storage is
+off. Set `VOX_CORS_ORIGINS` to explicit browser origins for cross-origin
+requests when ISIS is enabled. The credentialed examples go through the
+ISIS-fronted origin (`https://vox.example`).
 
 Browsers cannot send headers on a WebSocket, so `POST /v1/rtc/sessions`
 returns a single-use `socket_ticket` (valid `socket_ticket_ttl_seconds`, 60)

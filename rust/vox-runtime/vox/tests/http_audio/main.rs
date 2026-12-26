@@ -251,7 +251,7 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
     assert_eq!(engine.stt.load().live_sessions, 1);
     let speech_url = format!("{base_url}/v1/audio/speech");
     let transcribe = sdk_transcribe(&base_url, &long_audio, with_annotation);
-    let credential = isis::header();
+    let credential = isis::header("POST", &speech_url);
     let synthesize = curl([
         "-H",
         &credential,
@@ -333,7 +333,7 @@ async fn socket_ticket(base_url: &str) -> serde_json::Value {
 /// Posts an empty body to `url` as the acceptance caller and parses the JSON
 /// reply.
 async fn post_as_caller(url: &str) -> serde_json::Value {
-    let credential = isis::header();
+    let credential = isis::header("POST", url);
     let reply = curl(["-X", "POST", "-H", credential.as_str(), url]).await;
     serde_json::from_slice(&reply).unwrap()
 }

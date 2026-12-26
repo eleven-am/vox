@@ -17,7 +17,7 @@ csv = "1"
 hmac = "0.12"
 hound = "=3.5.1"
 http-body = "1"
-isis-sdk = "=0.7.0"
+isis-sdk = { version = "=0.7.0", features = ["tower"] }
 opus = "=0.4.0"
 percent-encoding = "2"
 pin-project-lite = "0.2"

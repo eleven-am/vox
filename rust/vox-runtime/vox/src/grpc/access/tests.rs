@@ -58,9 +58,9 @@ async fn missing_invalid_and_underscoped_credentials_are_refused_with_grpc_statu
     let invalid = Some("not.a.jwt".to_owned());
     assert_eq!(grpc_status(isis.access.clone(), SPEAK, invalid).await, "16");
     let transcriber = FakeIsis::caller("bob", &["vox:transcribe"], None);
-    let wrong = Some(isis.assertion(&transcriber));
+    let wrong = Some(isis.bound(&transcriber, "POST", SPEAK));
     assert_eq!(grpc_status(isis.access.clone(), SPEAK, wrong).await, "7");
-    let right = Some(isis.assertion(&transcriber));
+    let right = Some(isis.bound(&transcriber, "POST", TRANSCRIBE));
     let response = service(isis.access.clone())
         .oneshot(call(TRANSCRIBE, right))
         .await
@@ -82,7 +82,10 @@ async fn each_scope_grants_its_capability_and_read_access() {
         let caller = FakeIsis::caller("alice", &[scope], None);
         for (operation, required) in operations {
             let response = service(isis.access.clone())
-                .oneshot(call(operation, Some(isis.assertion(&caller))))
+                .oneshot(call(
+                    operation,
+                    Some(isis.bound(&caller, "POST", operation)),
+                ))
                 .await
                 .unwrap();
             if scope == required {
@@ -92,14 +95,19 @@ async fn each_scope_grants_its_capability_and_read_access() {
             }
         }
         let response = service(isis.access.clone())
-            .oneshot(call(read, Some(isis.assertion(&caller))))
+            .oneshot(call(read, Some(isis.bound(&caller, "POST", read))))
             .await
             .unwrap();
         assert_eq!(response.headers()["x-admitted"], "true");
     }
     let unrelated = FakeIsis::caller("alice", &["another:read"], None);
     assert_eq!(
-        grpc_status(isis.access.clone(), read, Some(isis.assertion(&unrelated))).await,
+        grpc_status(
+            isis.access.clone(),
+            read,
+            Some(isis.bound(&unrelated, "POST", read))
+        )
+        .await,
         "7"
     );
 }
@@ -108,7 +116,7 @@ async fn each_scope_grants_its_capability_and_read_access() {
 async fn unloaded_keys_answer_unavailable_and_health_stays_open() {
     let isis = FakeIsis::new().await;
     let speaker = FakeIsis::caller("alice", &["vox:speak"], None);
-    let assertion = Some(isis.assertion(&speaker));
+    let assertion = Some(isis.bound(&speaker, "POST", SPEAK));
     let unloaded = isis.unloaded();
     assert_eq!(grpc_status(unloaded.clone(), SPEAK, assertion).await, "14");
     let response = service(unloaded)
@@ -170,7 +178,7 @@ async fn an_admitted_stream_outlives_the_callers_credential() {
         .layer(inner)
         .oneshot(call(
             "/vox.RtcService/Control",
-            Some(isis.assertion(&expiring)),
+            Some(isis.bound(&expiring, "POST", "/vox.RtcService/Control")),
         ))
         .await
         .unwrap();
@@ -205,7 +213,7 @@ async fn assertions_that_do_not_verify_are_refused_unauthenticated() {
             isis.access.clone(),
             isis.assertion_for_another_audience(&speaker),
         ),
-        ("expired", late, isis.assertion(&speaker)),
+        ("expired", late, isis.bound(&speaker, "POST", SPEAK)),
     ] {
         assert_eq!(
             grpc_status(access, SPEAK, Some(assertion)).await,
@@ -241,7 +249,7 @@ async fn peers_outside_the_trusted_proxies_are_refused_permission_denied() {
         (Some("192.168.1.9:4000"), "7"),
         (None, "7"),
     ] {
-        let mut request = call(SPEAK, Some(isis.assertion(&speaker)));
+        let mut request = call(SPEAK, Some(isis.bound(&speaker, "POST", SPEAK)));
         request.extensions_mut().insert(TcpConnectInfo {
             local_addr: None,
             remote_addr: peer.map(|peer| peer.parse().unwrap()),
@@ -257,14 +265,13 @@ async fn peers_outside_the_trusted_proxies_are_refused_permission_denied() {
 
 #[tokio::test]
 async fn a_request_bound_assertion_admits_the_matching_grpc_method_once() {
-    use crate::access::testing::AUDIENCE;
-
     let isis = FakeIsis::new().await;
     let caller = FakeIsis::caller("alice", &["vox:speak"], None);
-    let bound = isis
-        .issuer
-        .assertion_bound_to(AUDIENCE, &caller, "POST", &format!("{AUDIENCE}{SPEAK}"))
-        .unwrap();
+    let bound = isis.bound(&caller, "POST", SPEAK);
+    assert_eq!(
+        grpc_status(isis.access.clone(), SPEAK, Some(isis.assertion(&caller))).await,
+        "16"
+    );
     assert_eq!(
         grpc_status(isis.access.clone(), TRANSCRIBE, Some(bound.clone())).await,
         "16"

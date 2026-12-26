@@ -1,6 +1,6 @@
 //! Voice creation over gRPC requires authentication and registers a listable, deletable voice.
 
-use crate::server::{with_key, ServerInstance};
+use crate::{isis, server::ServerInstance};
 use std::path::Path;
 use vox::grpc::wire;
 use vox::grpc::wire::synthesis_service_client::SynthesisServiceClient;
@@ -32,14 +32,20 @@ pub(crate) async fn verify_grpc_voice_creation(server: &ServerInstance, sample: 
     };
     assert_eq!(
         client
-            .create_voice(with_key(unnamed))
+            .create_voice(isis::grpc_request(
+                "/vox.SynthesisService/CreateVoice",
+                unnamed
+            ))
             .await
             .unwrap_err()
             .code(),
         tonic::Code::InvalidArgument
     );
     let created = client
-        .create_voice(with_key(request))
+        .create_voice(isis::grpc_request(
+            "/vox.SynthesisService/CreateVoice",
+            request,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -51,15 +57,21 @@ pub(crate) async fn verify_grpc_voice_creation(server: &ServerInstance, sample: 
     assert!(voice.is_cloned);
     assert!(created.created_at > 0);
     let listed = client
-        .list_voices(with_key(wire::ListVoicesRequest::default()))
+        .list_voices(isis::grpc_request(
+            "/vox.SynthesisService/ListVoices",
+            wire::ListVoicesRequest::default(),
+        ))
         .await
         .unwrap()
         .into_inner();
     assert!(listed.voices.iter().any(|listed| listed.id == voice.id));
     let deleted = client
-        .delete_voice(with_key(wire::DeleteVoiceRequest {
-            id: voice.id.clone(),
-        }))
+        .delete_voice(isis::grpc_request(
+            "/vox.SynthesisService/DeleteVoice",
+            wire::DeleteVoiceRequest {
+                id: voice.id.clone(),
+            },
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -77,17 +89,23 @@ pub(crate) async fn verify_grpc_voice_creation_above_the_default_message_size(
         .await
         .unwrap();
     let created = client
-        .create_voice(with_key(wire::CreateVoiceRequest {
-            name: "Large sample over gRPC".into(),
-            audio,
-            ..Default::default()
-        }))
+        .create_voice(isis::grpc_request(
+            "/vox.SynthesisService/CreateVoice",
+            wire::CreateVoiceRequest {
+                name: "Large sample over gRPC".into(),
+                audio,
+                ..Default::default()
+            },
+        ))
         .await
         .unwrap()
         .into_inner();
     let id = created.voice.unwrap().id;
     client
-        .delete_voice(with_key(wire::DeleteVoiceRequest { id }))
+        .delete_voice(isis::grpc_request(
+            "/vox.SynthesisService/DeleteVoice",
+            wire::DeleteVoiceRequest { id },
+        ))
         .await
         .unwrap();
 }

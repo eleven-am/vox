@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use axum::{
     extract::{ConnectInfo, MatchedPath, Request, State},
-    http::StatusCode,
+    http::{Extensions, StatusCode},
     middleware::{self, Next},
     response::Response,
     Router,
@@ -38,14 +38,11 @@ async fn admit(
     })?;
     match rule {
         Rule::Requires(capability) => {
-            let peer = peer(&request);
-            let (mut parts, body) = request.into_parts();
-            let principal = access
-                .admit(&parts, peer, capability)
+            let request = access
+                .admit(request, peer, capability)
                 .await
                 .map_err(refused)?;
-            parts.extensions.insert(principal);
-            return Ok(next.run(Request::from_parts(parts, body)).await);
+            return Ok(next.run(request).await);
         }
         Rule::Open | Rule::Ticket => {}
     }
@@ -57,9 +54,8 @@ fn route_rule(request: &Request) -> Option<Rule> {
     http_rule(request.method(), route.as_str())
 }
 
-fn peer(request: &Request) -> Option<IpAddr> {
-    request
-        .extensions()
+fn peer(extensions: &Extensions) -> Option<IpAddr> {
+    extensions
         .get::<ConnectInfo<SocketAddr>>()
         .map(|connection| connection.0.ip())
 }

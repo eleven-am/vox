@@ -10,7 +10,8 @@ use tokio::process::Command;
 pub(crate) async fn verify_memory_report(base_url: &str) {
     let memory_url = format!("{base_url}/v1/system/memory");
     let memory: serde_json::Value =
-        serde_json::from_slice(&curl(["-H", &isis::header(), &memory_url]).await).unwrap();
+        serde_json::from_slice(&curl(["-H", &isis::header("GET", &memory_url), &memory_url]).await)
+            .unwrap();
     assert!(memory["process"]["rss_bytes"].as_u64().unwrap() > 0);
     assert!(memory["models"].as_array().unwrap().iter().all(|model| {
         let worker = &model["backend_memory"];
@@ -27,7 +28,7 @@ async fn verify_trim_contract(base_url: &str, memory: &serde_json::Value) {
     let trimmed: serde_json::Value = serde_json::from_slice(
         &curl([
             "-H",
-            &isis::header(),
+            &isis::header("POST", &idle),
             "-H",
             "Content-Type: application/json",
             "-d",
@@ -59,9 +60,17 @@ async fn verify_trim_contract(base_url: &str, memory: &serde_json::Value) {
         .all(|model| model["is_trimmable"] == false));
 
     let nonresident = format!("{base_url}/v1/models/chatterbox/trim");
-    let noop: serde_json::Value =
-        serde_json::from_slice(&curl(["-H", &isis::header(), "-X", "POST", &nonresident]).await)
-            .unwrap();
+    let noop: serde_json::Value = serde_json::from_slice(
+        &curl([
+            "-H",
+            &isis::header("POST", &nonresident),
+            "-X",
+            "POST",
+            &nonresident,
+        ])
+        .await,
+    )
+    .unwrap();
     assert_eq!(noop, serde_json::json!({"status":"success"}));
     for (url, body, expected) in [
         (format!("{base_url}/v1/models/kokoro/trim"), "{}", "400"),
@@ -73,7 +82,7 @@ async fn verify_trim_contract(base_url: &str, memory: &serde_json::Value) {
                 "--max-time",
                 "10",
                 "-H",
-                &isis::header(),
+                &isis::header("POST", &url),
                 "-H",
                 "Content-Type: application/json",
                 "-d",

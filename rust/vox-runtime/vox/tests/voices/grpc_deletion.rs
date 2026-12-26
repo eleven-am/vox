@@ -1,6 +1,6 @@
 //! Voice deletion over gRPC requires ISIS, a credential and a valid id.
 
-use crate::server::{with_key, ServerInstance};
+use crate::{isis, server::ServerInstance};
 use std::path::Path;
 use tokio::net::TcpListener;
 use vox::grpc::wire;
@@ -36,14 +36,20 @@ pub(crate) async fn verify_grpc_voice_deletion(server: &ServerInstance, assets: 
     );
     assert_eq!(
         keyed
-            .delete_voice(with_key(wire::DeleteVoiceRequest::default()))
+            .delete_voice(isis::grpc_request(
+                "/vox.SynthesisService/DeleteVoice",
+                wire::DeleteVoiceRequest::default()
+            ))
             .await
             .unwrap_err()
             .code(),
         tonic::Code::InvalidArgument
     );
     let deleted = keyed
-        .delete_voice(with_key(request.clone()))
+        .delete_voice(isis::grpc_request(
+            "/vox.SynthesisService/DeleteVoice",
+            request.clone(),
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -51,7 +57,10 @@ pub(crate) async fn verify_grpc_voice_deletion(server: &ServerInstance, assets: 
     assert!(deleted.deleted);
     assert_eq!(
         keyed
-            .delete_voice(with_key(request))
+            .delete_voice(isis::grpc_request(
+                "/vox.SynthesisService/DeleteVoice",
+                request
+            ))
             .await
             .unwrap_err()
             .code(),

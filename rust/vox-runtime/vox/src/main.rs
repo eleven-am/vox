@@ -92,7 +92,7 @@ async fn serve(settings: Server) -> Result<(), Box<dyn Error>> {
     }
     let vox = Arc::new(vox);
     let rtc = vox::rtc::Rtc::new(vox.clone(), smart_turn.clone(), settings.rtc)?;
-    let access = settings.access;
+    let access = settings.access.discover().await?;
     let announcing = access.clone();
     tokio::spawn(async move { announcing.announce().await });
     let upload_limit = settings.upload_limit;

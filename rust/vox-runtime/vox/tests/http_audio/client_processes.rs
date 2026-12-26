@@ -61,7 +61,7 @@ else:
 print(result.model_dump_json(exclude_unset=True))
 "#,
             &sdk_url,
-            &isis::assertions(2),
+            &isis::assertions([("POST", "/v1/audio/transcriptions"); 2]),
         ])
         .arg(recording)
         .arg(if with_annotation { "annotation" } else { "no-annotation" })

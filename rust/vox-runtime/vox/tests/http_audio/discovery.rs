@@ -1,7 +1,6 @@
 //! Service discovery over gRPC reflection and HTTP.
 
 use crate::client_processes::curl;
-use crate::grpc_audio::authenticated;
 use crate::isis;
 use tokio::process::Command;
 use tonic_reflection::pb::v1alpha::server_reflection_client::ServerReflectionClient;
@@ -22,7 +21,10 @@ pub(crate) async fn verify_grpc_discovery(address: &str) {
         ..Default::default()
     };
     let mut stream = discovery
-        .server_reflection_info(tokio_stream::iter([request]))
+        .server_reflection_info(isis::grpc_request(
+            "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo",
+            tokio_stream::iter([request]),
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -45,7 +47,7 @@ pub(crate) async fn verify_grpc_discovery(address: &str) {
         tonic::Code::Unauthenticated
     );
     let rtc_session = rtc
-        .create_session(authenticated(request))
+        .create_session(isis::grpc_request("/vox.RtcService/CreateSession", request))
         .await
         .unwrap()
         .into_inner();
@@ -70,7 +72,7 @@ pub(crate) async fn verify_http_discovery(address: &str) {
         .unwrap();
     assert!(denied.status.success());
     assert_eq!(denied.stdout, b"401");
-    let credential = isis::header();
+    let credential = isis::header("GET", &url);
     let document: serde_json::Value =
         serde_json::from_slice(&curl(["-H", &credential, &url]).await).unwrap();
     assert_eq!(document["openapi"], "3.1.0");

@@ -2,7 +2,9 @@
 
 use std::{fmt, sync::Arc, time::Duration};
 
-use isis_sdk::{Error, IpPrefix, Issuer, IssuerMetadata, IssuerOptions};
+use isis_sdk::{
+    canonical_origin, tower::GateLayer, Error, IpPrefix, Issuer, IssuerMetadata, IssuerOptions,
+};
 
 use super::{ticket::Tickets, Access, Mode};
 
@@ -10,11 +12,12 @@ use super::{ticket::Tickets, Access, Mode};
 pub const DEFAULT_ISSUER: &str = "https://isis.maix.ovh";
 
 const KEYS_PROBE: Duration = Duration::from_millis(250);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How Vox reaches ISIS.
 #[derive(Clone, Debug)]
 pub struct Settings {
-    /// The issuer URL; its keys are at `/.well-known/jwks.json`.
+    /// The issuer URL used for OpenID discovery.
     pub issuer: String,
     /// Which callers the issuer's identities are accepted from.
     pub admission: Admission,
@@ -29,8 +32,6 @@ pub struct Admission {
     /// The networks the proxy in front of Vox connects from; empty accepts
     /// any peer.
     pub trusted_proxies: Vec<IpPrefix>,
-    /// The browser origins a signed-in session may send; empty checks none.
-    pub session_origins: Vec<String>,
 }
 
 /// Which setting [`Access::connect`] refused.
@@ -43,8 +44,6 @@ pub enum SettingsError {
     Audience(String),
     /// The trusted proxy networks are invalid.
     TrustedProxies(Error),
-    /// The session origins are invalid.
-    SessionOrigins(Error),
 }
 
 impl fmt::Display for SettingsError {
@@ -54,12 +53,6 @@ impl fmt::Display for SettingsError {
             Self::Audience(error) => write!(formatter, "Invalid VOX_ISIS_AUDIENCE: {error}"),
             Self::TrustedProxies(error) => {
                 write!(formatter, "Invalid VOX_ISIS_TRUSTED_PROXIES: {error}")
-            }
-            Self::SessionOrigins(error) => {
-                write!(
-                    formatter,
-                    "Invalid VOX_CORS_ORIGINS for ISIS sessions: {error}"
-                )
             }
         }
     }
@@ -115,37 +108,73 @@ impl Access {
     /// the keys load on first use. Fails naming the setting that is invalid.
     pub fn connect(settings: &Settings) -> Result<Self, SettingsError> {
         require_http_url(&settings.issuer).map_err(SettingsError::Issuer)?;
-        require_http_url(&settings.admission.audience).map_err(SettingsError::Audience)?;
         let issuer = Issuer::new(issuer_metadata(&settings.issuer), IssuerOptions::new())
             .map_err(|error| SettingsError::Issuer(error.to_string()))?;
-        Self::with_issuer(issuer, &settings.admission)
+        let mut access = Self::with_issuer(issuer, &settings.admission)?;
+        access.discovery = Some(settings.clone());
+        Ok(access)
+    }
+
+    /// Discovers the configured issuer before serving traffic. If discovery is
+    /// unavailable, retain the configured issuer and its standard key URL so
+    /// health can still report readiness. Fails if discovery names a different
+    /// issuer.
+    pub async fn discover(mut self) -> Result<Self, SettingsError> {
+        let Some(settings) = self.discovery.take() else {
+            return Ok(self);
+        };
+        let url = settings.issuer.trim_end_matches('/');
+        let discovery = Issuer::discover(url, IssuerOptions::new());
+        match tokio::time::timeout(DISCOVERY_TIMEOUT, discovery).await {
+            Ok(Ok(issuer)) => Ok(Self::with_issuer(issuer, &settings.admission)?),
+            Ok(Err(error @ Error::IssuerMismatch(_))) => {
+                Err(SettingsError::Issuer(error.to_string()))
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "ISIS discovery failed; using its configured key URL");
+                Ok(self)
+            }
+            Err(_) => {
+                tracing::warn!("ISIS discovery timed out; using its configured key URL");
+                Ok(self)
+            }
+        }
     }
 
     /// Access that requires an identity from `issuer` addressed to
     /// `admission.audience`, from peers inside `admission.trusted_proxies`
-    /// and, for sessions, from browsers on `admission.session_origins`, when
-    /// any are given.
+    /// when any are given.
     pub fn with_issuer(issuer: Issuer, admission: &Admission) -> Result<Self, SettingsError> {
+        let audience = &admission.audience;
+        require_http_url(audience).map_err(SettingsError::Audience)?;
+        let parsed = audience.parse::<axum::http::Uri>().ok();
+        if parsed.as_ref().and_then(axum::http::Uri::host).is_none()
+            || audience.contains(['@', '?', '#'])
+            || canonical_origin(audience) != *audience
+        {
+            return Err(SettingsError::Audience(
+                "expected the public origin exactly as registered".into(),
+            ));
+        }
         let mut gate = issuer
-            .gate(&admission.audience)
+            .gate(audience)
             .map_err(|error| SettingsError::Audience(error.to_string()))?;
         if !admission.trusted_proxies.is_empty() {
             gate = gate
                 .with_trusted_proxies(admission.trusted_proxies.clone())
                 .map_err(SettingsError::TrustedProxies)?;
         }
-        if !admission.session_origins.is_empty() {
-            gate = gate
-                .with_session_origins(admission.session_origins.clone())
-                .map_err(SettingsError::SessionOrigins)?;
-        }
-        Ok(Self::new(Mode::Isis { issuer, gate }))
+        Ok(Self::new(Mode::Isis {
+            issuer,
+            gate: GateLayer::new(gate),
+        }))
     }
 
     fn new(mode: Mode) -> Self {
         Self {
             mode: Arc::new(mode),
             tickets: Tickets::default(),
+            discovery: None,
         }
     }
 
@@ -208,7 +237,6 @@ mod tests {
             admission: Admission {
                 audience: audience.into(),
                 trusted_proxies: Vec::new(),
-                session_origins: Vec::new(),
             },
         }
     }
@@ -235,29 +263,45 @@ mod tests {
         let admission = Admission {
             audience: AUDIENCE.into(),
             trusted_proxies: Vec::new(),
-            session_origins: Vec::new(),
         };
         let access = Access::with_issuer(issuer, &admission).unwrap();
         let caller = FakeIsis::caller("alice", &["vox:speak"], None);
-        let (parts, ()) = axum::http::Request::get("/v1/audio/voices")
-            .header("x-isis-assertion", isis.assertion(&caller))
+        let path = "/v1/audio/voices";
+        let request = axum::http::Request::get(path)
+            .header("x-isis-assertion", isis.bound(&caller, "GET", path))
             .body(())
-            .unwrap()
-            .into_parts();
-        let principal = access.admit(&parts, None, Capability::Speak).await.unwrap();
-        assert_eq!(principal.caller.subject, "alice");
+            .unwrap();
+        let admitted = access
+            .admit(request, |_| None, Capability::Speak)
+            .await
+            .unwrap();
+        assert_eq!(
+            admitted
+                .extensions()
+                .get::<super::super::Principal>()
+                .unwrap()
+                .caller
+                .subject,
+            "alice"
+        );
     }
 
     #[test]
     fn a_refused_setting_is_named() {
-        let mut origins = settings("https://isis.example", AUDIENCE);
-        origins.admission.session_origins = vec!["*".into()];
         let named = |settings: &Settings| match Access::connect(settings) {
             Err(error) => error.to_string(),
             Ok(_) => String::new(),
         };
         assert!(named(&settings("https://isis.example", "nonsense"))
             .starts_with("Invalid VOX_ISIS_AUDIENCE: "));
-        assert!(named(&origins).starts_with("Invalid VOX_CORS_ORIGINS for ISIS sessions: "));
+        for audience in [
+            "https://vox.example/v1",
+            "https://vox.example/",
+            "https://vox.example?query",
+            "https://user@vox.example",
+        ] {
+            assert!(named(&settings("https://isis.example", audience))
+                .starts_with("Invalid VOX_ISIS_AUDIENCE: "));
+        }
     }
 }

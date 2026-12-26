@@ -4,11 +4,12 @@ use std::{
     convert::Infallible,
     future::Future,
     mem,
+    net::IpAddr,
     pin::Pin,
     task::{Context, Poll},
 };
 
-use axum::http::{Request, Response};
+use axum::http::{Extensions, Request, Response};
 use tonic::{body::Body, transport::server::TcpConnectInfo, Status};
 use tower::{Layer, Service};
 
@@ -85,18 +86,17 @@ async fn admit(access: &Access, request: Request<Body>) -> Result<Request<Body>,
         Rule::Requires(capability) => capability,
         Rule::Ticket => return Err(Status::internal("Method has no gRPC access rule")),
     };
-    let peer = request
-        .extensions()
+    access
+        .admit(request, peer, capability)
+        .await
+        .map_err(refused)
+}
+
+fn peer(extensions: &Extensions) -> Option<IpAddr> {
+    extensions
         .get::<TcpConnectInfo>()
         .and_then(TcpConnectInfo::remote_addr)
-        .map(|address| address.ip());
-    let (mut parts, body) = request.into_parts();
-    let principal = access
-        .admit(&parts, peer, capability)
-        .await
-        .map_err(refused)?;
-    parts.extensions.insert(principal);
-    Ok(Request::from_parts(parts, body))
+        .map(|address| address.ip())
 }
 
 fn refused(refusal: Refusal) -> Status {

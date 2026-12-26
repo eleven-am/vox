@@ -1,9 +1,10 @@
 //! Verifying callers and checking their scopes.
 
-use std::{fmt, net::IpAddr};
+use std::{convert::Infallible, fmt};
 
-use axum::http::{request::Parts, StatusCode};
-use isis_sdk::{Caller, Credential, SubjectKind};
+use axum::http::{Request, Response, StatusCode};
+use isis_sdk::{tower::PeerExtractor, Caller, Credential, SubjectKind};
+use tower::{service_fn, Layer, ServiceExt};
 
 use super::{Access, Capability, Mode};
 
@@ -15,14 +16,12 @@ const OPEN_SUBJECT: &str = "anonymous";
 pub enum Refusal {
     /// The credential is missing, expired or invalid.
     Unauthenticated,
-    /// The connection did not come from a trusted proxy, or a signed-in
-    /// browser session sent an `Origin` that is not one of
-    /// `VOX_CORS_ORIGINS` (checked only when that variable is set).
+    /// The connection did not come from a trusted proxy.
     UntrustedSource,
     /// The caller lacks a scope that grants this capability.
     MissingCapability(Capability),
-    /// ISIS's signing keys are not loaded, so no credential can be checked.
-    KeysUnavailable,
+    /// ISIS signing keys or replay protection are unavailable.
+    Unavailable,
 }
 
 impl fmt::Display for Refusal {
@@ -35,7 +34,7 @@ impl fmt::Display for Refusal {
             Self::MissingCapability(capability) => {
                 write!(formatter, "{} is required", capability.requirement())
             }
-            Self::KeysUnavailable => formatter.write_str("ISIS signing keys are not loaded"),
+            Self::Unavailable => formatter.write_str("ISIS verification is unavailable"),
         }
     }
 }
@@ -58,7 +57,7 @@ impl Refusal {
         match self {
             Self::Unauthenticated => RefusalKind::Unauthenticated,
             Self::UntrustedSource | Self::MissingCapability(_) => RefusalKind::Forbidden,
-            Self::KeysUnavailable => RefusalKind::Unavailable,
+            Self::Unavailable => RefusalKind::Unavailable,
         }
     }
 }
@@ -87,48 +86,81 @@ impl Principal {
     }
 }
 
-impl Access {
-    /// The caller the `request` carries, verified against ISIS's keys, with
-    /// `peer` checked against the trusted proxies. An open server answers
-    /// with an anonymous caller. Fails with [`Refusal::Unauthenticated`] for
-    /// a missing or invalid assertion, [`Refusal::UntrustedSource`] for an
-    /// untrusted peer, and [`Refusal::KeysUnavailable`] while the keys are
-    /// not loaded.
-    async fn verify(&self, request: &Parts, peer: Option<IpAddr>) -> Result<Caller, Refusal> {
-        let Mode::Isis { gate, .. } = &*self.mode else {
-            return Ok(Caller::new(
-                OPEN_SUBJECT,
-                SubjectKind::User,
-                Credential::Session,
-            ));
-        };
-        gate.verify_request(request, peer).await.map_err(|error| {
-            let refusal = match gate.refusal(&error).status {
-                StatusCode::SERVICE_UNAVAILABLE => Refusal::KeysUnavailable,
-                StatusCode::FORBIDDEN => Refusal::UntrustedSource,
-                _ => Refusal::Unauthenticated,
-            };
-            tracing::debug!(%error, "ISIS credential refused");
-            refusal
-        })
-    }
+#[derive(Debug)]
+struct AdmissionResponse<B>(Option<Request<B>>);
 
-    /// Verifies the caller and checks the capability when the operation begins.
+impl<B> From<String> for AdmissionResponse<B> {
+    fn from(_: String) -> Self {
+        Self(None)
+    }
+}
+
+impl Access {
+    /// Verifies and attaches the caller, then checks the operation's capability.
     ///
     /// Fails with [`Refusal::Unauthenticated`] for a missing or invalid
-    /// assertion, [`Refusal::UntrustedSource`] for an untrusted source,
-    /// [`Refusal::KeysUnavailable`] while the keys are not loaded, or
-    /// [`Refusal::MissingCapability`] when the verified caller lacks the capability.
-    pub async fn admit(
+    /// assertion or an unsupported credential, [`Refusal::UntrustedSource`]
+    /// for an untrusted peer, [`Refusal::Unavailable`] if verification is
+    /// unavailable, or [`Refusal::MissingCapability`] if the caller lacks the
+    /// operation's capability.
+    pub async fn admit<B: Send + 'static>(
         &self,
-        request: &Parts,
-        peer: Option<IpAddr>,
+        mut request: Request<B>,
+        peer_of: PeerExtractor,
         capability: Capability,
-    ) -> Result<Principal, Refusal> {
-        let caller = self.verify(request, peer).await?;
-        if self.is_enforced() && !capability.granted_by(&caller) {
-            return Err(Refusal::MissingCapability(capability));
-        }
-        Ok(Principal { caller })
+    ) -> Result<Request<B>, Refusal> {
+        let caller = match &*self.mode {
+            Mode::Open => Caller::new(OPEN_SUBJECT, SubjectKind::User, Credential::Session),
+            Mode::Isis { gate, .. } => {
+                let verify =
+                    gate.clone()
+                        .with_peer_extractor(peer_of)
+                        .layer(service_fn(|request| async {
+                            Ok::<_, Infallible>(Response::new(AdmissionResponse(Some(request))))
+                        }));
+                let response = verify
+                    .oneshot(request)
+                    .await
+                    .unwrap_or_else(|never| match never {});
+                let (parts, AdmissionResponse(verified)) = response.into_parts();
+                request = verified.ok_or_else(|| {
+                    tracing::debug!(status = %parts.status, "ISIS gate refused request");
+                    match parts.status {
+                        StatusCode::SERVICE_UNAVAILABLE => Refusal::Unavailable,
+                        StatusCode::FORBIDDEN => Refusal::UntrustedSource,
+                        _ => Refusal::Unauthenticated,
+                    }
+                })?;
+                let caller = request
+                    .extensions_mut()
+                    .remove::<Caller>()
+                    .ok_or(Refusal::Unauthenticated)?;
+                require_service_credential(&caller)?;
+                if !capability.granted_by(&caller) {
+                    return Err(Refusal::MissingCapability(capability));
+                }
+                caller
+            }
+        };
+        request.extensions_mut().insert(Principal { caller });
+        Ok(request)
     }
+}
+
+fn require_service_credential(caller: &Caller) -> Result<(), Refusal> {
+    if !matches!(caller.credential, Credential::UserKey | Credential::Oauth) {
+        tracing::debug!("ISIS credential type is not accepted");
+        return Err(Refusal::Unauthenticated);
+    }
+    let claims = caller.raw_claims();
+    if ["jti", "htm", "htu"].iter().any(|name| {
+        !claims
+            .get(*name)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    }) {
+        tracing::debug!("ISIS assertion lacks a replay ID or request binding");
+        return Err(Refusal::Unauthenticated);
+    }
+    Ok(())
 }

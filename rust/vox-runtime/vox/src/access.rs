@@ -14,7 +14,7 @@ mod voices;
 
 use std::sync::Arc;
 
-use isis_sdk::{Gate, Issuer};
+use isis_sdk::{tower::GateLayer, Issuer};
 
 pub use caller::{Owner, Principal, Refusal, RefusalKind};
 pub use gate::{Admission, Keys, Settings, SettingsError, DEFAULT_ISSUER};
@@ -33,6 +33,7 @@ pub(crate) use scope::{grpc_rule, http_rule};
 pub struct Access {
     mode: Arc<Mode>,
     tickets: Tickets,
+    discovery: Option<Settings>,
 }
 
 impl Access {
@@ -44,5 +45,5 @@ impl Access {
 
 enum Mode {
     Open,
-    Isis { issuer: Issuer, gate: Gate },
+    Isis { issuer: Issuer, gate: GateLayer },
 }

@@ -94,8 +94,7 @@ impl Server {
 
 /// ISIS access from `VOX_ISIS_AUDIENCE`, the public origin Vox is registered
 /// under, with `VOX_ISIS_ISSUER` (default [`DEFAULT_ISSUER`]), the
-/// comma-separated `VOX_ISIS_TRUSTED_PROXIES` networks, and the browser
-/// origins of `cors_origins` as the origins a signed-in session may send.
+/// comma-separated `VOX_ISIS_TRUSTED_PROXIES` networks.
 /// Without an audience no identity is required, and the other two settings
 /// are an error. A listener that is not on loopback must name its trusted
 /// proxies.
@@ -118,6 +117,9 @@ fn access(
         }
         return Ok(Access::open());
     };
+    if cors_origins.split(',').any(|origin| origin.trim() == "*") {
+        return Err("Invalid VOX_CORS_ORIGINS: wildcard is not allowed with ISIS".into());
+    }
     let trusted_proxies = match proxies {
         Some(list) => trusted_proxies(&list)?,
         None if loopback => Vec::new(),
@@ -132,12 +134,6 @@ fn access(
         admission: Admission {
             audience,
             trusted_proxies,
-            session_origins: cors_origins
-                .split(',')
-                .map(str::trim)
-                .filter(|origin| !origin.is_empty())
-                .map(str::to_owned)
-                .collect(),
         },
     };
     Ok(Access::connect(&settings)?)
