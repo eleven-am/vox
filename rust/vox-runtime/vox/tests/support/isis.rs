@@ -4,15 +4,19 @@
 
 use std::{
     sync::OnceLock,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime},
 };
 
 use isis_sdk::{
     testing::{FakeIssuer, TYPE_ASSERTION},
     Caller, Credential, IssuerOptions, SubjectKind,
 };
-use serde_json::json;
 use vox::access::{Access, Admission};
+
+#[path = "assertion_claims.rs"]
+mod assertion_claims;
+
+use assertion_claims::bound_claims;
 
 const AUDIENCE: &str = "https://vox.test";
 
@@ -89,25 +93,17 @@ pub(crate) fn assertions(
 ) -> String {
     let issuer = &installed().issuer;
     let caller = acceptance_caller();
-    let credential_expiry = caller
-        .credential_expires
-        .unwrap()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
     let assertions: Vec<_> = requests
         .into_iter()
         .map(|(method, target)| {
-            let mut claims = issuer.standard_claims(AUDIENCE, SUBPROCESS_ASSERTION_TTL);
-            claims.extend([
-                ("sub".into(), json!(caller.subject)),
-                ("subject_type".into(), json!("user")),
-                ("credential".into(), json!(caller.credential.as_str())),
-                ("scope".into(), json!(caller.scopes.join(" "))),
-                ("credential_exp".into(), json!(credential_expiry)),
-                ("htm".into(), json!(method)),
-                ("htu".into(), json!(public_url(target))),
-            ]);
+            let claims = bound_claims(
+                issuer,
+                AUDIENCE,
+                &caller,
+                method,
+                &public_url(target),
+                SUBPROCESS_ASSERTION_TTL,
+            );
             issuer.sign(TYPE_ASSERTION, claims).unwrap()
         })
         .collect();

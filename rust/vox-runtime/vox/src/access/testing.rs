@@ -6,7 +6,6 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use isis_sdk::{
     testing::{FakeIssuer, TYPE_ASSERTION},
     Caller, Credential, IpPrefix, IssuerOptions, SubjectKind,
@@ -14,6 +13,11 @@ use isis_sdk::{
 use serde_json::{json, Map, Value};
 
 use super::{Access, Admission};
+
+#[path = "../../tests/support/assertion_claims.rs"]
+mod assertion_claims;
+
+use assertion_claims::bound_claims;
 
 /// The audience the fake gate accepts.
 pub(crate) const AUDIENCE: &str = "https://vox.test";
@@ -74,7 +78,7 @@ impl FakeIsis {
             IssuerOptions::new().http_client(Arc::new(self.issuer.clone())),
         )
         .unwrap();
-        Access::with_issuer(issuer, &Self::admission(Vec::new())).unwrap()
+        Self::access_for(issuer)
     }
 
     /// An access whose clock is past the fixture assertion's lifetime and leeway.
@@ -85,6 +89,11 @@ impl FakeIsis {
             .issuer(IssuerOptions::new().clock(clock))
             .await
             .unwrap();
+        Self::access_for(issuer)
+    }
+
+    /// An access for this fixture's audience using a configured issuer.
+    pub(crate) fn access_for(issuer: isis_sdk::Issuer) -> Access {
         Access::with_issuer(issuer, &Self::admission(Vec::new())).unwrap()
     }
 
@@ -157,22 +166,17 @@ impl FakeIsis {
         ];
         let caller = Self::caller("alice", &["vox:speak"], None);
         let method = method.to_owned();
-        let path = path.to_owned();
+        let url = format!("{AUDIENCE}{path}");
         cases.into_iter().map(move |(fields, defect)| {
-            let assertion = self.bound(&caller, &method, &path);
-            let payload = assertion.split('.').nth(1).unwrap();
-            let payload = URL_SAFE_NO_PAD.decode(payload).unwrap();
-            let mut claims: Map<String, Value> = serde_json::from_slice(&payload).unwrap();
-            for &field in fields {
-                match defect {
-                    Defect::Missing => {
-                        claims.remove(field);
-                    }
-                    Defect::Empty => {
-                        claims.insert(field.into(), json!(""));
-                    }
-                }
-            }
+            let mut claims = bound_claims(
+                &self.issuer,
+                AUDIENCE,
+                &caller,
+                &method,
+                &url,
+                SDK_ASSERTION_LIFETIME,
+            );
+            apply_defect(&mut claims, fields, defect);
             let assertion = self.issuer.sign(TYPE_ASSERTION, claims).unwrap();
             (fields, assertion)
         })
@@ -191,5 +195,18 @@ impl FakeIsis {
             .unwrap()
             .assertion_for(AUDIENCE, caller)
             .unwrap()
+    }
+}
+
+fn apply_defect(claims: &mut Map<String, Value>, fields: &[&str], defect: Defect) {
+    for &field in fields {
+        match defect {
+            Defect::Missing => {
+                claims.remove(field);
+            }
+            Defect::Empty => {
+                claims.insert(field.into(), json!(""));
+            }
+        }
     }
 }

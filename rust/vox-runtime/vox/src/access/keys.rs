@@ -34,21 +34,16 @@ impl Access {
             _ => Keys::NotLoaded,
         }
     }
+}
 
-    /// Logs whether ISIS's keys can be fetched, once, without waiting for
-    /// them: gated calls answer 503 until they load.
-    pub async fn announce(&self) {
-        let Mode::Isis { issuer, .. } = &*self.mode else {
-            tracing::info!("Serving without authentication on a loopback address");
-            return;
-        };
-        match issuer.ready().await {
-            Ok(()) => tracing::info!("ISIS keys loaded from {}", issuer.url()),
-            Err(error) => tracing::warn!(
-                "ISIS keys not loaded from {}: {error}; gated calls answer 503 until they load",
-                issuer.url()
-            ),
-        }
+/// Logs whether the issuer's signing keys can be loaded.
+pub(super) async fn announce(issuer: &isis_sdk::Issuer) {
+    match issuer.ready().await {
+        Ok(()) => tracing::info!("ISIS keys loaded from {}", issuer.url()),
+        Err(error) => tracing::warn!(
+            "ISIS keys not loaded from {}: {error}; gated calls answer 503 until they load",
+            issuer.url()
+        ),
     }
 }
 

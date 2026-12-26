@@ -38,6 +38,16 @@ pub struct Access {
 }
 
 impl Access {
+    /// Announces the server's admission mode and checks key availability for ISIS.
+    pub async fn announce(&self) {
+        match &*self.mode {
+            Mode::Open => {
+                tracing::info!("Serving without authentication on a loopback address");
+            }
+            Mode::Isis { issuer, .. } => keys::announce(issuer).await,
+        }
+    }
+
     /// The socket tickets this access issued and has not yet seen redeemed.
     pub fn tickets(&self) -> &Tickets {
         &self.tickets

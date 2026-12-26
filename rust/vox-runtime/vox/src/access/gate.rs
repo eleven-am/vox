@@ -150,7 +150,7 @@ mod tests {
     use super::*;
     use crate::access::{
         testing::{FakeIsis, AUDIENCE},
-        Capability,
+        Capability, Principal,
     };
 
     fn settings(issuer: &str, audience: &str) -> Settings {
@@ -182,11 +182,7 @@ mod tests {
             IssuerOptions::new().http_client(Arc::new(isis.issuer.clone())),
         )
         .unwrap();
-        let admission = Admission {
-            audience: AUDIENCE.into(),
-            trusted_proxies: Vec::new(),
-        };
-        let access = Access::with_issuer(issuer, &admission).unwrap();
+        let access = FakeIsis::access_for(issuer);
         let caller = FakeIsis::caller("alice", &["vox:speak"], None);
         let path = "/v1/audio/voices";
         let request = axum::http::Request::get(path)
@@ -200,7 +196,7 @@ mod tests {
         assert_eq!(
             admitted
                 .extensions()
-                .get::<super::super::Principal>()
+                .get::<Principal>()
                 .unwrap()
                 .caller
                 .subject,
