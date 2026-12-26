@@ -2,7 +2,9 @@
 
 mod peer_updates;
 
-pub(super) use peer_updates::PeerUpdate;
+#[cfg(test)]
+pub(super) use peer_updates::ICE_DISCONNECT_GRACE;
+pub(super) use peer_updates::{PeerUpdate, OLD_ICE_PATH_LOST};
 
 use std::{future::pending, sync::Arc};
 
@@ -13,7 +15,7 @@ use tokio::{
 };
 use webrtc::{media_stream::track_remote::TrackRemote, peer_connection::RTCIceCandidateInit};
 
-use super::{CONNECT_TIMEOUT, IO_TIMEOUT};
+use super::{route::wait_for_deadline, CONNECT_TIMEOUT, IO_TIMEOUT};
 use crate::{
     access::Owner,
     conversation::Error,
@@ -39,6 +41,7 @@ pub(super) struct RemoteCandidate {
 enum Path {
     Connecting,
     Connected,
+    Disconnecting { deadline: Instant },
     Interrupted,
     Restarting,
 }
@@ -67,6 +70,7 @@ pub(super) enum ConnectionEvent {
     Peer(PeerEvent),
     Microphone(Command),
     MediaStopped(Result<(), Error>),
+    IceDisconnectTimedOut,
 }
 
 impl Connection {
@@ -86,6 +90,17 @@ impl Connection {
             media_tasks: JoinSet::new(),
             microphone_audio,
             microphone_sender,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn connected_for_test(generation: u64) -> Self {
+        let (events, callbacks) = mpsc::channel(8);
+        Self {
+            peer: Some(Peer::idle_for_test(events, generation).await),
+            path: Path::Connected,
+            callbacks,
+            ..Self::new()
         }
     }
 
@@ -131,15 +146,29 @@ impl Connection {
         self.path == Path::Connected
     }
 
+    /// Whether an existing control path is still usable during disconnect grace.
+    pub(super) fn can_carry_control(&self) -> bool {
+        matches!(self.path, Path::Connected | Path::Disconnecting { .. })
+    }
+
     /// When the initial ICE connection must be established.
     pub(super) fn connect_deadline(&self) -> Instant {
         self.connect_until
     }
 
-    /// Receives the next callback, permitted microphone frame, or finished media task.
+    /// Receives the next peer event, including expiry of a sustained ICE disconnect.
     pub(super) async fn next_event(&mut self, accept_audio: bool) -> ConnectionEvent {
+        let disconnect_deadline = match self.path {
+            Path::Disconnecting { deadline } => Some(deadline),
+            _ => None,
+        };
         tokio::select! {
+            biased;
             Some(event) = self.callbacks.recv() => ConnectionEvent::Peer(event),
+            () = wait_for_deadline(disconnect_deadline), if disconnect_deadline.is_some() => {
+                self.lose_path();
+                ConnectionEvent::IceDisconnectTimedOut
+            },
             Some(result) = self.media_tasks.join_next(), if !self.media_tasks.is_empty() => {
                 ConnectionEvent::MediaStopped(media_result(result))
             },

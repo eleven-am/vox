@@ -11,7 +11,7 @@ use tokio::{
     time::Instant,
 };
 
-use super::channels::{self, ChannelKind, ChannelSocket};
+use super::channels::{self, ChannelKind, ChannelSocket, RtcDelivery};
 use crate::{
     access::Owner,
     rtc::{Call, ControlCommand, ControlEvent, Rtc, SocketControl, SocketPhase},
@@ -175,10 +175,13 @@ impl ActiveCall {
             let Some(socket) = self.control.socket() else {
                 continue;
             };
-            let terminal = matches!(event, ControlEvent::SocketReady | ControlEvent::Closed(_));
-            if !socket.send_rtc(id, event).await || terminal {
-                self.control.detach(socket.user());
-                socket.close().await;
+            match socket.send_rtc(id, event).await {
+                RtcDelivery::Sent => (),
+                RtcDelivery::Closed => self.control.detach(socket.user()),
+                RtcDelivery::Failed => {
+                    self.control.detach(socket.user());
+                    socket.close().await;
+                }
             }
         }
     }

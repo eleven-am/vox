@@ -8,10 +8,11 @@ import { openDataControl, session } from "./session.js";
 import { openRtcSocket } from "./session-auth.mjs";
 import { controlRefusal } from "./rtc-lifecycle.mjs";
 
+const SocketKind = Object.freeze({ WAITING: "waiting", JOINING: "joining", JOINED: "joined" });
 const SocketPhase = Object.freeze({
-  waiting: () => ({ kind: "waiting" }),
-  joining: () => ({ kind: "joining" }),
-  joined: () => ({ kind: "joined" })
+  waiting: () => ({ kind: SocketKind.WAITING }),
+  joining: () => ({ kind: SocketKind.JOINING }),
+  joined: () => ({ kind: SocketKind.JOINED })
 });
 const SILERO_VAD = "silero";
 
@@ -45,7 +46,7 @@ function controlMessageToWire(message) {
 
 function sendControlSocketEnvelope(action, event, payload = {}) {
   const control = session.socketControl;
-  if (control?.phase.kind !== "joined" || control.socket.readyState !== WebSocket.OPEN) return false;
+  if (control?.phase.kind !== SocketKind.JOINED || control.socket.readyState !== WebSocket.OPEN) return false;
   control.socket.send(JSON.stringify({ action, channelName: control.channel, requestId: nextRequestId(), event, payload }));
   return true;
 }
@@ -67,11 +68,11 @@ export function sendSocketCommand(event, payload = {}) {
 
 /** Whether the call currently has a usable control transport. */
 export function hasControl() {
-  return Boolean(openDataControl()) || session.socketControl?.phase.kind === "joined";
+  return Boolean(openDataControl()) || session.socketControl?.phase.kind === SocketKind.JOINED;
 }
 
 function sendControlJoin(control) {
-  if (control.phase.kind !== "waiting" || control.socket.readyState !== WebSocket.OPEN) return;
+  if (control.phase.kind !== SocketKind.WAITING || control.socket.readyState !== WebSocket.OPEN) return;
   control.phase = SocketPhase.joining();
   control.socket.send(JSON.stringify({
     action: "JOIN_CHANNEL", channelName: control.channel, requestId: nextRequestId(), event: "join", payload: {}
@@ -249,7 +250,7 @@ export function openControlChannel(socketUrl, socketToken, timeoutMs) {
           return;
         }
         if (payload.channelName !== control.channel) return;
-        if (payload.event === "ACKNOWLEDGE" && control.phase.kind === "joining") {
+        if (payload.event === "ACKNOWLEDGE" && control.phase.kind === SocketKind.JOINING) {
           control.phase = SocketPhase.joined();
           flushCandidates();
           finish();

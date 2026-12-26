@@ -3,7 +3,7 @@
 use crate::{
     conversation::{self, Error},
     grpc::wire::{self, converse_client_message::Msg as Command},
-    rtc::{ControlCommand, ControlEvent},
+    rtc::{ControlCommand, ControlEvent, Rtc},
 };
 
 use super::{
@@ -14,16 +14,17 @@ use super::{
 impl Session {
     pub(super) async fn socket_command(
         &mut self,
+        rtc: &Rtc,
         command: ControlCommand,
     ) -> Result<Option<String>, Error> {
         let generation = command.generation().or(self.connection.generation());
         let result = match command {
-            ControlCommand::Close(_) => self.apply(command).await,
+            ControlCommand::Close(_) => self.apply(rtc, command).await,
             _ if self.phase().uses_data_channel() => Err(Error::Conflict(
                 "RTC control moved to the data channel".into(),
             )),
-            ControlCommand::Offer(offer) => self.socket_offer(offer).await.map(|()| None),
-            command => self.apply(command).await,
+            ControlCommand::Offer(offer) => self.socket_offer(rtc, offer).await.map(|()| None),
+            command => self.apply(rtc, command).await,
         };
         match result {
             Ok(close) => Ok(close),
@@ -37,12 +38,13 @@ impl Session {
 
     pub(super) async fn data_command(
         &mut self,
+        rtc: &Rtc,
         command: ControlCommand,
     ) -> Result<Option<String>, Error> {
         let generation = command.generation().or(self.connection.generation());
         let result = match command {
-            ControlCommand::Offer(offer) => self.data_offer(offer).await.map(|()| None),
-            command => self.apply(command).await,
+            ControlCommand::Offer(offer) => self.data_offer(rtc, offer).await.map(|()| None),
+            command => self.apply(rtc, command).await,
         };
         match result {
             Ok(close) => Ok(close),
@@ -58,7 +60,7 @@ impl Session {
             .await;
     }
 
-    async fn socket_offer(&mut self, offer: wire::RtcControlOffer) -> Result<(), Error> {
+    async fn socket_offer(&mut self, rtc: &Rtc, offer: wire::RtcControlOffer) -> Result<(), Error> {
         if matches!(
             self.phase(),
             SocketPhase::Restart {
@@ -71,26 +73,26 @@ impl Session {
                 "RTC rescue requires an ICE restart offer".into(),
             ));
         }
-        let answer = self.connection.offer(&self.rtc, offer, &self.owner).await?;
+        let answer = self.connection.offer(rtc, offer, &self.owner).await?;
         self.record_socket_offer();
         self.publish_socket(answer).await
     }
 
-    async fn data_offer(&mut self, offer: wire::RtcControlOffer) -> Result<(), Error> {
+    async fn data_offer(&mut self, rtc: &Rtc, offer: wire::RtcControlOffer) -> Result<(), Error> {
         if matches!(self.phase(), SocketPhase::Restart { .. }) {
             return Err(Error::Conflict(
                 "RTC rescue is already negotiating on the socket".into(),
             ));
         }
         let answer = if offer.restart {
-            self.replace_peer(offer).await?
+            self.replace_peer(rtc, offer).await?
         } else {
-            self.connection.offer(&self.rtc, offer, &self.owner).await?
+            self.connection.offer(rtc, offer, &self.owner).await?
         };
         self.publish_data(answer).await
     }
 
-    async fn apply(&mut self, command: ControlCommand) -> Result<Option<String>, Error> {
+    async fn apply(&mut self, rtc: &Rtc, command: ControlCommand) -> Result<Option<String>, Error> {
         match command {
             ControlCommand::Close(reason) => {
                 return Ok(Some(if reason.is_empty() {
@@ -103,7 +105,7 @@ impl Session {
                 if self.conversation.input().is_none() =>
             {
                 self.conversation
-                    .open(&self.rtc, update, self.media, &self.playout);
+                    .open(rtc, update, self.media, &self.playout);
             }
             ControlCommand::Conversation(_) if self.pending.is_some() => {
                 return Err(Error::Busy("RTC conversation queue stalled".into()))

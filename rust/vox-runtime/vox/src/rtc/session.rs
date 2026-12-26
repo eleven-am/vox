@@ -7,6 +7,8 @@ mod drive;
 mod negotiation;
 mod replacement;
 pub(super) mod route;
+#[cfg(test)]
+mod tests;
 
 use std::{sync::Arc, time::Duration};
 
@@ -57,7 +59,6 @@ pub(super) async fn run(launch: Launch) {
         owner,
     } = attachment;
     let mut session = Session {
-        rtc,
         id,
         output,
         route,
@@ -71,7 +72,7 @@ pub(super) async fn run(launch: Launch) {
         conversation: ConversationLink::new(),
         pending: None,
     };
-    let result = session.drive(&mut commands).await;
+    let result = session.drive(&rtc, &mut commands).await;
     let uses_data_channel = session.uses_data_channel();
     session.end_route();
     session.conversation.abort();
@@ -85,7 +86,6 @@ pub(super) async fn run(launch: Launch) {
 }
 
 struct Session {
-    rtc: Arc<Rtc>,
     id: String,
     output: mpsc::Sender<ControlEvent>,
     route: Option<SocketControl>,

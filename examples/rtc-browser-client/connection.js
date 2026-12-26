@@ -15,6 +15,8 @@ import { stopRtcStats } from "./stats.js";
 
 const SETUP_TIMEOUT_MS = 20_000;
 
+class PriorPathLost extends Error {}
+
 /** Opens a session, negotiates WebRTC, and waits for data-channel control. */
 export async function connect() {
   connectBtn.disabled = true;
@@ -125,20 +127,21 @@ async function replaceInBand(peer) {
   });
   const negotiation = async () => {
     await negotiate(true, remaining());
-    if (session.lifecycle.phase === phase) await waitForDataControl(remaining());
+    if (session.lifecycle.isCurrent(phase)) await waitForDataControl(remaining());
   };
   try {
     await Promise.race([negotiation(), interruption]);
     playReplacement();
     peer.close();
   } catch (error) {
-    if (session.lifecycle.phase === phase) {
+    if (session.lifecycle.isCurrent(phase)) {
       rejectNegotiation(error);
       session.pc.close();
       session.pc = peer;
       session.dataChannel = prior.channel;
       session.lifecycle.enter(Phase.active());
-      reportPath(peer, prior.channel?.readyState === "open" ? peer.iceConnectionState : "failed");
+      const priorLost = error instanceof PriorPathLost || prior.channel?.readyState !== "open";
+      reportPath(peer, priorLost ? "failed" : peer.iceConnectionState);
     }
     throw error;
   }
@@ -183,10 +186,13 @@ async function negotiate(restart, timeoutMs, proposedOffer) {
 function reportPath(peer, state) {
   const prior = session.lifecycle.prior;
   if (prior) {
-    const oldPathLost = prior.peer === peer && (state === "disconnected" || state === "failed" || state === "closed");
-    const replacementFailed = session.pc === peer && (state === "failed" || state === "closed");
-    if (oldPathLost || replacementFailed) {
-      session.lifecycle.interruptReplacement(new Error("RTC path lost during replacement"));
+    if (prior.peer === peer) {
+      return session.lifecycle.observePath(state, () => {
+        session.lifecycle.interruptReplacement(new PriorPathLost("Old RTC path lost during replacement"));
+      });
+    }
+    if (session.pc === peer && (state === "failed" || state === "closed")) {
+      session.lifecycle.interruptReplacement(new Error("Replacement RTC path failed"));
     }
     return;
   }

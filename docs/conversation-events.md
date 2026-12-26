@@ -151,8 +151,9 @@ working, Vox returns control to that path. If the original path fails during
 replacement, Vox abandons the replacement and opens the rescue window immediately.
 
 If ICE or the data channel fails, Vox keeps the call open for a 15-second
-rescue window. A brief browser ICE disconnect gets one second to recover
-before the example attempts a rescue. The browser requests a fresh ISIS
+rescue window. Vox and the browser example allow one second for a transient ICE disconnect on
+an established path, including the original path during replacement. ICE failure
+or closure triggers recovery immediately. The browser requests a fresh ISIS
 socket credential from its application backend and joins `/rtc/{session_id}`
 on a new WebSocket. Only the original ISIS subject may join. The browser
 example sends `{"session_id":"rtc_..."}` to its same-origin application backend

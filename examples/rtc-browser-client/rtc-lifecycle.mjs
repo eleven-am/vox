@@ -38,8 +38,8 @@ export const Phase = Object.freeze({
   closing: () => ({ kind: "closing" })
 });
 
-function capabilities({ kind }) {
-  switch (kind) {
+function capabilities(phase) {
+  switch (phase.kind) {
     case "idle":
     case "closing":
       return { live: false, inBand: false, ready: false };
@@ -48,12 +48,13 @@ function capabilities({ kind }) {
       return { live: true, inBand: false, ready: false };
     case "active":
     case "negotiating":
-    case "degraded":
       return { live: true, inBand: true, ready: true };
+    case "degraded":
+      return capabilities(phase.resume);
     case "restarting":
       return { live: true, inBand: true, ready: false };
     default:
-      throw new Error(`Unknown RTC phase: ${kind}`);
+      throw new Error(`Unknown RTC phase: ${phase.kind}`);
   }
 }
 
@@ -84,19 +85,25 @@ export class CallLifecycle {
     return phase;
   }
 
+  get #underlyingPhase() {
+    return this.phase.kind === "degraded" ? this.phase.resume : this.phase;
+  }
+
   /** The old peer and data channel kept live during replacement. */
   get prior() {
-    return this.phase.kind === "restarting" ? this.phase.prior : null;
+    const phase = this.#underlyingPhase;
+    return phase.kind === "restarting" ? phase.prior : null;
   }
 
   /** Interrupts an in-band replacement whose old or new connection failed. */
   interruptReplacement(error) {
-    if (this.phase.kind === "restarting") this.phase.abort.abort(error);
+    const phase = this.#underlyingPhase;
+    if (phase.kind === "restarting") phase.abort.abort(error);
   }
 
   /** Whether this operation still owns the call during a transient disconnect. */
   isCurrent(phase) {
-    return this.phase === phase || (this.phase.kind === "degraded" && this.phase.resume === phase);
+    return this.#underlyingPhase === phase;
   }
 
   /** Releases a negotiation without cancelling ongoing disconnect detection. */
@@ -112,20 +119,25 @@ export class CallLifecycle {
     return true;
   }
 
-  /** Starts rescue on failure, or after a short disconnect that does not recover. */
-  pathChanged(state, rescue, onFailure) {
+  /** Observes the same disconnect grace while carrying the call or a replacement. */
+  observePath(state, onLost) {
     if (state === "connected" || state === "completed") {
       if (this.phase.kind === "degraded") this.enter(this.phase.resume);
       return;
     }
     if (!this.inBand) return;
-    if (state === "failed") return this.rescue(rescue, onFailure);
+    if (state === "failed" || state === "closed") return onLost();
     if (state === "disconnected" && this.phase.kind !== "degraded") {
       const timer = this.schedule(() => {
-        if (this.phase.kind === "degraded" && this.phase.timer === timer) this.rescue(rescue, onFailure);
+        if (this.phase.kind === "degraded" && this.phase.timer === timer) onLost();
       }, DISCONNECT_GRACE_MS);
       this.enter(Phase.degraded(this.phase, timer));
     }
+  }
+
+  /** Starts rescue after the observed path is lost. */
+  pathChanged(state, attempt, onFailure) {
+    return this.observePath(state, () => this.rescue(attempt, onFailure));
   }
 
   /** Runs at most one rescue and confines cleanup to the phase that started it. */

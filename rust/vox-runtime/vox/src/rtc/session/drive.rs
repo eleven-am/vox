@@ -7,14 +7,14 @@ use tokio::sync::mpsc;
 use super::{
     browser::{BrowserChannelEvent, BrowserMessage},
     conversation_link::{reserve_conversation, LinkEvent},
-    negotiation::{ConnectionEvent, PeerUpdate},
+    negotiation::{ConnectionEvent, PeerUpdate, OLD_ICE_PATH_LOST},
     replacement::{next_previous, PreviousEvent},
     route::{wait_for_deadline, RouteEnd, SocketControl},
     Session,
 };
 use crate::{
     conversation::Error,
-    rtc::{protocol, ControlCommand, ControlEvent},
+    rtc::{protocol, ControlCommand, ControlEvent, Rtc},
 };
 
 const BROWSER_OUTPUT_POLL: Duration = Duration::from_millis(20);
@@ -27,6 +27,7 @@ enum FramePermission {
 impl Session {
     pub(super) async fn drive(
         &mut self,
+        rtc: &Rtc,
         commands: &mut mpsc::Receiver<ControlCommand>,
     ) -> Result<String, Error> {
         if self.media {
@@ -45,13 +46,13 @@ impl Session {
                 () = wait_for_deadline(deadline) => return Err(Error::Deadline("RTC connection timed out".into())),
                 command = commands.recv(), if accepts_commands => {
                     match command {
-                        Some(command) => self.socket_command(command).await?,
+                        Some(command) => self.socket_command(rtc, command).await?,
                         None => Some("transport_closed".into()),
                     }
                 },
                 event = self.connection.next_event(self.pending.is_none()) => self.connection_event(event).await?,
-                Some(event) = self.browser.next_event() => self.browser_event(event).await?,
-                event = next_previous(self.previous.as_mut(), self.pending.is_none()) => self.previous_event(event).await?,
+                Some(event) = self.browser.next_event() => self.browser_event(rtc, event).await?,
+                event = next_previous(self.previous.as_mut(), self.pending.is_none()) => self.previous_event(rtc, event).await?,
                 _ = browser_writable.tick(), if self.browser.has_backlog() => {
                     self.browser.flush().await?;
                     None
@@ -114,12 +115,19 @@ impl Session {
                 self.pending = Some(audio)
             }
             ConnectionEvent::Microphone(_) => (),
+            ConnectionEvent::IceDisconnectTimedOut => {
+                self.recover_path();
+            }
             ConnectionEvent::MediaStopped(result) => result?,
         }
         Ok(None)
     }
 
-    async fn previous_event(&mut self, event: PreviousEvent) -> Result<Option<String>, Error> {
+    async fn previous_event(
+        &mut self,
+        rtc: &Rtc,
+        event: PreviousEvent,
+    ) -> Result<Option<String>, Error> {
         match event {
             PreviousEvent::Browser(BrowserChannelEvent::Closed) => {
                 if let Some(previous) = &mut self.previous {
@@ -129,14 +137,16 @@ impl Session {
                     .await;
             }
             PreviousEvent::Browser(event) => {
-                return self.in_band_frame(event, FramePermission::Control).await
+                return self
+                    .in_band_frame(rtc, event, FramePermission::Control)
+                    .await
             }
             PreviousEvent::Connection(event) => self.previous_connection_event(*event).await,
         }
         Ok(None)
     }
 
-    async fn previous_connection_event(&mut self, event: ConnectionEvent) {
+    pub(super) async fn previous_connection_event(&mut self, event: ConnectionEvent) {
         match event {
             ConnectionEvent::Peer(event) => {
                 if let Some(previous) = &mut self.previous {
@@ -152,6 +162,9 @@ impl Session {
             ConnectionEvent::Microphone(audio) if self.conversation.input().is_some() => {
                 self.pending = Some(audio);
             }
+            ConnectionEvent::IceDisconnectTimedOut => {
+                self.lose_previous_path(OLD_ICE_PATH_LOST).await;
+            }
             ConnectionEvent::MediaStopped(Err(_)) => {
                 self.lose_previous_path("Old RTC media stopped").await;
             }
@@ -159,7 +172,11 @@ impl Session {
         }
     }
 
-    async fn browser_event(&mut self, event: BrowserChannelEvent) -> Result<Option<String>, Error> {
+    async fn browser_event(
+        &mut self,
+        rtc: &Rtc,
+        event: BrowserChannelEvent,
+    ) -> Result<Option<String>, Error> {
         match event {
             BrowserChannelEvent::Open => {
                 self.browser.opened().await?;
@@ -179,7 +196,7 @@ impl Session {
                 } else {
                     FramePermission::Application
                 };
-                return self.in_band_frame(frame, permission).await;
+                return self.in_band_frame(rtc, frame, permission).await;
             }
         }
         Ok(None)
@@ -187,6 +204,7 @@ impl Session {
 
     async fn in_band_frame(
         &mut self,
+        rtc: &Rtc,
         event: BrowserChannelEvent,
         permission: FramePermission,
     ) -> Result<Option<String>, Error> {
@@ -194,7 +212,7 @@ impl Session {
             BrowserChannelEvent::Message(BrowserMessage::Control(frame)) => {
                 match protocol::browser_command(&frame.event, frame.payload, true) {
                     Ok(command) if matches!(permission, FramePermission::Control) => {
-                        return self.data_command(command).await
+                        return self.data_command(rtc, command).await
                     }
                     Ok(_) => Some(Error::Invalid(
                         "RTC commands require the control channel".into(),

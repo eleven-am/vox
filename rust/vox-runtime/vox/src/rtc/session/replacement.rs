@@ -2,7 +2,11 @@
 
 use std::future::pending;
 
-use crate::{conversation::Error, grpc::wire, rtc::ControlEvent};
+use crate::{
+    conversation::Error,
+    grpc::wire,
+    rtc::{ControlEvent, Rtc},
+};
 
 use super::{
     browser::{Browser, BrowserChannelEvent},
@@ -38,6 +42,7 @@ impl Session {
     /// Stages a new peer because restarting the old peer would drop its signaling path.
     pub(super) async fn replace_peer(
         &mut self,
+        rtc: &Rtc,
         mut offer: wire::RtcControlOffer,
     ) -> Result<ControlEvent, Error> {
         if self.previous.is_some()
@@ -54,7 +59,7 @@ impl Session {
         let candidates = self.connection.take_candidates(generation);
         replacement.set_candidates(candidates.clone());
         offer.restart = false;
-        let answer = match replacement.offer(&self.rtc, offer, &self.owner).await {
+        let answer = match replacement.offer(rtc, offer, &self.owner).await {
             Ok(answer) => answer,
             Err(error) => {
                 self.connection.set_candidates(candidates);
@@ -85,7 +90,7 @@ impl Session {
         };
         let mut abandoned = std::mem::replace(&mut self.connection, prior.connection);
         self.browser = prior.browser;
-        let prior = if self.connection.is_connected() && self.browser.controls_rtc() {
+        let prior = if self.connection.can_carry_control() && self.browser.controls_rtc() {
             PriorPath::Usable
         } else {
             PriorPath::Lost

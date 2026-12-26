@@ -282,3 +282,42 @@ test("a closed old control channel during replacement starts rescue on that peer
   assert.equal(sockets.length, 2);
   assert.equal(peer.iceConnectionState, "connected");
 });
+
+test("a transient old ICE disconnect keeps the replacement in flight", async (t) => {
+  const { peer, peers, sockets } = await startCall(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  session.lifecycle.schedule = setTimeout;
+  session.lifecycle.cancel = clearTimeout;
+  peer.nextUsername = "replacement";
+  const negotiating = peer.onnegotiationneeded();
+  await new Promise(setImmediate);
+
+  peer.ice("disconnected");
+  t.mock.timers.tick(DISCONNECT_GRACE_MS / 2);
+  peer.ice("connected");
+  t.mock.timers.tick(DISCONNECT_GRACE_MS);
+  assert.equal(peers[1].closed, false);
+  assert.equal(sockets.length, 1);
+  peers[1].channel.receive("rtc.control.ready");
+  await negotiating;
+});
+
+test("a sustained old ICE disconnect starts rescue after one grace period", async (t) => {
+  const { peer, peers, sockets } = await startCall(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  session.lifecycle.schedule = setTimeout;
+  session.lifecycle.cancel = clearTimeout;
+  peer.nextUsername = "replacement";
+  const negotiating = peer.onnegotiationneeded();
+  await new Promise(setImmediate);
+
+  peer.ice("disconnected");
+  t.mock.timers.tick(DISCONNECT_GRACE_MS - 1);
+  assert.equal(sockets.length, 1);
+  t.mock.timers.tick(1);
+  await negotiating;
+  await new Promise(setImmediate);
+  assert.equal(peers[1].closed, true);
+  assert.equal(session.pc, peer);
+  assert.equal(sockets.length, 2);
+});

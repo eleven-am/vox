@@ -178,7 +178,7 @@ impl Browser {
         self.send_socket_offer(&mut socket, id, generation).await;
         timeout(NEGOTIATION_DEADLINE, async {
             self.exchange_socket(&mut socket, id, generation).await;
-            self.signaling()
+            Self::signaling(self.peer.as_ref(), &self.network)
                 .wait_for(data_signals(self.data.as_ref()), "rtc.control.ready")
                 .await;
         })
@@ -195,7 +195,7 @@ impl Browser {
                 }
                 frame = socket.next() => match frame {
                     Some(Ok(Message::Close(_))) => return,
-                    Some(Ok(Message::Text(text))) => self.signaling().apply(&serde_json::from_str(&text).unwrap()).await,
+                    Some(Ok(Message::Text(text))) => Self::signaling(self.peer.as_ref(), &self.network).apply(&serde_json::from_str(&text).unwrap()).await,
                     None => panic!("setup socket ended without a close frame"),
                     _ => (),
                 }
@@ -217,7 +217,7 @@ impl Browser {
             ))
             .await
             .unwrap();
-        let signaling = replacement.signaling();
+        let signaling = Self::signaling(replacement.peer.as_ref(), &replacement.network);
         let answer = signaling.wait_for(data_signals(self.data.as_ref()), "rtc.answer");
         timeout(NEGOTIATION_DEADLINE, answer)
             .await
@@ -227,10 +227,7 @@ impl Browser {
 
     pub(super) async fn finish_replacement(&self, replacement: &mut Self, generation: u64) {
         replacement.set_network_paused(false);
-        let signaling = Signaling {
-            peer: replacement.peer.as_ref(),
-            network: &replacement.network,
-        };
+        let signaling = Self::signaling(replacement.peer.as_ref(), &replacement.network);
         let packets =
             data_signals(self.data.as_ref()).merge(data_signals(replacement.data.as_ref()));
         let mut packets = std::pin::pin!(packets);
@@ -238,11 +235,8 @@ impl Browser {
         let signals = async_stream::stream! {
             loop {
                 tokio::select! {
-                    Some(mut candidate) = candidates.recv() => {
-                        signaling.network.rewrite(Side::Browser, &mut candidate);
-                        self.data.send_text(&control_frame("rtc.ice_candidate", json!({
-                            "candidate": candidate, "generation": generation,
-                        }))).await.unwrap();
+                    Some(candidate) = candidates.recv() => {
+                        self.send_replacement_candidate(signaling.network, candidate, generation).await;
                     }
                     frame = packets.next() => match frame {
                         Some(frame) => yield frame,
@@ -259,11 +253,26 @@ impl Browser {
         .expect("the replacement did not become ready while the old data channel was live");
     }
 
-    fn signaling(&self) -> Signaling<'_> {
-        Signaling {
-            peer: self.peer.as_ref(),
-            network: &self.network,
-        }
+    async fn send_replacement_candidate(
+        &self,
+        network: &Network,
+        mut candidate: RTCIceCandidateInit,
+        generation: u64,
+    ) {
+        network.rewrite(Side::Browser, &mut candidate);
+        self.data
+            .send_text(&control_frame(
+                "rtc.ice_candidate",
+                json!({
+                    "candidate": candidate, "generation": generation,
+                }),
+            ))
+            .await
+            .unwrap();
+    }
+
+    fn signaling<'a>(peer: &'a dyn PeerConnection, network: &'a Network) -> Signaling<'a> {
+        Signaling { peer, network }
     }
 
     pub(super) async fn verify_audio(&self, step: &str) {

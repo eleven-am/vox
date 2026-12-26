@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use pondsocket::{Channel, Event, EventContext, JoinContext, Transport};
+use pondsocket::{
+    channel::OutgoingHandler, Channel, EventContext, JoinContext, OutgoingContext, Transport,
+};
 use serde_json::{json, Value};
 use tokio::{sync::mpsc, time::timeout};
 use uuid::Uuid;
@@ -13,6 +15,41 @@ use crate::{
     conversation::Error,
     rtc::{error_outcome, protocol, ControlCommand, ControlEvent},
 };
+
+const RTC_EVENT_PREFIX: &str = "vox.rtc.delivery:";
+const RTC_FINAL_PREFIX: &str = "vox.rtc.final:";
+
+pub(super) enum RtcDelivery {
+    Sent,
+    Closed,
+    Failed,
+}
+
+/// Routes RTC events through the recipient worker while keeping their broadcast envelope.
+pub(super) struct RtcOutgoing;
+
+#[async_trait::async_trait]
+impl OutgoingHandler for RtcOutgoing {
+    async fn call(&self, ctx: &mut OutgoingContext) -> pondsocket::Result<()> {
+        let prefix = if ctx.event.event.starts_with(RTC_FINAL_PREFIX) {
+            RTC_FINAL_PREFIX
+        } else {
+            RTC_EVENT_PREFIX
+        };
+        let Some(event) = ctx.event.event.strip_prefix(prefix) else {
+            return Ok(());
+        };
+        ctx.event.event = event.to_owned();
+        ctx.event.action = "BROADCAST".into();
+        ctx.event.recipients.push(ctx.user.id.clone());
+        if prefix == RTC_FINAL_PREFIX {
+            ctx.block();
+            ctx.transport.send_event(ctx.event.clone()).await?;
+            ctx.transport.close().await?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum ChannelKind {
@@ -70,21 +107,29 @@ impl ChannelSocket {
         )
     }
 
-    /// Queues each RTC event directly on the same writer as the close frame.
-    pub(super) async fn send_rtc(&self, id: &str, event: ControlEvent) -> bool {
+    /// Waits for the recipient worker to queue the event on the socket writer.
+    pub(super) async fn send_rtc(&self, id: &str, event: ControlEvent) -> RtcDelivery {
+        let terminal = matches!(event, ControlEvent::SocketReady | ControlEvent::Closed(_));
+        let prefix = if terminal {
+            RTC_FINAL_PREFIX
+        } else {
+            RTC_EVENT_PREFIX
+        };
         let (name, payload) = protocol::outgoing(event, id);
-        let mut frame = Event::new(
-            "BROADCAST",
-            &self.channel.name,
-            Uuid::new_v4().to_string(),
-            name,
-            payload,
-        );
-        frame.recipients.push(self.user().to_owned());
-        matches!(
-            timeout(SEND_TIMEOUT, self.transport.send_event(frame)).await,
-            Ok(Ok(()))
+        let event = format!("{prefix}{name}");
+        let user = self.user().to_owned();
+        let request_id = Uuid::new_v4().to_string();
+        match timeout(
+            SEND_TIMEOUT,
+            self.channel
+                .send_system(&event, payload, &request_id, &[user]),
         )
+        .await
+        {
+            Ok(Ok(())) if terminal => RtcDelivery::Closed,
+            Ok(Ok(())) => RtcDelivery::Sent,
+            _ => RtcDelivery::Failed,
+        }
     }
 
     pub(super) async fn close(&self) {
@@ -164,6 +209,81 @@ fn command_error(error: &Error) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use pondsocket::{
+        channel::{ChannelConfig, OutgoingRegistration},
+        MemoryTransport,
+    };
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct BlockEarlierReply {
+        entered: Notify,
+        release: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl OutgoingHandler for BlockEarlierReply {
+        async fn call(&self, ctx: &mut OutgoingContext) -> pondsocket::Result<()> {
+            if ctx.event.event == "error" {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            RtcOutgoing.call(ctx).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_terminal_rtc_event_cannot_overtake_a_queued_channel_reply() {
+        let earlier = Arc::new(BlockEarlierReply::default());
+        let channel = Channel::new(ChannelConfig {
+            name: "/rtc/test".into(),
+            endpoint_path: "/".into(),
+            options: Default::default(),
+            pubsub: None,
+            event_handlers: Vec::new(),
+            outgoing_handlers: vec![OutgoingRegistration {
+                pattern: "*".into(),
+                handler: earlier.clone(),
+            }],
+            leave_handler: None,
+            lobby: Default::default(),
+        });
+        channel.start().await.unwrap();
+        let transport = Arc::new(MemoryTransport::new("browser", Default::default()));
+        channel.add_user(transport.clone()).await.unwrap();
+        let socket = ChannelSocket {
+            channel: channel.clone(),
+            transport: transport.clone(),
+        };
+        let reply = tokio::spawn(async move {
+            channel
+                .send_system("error", json!({}), "request", &["browser".into()])
+                .await
+                .unwrap();
+        });
+        earlier.entered.notified().await;
+        let terminal = socket.send_rtc("test", ControlEvent::Closed("finished".into()));
+        tokio::pin!(terminal);
+        assert!(futures_util::poll!(&mut terminal).is_pending());
+        assert!(transport.is_active().await);
+        earlier.release.notify_one();
+
+        reply.await.unwrap();
+        assert!(matches!(terminal.await, RtcDelivery::Closed));
+        assert!(!transport.is_active().await);
+        let first = transport.recv().await.unwrap();
+        let last = transport.recv().await.unwrap();
+        assert_eq!(
+            (first.action.as_str(), first.event.as_str()),
+            ("SYSTEM", "error")
+        );
+        assert_eq!(
+            (last.action.as_str(), last.event.as_str()),
+            ("BROADCAST", "rtc.session.closed")
+        );
+        socket.channel.close().await.unwrap();
+    }
 
     #[test]
     fn a_command_for_a_closed_session_reports_the_session_failed() {

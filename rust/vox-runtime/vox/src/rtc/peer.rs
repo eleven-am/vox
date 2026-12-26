@@ -170,6 +170,27 @@ impl Peer {
         })
     }
 
+    #[cfg(test)]
+    pub(in crate::rtc) async fn idle_for_test(
+        events: mpsc::Sender<PeerEvent>,
+        generation: u64,
+    ) -> Self {
+        Self::build(
+            PeerSetup {
+                generation: Some(generation),
+                ice: Vec::new(),
+                network: Network {
+                    udp: SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+                    trace_negotiation: false,
+                },
+                events,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
     /// Adds a remote ICE candidate; candidates for a transport the BUNDLE
     /// answer dropped are ignored, as is the end-of-candidates marker.
     pub(super) async fn add_candidate(

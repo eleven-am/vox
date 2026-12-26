@@ -1,12 +1,18 @@
 //! Updates session transport state from typed WebRTC callbacks.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
+
+use tokio::time::Instant;
 
 use webrtc::peer_connection::RTCIceConnectionState;
 
 use crate::rtc::{media::Playout, peer::PeerEvent, ControlEvent};
 
 use super::{super::browser::Browser, Connection, Media, Path};
+
+/// The loss reason used when the retained peer's ICE path cannot carry control.
+pub(in crate::rtc::session) const OLD_ICE_PATH_LOST: &str = "Old RTC ICE path lost";
+pub(in crate::rtc::session) const ICE_DISCONNECT_GRACE: Duration = Duration::from_secs(1);
 
 /// How a peer callback changes the session or what it publishes.
 pub(in crate::rtc::session) enum PeerUpdate {
@@ -20,10 +26,10 @@ pub(in crate::rtc::session) enum PeerUpdate {
 }
 
 impl PeerUpdate {
-    /// Whether the peer can no longer carry control during a replacement.
+    /// The loss reason if this update leaves the peer unable to carry control.
     pub(in crate::rtc::session) fn path_loss(&self) -> Option<&'static str> {
         match self {
-            Self::PathLost { failure, .. } => Some(failure.unwrap_or("Old RTC ICE path lost")),
+            Self::PathLost { failure, .. } => Some(failure.unwrap_or(OLD_ICE_PATH_LOST)),
             Self::Ended(reason) => Some(reason),
             _ => None,
         }
@@ -98,9 +104,15 @@ impl Connection {
             generation,
         };
         match state {
-            RTCIceConnectionState::Disconnected
-            | RTCIceConnectionState::Failed
-            | RTCIceConnectionState::Closed => {
+            RTCIceConnectionState::Disconnected => {
+                if self.path == Path::Connected {
+                    self.path = Path::Disconnecting {
+                        deadline: Instant::now() + ICE_DISCONNECT_GRACE,
+                    };
+                }
+                PeerUpdate::Report(report)
+            }
+            RTCIceConnectionState::Failed | RTCIceConnectionState::Closed => {
                 self.lose_path();
                 PeerUpdate::PathLost {
                     report,
@@ -108,41 +120,15 @@ impl Connection {
                 }
             }
             RTCIceConnectionState::Connected | RTCIceConnectionState::Completed => {
-                if matches!(self.path, Path::Interrupted | Path::Restarting) {
+                if matches!(
+                    self.path,
+                    Path::Disconnecting { .. } | Path::Interrupted | Path::Restarting
+                ) {
                     self.path = Path::Connected;
                 }
                 PeerUpdate::Report(report)
             }
             _ => PeerUpdate::Report(report),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::rtc::{
-        pond::ChannelSocket,
-        session::route::{PriorPath, SocketControl, SocketPhase},
-    };
-    use tokio::time::Instant;
-
-    #[tokio::test(start_paused = true)]
-    async fn old_peer_ice_loss_allows_a_rescue_join_during_replacement() {
-        let mut old = Connection {
-            path: Path::Connected,
-            ..Connection::new()
-        };
-        let route = SocketControl::new(ChannelSocket::for_test("setup"));
-        route.handoff();
-        route.detach("setup");
-        route.in_band_restart();
-        assert!(matches!(route.phase(), SocketPhase::InBandRestart { .. }));
-
-        let loss = old.ice_state(RTCIceConnectionState::Disconnected, Some(1));
-        assert!(loss.path_loss().is_some());
-        assert!(!old.is_connected());
-        route.restore_after_replacement(PriorPath::Lost);
-        assert!(route.reserve(ChannelSocket::for_test("rescue"), Instant::now()));
     }
 }
