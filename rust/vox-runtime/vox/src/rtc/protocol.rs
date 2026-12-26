@@ -14,6 +14,7 @@ mod session_update;
 use serde::Deserialize;
 use serde_json::Value;
 
+pub(in crate::rtc) use self::events::{CONTROL_READY, SESSION_CLOSED};
 pub(super) use self::{
     commands::browser_command,
     events::{native_event, outgoing},

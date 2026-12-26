@@ -16,6 +16,8 @@ use crate::{
     },
 };
 
+const COMMAND_CAPACITY: usize = 8;
+
 /// The session's conversation task, its command and event queues, and the
 /// flags of the last `session.update` that `session.configured` reports.
 pub(super) struct ConversationLink {
@@ -44,6 +46,13 @@ impl ConversationLink {
             speech_context: false,
             word_timestamps: false,
         }
+    }
+
+    /// Installs the bounded command queue and returns its conversation end.
+    fn open_input(&mut self) -> mpsc::Receiver<Option<Command>> {
+        let (input, commands) = mpsc::channel(COMMAND_CAPACITY);
+        self.input = Some(input);
+        commands
     }
 
     /// The conversation's command queue, once it is open.
@@ -81,18 +90,11 @@ impl ConversationLink {
             let playout: Arc<dyn conversation::OutputPlayout> = playout.clone();
             playout
         });
-        let (input, commands) = mpsc::channel(8);
+        let commands = self.open_input();
         let (output, events) = mpsc::channel(8);
-        self.input = Some(input);
         self.events = events;
-        self.task.spawn(conversation::run(
-            rtc.vox.clone(),
-            rtc.smart_turn.clone(),
-            update,
-            commands,
-            output,
-            playout,
-        ));
+        self.task
+            .spawn(rtc.engine.clone().run(update, commands, output, playout));
     }
 
     /// The `session.configured` event for the conversation's `session.created`.
@@ -128,18 +130,6 @@ impl ConversationLink {
     pub(super) fn abort(&mut self) {
         self.task.abort_all();
     }
-}
-
-/// Reserves room in the conversation's command queue.
-pub(super) async fn reserve_conversation(
-    input: Option<&mpsc::Sender<Option<Command>>>,
-) -> Result<mpsc::Permit<'_, Option<Command>>, Error> {
-    let input =
-        input.ok_or_else(|| Error::Internal("RTC conversation input unavailable".into()))?;
-    input
-        .reserve()
-        .await
-        .map_err(|_| Error::Closed("RTC conversation closed".into()))
 }
 
 /// Sets the audio rate of the browser's microphone track, leaving model and

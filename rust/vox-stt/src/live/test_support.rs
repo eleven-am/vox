@@ -11,9 +11,13 @@ use super::{
 use crate::{parakeet::Recognition, scheduler::Scheduler, Limits, Result, TranscriptSegment};
 
 pub(super) fn segmenter(mode: LiveMode) -> Segmenter {
+    silero().segmenter(mode).unwrap()
+}
+
+pub(super) fn silero() -> Silero {
     let model = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../src/vox/streaming/assets/silero_vad.onnx");
-    Silero::load(&model).unwrap().segmenter(mode).unwrap()
+    Silero::load(&model).unwrap()
 }
 
 pub(super) fn gated_recording_of_decodes() -> (

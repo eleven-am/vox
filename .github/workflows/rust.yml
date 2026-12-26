@@ -132,6 +132,8 @@ jobs:
           persist-credentials: false
       - name: Test and build the combined Rust Vox image for Linux
         run: docker build --platform linux/amd64 --tag vox-rust:ci --file rust/Dockerfile .
+      - name: Run CPU-only RTC loopback acceptance
+        run: docker build --platform linux/amd64 --target rtc-loopback-test --output type=cacheonly --file rust/Dockerfile .
       - name: Verify the speech encoding tools in the serving image
         run: |
           for spec in "libmp3lame mp3" "flac flac" "libopus ogg"; do

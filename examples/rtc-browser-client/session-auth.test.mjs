@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createBackendSession, createLocalSession, openRtcSocket } from "./session-auth.mjs";
+import { createBackendSession, createLocalSession, openRtcSocket, rescueSocketToken } from "./session-auth.mjs";
 
 globalThis.window = { location: { origin: "https://app.example" } };
 globalThis.WebSocket ??= function () {};
@@ -12,6 +12,7 @@ test("the app backend supplies the socket destination and a separate credential"
     assert.equal(request.credentials, "same-origin");
     assert.equal(request.redirect, "error");
     assert.equal(request.cache, "no-store");
+    assert.ok(request.signal instanceof AbortSignal);
     assert.equal(request.headers.authorization, undefined);
     return Response.json({
       session_id: "rtc_fixture",
@@ -20,7 +21,7 @@ test("the app backend supplies the socket destination and a separate credential"
       ice_servers: []
     });
   });
-  const result = await createBackendSession("/api/vox/rtc");
+  const result = await createBackendSession("/api/vox/rtc", 500);
   assert.deepEqual(result, {
     session: { session_id: "rtc_fixture", ice_servers: [] },
     socketToken: "opaque-token",
@@ -44,9 +45,10 @@ test("an open loopback session does not need a credential", async (t) => {
     assert.equal(url.href, "http://127.0.0.1:11435/v1/rtc/sessions");
     assert.equal(request.credentials, "omit");
     assert.equal(request.cache, "no-store");
+    assert.ok(request.signal instanceof AbortSignal);
     return Response.json({ session_id: "rtc_fixture", ice_servers: [] });
   });
-  assert.deepEqual(await createLocalSession("http://127.0.0.1:11435"), {
+  assert.deepEqual(await createLocalSession("http://127.0.0.1:11435", 500), {
     session: { session_id: "rtc_fixture", ice_servers: [] },
     socketToken: null,
     socketUrl: "ws://127.0.0.1:11435/v1/socket"
@@ -92,4 +94,25 @@ test("a failed WebSocket constructor preserves the cause", (t) => {
     () => openRtcSocket("wss://vox.example/v1/socket", "opaque-token"),
     (error) => error.message === "Could not open the Vox control socket" && error.cause === cause
   );
+});
+
+test("rescue requests a new credential for the existing session on each attempt", async (t) => {
+  let attempts = 0;
+  t.mock.method(globalThis, "fetch", async (url, request) => {
+    assert.equal(url.href, "https://app.example/api/vox/rtc");
+    assert.deepEqual(JSON.parse(request.body), { session_id: "rtc_fixture" });
+    assert.equal(request.credentials, "same-origin");
+    assert.equal(request.cache, "no-store");
+    assert.ok(request.signal instanceof AbortSignal);
+    attempts += 1;
+    return Response.json({ socket_token: `opaque-${attempts}` });
+  });
+  assert.equal(await rescueSocketToken("/api/vox/rtc", "rtc_fixture", 500), "opaque-1");
+  assert.equal(await rescueSocketToken("/api/vox/rtc", "rtc_fixture", 500), "opaque-2");
+  assert.equal(attempts, 2);
+});
+
+test("an open loopback call needs no credential for rescue", async (t) => {
+  t.mock.method(globalThis, "fetch", () => assert.fail("unexpected credential request"));
+  assert.equal(await rescueSocketToken("", "rtc_fixture", 500), null);
 });

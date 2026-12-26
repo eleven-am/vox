@@ -2,6 +2,7 @@
 
 mod bundle;
 mod echo;
+mod engine;
 mod grpc;
 mod ice;
 mod media;
@@ -18,7 +19,12 @@ use vox_stt::SmartTurn;
 use webrtc::peer_connection::RTCIceCandidateInit;
 
 pub use self::ice::{Ice, TurnAuth};
-use self::{peer::Network, protocol::ApplicationEvent, registry::Registry};
+use self::{
+    peer::Network,
+    protocol::ApplicationEvent,
+    registry::Registry,
+    session::route::{SocketControl, SocketPhase},
+};
 use crate::{
     access::{Access, Owner},
     conversation::Error,
@@ -45,6 +51,7 @@ enum ControlCommand {
 
 enum ControlEvent {
     Attached,
+    SocketReady(Option<u64>),
     Answer {
         answer: wire::RtcSessionDescription,
         generation: Option<u64>,
@@ -130,6 +137,11 @@ fn recoverable_code(error: &Error) -> &'static str {
     }
 }
 
+/// WebRTC data channel label for in-band RTC signaling.
+pub const CONTROL_LABEL: &str = "vox-control";
+/// WebSocket subprotocol for Vox's PondSocket control endpoint.
+pub const SOCKET_PROTOCOL: &str = "vox.v1";
+
 /// Network settings for RTC sessions.
 pub struct Settings {
     /// UDP address server peers bind for media.
@@ -142,8 +154,7 @@ pub struct Settings {
 
 /// WebRTC and PCM conversation sessions, controlled over PondSocket or gRPC.
 pub struct Rtc {
-    vox: Arc<Vox>,
-    smart_turn: SmartTurn,
+    engine: Arc<dyn engine::Engine>,
     registry: Registry,
     network: Network,
 }
@@ -154,8 +165,7 @@ impl Rtc {
     pub fn new(vox: Arc<Vox>, smart_turn: SmartTurn, settings: Settings) -> io::Result<Arc<Self>> {
         settings.ice.check()?;
         Ok(Arc::new(Self {
-            vox,
-            smart_turn,
+            engine: Arc::new(engine::Speech { vox, smart_turn }),
             network: Network {
                 udp: settings.udp,
                 trace_negotiation: settings.trace_negotiation,
@@ -178,19 +188,37 @@ impl Rtc {
     }
 
     fn attach(self: &Arc<Self>, id: &str, control: Control, owner: &Owner) -> Result<Call, Error> {
-        Ok(self.start(id, self.registry.attach(id, control, owner)?))
+        Ok(self.start_session(id, self.registry.attach(id, control, owner)?, None))
     }
 
-    fn start(self: &Arc<Self>, id: &str, attachment: registry::Attachment) -> Call {
+    /// Attaches the creator's initial PondSocket and shares its rescue state with the session.
+    fn attach_pond(
+        self: &Arc<Self>,
+        id: &str,
+        owner: &Owner,
+        control: SocketControl,
+    ) -> Result<Call, Error> {
+        let attachment = self.registry.attach(id, Control::PondSocket, owner)?;
+        Ok(self.start_session(id, attachment, Some(control)))
+    }
+
+    /// Spawns one session with its attachment and its command and event queues.
+    fn start_session(
+        self: &Arc<Self>,
+        id: &str,
+        attachment: registry::Attachment,
+        route: Option<SocketControl>,
+    ) -> Call {
         let (commands, input) = mpsc::channel(16);
         let (output, events) = mpsc::channel(32);
-        tokio::spawn(session::run(
-            self.clone(),
-            id.to_owned(),
+        tokio::spawn(session::run(session::Launch {
+            rtc: self.clone(),
+            id: id.to_owned(),
             attachment,
-            input,
+            commands: input,
             output,
-        ));
+            route,
+        }));
         Call { commands, events }
     }
 }

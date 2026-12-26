@@ -129,11 +129,69 @@ memory. Every generated negotiation carries a generation number; candidates,
 completion markers, descriptions, media callbacks, and close callbacks from an
 older generation are ignored after a restart.
 
+### Data-channel call control and rescue
+
+The browser example opens a dedicated setup WebSocket and negotiates the
+`vox-control` data channel. After both WebRTC and that channel connect, Vox
+sends `rtc.control.ready` on both transports and closes the setup WebSocket.
+Each notification carries the offer's `generation` if supplied. Process the
+first matching ready event once. Ignore duplicates, older generations and
+ready events from a retained peer during replacement. Audio continues on
+the established peer. The data channel carries commands and events as
+`{"control":true,"event":"rtc.close","payload":{}}` envelopes. Use it for
+hang-up, conversation commands, late ICE candidates, and `rtc.offer` and
+`rtc.answer` exchanges while the channel is available. Application data
+messages keep their existing `event` and `payload` envelope.
+
+For an in-band ICE restart, offer a replacement `RTCPeerConnection` with
+`restart: true` and a higher generation. The original data channel carries
+the replacement's offer, answer, and ICE candidates. The pinned ICE stack
+clears the selected candidate pair while applying a same-peer restart, so
+it cannot deliver the answer over that peer's data channel. Vox keeps the
+original media running until the replacement connects and receives
+`rtc.control.ready`. If the replacement fails while the original path is
+working, Vox returns control to that path. If the original path fails during
+replacement, Vox abandons the replacement and opens the rescue window immediately.
+
+If ICE or the data channel fails, Vox keeps the call open for a 15-second
+rescue window. Vox and the browser example allow one second for a transient ICE disconnect on
+an established path, including the original path during replacement. ICE failure
+or closure triggers recovery immediately. The browser requests a fresh ISIS
+socket credential from its application backend and joins `/rtc/{session_id}`
+on a new WebSocket. Only the original ISIS subject may join. The browser
+example sends `{"session_id":"rtc_..."}` to its same-origin application backend
+on each attempt. The backend authorizes the session and returns a fresh
+`socket_token`.
+
+A successful join replaces the grace clock with a separate 15-second
+restart deadline. Subsequent attempts share that deadline. Vox does not replay
+WebSocket events emitted before the rescue socket acknowledges its join. Send a new offer
+on the existing peer with `restart: true` and a higher generation. If the
+data channel closed, create a replacement `vox-control` channel on that peer.
+Vox sends `rtc.control.ready` and closes the rescue socket after the ICE path
+and data channel are ready. If the setup or rescue socket closes after
+the answer but before readiness, retry with a fresh socket credential for
+the same call. A setup socket lost before the first offer requires a new
+session. The browser rejoins before waiting for pending WebRTC operations
+on the same peer. Those operations and the ICE restart share the restart
+deadline. If the grace or restart deadline expires, Vox ends the call.
+A hang-up received over the data channel can end the call
+throughout the grace period.
+
+PCM conversations and RTC clients using the existing `vox-events` data
+channel keep their PondSocket control connection.
+
 After signaling, the channel also accepts `session.update`, `response.start`,
 `response.delta`, `response.commit`, `response.cancel`, and `client.event`. It
 emits the conversation events plus `browser.event` for browser data-channel
 payloads. It never emits `response.audio.delta`; assistant audio belongs on the
 direct WebRTC media path.
+
+When the conversation is busy, Vox holds up to 16 more commands in arrival
+order. A command that cannot enter the conversation within two seconds expires.
+Vox reports expiry or a full queue with a recoverable conversation `error`
+(`command_failed`) on the live control path, including after handoff. Hang-up, negotiation, ICE and
+channel events continue while commands wait.
 
 ### Browser-native events
 

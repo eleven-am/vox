@@ -189,4 +189,10 @@ ENV VOX_HTTP_TEST_ASSETS=/opt/vox/models \
 COPY --from=compatibility-test-binary /usr/local/bin/vox-http-audio-test /usr/local/bin/
 ENTRYPOINT ["/usr/local/bin/vox-http-audio-test", "--ignored", "--nocapture"]
 
+FROM test AS rtc-loopback-test
+COPY --from=bundled-models /opt/vox/models/smart-turn.onnx /opt/vox-test/smart-turn.onnx
+RUN VOX_RTC_TEST_SILERO=/usr/local/share/vox-stt/silero_vad.onnx \
+    VOX_RTC_TEST_SMART_TURN=/opt/vox-test/smart-turn.onnx \
+    cargo test -p vox --test rtc_rescue --release --locked --offline -- --ignored --test-threads=1
+
 FROM bundled AS release

@@ -1,9 +1,16 @@
-//! One RTC or PondSocket PCM session: its peer connection, data channel,
-//! conversation and the control events it reports.
+//! Runs one RTC or PondSocket PCM session and relays its conversation events.
 
+mod backlog;
 mod browser;
+mod commands;
 mod conversation_link;
+mod drive;
 mod negotiation;
+mod replacement;
+pub(super) mod route;
+#[cfg(test)]
+mod tests;
+mod transport;
 
 use std::{sync::Arc, time::Duration};
 
@@ -11,206 +18,161 @@ use serde_json::json;
 use tokio::{sync::mpsc, time::timeout};
 
 use self::{
-    browser::{Browser, BrowserChannelEvent},
-    conversation_link::{reserve_conversation, ConversationLink, LinkEvent},
-    negotiation::{Connection, ConnectionEvent},
+    backlog::Backlog,
+    browser::Browser,
+    conversation_link::ConversationLink,
+    negotiation::Connection,
+    replacement::Previous,
+    route::{Handoff, SocketControl, SocketPhase},
 };
 use super::{media::Playout, protocol, registry::Attachment, ControlCommand, ControlEvent, Rtc};
 use crate::{
-    access::Owner,
-    conversation::{self, Error},
-    grpc::wire::{converse_client_message::Msg as Command, converse_server_message::Msg as Event},
+    access::Owner, conversation::Error, grpc::wire::converse_server_message::Msg as Event,
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Runs one attached session until its transport, peer or conversation ends,
-/// then reports `rtc.session.closed`.
-pub(super) async fn run(
-    rtc: Arc<Rtc>,
-    id: String,
-    attachment: Attachment,
-    mut commands: mpsc::Receiver<ControlCommand>,
-    output: mpsc::Sender<ControlEvent>,
-) {
+/// The session's resources, transport, and control queues.
+pub(super) struct Launch {
+    pub(super) rtc: Arc<Rtc>,
+    pub(super) id: String,
+    pub(super) attachment: Attachment,
+    pub(super) commands: mpsc::Receiver<ControlCommand>,
+    pub(super) output: mpsc::Sender<ControlEvent>,
+    pub(super) route: Option<SocketControl>,
+}
+
+/// Runs a session and marks it ended before tearing down its transports.
+pub(super) async fn run(launch: Launch) {
+    let Launch {
+        rtc,
+        id,
+        attachment,
+        mut commands,
+        output,
+        route,
+    } = launch;
     let Attachment {
         permit: _permit,
         browser_events,
         media,
         owner,
     } = attachment;
-    let mut session = Session::new(rtc, id, output, browser_events, media, owner);
-    let close_reason = match session.drive(&mut commands).await {
-        Ok(reason) => reason,
-        Err(status) => {
-            let generation = session.connection.generation();
-            let _ = session
-                .publish(ControlEvent::error(status, false, generation))
-                .await;
-            "session_failed".into()
-        }
+    let mut session = Session {
+        id,
+        output,
+        route,
+        browser_events,
+        media,
+        owner,
+        playout: Arc::default(),
+        connection: Connection::new(),
+        browser: Browser::new(),
+        previous: None,
+        conversation: ConversationLink::new(),
+        backlog: Backlog::default(),
     };
+    let result = session.drive(&rtc, &mut commands).await;
+    let uses_data_channel = session.uses_data_channel();
+    session.end_route();
     session.conversation.abort();
-    session.connection.close().await;
-    let _ = session.publish(ControlEvent::Closed(close_reason)).await;
+    if uses_data_channel {
+        session.teardown_data(result).await;
+    } else {
+        session.teardown_socket(result).await;
+    }
+    session.close_previous().await;
+    session.playout.sender_aborted();
 }
 
-/// One attached session. It coordinates the peer connection, the browser's
-/// data channel and the conversation, which own their own state.
 struct Session {
-    rtc: Arc<Rtc>,
     id: String,
     output: mpsc::Sender<ControlEvent>,
+    route: Option<SocketControl>,
     browser_events: bool,
     media: bool,
     owner: Owner,
     playout: Arc<Playout>,
     connection: Connection,
     browser: Browser,
+    previous: Option<Previous>,
     conversation: ConversationLink,
+    backlog: Backlog,
 }
 
 impl Session {
-    fn new(
-        rtc: Arc<Rtc>,
-        id: String,
-        output: mpsc::Sender<ControlEvent>,
-        browser_events: bool,
-        media: bool,
-        owner: Owner,
-    ) -> Self {
-        Self {
-            rtc,
-            id,
-            output,
-            browser_events,
-            media,
-            owner,
-            playout: Arc::new(Playout::default()),
-            connection: Connection::new(),
-            browser: Browser::new(),
-            conversation: ConversationLink::new(),
+    fn uses_data_channel(&self) -> bool {
+        self.route
+            .as_ref()
+            .is_some_and(|route| route.phase().uses_data_channel())
+    }
+
+    fn recover_path(&self) -> bool {
+        self.route
+            .as_ref()
+            .is_some_and(SocketControl::start_or_continue_recovery)
+    }
+
+    fn end_route(&self) {
+        if let Some(route) = &self.route {
+            route.end();
         }
     }
 
-    async fn drive(
-        &mut self,
-        commands: &mut mpsc::Receiver<ControlCommand>,
-    ) -> Result<String, Error> {
-        if self.media {
-            self.publish(ControlEvent::Attached).await?;
-        }
-        let mut pending = None;
-        let mut browser_writable = tokio::time::interval(Duration::from_millis(20));
-        browser_writable.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            let input = self.conversation.input();
-            tokio::select! {
-                _ = self.output.closed() => return Ok("transport_closed".into()),
-                _ = tokio::time::sleep_until(self.connection.connect_deadline()),
-                    if (self.media && self.connection.awaiting_connection())
-                        || (!self.media && input.is_none()) => {
-                    return Err(Error::Deadline("RTC connection timed out".into()));
-                },
-                command = commands.recv(), if pending.is_none() => match command {
-                    Some(ControlCommand::Close(reason)) => return Ok(if reason.is_empty() { "client_close".into() } else { reason }),
-                    Some(ControlCommand::Conversation(Command::SessionUpdate(update))) if input.is_none() => {
-                        self.conversation.open(&self.rtc, update, self.media, &self.playout);
-                    }
-                    Some(ControlCommand::Conversation(Command::SessionUpdate(update))) if input.is_some() => {
-                        pending = Some(Command::SessionUpdate(self.conversation.update(update, self.media)));
-                    }
-                    Some(ControlCommand::Conversation(command)) if input.is_some() => pending = Some(command),
-                    Some(ControlCommand::Conversation(command)) => {
-                        let generation = conversation::command_generation(&command);
-                        let error = conversation::command_error("command_invalid", "Send session.update first", generation);
-                        self.publish_conversation(error).await?;
-                    }
-                    Some(command) => {
-                        let generation = command.generation().or(self.connection.generation());
-                        if let Err(error) = self.command(command).await {
-                            self.publish(ControlEvent::error(error, true, generation)).await?;
-                        }
-                    }
-                    None => return Ok("transport_closed".into()),
-                },
-                event = self.connection.next_event(pending.is_none()) => match event {
-                    ConnectionEvent::Peer(event) => {
-                        let closed = self.connection.peer_event(event, &mut self.browser, &self.playout, &self.output).await?;
-                        if let Some(reason) = closed {
-                            self.publish(ControlEvent::Disconnected(reason.into())).await?;
-                            return Ok(reason.into());
-                        }
-                    }
-                    ConnectionEvent::Microphone(audio) => {
-                        if input.is_some() {
-                            pending = Some(audio);
-                        }
-                    }
-                    ConnectionEvent::MediaStopped(result) => result?,
-                },
-                Some(message) = self.browser.next_event() => match message {
-                    BrowserChannelEvent::Open => self.browser.opened().await?,
-                    BrowserChannelEvent::Message(event) => self.publish(ControlEvent::FromBrowser(event)).await?,
-                    BrowserChannelEvent::Closed => {
-                        self.publish(ControlEvent::Disconnected("data_channel_closed".into())).await?;
-                        return Ok("data_channel_closed".into());
-                    }
-                },
-                _ = browser_writable.tick(), if self.browser.has_backlog() => self.browser.flush().await?,
-                event = self.conversation.next_event() => match event {
-                    LinkEvent::Event(event) => self.conversation_event(*event).await?,
-                    LinkEvent::Ended(result) => {
-                        result?;
-                        while let Some(event) = self.conversation.queued_event() {
-                            self.conversation_event(event).await?;
-                        }
-                        return Ok("conversation_closed".into());
-                    }
-                },
-                permit = reserve_conversation(input.as_ref()), if pending.is_some() => {
-                    permit?.send(pending.take());
-                },
-            }
+    fn record_socket_offer(&self) {
+        if let Some(route) = &self.route {
+            route.offered();
         }
     }
 
-    async fn command(&mut self, command: ControlCommand) -> Result<(), Error> {
-        match command {
-            ControlCommand::Offer(offer) => {
-                self.connection
-                    .offer(
-                        &self.rtc,
-                        offer,
-                        &mut self.browser,
-                        &self.playout,
-                        &self.output,
-                        &self.owner,
-                    )
-                    .await
-            }
-            ControlCommand::Candidate {
-                candidate,
-                generation,
-            } => self.connection.candidate(candidate, generation).await,
-            ControlCommand::ToBrowser(event) if event.valid() => {
-                self.browser.queue(&event)?;
-                self.browser.flush().await
-            }
-            ControlCommand::ToBrowser(_) => {
-                Err(Error::Invalid("Invalid browser event name".into()))
-            }
-            ControlCommand::Conversation(_) => Err(Error::Internal(
-                "RTC conversation command was not routed".into(),
-            )),
-            ControlCommand::Close(_) => Err(Error::Internal("RTC close was not routed".into())),
+    fn start_replacement(&self) {
+        if let Some(route) = &self.route {
+            route.in_band_restart();
         }
     }
 
-    /// Routes one conversation event: `session.created` as
-    /// `session.configured`, reply audio to the playout of a media session,
-    /// and every other event to the control channel.
+    async fn handoff(&mut self) -> Result<(), Error> {
+        if !self.connection.is_connected() || !self.browser.controls_rtc() {
+            return Ok(());
+        }
+        let handoff = self
+            .route
+            .as_ref()
+            .map_or(Handoff::None, SocketControl::handoff);
+        if handoff == Handoff::None {
+            return Ok(());
+        }
+        let (event, payload) = protocol::outgoing(
+            ControlEvent::SocketReady(self.connection.generation()),
+            &self.id,
+        );
+        if let Err(error) = self.browser.control(event, payload).await {
+            if self.previous.is_some() {
+                self.rollback_replacement("Replacement control channel could not send ready")
+                    .await;
+                return Ok(());
+            }
+            if self.recover_path() {
+                self.browser.retire().await;
+                if let Some(route) = &self.route {
+                    route.release_failed_handoff().await;
+                }
+                return Ok(());
+            }
+            return Err(error);
+        }
+        if self.previous.is_some() {
+            self.stop_previous_media().await;
+            self.connection.activate(&self.playout);
+        }
+        if handoff == Handoff::Socket {
+            self.publish_socket(ControlEvent::SocketReady(self.connection.generation()))
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn conversation_event(&mut self, event: Event) -> Result<(), Error> {
         if let Event::SessionCreated(session) = event {
             return self.publish(self.conversation.configured(session)).await;
@@ -229,10 +191,8 @@ impl Session {
         }
     }
 
-    /// Publishes a conversation event on the control channel, mirroring the
-    /// browser-facing ones onto the data channel when enabled.
-    async fn publish_conversation(&self, event: Event) -> Result<(), Error> {
-        if self.browser_events {
+    async fn publish_conversation(&mut self, event: Event) -> Result<(), Error> {
+        if self.browser_events && !self.uses_data_channel() {
             if let Some(event) = protocol::native_event(&event, &self.id) {
                 self.browser.mirror(&json!(event).to_string()).await;
             }
@@ -240,13 +200,90 @@ impl Session {
         self.publish(ControlEvent::Conversation(event)).await
     }
 
-    async fn publish(&self, event: ControlEvent) -> Result<(), Error> {
+    async fn publish(&mut self, event: ControlEvent) -> Result<(), Error> {
+        if self.uses_data_channel() {
+            self.publish_data_or_recover(event).await;
+            Ok(())
+        } else {
+            self.publish_socket(event).await
+        }
+    }
+
+    /// The retained path carries control and application events until handoff.
+    fn control_browser(&mut self) -> &mut Browser {
+        self.previous
+            .as_mut()
+            .map_or(&mut self.browser, |prior| &mut prior.browser)
+    }
+
+    async fn publish_data(&mut self, event: ControlEvent) -> Result<(), Error> {
+        let (event, payload) = protocol::outgoing(event, &self.id);
+        self.control_browser().control(event, payload).await
+    }
+
+    async fn publish_socket(&self, event: ControlEvent) -> Result<(), Error> {
         send(&self.output, event).await
+    }
+
+    async fn publish_data_or_recover(&mut self, event: ControlEvent) {
+        if self.publish_data(event).await.is_ok() {
+            return;
+        }
+        if self.previous.is_some() {
+            self.lose_previous_path("Old RTC control channel could not send")
+                .await;
+        } else {
+            self.recover_path();
+        }
+    }
+
+    async fn teardown_data(&mut self, result: Result<String, Error>) {
+        let TerminalEvents { error, closed } = self.terminal_events(result);
+        if let Some(error) = error {
+            let _ = self.publish_data(error).await;
+        }
+        let _ = self.publish_data(closed).await;
+        self.connection.close().await;
+    }
+
+    async fn teardown_socket(&mut self, result: Result<String, Error>) {
+        let TerminalEvents { error, closed } = self.terminal_events(result);
+        if let Some(error) = error {
+            let _ = self.publish_socket(error).await;
+        }
+        self.connection.close().await;
+        let _ = self.publish_socket(closed).await;
+    }
+
+    fn terminal_events(&self, result: Result<String, Error>) -> TerminalEvents {
+        match result {
+            Ok(reason) => TerminalEvents {
+                error: None,
+                closed: ControlEvent::Closed(reason),
+            },
+            Err(error) => TerminalEvents {
+                error: Some(ControlEvent::error(
+                    error,
+                    false,
+                    self.connection.generation(),
+                )),
+                closed: ControlEvent::Closed("session_failed".into()),
+            },
+        }
+    }
+
+    fn phase(&self) -> SocketPhase {
+        self.route
+            .as_ref()
+            .map_or(SocketPhase::Setup, SocketControl::phase)
     }
 }
 
-/// Sends `event` on a session queue, failing when it stalls for two seconds
-/// or closes.
+struct TerminalEvents {
+    error: Option<ControlEvent>,
+    closed: ControlEvent,
+}
+
 async fn send<T>(output: &mpsc::Sender<T>, event: T) -> Result<(), Error> {
     timeout(IO_TIMEOUT, output.send(event))
         .await

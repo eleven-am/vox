@@ -24,7 +24,7 @@ const AUDIENCE: &str = "https://vox.test";
 #[allow(dead_code, reason = "only HTTP audio acceptance batches assertions")]
 const SUBPROCESS_ASSERTION_TTL: Duration = Duration::from_secs(5 * 60);
 
-struct Isis {
+pub(crate) struct Isis {
     issuer: FakeIssuer,
     access: Access,
 }
@@ -35,28 +35,60 @@ fn installed() -> &'static Isis {
     ISIS.get().expect("install the fake ISIS first")
 }
 
+impl Isis {
+    /// A fake gateway for one instance of Vox.
+    pub(crate) async fn new() -> Self {
+        let issuer = FakeIssuer::new().unwrap();
+        let admission = Admission {
+            audience: AUDIENCE.to_owned(),
+            trusted_proxies: Vec::new(),
+        };
+        let access = Access::with_issuer(
+            issuer.issuer(IssuerOptions::new()).await.unwrap(),
+            &admission,
+        )
+        .unwrap();
+        Self { issuer, access }
+    }
+
+    /// The access configuration matching this gateway's signing key.
+    pub(crate) fn access(&self) -> Access {
+        self.access.clone()
+    }
+
+    /// An assertion for the supplied user's or service's request.
+    pub(crate) fn assertion(&self, caller: &Caller, method: &str, target: &str) -> String {
+        self.issuer
+            .assertion_bound_to(AUDIENCE, caller, method, &public_url(target))
+            .unwrap()
+    }
+
+    /// Mints the deadline-free assertion an exchanged service socket token produces.
+    #[allow(dead_code, reason = "only RTC rescue exercises a service socket token")]
+    pub(crate) fn service_assertion(
+        &self,
+        subject: &str,
+        scope: &str,
+        method: &str,
+        target: &str,
+    ) -> String {
+        let mut caller = Caller::new(subject, SubjectKind::Service, Credential::Oauth);
+        caller.scopes.push(scope.to_owned());
+        self.assertion(&caller, method, target)
+    }
+}
+
 /// Starts the fake ISIS the acceptance run authenticates against; later
 /// calls keep the one already running.
 pub(crate) async fn install() {
-    if ISIS.get().is_some() {
-        return;
+    if ISIS.get().is_none() {
+        let _ = ISIS.set(Isis::new().await);
     }
-    let issuer = FakeIssuer::new().unwrap();
-    let admission = Admission {
-        audience: AUDIENCE.to_owned(),
-        trusted_proxies: Vec::new(),
-    };
-    let access = Access::with_issuer(
-        issuer.issuer(IssuerOptions::new()).await.unwrap(),
-        &admission,
-    )
-    .unwrap();
-    let _ = ISIS.set(Isis { issuer, access });
 }
 
 /// The access every listener of the run admits callers through.
 pub(crate) fn access() -> Access {
-    installed().access.clone()
+    installed().access()
 }
 
 /// A caller holding every Vox scope, whose credential lasts an hour.
@@ -77,10 +109,7 @@ fn public_url(target: &str) -> String {
 
 /// A fresh assertion for one request to the acceptance server.
 fn assertion(method: &str, target: &str) -> String {
-    installed()
-        .issuer
-        .assertion_bound_to(AUDIENCE, &acceptance_caller(), method, &public_url(target))
-        .unwrap()
+    installed().assertion(&acceptance_caller(), method, target)
 }
 
 /// Fresh assertions for a subprocess making several requests in order.

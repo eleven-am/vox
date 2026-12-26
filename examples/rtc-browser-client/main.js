@@ -8,7 +8,7 @@ import { log, setStatus } from "./log.js";
 import { applyPreset, markCustomPreset, replaceMicStream, setExperimentalControlState } from "./microphone.js";
 import { applyOutputDevice, attachAssistantAudio, clearAssistantAudio } from "./playout.js";
 import { session } from "./session.js";
-import { sendControlMessage } from "./signalling.js";
+import { hasControl, sendControlMessage } from "./signalling.js";
 
 function parseClientEventEnvelope() {
   const parsed = JSON.parse(clientEventPayload.value);
@@ -23,8 +23,9 @@ function parseClientEventEnvelope() {
     payload: Object.prototype.hasOwnProperty.call(parsed, "payload") ? parsed.payload : null
   };
 }
-connectBtn.addEventListener("click", () => connect().catch((error) => {
+connectBtn.addEventListener("click", () => connect().catch(async (error) => {
   log("error", { message: error.message });
+  await disconnect().catch((cleanupError) => log("error", { message: cleanupError.message }));
   connectBtn.disabled = false;
 }));
 disconnectBtn.addEventListener("click", () => disconnect().catch((error) => log("error", { message: error.message })));
@@ -46,7 +47,7 @@ turnDetectorInput.addEventListener("change", () => {
   turnPreviewsInput.checked = rust;
 });
 sendTextBtn.addEventListener("click", () => {
-  if (!session.controlJoined) return;
+  if (!hasControl()) return;
   clearAssistantAudio();
   attachAssistantAudio();
   setStatus(playbackStateEl, "requested");
@@ -56,12 +57,12 @@ sendTextBtn.addEventListener("click", () => {
   sendControlMessage("response.commit");
 });
 cancelBtn.addEventListener("click", () => {
-  if (session.controlJoined) {
+  if (hasControl()) {
     sendControlMessage("response.cancel");
   }
 });
 sendControlEventBtn.addEventListener("click", () => {
-  if (!session.controlJoined) return;
+  if (!hasControl()) return;
   try {
     const envelope = parseClientEventEnvelope();
     sendControlMessage("client.event", {
