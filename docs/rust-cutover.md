@@ -80,7 +80,9 @@ live state before scheduling.
    before starting each test. A previous concurrent run exhausted GPU memory.
 3. Run the three acceptance images as one-shot jobs, one at a time, requesting
    one NVIDIA GPU with the cluster's confirmed NVIDIA runtime class.
-   Use a disposable store and retain logs.
+   Use a disposable store and retain logs. Record each Job name in namespace
+   `vox` for this window. Confirm that each Job completes and its pods stop
+   using the GPU before starting the next Job or the candidate.
 
    | Image target | Job arguments and fixtures |
    | --- | --- |
@@ -95,8 +97,14 @@ live state before scheduling.
    [comparison probe](../experiments/speech-cuda/vox-compare/README.md#wire-contract-probe)
    with the same public recording and reference as the pinned Python
    baseline. Check model and voice discovery, transcription formats,
-   Kokoro and Chatterbox output, and a real RTC call through the current
-   client SDK. After setup hands control to the data channel, interrupt
+   and synthesis with both Kokoro and Chatterbox.
+5. Run isolated copies of every proposed caller and browser backend,
+   including Readable and Ferret, against the protected candidate route.
+   Use the exact client and SDK builds proposed for production with their
+   intended ISIS grants and browser origins. Record each version and its
+   results for every supported flow, including recognition, language changes,
+   voice selection and speech playback. Require a real call and rescue for
+   each RTC client. After setup hands control to the data channel, interrupt
    the media path long enough to trigger rescue. Restore connectivity within
    the 15-second grace period. Verify that the backend issues a fresh
    single-use socket credential for the same caller and session, the socket
@@ -105,7 +113,7 @@ live state before scheduling.
    ends the call. A new session or an unprotected socket fails this check.
    Verify saved voices by playback, exercise interruptions and
    mixed load, and record latency and peak GPU memory.
-5. Present the results and any parity exceptions to Roy. An incomplete
+6. Present the results and any parity exceptions to Roy. An incomplete
    GPU run, broken user flow, or unaccepted behavior difference holds cutover.
    If acceptance fails or the window closes without approval, follow the
    [full rollback procedure](#4-roll-back), including client restoration,
@@ -113,27 +121,35 @@ live state before scheduling.
 
 ## 3. Switch and verify
 
-1. Apply the reviewed Rust deployment manifest at its intended replica
-   count with `kubectl -n vox apply -f "$RUST_DEPLOYMENT_MANIFEST"` if it
-   is still scaled down. Run `kubectl -n vox rollout status deployment/vox-rust --timeout=10m`
+1. Keep traffic drained and Python scaled to zero. Apply the reviewed
+   production deployment with one Rust replica and the stable ISIS audience
+   using `kubectl -n vox apply -f "$RUST_DEPLOYMENT_MANIFEST"`. Avoid
+   overlapping GPU pods during the rollout. Run `kubectl -n vox rollout status deployment/vox-rust --timeout=10m`
    and check `/health` and `/readyz`.
 2. Apply the reviewed ISIS-fronted route manifests for the stable Vox
    hostname, pointing the HTTP and gRPC backend references to the Rust
    service, with `kubectl -n vox apply -f "$RUST_ROUTE_MANIFESTS"`.
    Check the route conditions for `Accepted` and `ResolvedRefs`.
    Keep the Python deployment at zero replicas during the GPU cutover.
-3. Activate the tested client and backend versions with the stable endpoint,
+3. Activate the exact client and backend versions recorded in step 2.5
+   with the stable endpoint,
    ISIS credential references and socket-token exchange. Restart callers
    that read credentials at startup.
 4. Repeat the authenticated upload, speech, model and voice list, and RTC
-   call on the stable hostname. Monitor response errors, readiness,
+   call from the approved applications on the stable hostname. Roll back on
+   failure. Reopen traffic only after these checks pass. Monitor response errors, readiness,
    model worker restarts, and CUDA OOM during the agreed watch window.
 
 ## 4. Roll back
 
-1. Drain traffic and scale Rust down with
+1. Drain traffic and stop scheduling tests. For each unfinished acceptance
+   Job recorded for this window, set `JOB` to its name and suspend it with
+   `kubectl -n vox patch job "$JOB" --type=merge -p '{"spec":{"suspend":true}}'`.
+   Check `kubectl -n vox get pods -l "job-name=$JOB"` until no pod is
+   pending, running or terminating. Leave suspended Jobs paused.
+   Scale Rust down with
    `kubectl -n vox scale deployment/vox-rust --replicas=0`. Wait for its
-   GPU pod to exit.
+   GPU pod to exit. Verify the GPU has capacity before restoring Python.
 2. Restore `vox-deployment` to its recorded replica count with
    `kubectl -n vox scale deployment/vox-deployment --replicas="$PYTHON_REPLICAS"`.
    Wait with `kubectl -n vox rollout status deployment/vox-deployment --timeout=10m`.
