@@ -66,7 +66,7 @@ async fn the_control_socket_requires_the_gateway_assertion_and_an_allowed_origin
     let isis = FakeIsis::new().await;
     let url = control_socket(isis.access.clone()).await;
     refused(
-        upgrade(&url, Some("vox.v1, isis.socket.fixture"), Some(APP_ORIGIN)),
+        upgrade(&url, Some("vox.v1"), Some(APP_ORIGIN)),
         StatusCode::UNAUTHORIZED,
     )
     .await;

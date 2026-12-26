@@ -523,7 +523,10 @@ base and allow the page’s origin in `VOX_CORS_ORIGINS`. For protected Vox,
 serve the example from the application and set its **Application backend
 path** to a same-origin POST endpoint. That endpoint must return the RTC
 bootstrap fields plus `vox_origin` and the fresh `socket_token`. The
-example opens its WebSocket at that backend-provided origin.
+example opens its WebSocket at that backend-provided origin. If the
+application is served from a different origin, list the application's
+origin in `VOX_CORS_ORIGINS`. Vox returns HTTP 403 for upgrades from a
+separate application origin that is absent from the list.
 
 Check that speaker playback completes without mic speech,
 short interruptions do not clear a response, and real barge-in does. For a

@@ -1,4 +1,4 @@
-//! Layers every HTTP route shares: CORS and the request-ID middleware.
+//! Shared HTTP policy for CORS, WebSocket origins, request IDs, and access logging.
 
 use std::io;
 
@@ -10,11 +10,11 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use super::request_id::{request_id, REQUEST_ID};
 
-/// Wraps `router` with the layers every HTTP route shares: CORS for the
-/// comma-separated `allowed_origins` (none when empty, any for `*`) and the
-/// request-ID and access-log middleware. Fails on an invalid origin; `vox
-/// serve` checks its origins with [`check_cors_origins`] before any listener
-/// binds, and the check here guards library callers.
+/// Applies HTTP CORS, request IDs, and access logging to `router`. Installs
+/// `BrowserOrigins` from the comma-separated `allowed_origins` for guarded
+/// WebSocket upgrades. A wildcard allows any HTTP CORS origin. WebSocket
+/// origin admission uses explicit entries and the server's own origin.
+/// Invalid origin headers are rejected before the router is used.
 pub fn with_request_policy(router: Router, allowed_origins: &str) -> io::Result<Router> {
     let origins = BrowserOrigins(origins(allowed_origins)?);
     let router = match cors(&origins.0) {

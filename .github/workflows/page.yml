@@ -28,8 +28,8 @@ jobs:
           python -B -m unittest discover -s examples -p test_rust_mic_echo.py -v
       - name: Check the browser test client script
         run: |
-          for f in examples/rtc-browser-client/*.js; do
-            module="$RUNNER_TEMP/$(basename "$f" .js).mjs"
+          for f in examples/rtc-browser-client/*.js examples/rtc-browser-client/*.mjs; do
+            module="$RUNNER_TEMP/$(basename "${f%.*}").mjs"
             cp "$f" "$module"
             node --check "$module"
           done

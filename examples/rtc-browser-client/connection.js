@@ -8,16 +8,16 @@ import { log, setStatus, timeline } from "./log.js";
 import { openMicStream, startMicMeter, stopMicMeter, updateMicStatus } from "./microphone.js";
 import { applyOutputDevice, attachAssistantAudio, restoreAssistantAudio } from "./playout.js";
 import { session } from "./session.js";
-import { createRtcSession } from "./session-auth.mjs";
+import { createBackendSession, createLocalSession } from "./session-auth.mjs";
 import { candidateType, closeControlChannel, countSdpCandidates, flushCandidates, openControlChannel, rejectPendingAnswer, sendControlMessage, sendOrQueueCandidate, waitForAnswer } from "./signalling.js";
 import { stopRtcStats } from "./stats.js";
 
 export async function connect() {
   connectBtn.disabled = true;
-  const { session: created, socketUrl, socketToken } = await createRtcSession(
-    httpBaseInput.value.trim(),
-    backendPathInput.value.trim()
-  );
+  const backendPath = backendPathInput.value.trim();
+  const { session: created, socketUrl, socketToken } = backendPath
+    ? await createBackendSession(backendPath)
+    : await createLocalSession(httpBaseInput.value.trim());
   session.sessionId = created.session_id;
   log("session", { session_id: session.sessionId });
   timeline("session", { session_id: session.sessionId });

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createRtcSession, openRtcSocket } from "./session-auth.mjs";
+import { createBackendSession, createLocalSession, openRtcSocket } from "./session-auth.mjs";
 
 globalThis.window = { location: { origin: "https://app.example" } };
 globalThis.WebSocket ??= function () {};
@@ -11,6 +11,7 @@ test("the app backend supplies the socket destination and a separate credential"
     assert.equal(url.href, "https://app.example/api/vox/rtc");
     assert.equal(request.credentials, "same-origin");
     assert.equal(request.redirect, "error");
+    assert.equal(request.cache, "no-store");
     assert.equal(request.headers.authorization, undefined);
     return Response.json({
       session_id: "rtc_fixture",
@@ -19,7 +20,7 @@ test("the app backend supplies the socket destination and a separate credential"
       ice_servers: []
     });
   });
-  const result = await createRtcSession("https://unused.example", "/api/vox/rtc");
+  const result = await createBackendSession("/api/vox/rtc");
   assert.deepEqual(result, {
     session: { session_id: "rtc_fixture", ice_servers: [] },
     socketToken: "opaque-token",
@@ -28,12 +29,12 @@ test("the app backend supplies the socket destination and a separate credential"
 });
 
 test("protected Vox cannot receive a direct browser bootstrap", async () => {
-  await assert.rejects(createRtcSession("https://vox.example", ""), /needs an application backend/);
+  await assert.rejects(createLocalSession("https://vox.example"), /needs an application backend/);
 });
 
 test("the browser only requests credentials from its own application", async () => {
   await assert.rejects(
-    createRtcSession("https://vox.example", "https://other.example/session"),
+    createBackendSession("https://other.example/session"),
     /must be on the page’s origin/
   );
 });
@@ -42,14 +43,38 @@ test("an open loopback session does not need a credential", async (t) => {
   t.mock.method(globalThis, "fetch", async (url, request) => {
     assert.equal(url.href, "http://127.0.0.1:11435/v1/rtc/sessions");
     assert.equal(request.credentials, "omit");
+    assert.equal(request.cache, "no-store");
     return Response.json({ session_id: "rtc_fixture", ice_servers: [] });
   });
-  assert.deepEqual(await createRtcSession("http://127.0.0.1:11435", ""), {
+  assert.deepEqual(await createLocalSession("http://127.0.0.1:11435"), {
     session: { session_id: "rtc_fixture", ice_servers: [] },
     socketToken: null,
     socketUrl: "ws://127.0.0.1:11435/v1/socket"
   });
 });
+
+test("the backend must return a socket token", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    session_id: "rtc_fixture",
+    vox_origin: "https://vox.example"
+  }));
+  await assert.rejects(createBackendSession("/api/vox/rtc"), /did not return a socket token/);
+});
+
+for (const [name, origin, error] of [
+  ["HTTP", "http://vox.example", /must return an HTTPS Vox origin/],
+  ["a path", "https://vox.example/api", /origin without credentials or a path/],
+  ["credentials", "https://user:pass@vox.example", /origin without credentials or a path/]
+]) {
+  test(`the backend cannot supply a Vox origin with ${name}`, async (t) => {
+    t.mock.method(globalThis, "fetch", async () => Response.json({
+      session_id: "rtc_fixture",
+      socket_token: "opaque-token",
+      vox_origin: origin
+    }));
+    await assert.rejects(createBackendSession("/api/vox/rtc"), error);
+  });
+}
 
 test("the upgrade forwards the token only in the subprotocol offer", (t) => {
   const socket = t.mock.method(globalThis, "WebSocket", function () {});
@@ -58,4 +83,13 @@ test("the upgrade forwards the token only in the subprotocol offer", (t) => {
     "wss://vox.example/v1/socket",
     ["vox.v1", "isis.socket.opaque-token"]
   ]);
+});
+
+test("a failed WebSocket constructor preserves the cause", (t) => {
+  const cause = new TypeError("invalid socket options");
+  t.mock.method(globalThis, "WebSocket", function () { throw cause; });
+  assert.throws(
+    () => openRtcSocket("wss://vox.example/v1/socket", "opaque-token"),
+    (error) => error.message === "Could not open the Vox control socket" && error.cause === cause
+  );
 });

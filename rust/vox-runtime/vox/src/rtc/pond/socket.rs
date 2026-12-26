@@ -14,7 +14,8 @@ use super::{api_error, pond_error, socket_owner};
 use crate::access::Principal;
 
 const PROTOCOL: &str = "vox.v1";
-const ISIS_SOCKET_PREFIX: &[u8] = b"isis.socket.";
+const MAX_CONTROL_CONNECTIONS: usize = 64;
+const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 
 #[derive(Clone)]
 pub(super) struct Socket {
@@ -27,8 +28,8 @@ impl Socket {
     pub(super) async fn new() -> io::Result<Self> {
         let pond = PondSocket::new(
             Options {
-                max_connections: 64,
-                max_message_size: 256 * 1024,
+                max_connections: MAX_CONTROL_CONNECTIONS,
+                max_message_size: MAX_MESSAGE_BYTES,
                 ..Default::default()
             },
             None,
@@ -47,17 +48,12 @@ pub(super) async fn upgrade(
     Extension(principal): Extension<Principal>,
     websocket: WebSocketUpgrade,
 ) -> Response {
-    if websocket.requested_protocols().any(|entry| {
-        entry
-            .as_bytes()
-            .get(..ISIS_SOCKET_PREFIX.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(ISIS_SOCKET_PREFIX))
-    }) {
-        return api_error(StatusCode::BAD_REQUEST, "ISIS socket protocol reached Vox");
-    }
     let websocket = websocket.protocols([PROTOCOL]);
     if websocket.selected_protocol().is_none() {
-        return api_error(StatusCode::BAD_REQUEST, "WebSocket must offer vox.v1");
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            &format!("WebSocket must offer {PROTOCOL}"),
+        );
     }
     let (websocket, permit) = match configure_websocket_upgrade(websocket, &socket.endpoint) {
         Ok(configured) => configured,

@@ -44,7 +44,10 @@ async fn send(
     let accepted = || async { StatusCode::NO_CONTENT };
     let router = Router::new()
         .route("/v1/audio/transcriptions", post(accepted))
+        .route("/v1/audio/transcriptions/stream", get(accepted))
+        .route("/v1/audio/stream", get(accepted))
         .route("/v1/audio/speech", post(accepted))
+        .route("/v1/audio/speech/stream", get(accepted))
         .route("/v1/audio/voices", get(accepted).post(accepted))
         .route("/v1/socket", get(accepted))
         .route("/v1/rtc/sessions", post(accepted))
@@ -65,6 +68,38 @@ async fn send(
         status,
         serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
     )
+}
+
+#[tokio::test]
+async fn all_guarded_upgrades_refuse_a_reserved_offer_before_admission() {
+    let isis = FakeIsis::new().await;
+    for (path, scope) in [
+        ("/v1/audio/stream", "vox:transcribe"),
+        ("/v1/audio/transcriptions/stream", "vox:transcribe"),
+        ("/v1/audio/speech/stream", "vox:speak"),
+        ("/v1/socket", "vox:converse"),
+    ] {
+        let caller = FakeIsis::service_caller("app", &[scope]);
+        let headers = [
+            ("upgrade", "WebSocket".to_owned()),
+            ("sec-websocket-protocol", "vox.v1".to_owned()),
+            ("x-isis-assertion", isis.bound(&caller, "GET", path)),
+        ];
+        let mut leftover = headers.to_vec();
+        leftover.push((
+            "sec-websocket-protocol",
+            "other.v1, \tIsIs.SoCkEt.fixture".to_owned(),
+        ));
+        let (status, body) = send(&isis.access, Method::GET, path, &leftover).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(
+            body,
+            serde_json::json!({"detail": "ISIS socket protocol reached Vox"})
+        );
+
+        let (status, _) = send(&isis.access, Method::GET, path, &headers).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{path}");
+    }
 }
 
 #[tokio::test]

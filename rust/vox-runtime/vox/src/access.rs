@@ -44,8 +44,8 @@ impl Access {
         }
     }
 
-    /// The public origin the ISIS gate protects, when ISIS is configured.
-    pub(crate) fn public_origin(&self) -> Option<&str> {
+    /// The ISIS audience, which is the protected public origin when ISIS is configured.
+    pub(crate) fn audience(&self) -> Option<&str> {
         match &*self.mode {
             Mode::Open => None,
             Mode::Isis { audience, .. } => Some(audience),
