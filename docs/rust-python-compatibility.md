@@ -10,7 +10,7 @@ The old server source is available at `1a1d78a` in Git. The shared
 
 | Surface | Rust behavior |
 | --- | --- |
-| HTTP, gRPC, and RTC authorization | Clients present service credentials through ISIS. WebRTC and PCM WebSockets use short-lived socket tickets. Update older SDKs before switching their endpoint. |
+| HTTP, gRPC, and RTC authorization | Clients present service credentials through ISIS. Browser WebRTC and PCM WebSockets use one-time ISIS socket tokens. Service clients send ISIS Bearer credentials on upgrade. Update older SDKs before switching their endpoint. |
 | Transcription | Parakeet provides plain JSON, text, verbose JSON with word and segment timings, streaming, and gRPC. A supplied language hint is echoed. Automatic language labeling and exact Python segment boundaries are not guaranteed. |
 | Synthesis | The bundle provides Kokoro and Chatterbox Turbo, HTTP WAV, MP3, PCM, FLAC and Opus, and gRPC float32 PCM. Validate configured presets and pronunciation in the languages your clients use. |
 | Entity and topic extraction | The legacy text analyzer is retired. Verbose HTTP, streaming and RTC, and gRPC keep their entity and topic fields empty. The gRPC `Annotate` RPC returns an empty response. Speech context remains available independently. |

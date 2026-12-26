@@ -1,12 +1,11 @@
 # Kubernetes cutover card for Roy
 
-**Status** Cutover is on hold for the ISIS release that issues one-time
-WebSocket tokens and the Vox and client updates that use them. The
-retirement branch includes the four scopes, admission-only stream
-checks, and 24-hour TURN credentials. Its image is for local testing.
-Revalidate the runtime settings and client steps below on the final commit,
-then send homelab its tag, digests, commit, and settings. Schedule GPU
-acceptance with Roy before changing the production route.
+**Status** ISIS v0.0.30 and the Rust candidate support one-time WebSocket
+credentials. Cutover still needs the client upgrades to use the protected
+socket and a successful GPU acceptance run. Revalidate the runtime settings
+and client steps on the reviewed release commit, then send homelab the tag,
+digests, commit, and settings. Schedule GPU acceptance with Roy before
+changing the production route.
 
 The December 26 cluster record showed Python v0.2.137 on `vox-deployment`
 and an earlier Rust build on `vox-rust` in namespace `vox`. Confirm the
@@ -47,10 +46,15 @@ live state before scheduling.
    Register one Vox resource at the ISIS origin root with `vox:transcribe`,
    `vox:speak`, `vox:converse`, and `vox:admin`. Forward the public method
    and path for both HTTP and gRPC without rewriting them. Run one Rust
-   replica while replay tracking is process-local. Enable the one-time
-   WebSocket token exchange. Route `/health`, `/healthz`, `/v1/health`,
-   and `/readyz` without ISIS authorization. Configure service OAuth
-   credentials and grants for Readable, Ferret, and any other calling services.
+   replica while replay tracking is process-local. Keep the `GET /v1/socket`
+   WebSocket upgrade behind ext_authz. Forward the upgrade headers to ISIS,
+   apply its protocol-header replacement and removals, redact the protocol
+   offer from logs, and disable retries of the check and upgrade.
+   Route `/health`, `/healthz`, `/v1/health`, and `/readyz` without ISIS
+   authorization. Configure service OAuth credentials and grants for
+   Readable, Ferret, and any other calling services. Browser backends
+   exchange those credentials for fresh `vox:converse` socket tokens. Service
+   clients send the Bearer credential in the upgrade headers.
 4. Stage a separate persistent Rust voice store. If an import is needed,
    point `vox import-python-voices` at a private read-only snapshot and
    the Rust destination. Verify the expected voice IDs. Keep the Python
