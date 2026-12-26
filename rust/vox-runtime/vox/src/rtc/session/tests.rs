@@ -145,3 +145,70 @@ async fn a_sustained_current_ice_disconnect_opens_rescue_after_grace() {
     assert!(route.reserve(ChannelSocket::for_test("rescue"), Instant::now()));
     assert!(session.check_replacement(Some(OLD_GENERATION + 1)).is_err());
 }
+
+#[tokio::test]
+async fn consecutive_browser_commands_reach_the_conversation_in_order() {
+    let (mut session, _) = active().await;
+    let mut received = session.conversation.open_input();
+    for round in 0..64 {
+        let mut expected = Vec::new();
+        for (event, payload) in [
+            ("response.cancel", json!({})),
+            ("response.start", json!({})),
+            ("response.delta", json!({"delta": format!("turn {round}")})),
+            ("response.commit", json!({})),
+        ] {
+            let ControlCommand::Conversation(command) =
+                protocol::browser_command(event, payload, true).unwrap()
+            else {
+                panic!("expected a conversation command");
+            };
+            expected.push(command.clone());
+            session.stage_command(command).unwrap();
+        }
+        for command in expected {
+            assert_eq!(received.try_recv().unwrap(), Some(command));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_replacement_ready_keeps_the_original_control_path_live() {
+    let (mut session, route) = replacing().await;
+    let mut original = session.previous.as_mut().unwrap().browser.test_control();
+    session.connection = Connection::connected_for_test(OLD_GENERATION + 1).await;
+    drop(session.browser.test_control());
+
+    session.handoff().await.unwrap();
+
+    assert!(session.previous.is_none());
+    assert_eq!(session.connection.generation(), Some(OLD_GENERATION));
+    assert_eq!(route.phase(), SocketPhase::DataChannel);
+    assert_eq!(original.try_recv().unwrap(), "rtc.signaling_error");
+    session.publish_data(ControlEvent::Attached).await.unwrap();
+    assert_eq!(original.try_recv().unwrap(), "rtc.session.attached");
+}
+
+#[tokio::test]
+async fn a_full_conversation_queue_stages_the_next_command_until_space_returns() {
+    let (mut session, _) = active().await;
+    let mut received = session.conversation.open_input();
+    let input = session.conversation.input().unwrap();
+    let cancel = Command::ResponseCancel(Default::default());
+    let commit = Command::ResponseCommit(Default::default());
+    for _ in 0..input.max_capacity() {
+        session.stage_command(cancel.clone()).unwrap();
+    }
+    assert!(session.pending.is_none());
+    session.stage_command(commit.clone()).unwrap();
+    assert_eq!(session.pending.as_ref(), Some(&commit));
+    assert_eq!(received.try_recv().unwrap(), Some(cancel.clone()));
+    let permit = conversation_link::reserve_conversation(Some(&input))
+        .await
+        .unwrap();
+    permit.send(session.pending.take());
+    for _ in 1..input.max_capacity() {
+        assert_eq!(received.try_recv().unwrap(), Some(cancel.clone()));
+    }
+    assert_eq!(received.try_recv().unwrap(), Some(commit));
+}

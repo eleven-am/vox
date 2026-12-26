@@ -16,6 +16,8 @@ use crate::{
     },
 };
 
+const COMMAND_CAPACITY: usize = 8;
+
 /// The session's conversation task, its command and event queues, and the
 /// flags of the last `session.update` that `session.configured` reports.
 pub(super) struct ConversationLink {
@@ -44,6 +46,13 @@ impl ConversationLink {
             speech_context: false,
             word_timestamps: false,
         }
+    }
+
+    /// Installs the bounded command queue and returns its conversation end.
+    pub(super) fn open_input(&mut self) -> mpsc::Receiver<Option<Command>> {
+        let (input, commands) = mpsc::channel(COMMAND_CAPACITY);
+        self.input = Some(input);
+        commands
     }
 
     /// The conversation's command queue, once it is open.
@@ -81,9 +90,8 @@ impl ConversationLink {
             let playout: Arc<dyn conversation::OutputPlayout> = playout.clone();
             playout
         });
-        let (input, commands) = mpsc::channel(8);
+        let commands = self.open_input();
         let (output, events) = mpsc::channel(8);
-        self.input = Some(input);
         self.events = events;
         self.task.spawn(conversation::run(
             rtc.vox.clone(),

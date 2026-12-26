@@ -1,5 +1,7 @@
 //! Routes socket and data-channel commands and reports errors to the sender.
 
+use tokio::sync::mpsc::error::TrySendError;
+
 use crate::{
     conversation::{self, Error},
     grpc::wire::{self, converse_client_message::Msg as Command},
@@ -107,16 +109,8 @@ impl Session {
                 self.conversation
                     .open(rtc, update, self.media, &self.playout);
             }
-            ControlCommand::Conversation(_) if self.pending.is_some() => {
-                return Err(Error::Busy("RTC conversation queue stalled".into()))
-            }
-            ControlCommand::Conversation(Command::SessionUpdate(update)) => {
-                self.pending = Some(Command::SessionUpdate(
-                    self.conversation.update(update, self.media),
-                ));
-            }
             ControlCommand::Conversation(command) if self.conversation.input().is_some() => {
-                self.pending = Some(command)
+                self.stage_command(command)?;
             }
             ControlCommand::Conversation(command) => {
                 let error = conversation::command_error(
@@ -142,5 +136,28 @@ impl Session {
             }
         }
         Ok(None)
+    }
+
+    /// Sends in arrival order, staging one command only when the bounded queue fills.
+    pub(super) fn stage_command(&mut self, command: Command) -> Result<(), Error> {
+        debug_assert!(self.pending.is_none());
+        let input = self
+            .conversation
+            .input()
+            .ok_or_else(|| Error::Closed("RTC conversation closed".into()))?;
+        let command = match command {
+            Command::SessionUpdate(update) => {
+                Command::SessionUpdate(self.conversation.update(update, self.media))
+            }
+            command => command,
+        };
+        match input.try_send(Some(command)) {
+            Ok(()) => (),
+            Err(TrySendError::Full(command)) => self.pending = command,
+            Err(TrySendError::Closed(_)) => {
+                return Err(Error::Closed("RTC conversation closed".into()))
+            }
+        }
+        Ok(())
     }
 }

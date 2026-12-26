@@ -46,6 +46,8 @@ struct Envelope {
 }
 
 enum Channel {
+    #[cfg(test)]
+    TestControl(mpsc::Sender<String>),
     Detached,
     Opening(Arc<dyn DataChannel>),
     Application(Arc<dyn DataChannel>),
@@ -58,6 +60,8 @@ impl Channel {
             Self::Opening(channel) | Self::Application(channel) | Self::Control(channel) => {
                 Some(channel)
             }
+            #[cfg(test)]
+            Self::TestControl(_) => None,
             Self::Detached => None,
         }
     }
@@ -149,13 +153,28 @@ impl Browser {
         self.flush().await
     }
 
+    #[cfg(test)]
+    pub(super) fn test_control(&mut self) -> mpsc::Receiver<String> {
+        let (sender, receiver) = mpsc::channel(4);
+        self.channel = Channel::TestControl(sender);
+        receiver
+    }
+
     /// Whether the open browser channel negotiated in-band control.
     pub(super) fn controls_rtc(&self) -> bool {
+        #[cfg(test)]
+        if matches!(self.channel, Channel::TestControl(_)) {
+            return true;
+        }
         matches!(self.channel, Channel::Control(_))
     }
 
     /// Sends a control event on the negotiated data channel.
     pub(super) async fn control(&self, event: &str, payload: Value) -> Result<(), Error> {
+        #[cfg(test)]
+        if let Channel::TestControl(sender) = &self.channel {
+            return send(sender, event.to_owned()).await;
+        }
         let Channel::Control(channel) = &self.channel else {
             return Err(Error::Closed("RTC control data channel is closed".into()));
         };

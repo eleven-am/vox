@@ -27,14 +27,14 @@ pub(super) enum PreviousEvent {
 
 pub(super) async fn next_previous(
     previous: Option<&mut Previous>,
-    accept_audio: bool,
+    accept_input: bool,
 ) -> PreviousEvent {
     let Some(previous) = previous else {
         return pending().await;
     };
     tokio::select! {
-        Some(event) = previous.browser.next_event() => PreviousEvent::Browser(event),
-        event = previous.connection.next_event(accept_audio) => PreviousEvent::Connection(Box::new(event)),
+        Some(event) = previous.browser.next_event(), if accept_input => PreviousEvent::Browser(event),
+        event = previous.connection.next_event(accept_input) => PreviousEvent::Connection(Box::new(event)),
     }
 }
 

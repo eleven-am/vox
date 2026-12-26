@@ -144,6 +144,11 @@ impl Session {
         }
         let (event, payload) = protocol::outgoing(ControlEvent::SocketReady, &self.id);
         if let Err(error) = self.browser.control(event, payload).await {
+            if self.previous.is_some() {
+                self.rollback_replacement("Replacement control channel could not send ready")
+                    .await;
+                return Ok(());
+            }
             self.recover_path();
             return Err(error);
         }

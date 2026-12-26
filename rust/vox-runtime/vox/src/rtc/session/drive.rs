@@ -39,20 +39,20 @@ impl Session {
             let input = self.conversation.input();
             let deadline = self.connect_deadline(input.is_some());
             let route = self.route.clone();
-            let accepts_commands = route.is_some() || self.pending.is_none();
+            let accepts_input = self.pending.is_none();
             let exit = tokio::select! {
                 reason = wait_for_route_end(route) => self.route_end(reason).await,
                 _ = self.output.closed() => Some("transport_closed".into()),
                 () = wait_for_deadline(deadline) => return Err(Error::Deadline("RTC connection timed out".into())),
-                command = commands.recv(), if accepts_commands => {
+                command = commands.recv(), if accepts_input => {
                     match command {
                         Some(command) => self.socket_command(rtc, command).await?,
                         None => Some("transport_closed".into()),
                     }
                 },
-                event = self.connection.next_event(self.pending.is_none()) => self.connection_event(event).await?,
-                Some(event) = self.browser.next_event() => self.browser_event(rtc, event).await?,
-                event = next_previous(self.previous.as_mut(), self.pending.is_none()) => self.previous_event(rtc, event).await?,
+                event = self.connection.next_event(accepts_input) => self.connection_event(event).await?,
+                Some(event) = self.browser.next_event(), if accepts_input => self.browser_event(rtc, event).await?,
+                event = next_previous(self.previous.as_mut(), accepts_input) => self.previous_event(rtc, event).await?,
                 _ = browser_writable.tick(), if self.browser.has_backlog() => {
                     self.browser.flush().await?;
                     None
