@@ -12,11 +12,11 @@ Forward the test Pod's gRPC port to loopback on your machine, for example:
 kubectl -n default port-forward --address 127.0.0.1 pod/<isolated-rust-vox-pod> 50051:50051
 ```
 
-The client uses the repository's existing gRPC stubs. Run with prebuilt Python packages; it does not compile Rust, start a model, or require the full Python Vox server:
+The client loads gRPC bindings from the shared `proto/vox.proto` schema. Run it from the repository root with prebuilt Python packages:
 
 ```sh
-env PYTHONPATH=src uv run --no-project --python 3.13 --no-build \
-  --with 'grpcio>=1.80.0' --with 'protobuf>=6.31.1,<7' \
+PYTHONPATH=proto uv run --no-project --python 3.13 --no-build \
+  --with 'grpcio==1.80.0' --with 'grpcio-tools==1.80.0' --with 'protobuf==6.33.6' \
   --with 'pyobjc-framework-AVFoundation==13.1' python -B examples/rust_mic_echo.py
 ```
 
@@ -39,8 +39,8 @@ paid model. Pass the key only to the client process:
 
 ```sh
 OPENAI_API_KEY="$(security find-generic-password -s litellm-roy-personal -w)" \
-PYTHONPATH=src uv run --no-project --python 3.13 --no-build \
-  --with 'grpcio>=1.80.0' --with 'protobuf>=6.31.1,<7' --with httpx \
+PYTHONPATH=proto uv run --no-project --python 3.13 --no-build \
+  --with 'grpcio==1.80.0' --with 'grpcio-tools==1.80.0' --with 'protobuf==6.33.6' --with 'httpx==0.28.1' \
   --with 'pyobjc-framework-AVFoundation==13.1' python -B examples/rust_mic_echo.py \
   --port 50052 --agent --prefill-ms 120
 ```

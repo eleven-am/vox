@@ -22,10 +22,10 @@ jobs:
           python-version: '3.13'
       - name: Verify the private microphone client
         env:
-          PYTHONPATH: src
+          PYTHONPATH: proto
         run: |
-          python -m pip install --only-binary=:all: 'grpcio>=1.80.0' 'protobuf>=6.31.1,<7' 'httpx>=0.28,<1'
-          python -B -m unittest discover -s examples -p test_rust_mic_echo.py -v
+          python -m pip install --only-binary=:all: 'grpcio==1.80.0' 'grpcio-tools==1.80.0' 'protobuf==6.33.6' 'httpx==0.28.1'
+          python -B -m unittest discover -s examples -p 'test_rust_mic_*.py' -v
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
