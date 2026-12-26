@@ -1,0 +1,102 @@
+# Kubernetes cutover card for Roy
+
+**Status** Awaiting approval for a separate maintenance window. The
+retirement branch changes source code only. The December 26 cluster record
+showed Python v0.2.137 on `vox-deployment` and an earlier Rust build on
+`vox-rust` in namespace `vox`. Confirm the live state before scheduling.
+
+## 1. Stage the candidate and a rollback
+
+1. After approval to publish, build the reviewed commit with
+   `heavy docker build --platform linux/amd64 --target bundled -f rust/Dockerfile -t "$CANDIDATE_TAG" .`.
+   Publish the reviewed image and record its full digest as `CANDIDATE_IMAGE`.
+   Stage the same commit's `compatibility-test`, `voice-test` and
+   `live-grpc-test` images by digest for acceptance.
+2. Run `kubectl -n vox get deployment vox-deployment vox-rust` and
+   `kubectl -n vox get svc,httproute`. Record the current image digests, replica
+   counts, Rust service name, and the HTTP and gRPC route configuration. Save
+   the current route manifests as applyable rollback manifests, dropping
+   server-managed metadata and status. Retain the Python deployment,
+   image, volume, service, and credential references for rollback.
+
+   For each HTTPRoute involved, set `ROUTE` from the inspection and save it
+   in the private, preselected rollback directory:
+
+   ```sh
+   kubectl -n vox get httproute "$ROUTE" -o json |
+     jq 'del(.status, .metadata.uid, .metadata.resourceVersion, .metadata.generation,
+             .metadata.creationTimestamp, .metadata.managedFields)' \
+     > "$ROLLBACK_DIR/$ROUTE.json"
+   ```
+3. Stage the Rust deployment manifest with the candidate digest and keep its
+   replicas at zero. Set `VOX_ISIS_AUDIENCE` to the registered service origin
+   and `VOX_ISIS_TRUSTED_PROXIES` to the verified proxy CIDR. The previously
+   identified pod CIDR was `10.244.0.0/24`. Clear the retired
+   `VOX_API_KEY` setting and replace wildcard CORS with the actual browser
+   origins. Preserve TURN via secret references. Have the ISIS operator
+   prepare HTTP and gRPC forwarding, the required Vox scopes, and the
+   WebSocket path for single-use tickets.
+4. Stage a separate persistent Rust voice store. If an import is needed,
+   point `vox import-python-voices` at a private read-only snapshot and
+   the Rust destination. Verify the expected voice IDs. Keep the Python
+   volume apart from the Rust writer.
+
+## 2. Run GPU acceptance before switching the route
+
+1. Use a Roy-approved window on the 5060 Ti. Drain client traffic.
+   If a separate GPU is unavailable, record both replica counts and run
+   `kubectl -n vox scale deployment/vox-deployment deployment/vox-rust --replicas=0`.
+   Wait for both deployments' GPU pods to exit and confirm available memory
+   before starting each test. A previous concurrent run exhausted GPU memory.
+2. Run the three acceptance images as one-shot jobs, one at a time, requesting
+   one NVIDIA GPU with the cluster's confirmed NVIDIA runtime class.
+   Use a disposable store and retain logs.
+
+   | Image target | Job arguments and fixtures |
+   | --- | --- |
+   | `compatibility-test` | Use its default entrypoint and arguments. The image carries the bundled model paths and the HTTP and gRPC test binary. |
+   | `voice-test` | Use its default command. Mount two test voice references read-only and set `VOX_VOICE_TEST_REFERENCE_A` and `VOX_VOICE_TEST_REFERENCE_B` to those paths. |
+   | `live-grpc-test` | Stage an isolated writable `/assets` volume with the image's `stage` argument. Then run the same digest with `args: ["run"]` and the staged volume mounted at `/assets`. |
+
+3. Start only the staged candidate on the test route. Run
+   `kubectl -n vox rollout status deployment/vox-rust --timeout=10m` and verify
+   `/readyz`. Through ISIS, run the
+   [comparison probe](../experiments/speech-cuda/vox-compare/README.md#wire-contract-probe)
+   with the same public recording and reference as the pinned Python
+   baseline. Check model and voice discovery, transcription formats,
+   Kokoro and Chatterbox output, and a real RTC call through the current
+   client SDK. Verify saved voices by playback, exercise interruptions and
+   mixed load, and record latency and peak GPU memory.
+4. Present the results and any parity exceptions to Roy. An incomplete
+   GPU run, broken user flow, or unaccepted behavior difference holds cutover.
+   Restore the Python replicas and original routes if the window closes
+   before approval to proceed.
+
+## 3. Switch and verify
+
+1. Apply the reviewed Rust deployment manifest at its intended replica
+   count with `kubectl -n vox apply -f "$RUST_DEPLOYMENT_MANIFEST"` if it
+   is still scaled down. Run `kubectl -n vox rollout status deployment/vox-rust --timeout=10m`
+   and check `/health` and `/readyz`.
+2. Apply the reviewed ISIS-fronted route manifests for the stable Vox
+   hostname, pointing the HTTP and gRPC backend references to the Rust
+   service, with `kubectl -n vox apply -f "$RUST_ROUTE_MANIFESTS"`.
+   Check the route conditions for `Accepted` and `ResolvedRefs`.
+   Keep the Python deployment at zero replicas during the GPU cutover.
+3. Repeat the authenticated upload, speech, model and voice list, and RTC
+   call on the stable hostname. Monitor response errors, readiness,
+   model worker restarts, and CUDA OOM during the agreed watch window.
+
+## 4. Roll back
+
+1. Drain traffic and scale Rust down with
+   `kubectl -n vox scale deployment/vox-rust --replicas=0`. Wait for its
+   GPU pod to exit.
+2. Restore `vox-deployment` to its recorded replica count with
+   `kubectl -n vox scale deployment/vox-deployment --replicas="$PYTHON_REPLICAS"`.
+   Wait with `kubectl -n vox rollout status deployment/vox-deployment --timeout=10m`.
+3. Apply the saved HTTP and gRPC route manifests with
+   `kubectl -n vox apply -f "$ROLLBACK_DIR"` and restore the previous ISIS
+   route policy if it was changed. Verify the original endpoint with the
+   existing Python client credentials. Retain the Rust store and test logs
+   for diagnosis.
