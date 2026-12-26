@@ -147,6 +147,10 @@ impl Access {
                     return Err(Refusal::InteractiveSession);
                 }
                 if !capability.granted_by(&caller) {
+                    tracing::info!(
+                        ?capability,
+                        "ISIS gate caller lacks the operation capability"
+                    );
                     return Err(Refusal::MissingCapability(capability));
                 }
                 caller

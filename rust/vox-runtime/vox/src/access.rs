@@ -33,7 +33,6 @@ pub(crate) use scope::{grpc_rule, http_rule};
 pub struct Access {
     mode: Arc<Mode>,
     tickets: Tickets,
-    discovery: Option<Settings>,
 }
 
 impl Access {

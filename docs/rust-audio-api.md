@@ -58,8 +58,8 @@ and `--idle-trim-ttl` are accepted for compatibility; all three bundled models
 stay resident. `--models` (env `VOX_MODELS`, default `/opt/vox/models`) names a
 directory with `parakeet/`, `kokoro/`, `chatterbox/` and `smart-turn.onnx`.
 Register one protected ISIS resource at the Vox public origin root. Set
-`VOX_ISIS_AUDIENCE` to that exact origin and `VOX_ISIS_ISSUER` to the issuer
-(default `https://isis.maix.ovh`). Put the public health endpoints on a
+`VOX_ISIS_AUDIENCE` to that exact origin and `VOX_ISIS_ISSUER` to the HTTPS
+issuer URL (default `https://isis.maix.ovh`). Put the public health endpoints on a
 separate gateway route that bypasses ISIS authorization.
 
 ISIS forwards a signed `x-isis-assertion` for service OAuth credentials
@@ -67,7 +67,9 @@ and personal keys. Interactive sessions receive HTTP 403 (gRPC
 `PERMISSION_DENIED`). Each assertion needs a replay ID and must match the
 request method and public URL. Serve both HTTP and gRPC at the same scheme,
 host, and port configured as `VOX_ISIS_AUDIENCE`. Preserve the original
-method and path, including the gRPC service and method path.
+method and path, including the gRPC service and method path. HTTP `HEAD`
+uses the corresponding `GET` route's capability and requires an assertion
+bound to `HEAD`.
 
 The SDK uses a 30-second clock leeway. Its replay store is local to the
 Vox process and shared by HTTP and gRPC. Run one replica unless the server
@@ -86,11 +88,10 @@ as comma-separated CIDRs when a listener binds off loopback. Use the
 gateway pod or service addresses Vox actually sees. Terminate TLS at the
 gateway.
 
-Vox discovers ISIS on startup. If discovery is unavailable, Vox uses
-`/.well-known/jwks.json` at the configured issuer. When signing keys or replay
-protection are unavailable, gated calls answer 503 (gRPC `UNAVAILABLE`).
-`/health` stays public and reports `detail: "isis keys not loaded"` when
-the keys are unavailable.
+Vox fetches signing keys from `/.well-known/jwks.json` at the configured
+issuer. When signing keys or replay protection are unavailable, gated calls
+answer 503 (gRPC `UNAVAILABLE`). `/health` stays public and reports
+`detail: "isis keys not loaded"` when the keys are unavailable.
 
 Vox checks the credential when a stream opens. Connected streams can outlive
 its expiry, and each new connection needs a valid credential. Without

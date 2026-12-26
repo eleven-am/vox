@@ -2,6 +2,7 @@
 
 use std::{fmt, sync::Arc, time::Duration};
 
+use axum::http::Uri;
 use isis_sdk::{
     canonical_origin, tower::GateLayer, Error, IpPrefix, Issuer, IssuerMetadata, IssuerOptions,
 };
@@ -12,12 +13,11 @@ use super::{ticket::Tickets, Access, Mode};
 pub const DEFAULT_ISSUER: &str = "https://isis.maix.ovh";
 
 const KEYS_PROBE: Duration = Duration::from_millis(250);
-const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How Vox reaches ISIS.
 #[derive(Clone, Debug)]
 pub struct Settings {
-    /// The issuer URL used for OpenID discovery.
+    /// The HTTPS issuer whose keys are at `/.well-known/jwks.json`.
     pub issuer: String,
     /// Which callers the issuer's identities are accepted from.
     pub admission: Admission,
@@ -37,7 +37,7 @@ pub struct Admission {
 /// Which setting [`Access::connect`] refused.
 #[derive(Debug)]
 pub enum SettingsError {
-    /// The issuer is not an absolute `http` or `https` URL, or ISIS refused it.
+    /// The issuer is not an absolute HTTPS URL, or the SDK refused it.
     Issuer(String),
     /// The audience is not an absolute `http` or `https` origin, or ISIS
     /// refused it.
@@ -60,18 +60,25 @@ impl fmt::Display for SettingsError {
 
 impl std::error::Error for SettingsError {}
 
-fn require_http_url(value: &str) -> Result<(), String> {
-    let rest = value
-        .strip_prefix("https://")
-        .or_else(|| value.strip_prefix("http://"));
-    match rest {
-        Some(rest) if !rest.is_empty() && !rest.contains(char::is_whitespace) => Ok(()),
-        _ => Err(format!("{value:?} is not an absolute http or https URL")),
+fn validate_issuer(value: &str) -> Result<(), SettingsError> {
+    let valid = value.parse::<Uri>().is_ok_and(|uri| {
+        uri.scheme_str() == Some("https")
+            && uri.host().is_some_and(|host| !host.is_empty())
+            && uri
+                .authority()
+                .is_some_and(|authority| !authority.as_str().contains('@'))
+            && uri.query().is_none()
+            && !value.contains('#')
+    });
+    if !valid {
+        return Err(SettingsError::Issuer(
+            "expected an absolute HTTPS issuer URL without credentials, query, or fragment".into(),
+        ));
     }
+    Ok(())
 }
 
-/// What Vox expects of the issuer at `location`: its name and keys, which do
-/// not depend on a trailing slash in the configured URL.
+/// The issuer name and signing-key URL, normalized for a trailing slash.
 fn issuer_metadata(location: &str) -> IssuerMetadata {
     let issuer = location.trim_end_matches('/');
     IssuerMetadata {
@@ -107,38 +114,10 @@ impl Access {
     /// Access that requires an ISIS identity, built without contacting ISIS:
     /// the keys load on first use. Fails naming the setting that is invalid.
     pub fn connect(settings: &Settings) -> Result<Self, SettingsError> {
-        require_http_url(&settings.issuer).map_err(SettingsError::Issuer)?;
+        validate_issuer(&settings.issuer)?;
         let issuer = Issuer::new(issuer_metadata(&settings.issuer), IssuerOptions::new())
             .map_err(|error| SettingsError::Issuer(error.to_string()))?;
-        let mut access = Self::with_issuer(issuer, &settings.admission)?;
-        access.discovery = Some(settings.clone());
-        Ok(access)
-    }
-
-    /// Discovers the configured issuer before serving traffic. If discovery is
-    /// unavailable, retain the configured issuer and its standard key URL so
-    /// health can still report readiness. Fails if discovery names a different
-    /// issuer.
-    pub async fn discover(mut self) -> Result<Self, SettingsError> {
-        let Some(settings) = self.discovery.take() else {
-            return Ok(self);
-        };
-        let url = settings.issuer.trim_end_matches('/');
-        let discovery = Issuer::discover(url, IssuerOptions::new());
-        match tokio::time::timeout(DISCOVERY_TIMEOUT, discovery).await {
-            Ok(Ok(issuer)) => Ok(Self::with_issuer(issuer, &settings.admission)?),
-            Ok(Err(error @ Error::IssuerMismatch(_))) => {
-                Err(SettingsError::Issuer(error.to_string()))
-            }
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "ISIS discovery failed; using its configured key URL");
-                Ok(self)
-            }
-            Err(_) => {
-                tracing::warn!("ISIS discovery timed out; using its configured key URL");
-                Ok(self)
-            }
-        }
+        Self::with_issuer(issuer, &settings.admission)
     }
 
     /// Access that requires an identity from `issuer` addressed to
@@ -146,9 +125,11 @@ impl Access {
     /// when any are given.
     pub fn with_issuer(issuer: Issuer, admission: &Admission) -> Result<Self, SettingsError> {
         let audience = &admission.audience;
-        require_http_url(audience).map_err(SettingsError::Audience)?;
-        let parsed = audience.parse::<axum::http::Uri>().ok();
-        if parsed.as_ref().and_then(axum::http::Uri::host).is_none()
+        let is_http_origin = audience.parse::<Uri>().is_ok_and(|uri| {
+            matches!(uri.scheme_str(), Some("http" | "https"))
+                && uri.host().is_some_and(|host| !host.is_empty())
+        });
+        if !is_http_origin
             || audience.contains(['@', '?', '#'])
             || canonical_origin(audience) != *audience
         {
@@ -174,7 +155,6 @@ impl Access {
         Self {
             mode: Arc::new(mode),
             tickets: Tickets::default(),
-            discovery: None,
         }
     }
 
@@ -284,6 +264,23 @@ mod tests {
                 .subject,
             "alice"
         );
+    }
+
+    #[test]
+    fn the_issuer_must_be_an_absolute_https_url_without_credentials_or_query() {
+        for issuer in [
+            "http://isis.example",
+            "https:///issuer",
+            "https://isis.example?tenant=test",
+            "https://isis.example#issuer",
+            "https://name@isis.example",
+        ] {
+            let error = Access::connect(&settings(issuer, AUDIENCE)).err().unwrap();
+            assert_eq!(
+                error.to_string(),
+                "Invalid VOX_ISIS_ISSUER: expected an absolute HTTPS issuer URL without credentials, query, or fragment"
+            );
+        }
     }
 
     #[test]
