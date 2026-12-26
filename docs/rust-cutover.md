@@ -32,9 +32,12 @@ after Roy approves each window.
    For each service and browser backend, record the working client version,
    endpoint, authentication mode, socket setup and secret references. Stage
    its previous configuration or a tested fallback to Python authentication.
-   Save the existing ISIS registration, grants and gateway policy references
-   for rollback. Record which proposed resources are new and how to disable
-   them. Keep secret values out of the card.
+   Prepare a separate reversal record for each origin. Inventory HTTP and
+   gRPC routes, gateway policies, ISIS registrations, credentials and grants.
+   For each resource record its identifier, previous state and restore steps
+   or, for a new resource, the exact disable procedure. Keep secret values
+   out of the card. Use a dedicated test origin with no existing live routes
+   or callers.
 
    For each HTTPRoute involved, set `ROUTE` from the inspection and save it
    in the private, preselected rollback directory:
@@ -76,6 +79,17 @@ after Roy approves each window.
    point `vox import-python-voices` at a private read-only snapshot and
    the Rust destination. Verify the expected voice IDs. Keep the Python
    volume apart from the Rust writer.
+
+### Reverse an origin change
+
+Use the selected origin's record from step 1.2, including partially applied
+changes. Disable new HTTP and gRPC routes first and verify traffic has
+stopped. Disable each new gateway policy, grant, credential and ISIS
+registration. Restore any pre-existing registration, credentials, grants
+and gateway policies to their recorded state before restoring previously
+active routes. Skip unchanged resources. Verify the resulting configuration
+against the record. Keep traffic drained and escalate to homelab if a
+change cannot be reversed.
 
 ## 2. Run GPU acceptance before switching the route
 
@@ -147,8 +161,9 @@ switch and follow the [full rollback procedure](#4-roll-back).
    `kubectl -n vox scale deployment/vox-deployment deployment/vox-rust --replicas=0`.
    Wait for all Python and acceptance pods to exit. Confirm zero replicas
    and available production GPU capacity. Check the production
-   image against the accepted digest as required in step 1.3. Disable the
-   test routes and test grants before reusing the Rust service. Activate
+   image against the accepted digest as required in step 1.3.
+   [Reverse the test origin changes](#reverse-an-origin-change) and confirm
+   the test endpoint cannot reach the Rust service before reusing it. Activate
    the stable ISIS registration and caller grants from step 1.3. Apply the
    reviewed production manifest with the stable ISIS audience using
    `kubectl -n vox apply -f "$RUST_DEPLOYMENT_MANIFEST"`. Run
@@ -180,11 +195,11 @@ switch and follow the [full rollback procedure](#4-roll-back).
 2. Restore `vox-deployment` to its recorded replica count with
    `kubectl -n vox scale deployment/vox-deployment --replicas="$PYTHON_REPLICAS"`.
    Wait with `kubectl -n vox rollout status deployment/vox-deployment --timeout=10m`.
-3. Disable any test-only routes and grants still active. Revert changes to
-   the stable ISIS registration and grants using the record from step 1.2.
-   Apply the saved HTTP and gRPC route manifests with
-   `kubectl -n vox apply -f "$ROLLBACK_DIR"` and restore the previous ISIS
-   route policy if it was changed.
+3. [Reverse the origin changes](#reverse-an-origin-change) for both test
+   and stable origins. For the stable route restoration step, apply only
+   the saved original HTTP and gRPC manifests using
+   `kubectl -n vox apply -f "$ROLLBACK_DIR"`. Verify that no candidate
+   route remains active and the restored routes point to Python.
 4. Restore the recorded client and browser backend versions, endpoints,
    Python credential references and socket configuration. Restart callers
    that read credentials at startup. Verify transcription, synthesis and a
