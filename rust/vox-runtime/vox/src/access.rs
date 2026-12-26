@@ -6,6 +6,7 @@
 
 mod caller;
 mod gate;
+mod keys;
 mod scope;
 #[cfg(test)]
 pub(crate) mod testing;
@@ -17,7 +18,8 @@ use std::sync::Arc;
 use isis_sdk::{tower::GateLayer, Issuer};
 
 pub use caller::{Owner, Principal, Refusal, RefusalKind};
-pub use gate::{Admission, Keys, Settings, SettingsError, DEFAULT_ISSUER};
+pub use gate::{Admission, Settings, SettingsError, DEFAULT_ISSUER};
+pub use keys::Keys;
 pub use scope::Capability;
 pub(crate) use scope::Rule;
 pub use ticket::{Ticket, Tickets, TicketsFull};

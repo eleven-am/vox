@@ -3,7 +3,10 @@
 use std::{convert::Infallible, fmt};
 
 use axum::http::{Request, Response, StatusCode};
-use isis_sdk::{tower::PeerExtractor, Caller, Credential, SubjectKind};
+use isis_sdk::{
+    tower::{GateLayer, PeerExtractor},
+    Caller, Credential, SubjectKind,
+};
 use tower::{service_fn, Layer, ServiceExt};
 
 use super::{Access, Capability, Mode};
@@ -102,6 +105,41 @@ impl<B> From<String> for AdmissionResponse<B> {
     }
 }
 
+async fn verify<B: Send + 'static>(
+    gate: &GateLayer,
+    request: Request<B>,
+    peer_of: PeerExtractor,
+) -> Result<(Request<B>, Caller), Refusal> {
+    let service = gate
+        .clone()
+        .with_peer_extractor(peer_of)
+        .layer(service_fn(|request| async {
+            Ok::<_, Infallible>(Response::new(AdmissionResponse(Some(request))))
+        }));
+    let response = service
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|never| match never {});
+    let (parts, AdmissionResponse(verified)) = response.into_parts();
+    let mut request = verified.ok_or_else(|| {
+        tracing::info!(status = %parts.status, "ISIS gate refused request");
+        refusal_for(parts.status)
+    })?;
+    let caller = request
+        .extensions_mut()
+        .remove::<Caller>()
+        .ok_or(Refusal::Unauthenticated)?;
+    Ok((request, caller))
+}
+
+fn refusal_for(status: StatusCode) -> Refusal {
+    match status {
+        StatusCode::SERVICE_UNAVAILABLE => Refusal::Unavailable,
+        StatusCode::FORBIDDEN => Refusal::UntrustedSource,
+        _ => Refusal::Unauthenticated,
+    }
+}
+
 impl Access {
     /// Verifies and attaches the caller, then checks the operation's capability.
     ///
@@ -112,50 +150,29 @@ impl Access {
     /// [`Refusal::MissingCapability`] if the caller lacks the operation's capability.
     pub async fn admit<B: Send + 'static>(
         &self,
-        mut request: Request<B>,
+        request: Request<B>,
         peer_of: PeerExtractor,
         capability: Capability,
     ) -> Result<Request<B>, Refusal> {
-        let caller = match &*self.mode {
-            Mode::Open => Caller::new(OPEN_SUBJECT, SubjectKind::User, Credential::Session),
-            Mode::Isis { gate, .. } => {
-                let verify =
-                    gate.clone()
-                        .with_peer_extractor(peer_of)
-                        .layer(service_fn(|request| async {
-                            Ok::<_, Infallible>(Response::new(AdmissionResponse(Some(request))))
-                        }));
-                let response = verify
-                    .oneshot(request)
-                    .await
-                    .unwrap_or_else(|never| match never {});
-                let (parts, AdmissionResponse(verified)) = response.into_parts();
-                request = verified.ok_or_else(|| {
-                    tracing::info!(status = %parts.status, "ISIS gate refused request");
-                    match parts.status {
-                        StatusCode::SERVICE_UNAVAILABLE => Refusal::Unavailable,
-                        StatusCode::FORBIDDEN => Refusal::UntrustedSource,
-                        _ => Refusal::Unauthenticated,
-                    }
-                })?;
-                let caller = request
-                    .extensions_mut()
-                    .remove::<Caller>()
-                    .ok_or(Refusal::Unauthenticated)?;
-                if !matches!(caller.credential, Credential::UserKey | Credential::Oauth) {
-                    tracing::info!("ISIS gate caller used an interactive session");
-                    return Err(Refusal::InteractiveSession);
-                }
-                if !capability.granted_by(&caller) {
-                    tracing::info!(
-                        ?capability,
-                        "ISIS gate caller lacks the operation capability"
-                    );
-                    return Err(Refusal::MissingCapability(capability));
-                }
-                caller
-            }
+        let (mut request, caller) = match &*self.mode {
+            Mode::Open => (
+                request,
+                Caller::new(OPEN_SUBJECT, SubjectKind::User, Credential::Session),
+            ),
+            Mode::Isis { gate, .. } => verify(gate, request, peer_of).await?,
         };
+        let enforced = self.is_enforced();
+        if enforced && !matches!(caller.credential, Credential::UserKey | Credential::Oauth) {
+            tracing::info!("ISIS gate caller used an interactive session");
+            return Err(Refusal::InteractiveSession);
+        }
+        if enforced && !capability.granted_by(&caller) {
+            tracing::info!(
+                ?capability,
+                "ISIS gate caller lacks the operation capability"
+            );
+            return Err(Refusal::MissingCapability(capability));
+        }
         request.extensions_mut().insert(Principal { caller });
         Ok(request)
     }

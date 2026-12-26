@@ -1,6 +1,6 @@
-//! Building the ISIS gate and reporting whether its keys are loaded.
+//! Configuring and building the ISIS gate.
 
-use std::{fmt, sync::Arc, time::Duration};
+use std::{fmt, sync::Arc};
 
 use axum::http::Uri;
 use isis_sdk::{
@@ -11,8 +11,6 @@ use super::{ticket::Tickets, Access, Mode};
 
 /// The ISIS issuer used when `VOX_ISIS_ISSUER` is not set.
 pub const DEFAULT_ISSUER: &str = "https://isis.maix.ovh";
-
-const KEYS_PROBE: Duration = Duration::from_millis(250);
 
 /// How Vox reaches ISIS.
 #[derive(Clone, Debug)]
@@ -60,7 +58,8 @@ impl fmt::Display for SettingsError {
 
 impl std::error::Error for SettingsError {}
 
-fn validate_issuer(value: &str) -> Result<(), SettingsError> {
+/// Validates the issuer URL and removes its trailing slash.
+fn issuer_url(value: &str) -> Result<&str, SettingsError> {
     let valid = value.parse::<Uri>().is_ok_and(|uri| {
         uri.scheme_str() == Some("https")
             && uri.host().is_some_and(|host| !host.is_empty())
@@ -75,33 +74,16 @@ fn validate_issuer(value: &str) -> Result<(), SettingsError> {
             "expected an absolute HTTPS issuer URL without credentials, query, or fragment".into(),
         ));
     }
-    Ok(())
+    Ok(value.trim_end_matches('/'))
 }
 
-/// The issuer name and signing-key URL, normalized for a trailing slash.
-fn issuer_metadata(location: &str) -> IssuerMetadata {
-    let issuer = location.trim_end_matches('/');
-    IssuerMetadata {
+fn issuer_metadata(location: &str) -> Result<IssuerMetadata, SettingsError> {
+    let issuer = issuer_url(location)?;
+    Ok(IssuerMetadata {
         jwks_uri: format!("{issuer}/.well-known/jwks.json"),
         issuer: issuer.to_owned(),
         ..IssuerMetadata::default()
-    }
-}
-
-/// Whether ISIS's signing keys are loaded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Keys {
-    /// Credentials can be checked, or no credential is required.
-    Loaded,
-    /// Gated calls answer 503 until the keys load.
-    NotLoaded,
-}
-
-impl Keys {
-    /// What a health body says about the keys; `None` when they are loaded.
-    pub fn detail(self) -> Option<&'static str> {
-        (self == Self::NotLoaded).then_some("isis keys not loaded")
-    }
+    })
 }
 
 impl Access {
@@ -114,8 +96,7 @@ impl Access {
     /// Access that requires an ISIS identity, built without contacting ISIS:
     /// the keys load on first use. Fails naming the setting that is invalid.
     pub fn connect(settings: &Settings) -> Result<Self, SettingsError> {
-        validate_issuer(&settings.issuer)?;
-        let issuer = Issuer::new(issuer_metadata(&settings.issuer), IssuerOptions::new())
+        let issuer = Issuer::new(issuer_metadata(&settings.issuer)?, IssuerOptions::new())
             .map_err(|error| SettingsError::Issuer(error.to_string()))?;
         Self::with_issuer(issuer, &settings.admission)
     }
@@ -162,34 +143,6 @@ impl Access {
     pub(super) fn is_enforced(&self) -> bool {
         matches!(&*self.mode, Mode::Isis { .. })
     }
-
-    /// Whether ISIS's keys are loaded, trying to load them when they are not.
-    /// A server that requires no identity always reports them loaded.
-    pub async fn keys(&self) -> Keys {
-        let Mode::Isis { issuer, .. } = &*self.mode else {
-            return Keys::Loaded;
-        };
-        match tokio::time::timeout(KEYS_PROBE, issuer.ready()).await {
-            Ok(Ok(())) => Keys::Loaded,
-            _ => Keys::NotLoaded,
-        }
-    }
-
-    /// Logs whether ISIS's keys can be fetched, once, without waiting for
-    /// them: gated calls answer 503 until they load.
-    pub async fn announce(&self) {
-        let Mode::Isis { issuer, .. } = &*self.mode else {
-            tracing::info!("Serving without authentication on a loopback address");
-            return;
-        };
-        match issuer.ready().await {
-            Ok(()) => tracing::info!("ISIS keys loaded from {}", issuer.url()),
-            Err(error) => tracing::warn!(
-                "ISIS keys not loaded from {}: {error}; gated calls answer 503 until they load",
-                issuer.url()
-            ),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -199,17 +152,6 @@ mod tests {
         testing::{FakeIsis, AUDIENCE},
         Capability,
     };
-
-    #[tokio::test]
-    async fn keys_are_loaded_until_the_issuer_cannot_be_reached() {
-        let isis = FakeIsis::new().await;
-        assert_eq!(isis.access.keys().await, Keys::Loaded);
-        assert_eq!(Access::open().keys().await, Keys::Loaded);
-        let unloaded = isis.unloaded();
-        assert_eq!(unloaded.keys().await, Keys::NotLoaded);
-        assert_eq!(Keys::NotLoaded.detail(), Some("isis keys not loaded"));
-        assert_eq!(Keys::Loaded.detail(), None);
-    }
 
     fn settings(issuer: &str, audience: &str) -> Settings {
         Settings {
@@ -223,8 +165,8 @@ mod tests {
 
     #[test]
     fn a_trailing_slash_on_the_issuer_does_not_change_where_it_is_reached() {
-        let plain = issuer_metadata("https://isis.example");
-        let slashed = issuer_metadata("https://isis.example/");
+        let plain = issuer_metadata("https://isis.example").unwrap();
+        let slashed = issuer_metadata("https://isis.example/").unwrap();
         assert_eq!(plain.issuer, slashed.issuer);
         assert_eq!(plain.jwks_uri, "https://isis.example/.well-known/jwks.json");
         assert_eq!(plain.jwks_uri, slashed.jwks_uri);
@@ -233,7 +175,7 @@ mod tests {
     #[tokio::test]
     async fn an_assertion_is_accepted_from_an_issuer_configured_with_a_trailing_slash() {
         let isis = FakeIsis::new().await;
-        let mut metadata = issuer_metadata(&format!("{}/", isis.issuer.url()));
+        let mut metadata = issuer_metadata(&format!("{}/", isis.issuer.url())).unwrap();
         metadata.jwks_uri = isis.issuer.metadata().jwks_uri;
         let issuer = Issuer::new(
             metadata,

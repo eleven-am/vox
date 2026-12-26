@@ -6,12 +6,25 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use isis_sdk::{testing::FakeIssuer, Caller, Credential, IpPrefix, IssuerOptions, SubjectKind};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use isis_sdk::{
+    testing::{FakeIssuer, TYPE_ASSERTION},
+    Caller, Credential, IpPrefix, IssuerOptions, SubjectKind,
+};
+use serde_json::{json, Map, Value};
 
 use super::{Access, Admission};
 
 /// The audience the fake gate accepts.
 pub(crate) const AUDIENCE: &str = "https://vox.test";
+
+/// Lifetime of assertions minted by `FakeIssuer::assertion_bound_to`.
+const SDK_ASSERTION_LIFETIME: Duration = Duration::from_secs(60);
+
+enum Defect {
+    Missing,
+    Empty,
+}
 
 /// A fake ISIS issuer with an access that verifies its assertions.
 pub(crate) struct FakeIsis {
@@ -22,16 +35,24 @@ pub(crate) struct FakeIsis {
 impl FakeIsis {
     /// A fake ISIS whose gate accepts any peer.
     pub(crate) async fn new() -> Self {
-        Self::trusting(Vec::new()).await
+        Self::with_options(IssuerOptions::new()).await
+    }
+
+    /// A fake ISIS with custom SDK options and a gate that accepts any peer.
+    pub(crate) async fn with_options(options: IssuerOptions) -> Self {
+        Self::configured(Vec::new(), options).await
     }
 
     /// A fake ISIS whose gate accepts only peers inside `proxies`.
     pub(crate) async fn trusting(proxies: Vec<IpPrefix>) -> Self {
+        Self::configured(proxies, IssuerOptions::new()).await
+    }
+
+    async fn configured(proxies: Vec<IpPrefix>, options: IssuerOptions) -> Self {
         let issuer = FakeIssuer::new().unwrap();
-        let admission = Self::admission(proxies);
         let access = Access::with_issuer(
-            issuer.issuer(IssuerOptions::new()).await.unwrap(),
-            &admission,
+            issuer.issuer(options).await.unwrap(),
+            &Self::admission(proxies),
         )
         .unwrap();
         Self { issuer, access }
@@ -56,11 +77,12 @@ impl FakeIsis {
         Access::with_issuer(issuer, &Self::admission(Vec::new())).unwrap()
     }
 
-    /// An access to this issuer whose clock runs `ahead` of the signer's.
-    pub(crate) async fn running_ahead(&self, ahead: Duration) -> Access {
+    /// An access whose clock is past the fixture assertion's lifetime and leeway.
+    pub(crate) async fn after_assertion_expiry(&self) -> Access {
+        let clock = Arc::new(|| SystemTime::now() + SDK_ASSERTION_LIFETIME * 2);
         let issuer = self
             .issuer
-            .issuer(IssuerOptions::new().clock(Arc::new(move || SystemTime::now() + ahead)))
+            .issuer(IssuerOptions::new().clock(clock))
             .await
             .unwrap();
         Access::with_issuer(issuer, &Self::admission(Vec::new())).unwrap()
@@ -69,21 +91,45 @@ impl FakeIsis {
     /// A caller `subject` holding `scopes`, whose credential expires after
     /// `expires` when given.
     pub(crate) fn caller(subject: &str, scopes: &[&str], expires: Option<Duration>) -> Caller {
-        Self::caller_with(Credential::UserKey, subject, scopes, expires)
+        Self::caller_with(
+            SubjectKind::User,
+            Credential::UserKey,
+            subject,
+            scopes,
+            expires,
+        )
     }
 
     /// A signed-in browser session of `subject` holding `scopes`.
     pub(crate) fn session(subject: &str, scopes: &[&str]) -> Caller {
-        Self::caller_with(Credential::Session, subject, scopes, None)
+        Self::caller_with(
+            SubjectKind::User,
+            Credential::Session,
+            subject,
+            scopes,
+            None,
+        )
+    }
+
+    /// An OAuth service caller `subject` holding `scopes`.
+    pub(crate) fn service_caller(subject: &str, scopes: &[&str]) -> Caller {
+        Self::caller_with(
+            SubjectKind::Service,
+            Credential::Oauth,
+            subject,
+            scopes,
+            None,
+        )
     }
 
     fn caller_with(
+        kind: SubjectKind,
         credential: Credential,
         subject: &str,
         scopes: &[&str],
         expires: Option<Duration>,
     ) -> Caller {
-        let mut caller = Caller::new(subject, SubjectKind::User, credential);
+        let mut caller = Caller::new(subject, kind, credential);
         caller.scopes = scopes.iter().map(|scope| (*scope).to_owned()).collect();
         caller.credential_expires = expires.map(|after| SystemTime::now() + after);
         caller
@@ -101,41 +147,33 @@ impl FakeIsis {
         &self,
         method: &str,
         path: &str,
-    ) -> impl Iterator<Item = (Vec<&'static str>, String)> + '_ {
+    ) -> impl Iterator<Item = (&'static [&'static str], String)> + '_ {
         let cases = [
-            (vec!["jti"], false),
-            (vec!["jti"], true),
-            (vec!["htm"], false),
-            (vec!["htu"], false),
-            (vec!["htm", "htu"], false),
+            (&["jti"][..], Defect::Missing),
+            (&["jti"][..], Defect::Empty),
+            (&["htm"][..], Defect::Missing),
+            (&["htu"][..], Defect::Missing),
+            (&["htm", "htu"][..], Defect::Missing),
         ];
-        let target = format!("{AUDIENCE}{path}");
+        let caller = Self::caller("alice", &["vox:speak"], None);
         let method = method.to_owned();
-        cases.into_iter().map(move |(fields, empty)| {
-            use serde_json::json;
-
-            let mut claims = self
-                .issuer
-                .standard_claims(AUDIENCE, Duration::from_secs(60));
-            claims.extend([
-                ("sub".into(), json!("alice")),
-                ("credential".into(), json!("user_key")),
-                ("subject_type".into(), json!("user")),
-                ("scope".into(), json!("vox:speak")),
-                ("htm".into(), json!(method)),
-                ("htu".into(), json!(target)),
-            ]);
-            for field in &fields {
-                if empty {
-                    claims.insert((*field).into(), json!(""));
-                } else {
-                    claims.remove(*field);
+        let path = path.to_owned();
+        cases.into_iter().map(move |(fields, defect)| {
+            let assertion = self.bound(&caller, &method, &path);
+            let payload = assertion.split('.').nth(1).unwrap();
+            let payload = URL_SAFE_NO_PAD.decode(payload).unwrap();
+            let mut claims: Map<String, Value> = serde_json::from_slice(&payload).unwrap();
+            for &field in fields {
+                match defect {
+                    Defect::Missing => {
+                        claims.remove(field);
+                    }
+                    Defect::Empty => {
+                        claims.insert(field.into(), json!(""));
+                    }
                 }
             }
-            let assertion = self
-                .issuer
-                .sign(isis_sdk::testing::TYPE_ASSERTION, claims)
-                .unwrap();
+            let assertion = self.issuer.sign(TYPE_ASSERTION, claims).unwrap();
             (fields, assertion)
         })
     }

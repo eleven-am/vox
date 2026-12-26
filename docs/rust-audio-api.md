@@ -59,8 +59,12 @@ stay resident. `--models` (env `VOX_MODELS`, default `/opt/vox/models`) names a
 directory with `parakeet/`, `kokoro/`, `chatterbox/` and `smart-turn.onnx`.
 Register one protected ISIS resource at the Vox public origin root. Set
 `VOX_ISIS_AUDIENCE` to that exact origin and `VOX_ISIS_ISSUER` to the HTTPS
-issuer URL (default `https://isis.maix.ovh`). Put the public health endpoints on a
-separate gateway route that bypasses ISIS authorization.
+issuer URL (default `https://isis.maix.ovh`). Put the public health endpoints
+on a separate gateway route that bypasses ISIS authorization. Until ISIS
+one-time socket tokens are available, also bypass ISIS for the exact
+`GET /v1/socket` WebSocket upgrade route. Vox checks its single-use ticket
+during the upgrade. Keep `POST /v1/rtc/sessions` and `POST /v1/socket/tickets`
+behind ISIS so only authorized callers can mint tickets.
 
 ISIS forwards a signed `x-isis-assertion` for service OAuth credentials
 and personal keys. Interactive sessions receive HTTP 403 (gRPC

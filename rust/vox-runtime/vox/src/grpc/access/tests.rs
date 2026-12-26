@@ -127,6 +127,29 @@ async fn unloaded_keys_answer_unavailable_and_health_stays_open() {
 }
 
 #[tokio::test]
+async fn unavailable_replay_protection_returns_unavailable_with_loaded_keys() {
+    use std::time::SystemTime;
+
+    use isis_sdk::{CappedReplayStore, IssuerOptions};
+
+    use crate::access::Keys;
+
+    let store = CappedReplayStore::new(0, Arc::new(SystemTime::now));
+    let isis = FakeIsis::with_options(IssuerOptions::new().replay_store(Arc::new(store))).await;
+    assert_eq!(isis.access.keys().await, Keys::Loaded);
+    let speaker = FakeIsis::caller("alice", &["vox:speak"], None);
+    let assertion = isis.bound(&speaker, "POST", SPEAK);
+    let response = service(isis.access)
+        .oneshot(call(SPEAK, Some(assertion)))
+        .await
+        .unwrap();
+    let status = Status::from_header_map(response.headers()).unwrap();
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert_eq!(status.message(), "ISIS verification is unavailable");
+    assert!(!response.headers().contains_key("x-admitted"));
+}
+
+#[tokio::test]
 async fn unlisted_methods_reach_no_service() {
     let isis = FakeIsis::new().await;
     assert_eq!(
@@ -201,7 +224,7 @@ async fn an_admitted_stream_outlives_the_callers_credential() {
 async fn assertions_that_do_not_verify_are_refused_unauthenticated() {
     let isis = FakeIsis::new().await;
     let speaker = FakeIsis::caller("alice", &["vox:speak"], None);
-    let late = isis.running_ahead(Duration::from_secs(120)).await;
+    let late = isis.after_assertion_expiry().await;
     for (name, access, assertion) in [
         (
             "signed by another key",

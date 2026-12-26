@@ -7,8 +7,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use isis_sdk::{testing::FakeIssuer, Caller, Credential, IssuerOptions, SubjectKind};
+use isis_sdk::{
+    testing::{FakeIssuer, TYPE_ASSERTION},
+    Caller, Credential, IssuerOptions, SubjectKind,
+};
+use serde_json::json;
 use vox::access::{Access, Admission};
 
 const AUDIENCE: &str = "https://vox.test";
@@ -85,22 +88,27 @@ pub(crate) fn assertions(
     requests: impl IntoIterator<Item = (&'static str, &'static str)>,
 ) -> String {
     let issuer = &installed().issuer;
-    let expires = (SystemTime::now() + SUBPROCESS_ASSERTION_TTL)
+    let caller = acceptance_caller();
+    let credential_expiry = caller
+        .credential_expires
+        .unwrap()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
     let assertions: Vec<_> = requests
         .into_iter()
         .map(|(method, target)| {
-            let assertion = assertion(method, target);
-            let payload = assertion.split('.').nth(1).unwrap();
-            let payload = URL_SAFE_NO_PAD.decode(payload).unwrap();
-            let mut claims: serde_json::Map<String, serde_json::Value> =
-                serde_json::from_slice(&payload).unwrap();
-            claims.insert("exp".into(), serde_json::json!(expires));
-            issuer
-                .sign(isis_sdk::testing::TYPE_ASSERTION, claims)
-                .unwrap()
+            let mut claims = issuer.standard_claims(AUDIENCE, SUBPROCESS_ASSERTION_TTL);
+            claims.extend([
+                ("sub".into(), json!(caller.subject)),
+                ("subject_type".into(), json!("user")),
+                ("credential".into(), json!(caller.credential.as_str())),
+                ("scope".into(), json!(caller.scopes.join(" "))),
+                ("credential_exp".into(), json!(credential_expiry)),
+                ("htm".into(), json!(method)),
+                ("htu".into(), json!(public_url(target))),
+            ]);
+            issuer.sign(TYPE_ASSERTION, claims).unwrap()
         })
         .collect();
     serde_json::to_string(&assertions).unwrap()
