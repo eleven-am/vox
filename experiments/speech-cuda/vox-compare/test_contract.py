@@ -10,6 +10,7 @@ from unittest.mock import Mock, mock_open, patch
 
 from contract import (
     RecordingFixture,
+    Server,
     context_observation,
     differences,
     grpc_recording_observation,
@@ -57,6 +58,8 @@ def verbose_recording():
         "model": "parakeet-stt:tdt-0.6b-v3",
         "language": "en",
         "duration": 0.7,
+        "entities": [],
+        "topics": [],
         "processing_ms": 5,
         "text": "D’accord, café.",
         "segments": [{"text": "D’accord, café.", "start": 0.01, "end": 0.69}],
@@ -262,12 +265,48 @@ class ContractTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exceeds its segment"):
             verbose_recording_observation(response, reference)
         response["words"][1]["end"] = 0.52
-        before = verbose_recording_observation(response, reference)
-        response.update(entities=[], topics=[])
-        self.assertEqual(verbose_recording_observation(response, reference), before)
         response["speech_context"] = None
         with self.assertRaisesRegex(ValueError, "Unexpected verbose recording JSON fields"):
             verbose_recording_observation(response, reference)
+
+    def test_rust_verbose_requires_both_empty_annotation_arrays(self):
+        for field in ("entities", "topics"):
+            for value in (None, ["legacy"]):
+                response = verbose_recording()
+                if value is None:
+                    del response[field]
+                else:
+                    response[field] = value
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "annotation"):
+                    verbose_recording_observation(response, ["d'accord", "café"])
+
+    def test_rust_grpc_requires_empty_annotations(self):
+        from vox.grpc import vox_pb2 as wire
+
+        for field in ("entities", "topics"):
+            response = aligned_grpc_recording(wire)
+            if field == "entities":
+                response.entities.add()
+            else:
+                response.topics.append("legacy")
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "annotation"):
+                grpc_recording_observation(response, ["hello", "world"])
+
+    def test_python_legacy_annotations_are_not_in_the_http_report(self):
+        response = verbose_recording()
+        reference = ["d'accord", "café"]
+        expected = verbose_recording_observation(response, reference)
+        del response["topics"]
+        response["entities"] = [{"text": "legacy"}]
+        self.assertEqual(verbose_recording_observation(response, reference, server=Server.PYTHON), expected)
+
+    def test_python_legacy_annotations_are_not_in_the_grpc_report(self):
+        from vox.grpc import vox_pb2 as wire
+
+        response = aligned_grpc_recording(wire)
+        expected = grpc_recording_observation(response, ["hello", "world"])
+        response.topics.append("legacy")
+        self.assertEqual(grpc_recording_observation(response, ["hello", "world"], server=Server.PYTHON), expected)
 
     def test_nonempty_wrong_transcripts_do_not_pass(self):
         with self.assertRaisesRegex(ValueError, "normalized reference"):

@@ -6,6 +6,7 @@ import os
 import struct
 import uuid
 from dataclasses import dataclass
+from enum import Enum
 from functools import partial
 from math import isfinite
 from pathlib import Path
@@ -26,11 +27,21 @@ HTTP_CAPTURE_TIMEOUT = 90
 GRPC_RECORDING_TIMEOUT = 90
 
 
+class Server(Enum):
+    RUST = "rust"
+    PYTHON = "python"
+
+    def check_annotations(self, entities, topics):
+        if self is Server.RUST and (entities != [] or topics != []):
+            raise ValueError("Rust must return empty entities and topics annotation arrays")
+
+
 @dataclass(frozen=True)
 class RecordingFixture:
     filename: str
     audio: bytes
     expected_words: list[str]
+    server: Server = Server.RUST
 
 
 def request(connection, method, route, payload=None, headers=None, capture_limit=1024 * 1024, *, api_key=None):
@@ -247,7 +258,7 @@ def observe_recording(connection, fixture, *, speech_context=False, response_for
         return {"content_type": content_type, "matches_reference": True}
     recording = json.loads(raw)
     if response_format == "verbose_json":
-        return verbose_recording_observation(recording, fixture.expected_words)
+        return verbose_recording_observation(recording, fixture.expected_words, server=fixture.server)
     return recording_observation(recording, fixture.expected_words, speech_context=speech_context)
 
 
@@ -264,7 +275,7 @@ def recording_observation(recording, expected_words, *, speech_context):
     return observation
 
 
-def verbose_recording_observation(recording, expected_words):
+def verbose_recording_observation(recording, expected_words, *, server=Server.RUST):
     required = {"model", "text", "language", "duration", "processing_ms", "segments", "words"}
     optional = {"entities", "topics"}
     if not isinstance(recording, dict) or not required <= recording.keys() <= required | optional:
@@ -296,6 +307,7 @@ def verbose_recording_observation(recording, expected_words):
         raise ValueError("Verbose word timing exceeds its segment")
     if any(not isinstance(recording.get(field, []), list) for field in optional):
         raise ValueError("Invalid retired annotation fields")
+    server.check_annotations(recording.get("entities"), recording.get("topics"))
     return {"keys": sorted(required), "matches_reference": True, "word_timings": True}
 
 
@@ -360,9 +372,10 @@ def context_observation(context, *, protobuf=False, duration_ms=None):
     return {"schema_version": 2, "status": "complete", "tracks": ["emotions", "sounds", "vocal"]}
 
 
-def grpc_recording_observation(response, expected_words):
+def grpc_recording_observation(response, expected_words, *, server=Server.RUST):
     from google.protobuf.json_format import MessageToDict
 
+    server.check_annotations(list(response.entities), list(response.topics))
     if response.model != RECORDING_MODEL or response.language != "en":
         raise ValueError("Unexpected gRPC recording model or language")
     if not expected_words or words(response.text) != expected_words:
@@ -465,7 +478,7 @@ def observe_grpc(address, fixture=None, *, tls=False, api_key=None, chatterbox=F
                 ),
                 timeout=GRPC_RECORDING_TIMEOUT,
             )
-            recording["recording"] = grpc_recording_observation(response, fixture.expected_words)
+            recording["recording"] = grpc_recording_observation(response, fixture.expected_words, server=fixture.server)
         return {
             "health": health.status,
             "models": model_discovery(model_rows, chatterbox=chatterbox),
@@ -492,6 +505,7 @@ def main():
     parser = argparse.ArgumentParser()
     subcommands = parser.add_subparsers(dest="action", required=True)
     capture = subcommands.add_parser("capture")
+    capture.add_argument("--server", choices=[server.value for server in Server], default=Server.RUST.value)
     capture.add_argument("--host", default="127.0.0.1")
     capture.add_argument("--http-port", type=int, default=11435)
     capture.add_argument("--grpc-port", type=int, default=9090)
@@ -514,7 +528,7 @@ def main():
         fixture = None
         if args.fixture:
             filename, audio = load_recording_fixture(args.fixture)
-            fixture = RecordingFixture(filename, audio, load_reference(args.reference))
+            fixture = RecordingFixture(filename, audio, load_reference(args.reference), Server(args.server))
         options = {"tls": args.tls, "api_key": api_key, "chatterbox": args.chatterbox}
         print(json.dumps({
             "http": observe_http(args.host, args.http_port, fixture, **options),

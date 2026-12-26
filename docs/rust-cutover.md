@@ -24,6 +24,11 @@ live state before scheduling.
    the current route manifests as applyable rollback manifests, dropping
    server-managed metadata and status. Retain the Python deployment,
    image, volume, service, and credential references for rollback.
+   For each service and browser backend, record the working client version,
+   endpoint, authentication mode, socket setup and secret references. Stage
+   its previous configuration or a tested fallback to Python authentication.
+   Keep secret values out of the card. Verify that every caller can revert
+   before changing its credentials.
 
    For each HTTPRoute involved, set `ROUTE` from the inspection and save it
    in the private, preselected rollback directory:
@@ -78,13 +83,21 @@ live state before scheduling.
    | `live-grpc-test` | Stage an isolated writable `/assets` volume with the image's `stage` argument. Then run the same digest with `args: ["run"]` and the staged volume mounted at `/assets`. |
 
 3. Start only the staged candidate on the test route. Run
-   `kubectl -n vox rollout status deployment/vox-rust --timeout=10m` and verify
+   `kubectl -n vox apply -f "$RUST_TEST_DEPLOYMENT_MANIFEST"` with one replica,
+   then `kubectl -n vox rollout status deployment/vox-rust --timeout=10m` and verify
    `/readyz`. Through ISIS, run the
    [comparison probe](../experiments/speech-cuda/vox-compare/README.md#wire-contract-probe)
    with the same public recording and reference as the pinned Python
    baseline. Check model and voice discovery, transcription formats,
    Kokoro and Chatterbox output, and a real RTC call through the current
-   client SDK. Verify saved voices by playback, exercise interruptions and
+   client SDK. After setup hands control to the data channel, interrupt
+   the media path long enough to trigger rescue. Restore connectivity within
+   the 15-second grace period. Verify that the backend issues a fresh
+   single-use socket credential for the same caller and session, the socket
+   rejoins through ISIS, and the ICE restart restores decoded audio and
+   data-channel control. Confirm the rescue socket closes and a hang-up
+   ends the call. A new session or an unprotected socket fails this check.
+   Verify saved voices by playback, exercise interruptions and
    mixed load, and record latency and peak GPU memory.
 4. Present the results and any parity exceptions to Roy. An incomplete
    GPU run, broken user flow, or unaccepted behavior difference holds cutover.
@@ -116,6 +129,9 @@ live state before scheduling.
    Wait with `kubectl -n vox rollout status deployment/vox-deployment --timeout=10m`.
 3. Apply the saved HTTP and gRPC route manifests with
    `kubectl -n vox apply -f "$ROLLBACK_DIR"` and restore the previous ISIS
-   route policy if it was changed. Verify the original endpoint with the
-   existing Python client credentials. Retain the Rust store and test logs
-   for diagnosis.
+   route policy if it was changed.
+4. Restore the recorded client and browser backend versions, endpoints,
+   Python credential references and socket configuration. Restart callers
+   that read credentials at startup. Verify transcription, synthesis and a
+   fresh RTC call from the restored applications before reopening traffic.
+   Retain the Rust store and test logs for diagnosis.

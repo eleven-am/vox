@@ -32,7 +32,11 @@ an application or production storage; the staged input claim is read-only.
 
 With each isolated server started and its Parakeet and Kokoro models staged,
 the manual equivalent is `contract capture` in the comparison client, using loopback in the same pod
-or explicit isolated ports. Save each run's JSON on the operator side, then run
+or explicit isolated ports. Use `--server python` for the pinned baseline.
+The default `--server rust` requires empty `entities` and `topics` arrays in
+verbose HTTP and empty repeated fields in gRPC when probing a recording.
+The baseline can omit or populate annotations. Neither report includes
+annotation contents. Save each run's JSON on the operator side, then run
 `contract compare python.json rust.json`. This checks liveness and readiness
 shapes, the required model IDs and types, Ferret-style filtered voice
 discovery (including the omitted model field on both transports),

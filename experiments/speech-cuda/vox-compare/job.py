@@ -159,7 +159,7 @@ def replay_job(arm, build, run_id, runtime_id=None):
     paths = FIXTURES + RUST_MODELS if arm == "rust" else FIXTURES
     return comparison_job(
         build, run_id, server_arm=arm, server_image=PYTHON_IMAGE if arm == "python" else build,
-        paths=paths, client_action=arm, job_kind=arm, runtime_id=runtime_id,
+        paths=paths, client_args=[arm], job_kind=arm, runtime_id=runtime_id,
     )
 
 
@@ -173,12 +173,12 @@ def wire_contract_job(arm, build, run_id, *, runtime_id=None, compatibility_imag
     return comparison_job(
         build, run_id, server_arm="compatibility" if arm == "rust" else arm,
         server_image=compatibility_image if arm == "rust" else PYTHON_IMAGE,
-        paths=WIRE_FIXTURES, client_action="wire-contract", job_kind=f"wire-{arm}",
+        paths=WIRE_FIXTURES, client_args=["wire-contract", arm], job_kind=f"wire-{arm}",
         runtime_id=runtime_id,
     )
 
 
-def comparison_job(build, run_id, *, server_arm, server_image, paths, client_action, job_kind, runtime_id):
+def comparison_job(build, run_id, *, server_arm, server_image, paths, client_args, job_kind, runtime_id):
     server = {
         "name": "vox",
         "image": server_image,
@@ -191,7 +191,7 @@ def comparison_job(build, run_id, *, server_arm, server_image, paths, client_act
     replay = {
         "name": "replay",
         "image": build,
-        "args": [client_action],
+        "args": client_args,
         "resources": {"requests": {"cpu": "250m", "memory": "128Mi"}, "limits": {"memory": "512Mi"}},
     }
     for container in (server, replay):
