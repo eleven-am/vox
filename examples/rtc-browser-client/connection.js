@@ -3,35 +3,23 @@
 import { setControlsEnabled } from "./controls.js";
 import { bindDataChannel } from "./datachannel.js";
 import { refreshDevices } from "./devices.js";
-import { aecStateEl, apiKeyInput, applyAudioBtn, connectBtn, dataChannelStateEl, httpBaseInput, icePolicyInput, iceStateEl, micStateEl, peerStateEl, playbackStateEl, sendDataEventBtn, turnStateEl } from "./elements.js";
+import { aecStateEl, applyAudioBtn, backendPathInput, connectBtn, dataChannelStateEl, httpBaseInput, icePolicyInput, iceStateEl, micStateEl, peerStateEl, playbackStateEl, sendDataEventBtn, turnStateEl } from "./elements.js";
 import { log, setStatus, timeline } from "./log.js";
 import { openMicStream, startMicMeter, stopMicMeter, updateMicStatus } from "./microphone.js";
 import { applyOutputDevice, attachAssistantAudio, restoreAssistantAudio } from "./playout.js";
 import { session } from "./session.js";
+import { createRtcSession } from "./session-auth.mjs";
 import { candidateType, closeControlChannel, countSdpCandidates, flushCandidates, openControlChannel, rejectPendingAnswer, sendControlMessage, sendOrQueueCandidate, waitForAnswer } from "./signalling.js";
 import { stopRtcStats } from "./stats.js";
 
-async function postJson(path, body, token = null) {
-  const headers = { "content-type": "application/json" };
-  const authToken = token || apiKeyInput.value.trim();
-  if (authToken) headers.authorization = `Bearer ${authToken}`;
-  const response = await fetch(`${httpBaseInput.value.replace(/\/$/, "")}${path}`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(body)
-  });
-  if (!response.ok) {
-    throw new Error(`${response.status} ${await response.text()}`);
-  }
-  return response.json();
-}
-
 export async function connect() {
   connectBtn.disabled = true;
-  const created = await postJson("/v1/rtc/sessions", {});
+  const { session: created, socketUrl, socketToken } = await createRtcSession(
+    httpBaseInput.value.trim(),
+    backendPathInput.value.trim()
+  );
   session.sessionId = created.session_id;
-  session.socketTicket = created.socket_ticket;
-  log("session", created);
+  log("session", { session_id: session.sessionId });
   timeline("session", { session_id: session.sessionId });
 
   session.pc = new RTCPeerConnection({
@@ -84,7 +72,7 @@ export async function connect() {
     timeline("local.ice_candidate_error", { candidateType: event.errorCode || "error" });
   };
 
-  await openControlChannel();
+  await openControlChannel(socketUrl, socketToken);
 
   session.micStream = await openMicStream();
   for (const track of session.micStream.getAudioTracks()) {

@@ -1,7 +1,7 @@
 /** DOM element lookups of the RTC browser client. */
 
 export const httpBaseInput = document.querySelector("#httpBase");
-export const apiKeyInput = document.querySelector("#apiKey");
+export const backendPathInput = document.querySelector("#backendPath");
 export const sttModelInput = document.querySelector("#sttModel");
 export const ttsModelInput = document.querySelector("#ttsModel");
 export const voiceInput = document.querySelector("#voice");

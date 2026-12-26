@@ -3,8 +3,8 @@
 use std::io;
 
 use axum::{
-    http::{header, HeaderValue, Method},
-    middleware, Router,
+    http::{header, uri::Authority, HeaderMap, HeaderValue, Method},
+    middleware, Extension, Router,
 };
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
@@ -16,11 +16,14 @@ use super::request_id::{request_id, REQUEST_ID};
 /// serve` checks its origins with [`check_cors_origins`] before any listener
 /// binds, and the check here guards library callers.
 pub fn with_request_policy(router: Router, allowed_origins: &str) -> io::Result<Router> {
-    let router = match cors(allowed_origins)? {
+    let origins = BrowserOrigins(origins(allowed_origins)?);
+    let router = match cors(&origins.0) {
         Some(layer) => router.layer(layer),
         None => router,
     };
-    Ok(router.layer(middleware::from_fn(request_id)))
+    Ok(router
+        .layer(Extension(origins))
+        .layer(middleware::from_fn(request_id)))
 }
 
 /// Checks that the comma-separated `allowed_origins` are valid for
@@ -39,24 +42,76 @@ fn origins(config: &str) -> io::Result<Vec<HeaderValue>> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid VOX_CORS_ORIGINS"))
 }
 
-fn cors(config: &str) -> io::Result<Option<CorsLayer>> {
-    let origins = origins(config)?;
+/// Additional browser origins configured for the HTTP server.
+#[derive(Clone)]
+pub(super) struct BrowserOrigins(Vec<HeaderValue>);
+
+impl BrowserOrigins {
+    /// Whether this browser origin appears explicitly in the WebSocket allowlist.
+    fn allows(&self, origin: &HeaderValue) -> bool {
+        self.0
+            .iter()
+            .any(|allowed| allowed != "*" && allowed == origin)
+    }
+}
+
+/// Checks the origin for any guarded WebSocket upgrade. Clients may omit it.
+/// A browser must send one non-null origin matching an explicit allowlist
+/// entry, the public ISIS origin, or the same HTTP origin on a loopback host
+/// when ISIS is disabled.
+pub(super) fn socket_origin_allowed(
+    headers: &HeaderMap,
+    public_origin: Option<&str>,
+    allowed: Option<&BrowserOrigins>,
+) -> bool {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(origin) = origins.next() else {
+        return true;
+    };
+    if origins.next().is_some() || origin == "null" {
+        return false;
+    }
+    if allowed.is_some_and(|allowed| allowed.allows(origin)) {
+        return true;
+    }
+    if let Some(public_origin) = public_origin {
+        return origin == public_origin;
+    }
+    let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok())
+        .and_then(|host| host.parse::<Authority>().ok())
+        .filter(|host| !host.as_str().contains('@'))
+    else {
+        return false;
+    };
+    let loopback = matches!(host.host(), "127.0.0.1" | "[::1]")
+        || host.host().eq_ignore_ascii_case("localhost");
+    loopback
+        && origin
+            .to_str()
+            .ok()
+            .and_then(|origin| origin.strip_prefix("http://"))
+            == Some(host.as_str())
+}
+
+fn cors(origins: &[HeaderValue]) -> Option<CorsLayer> {
     if origins.is_empty() {
-        return Ok(None);
+        return None;
     }
     let allowed = if origins.iter().any(|origin| origin == "*") {
         AllowOrigin::any()
     } else {
-        AllowOrigin::list(origins)
+        AllowOrigin::list(origins.iter().cloned())
     };
-    Ok(Some(
+    Some(
         CorsLayer::new()
             .allow_origin(allowed)
             .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
             .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, REQUEST_ID])
             .expose_headers([REQUEST_ID])
             .max_age(std::time::Duration::from_secs(600)),
-    ))
+    )
 }
 
 #[cfg(test)]

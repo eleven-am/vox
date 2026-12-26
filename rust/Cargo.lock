@@ -4071,6 +4071,7 @@ dependencies = [
  "bytes",
  "clap",
  "csv",
+ "futures-util",
  "hmac 0.12.1",
  "hound",
  "http-body",

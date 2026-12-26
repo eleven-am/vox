@@ -1,11 +1,9 @@
-//! The PondSocket transport of RTC and PCM conversation control: the HTTP
-//! bootstrap, the ticketed WebSocket upgrade and the two session channels.
+//! The PondSocket transport of RTC and PCM conversation control.
 
-mod bootstrap;
 mod calls;
 mod channels;
+mod socket;
 mod socket_owner;
-mod ticketed;
 
 #[cfg(test)]
 mod tests;
@@ -13,26 +11,23 @@ mod tests;
 use std::{io, sync::Arc, time::Duration};
 
 use axum::{
-    extract::{DefaultBodyLimit, Extension, FromRef, State, WebSocketUpgrade},
+    extract::{DefaultBodyLimit, Extension, FromRef, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
-use pondsocket::{ConnectionContext, ConnectionHandler, Endpoint, Options, PondSocket};
-use pondsocket_axum::{configure_websocket_upgrade, handle_socket_with_permit};
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::json;
 
 use self::{
-    bootstrap::{OpenError, Opened},
     calls::Calls,
     channels::{Join, Leave, Receive, Routes},
-    ticketed::TicketedOwner,
+    socket::Socket,
 };
 use super::Rtc;
 use crate::{
-    access::{Access, Principal, Ticket, TicketsFull},
+    access::{Access, Principal},
     conversation::Error,
     http::guard,
 };
@@ -42,35 +37,18 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 pub(super) struct App {
     rtc: Arc<Rtc>,
-    endpoint: Arc<Endpoint>,
-    pond: Arc<PondSocket>,
-    access: Access,
+    socket: Socket,
 }
 
-impl FromRef<App> for Access {
+impl FromRef<App> for Socket {
     fn from_ref(app: &App) -> Self {
-        app.access.clone()
+        app.socket.clone()
     }
 }
 
-/// The PondSocket routes, admitting callers through `access`:
-/// `POST /v1/rtc/sessions` creates an RTC session for the caller and a
-/// ticket, `POST /v1/socket/tickets` issues a ticket alone for a PCM
-/// conversation, and `GET /v1/socket?ticket=…` upgrades to the socket
-/// carrying the `/rtc/:id` and `/conversation/:id` channels.
+/// Creates sessions and upgrades the authenticated caller's control socket.
 pub(super) async fn router(rtc: Arc<Rtc>, access: Access) -> io::Result<Router> {
-    let pond = PondSocket::new(
-        Options {
-            max_connections: 64,
-            max_message_size: 256 * 1024,
-            ..Default::default()
-        },
-        None,
-    );
-    let endpoint = pond
-        .create_endpoint("/", TicketedUpgrade)
-        .await
-        .map_err(pond_error)?;
+    let socket = Socket::new().await?;
     for (path, media) in [
         ("/rtc/:session_id", true),
         ("/conversation/:session_id", false),
@@ -80,20 +58,15 @@ pub(super) async fn router(rtc: Arc<Rtc>, access: Access) -> io::Result<Router> 
             media,
             calls: Calls::default(),
         });
-        let lobby = endpoint
+        let lobby = socket
+            .endpoint
             .create_channel(path, Join(routes.clone()))
             .await
             .map_err(pond_error)?;
         lobby.on_message("*", Receive(routes.clone())).await;
         lobby.on_leave(Leave(routes)).await;
     }
-    let app = App {
-        rtc,
-        endpoint,
-        pond,
-        access: access.clone(),
-    };
-    Ok(guard(routes(), access).with_state(app))
+    Ok(guard(routes(), access).with_state(App { rtc, socket }))
 }
 
 pub(super) fn routes() -> Router<App> {
@@ -102,8 +75,7 @@ pub(super) fn routes() -> Router<App> {
             "/v1/rtc/sessions",
             post(create).layer(DefaultBodyLimit::max(4096)),
         )
-        .route("/v1/socket", get(upgrade))
-        .route("/v1/socket/tickets", post(issue_ticket))
+        .route("/v1/socket", get(socket::upgrade))
 }
 
 #[derive(Deserialize)]
@@ -116,17 +88,14 @@ async fn create(
     Extension(principal): Extension<Principal>,
     body: Option<Json<BootstrapRequest>>,
 ) -> Response {
-    let opened = match bootstrap::open(
-        &app.rtc.registry,
-        app.access.tickets(),
+    let session = match app.rtc.registry.create(
+        super::Control::PondSocket,
         body.and_then(|body| body.browser_events),
-        principal.owner(),
+        &principal.owner(),
     ) {
-        Ok(opened) => opened,
-        Err(OpenError::Session(error)) => return api_error(http_status(&error), error.message()),
-        Err(OpenError::TicketsFull) => return tickets_full(),
+        Ok(session) => session,
+        Err(error) => return api_error(http_status(&error), error.message()),
     };
-    let Opened { session, ticket } = opened;
     let ice_servers: Vec<_> = session
         .ice_servers
         .into_iter()
@@ -138,72 +107,13 @@ async fn create(
             }
         })
         .collect();
-    let mut body = ticket_fields(ticket);
-    body.extend([
-        ("session_id".into(), json!(session.session_id)),
-        ("expires_at".into(), json!(session.expires_at)),
-        (
-            "attach_ttl_seconds".into(),
-            json!(session.attach_ttl_seconds),
-        ),
-        ("ice_servers".into(), json!(ice_servers)),
-    ]);
-    Json(body).into_response()
-}
-
-/// Issues the caller a socket ticket without an RTC session, so a PCM
-/// conversation takes none of the RTC sessions waiting to be attached.
-async fn issue_ticket(
-    State(access): State<Access>,
-    Extension(principal): Extension<Principal>,
-) -> Response {
-    match access.tickets().issue(principal.owner()) {
-        Ok(ticket) => Json(ticket_fields(ticket)).into_response(),
-        Err(TicketsFull) => tickets_full(),
-    }
-}
-
-/// The `socket_ticket` and `socket_ticket_ttl_seconds` fields every response
-/// that opens the socket carries.
-fn ticket_fields(ticket: Ticket) -> Map<String, Value> {
-    Map::from_iter([
-        ("socket_ticket".into(), json!(ticket.value)),
-        (
-            "socket_ticket_ttl_seconds".into(),
-            json!(ticket.ttl.as_secs()),
-        ),
-    ])
-}
-
-fn tickets_full() -> Response {
-    api_error(
-        StatusCode::TOO_MANY_REQUESTS,
-        "Too many pending socket tickets",
-    )
-}
-
-async fn upgrade(
-    State(app): State<App>,
-    TicketedOwner(owner): TicketedOwner,
-    websocket: WebSocketUpgrade,
-) -> Response {
-    let (websocket, permit) = match configure_websocket_upgrade(websocket, &app.endpoint) {
-        Ok(configured) => configured,
-        Err(_) => {
-            return api_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Too many control connections",
-            )
-        }
-    };
-    websocket.on_upgrade(move |socket| {
-        handle_socket_with_permit(
-            app.pond,
-            socket,
-            socket_owner::request_parts(&owner),
-            permit,
-        )
-    })
+    Json(json!({
+        "session_id": session.session_id,
+        "expires_at": session.expires_at,
+        "attach_ttl_seconds": session.attach_ttl_seconds,
+        "ice_servers": ice_servers,
+    }))
+    .into_response()
 }
 
 /// The HTTP status a bootstrap or join failure is reported with.
@@ -225,16 +135,4 @@ fn api_error(status: StatusCode, message: &str) -> Response {
 
 fn pond_error(error: pondsocket::PondError) -> io::Error {
     io::Error::other(error.to_string())
-}
-
-struct TicketedUpgrade;
-
-#[async_trait::async_trait]
-impl ConnectionHandler for TicketedUpgrade {
-    async fn call(&self, ctx: &mut ConnectionContext) -> pondsocket::Result<()> {
-        match socket_owner::assigns(&ctx.request.headers) {
-            Some(assigns) => ctx.accept(assigns).map(drop),
-            None => ctx.decline(401, "Socket has no owner"),
-        }
-    }
 }

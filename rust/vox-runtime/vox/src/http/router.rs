@@ -39,9 +39,8 @@ impl FromRef<App> for Access {
 }
 
 /// The HTTP API serving `vox`, admitting each request through `access` and
-/// accepting uploads up to `upload_bytes`. Health probes and the socket
-/// route, which redeems its own ticket, are the only routes open to callers
-/// without a scope.
+/// accepting uploads up to `upload_bytes`. Health probes are open
+/// when ISIS is enabled.
 ///
 /// Fails when `upload_bytes` is zero or above 16 GiB, or when voice storage
 /// is configured without ISIS. `vox serve` reads its limit with

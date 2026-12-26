@@ -47,7 +47,7 @@ async fn send(
         .route("/v1/audio/speech", post(accepted))
         .route("/v1/audio/voices", get(accepted).post(accepted))
         .route("/v1/socket", get(accepted))
-        .route("/v1/socket/tickets", post(accepted))
+        .route("/v1/rtc/sessions", post(accepted))
         .route("/v1/models", get(accepted))
         .route("/health", get(accepted));
     let mut service = guard(router, access.clone()).into_service::<Body>();
@@ -102,7 +102,7 @@ async fn each_scope_grants_its_capability_and_read_access() {
     let operations = [
         (Method::POST, "/v1/audio/transcriptions", "vox:transcribe"),
         (Method::GET, "/v1/audio/voices", "vox:speak"),
-        (Method::POST, "/v1/socket/tickets", "vox:converse"),
+        (Method::POST, "/v1/rtc/sessions", "vox:converse"),
         (Method::POST, "/v1/audio/voices", "vox:admin"),
     ];
     for (_, _, scope) in &operations {
@@ -184,12 +184,31 @@ async fn unavailable_replay_protection_returns_503_with_loaded_keys() {
 }
 
 #[tokio::test]
-async fn open_routes_and_the_socket_ticket_route_need_no_credential() {
+async fn the_control_socket_requires_an_isis_conversation_assertion() {
     let isis = FakeIsis::new().await;
-    for path in ["/health", "/v1/socket"] {
-        let (status, _) = send(&isis.access, Method::GET, path, &[]).await;
-        assert_eq!(status, StatusCode::NO_CONTENT, "{path}");
+    let path = "/v1/socket";
+    let (status, _) = send(&isis.access, Method::GET, path, &[]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _) = send(&isis.access, Method::GET, "/v1/socket?ticket=legacy", &[]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    for (scope, expected) in [
+        ("vox:speak", StatusCode::FORBIDDEN),
+        ("vox:converse", StatusCode::NO_CONTENT),
+    ] {
+        let caller = FakeIsis::service_caller("browser-backend", &[scope]);
+        let assertion = [("x-isis-assertion", isis.bound(&caller, "GET", path))];
+        let (status, _) = send(&isis.access, Method::GET, path, &assertion).await;
+        assert_eq!(status, expected, "{scope}");
     }
+}
+
+#[tokio::test]
+async fn health_stays_open() {
+    let isis = FakeIsis::new().await;
+    let (status, _) = send(&isis.access, Method::GET, "/health", &[]).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]

@@ -94,27 +94,24 @@ Response:
       "username": "1760000000:<subject>",
       "credential": "<short-lived credential>"
     }
-  ],
-  "socket_ticket": "vxt_...",
-  "socket_ticket_ttl_seconds": 60
+  ]
 }
 ```
 
-The TURN username is `<expiry>:<subject>`: the expiry never passes the
-caller's own credential, and the credential is signed for exactly that
-username. `socket_ticket` is a single-use secret, bound to the caller who
-created the session, that opens `/v1/socket` once within
-`socket_ticket_ttl_seconds`; a browser WebSocket cannot send ISIS headers.
+The TURN username is `<expiry>:<subject>` and the credential lasts 24
+hours from issuance. The session identifier routes the connection. Only
+the caller that created the session can attach to it, over one control
+transport.
 
-The session identifier is an ephemeral routing identifier, not a browser
-credential. Only the caller that created the session can attach to it, over
-exactly one control transport. The developer backend keeps its ISIS credential
-private; the browser holds nothing but the session's ICE servers.
-
-Application backends use PondSocket:
+All PondSocket clients offer `vox.v1`. Application backends also send an
+ISIS Bearer credential on the upgrade. For a browser, the backend issues a one-time ISIS socket credential
+using the same service identity that created the session. The browser
+offers `vox.v1` and `isis.socket.<socket_token>` as WebSocket subprotocols.
+The gateway forwards the verified service assertion and Vox selects
+`vox.v1`. See [the browser setup](rust-audio-api.md#browser-conversation).
 
 ```text
-/v1/socket?ticket={socket_ticket} channel /rtc/{session_id}
+/v1/socket channel /rtc/{session_id}
 ```
 
 The first SDP offer, every browser ICE candidate, explicit browser
@@ -246,21 +243,13 @@ inside it to match the `VOX_CORS_ORIGINS` example above.
 Connect to the Vox PondSocket gateway and join:
 
 ```text
-/v1/socket?ticket={socket_ticket} channel /conversation/{session_id}
+/v1/socket channel /conversation/{session_id}
 ```
 
-A PCM conversation gets its ticket from `POST /v1/socket/tickets` (scope
-`vox:converse`), which creates no RTC session:
-
-```json
-{"socket_ticket": "vxt_...", "socket_ticket_ttl_seconds": 60}
-```
-
-The ticket is single-use and bound to the caller, like the one
-`POST /v1/rtc/sessions` returns; `{session_id}` is any id of up to 128 bytes
-that the caller is not already using. A caller may hold at most 64 unspent
-tickets. Client events use the same conversation event names. Audio payloads are
-base64-encoded PCM16.
+Use the same ISIS upgrade with scope `vox:converse`. A PCM conversation
+creates no RTC session. Its `{session_id}` can be any id of up to 128
+bytes that the caller is not already using. Client events use the same
+conversation event names. Audio payloads are base64-encoded PCM16.
 
 ### gRPC
 

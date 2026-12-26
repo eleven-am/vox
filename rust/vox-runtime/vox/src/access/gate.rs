@@ -7,7 +7,7 @@ use isis_sdk::{
     canonical_origin, tower::GateLayer, Error, IpPrefix, Issuer, IssuerMetadata, IssuerOptions,
 };
 
-use super::{ticket::Tickets, Access, Mode};
+use super::{Access, Mode};
 
 /// The ISIS issuer used when `VOX_ISIS_ISSUER` is not set.
 pub const DEFAULT_ISSUER: &str = "https://isis.maix.ovh";
@@ -129,13 +129,13 @@ impl Access {
         Ok(Self::new(Mode::Isis {
             issuer,
             gate: GateLayer::new(gate),
+            audience: audience.clone(),
         }))
     }
 
     fn new(mode: Mode) -> Self {
         Self {
             mode: Arc::new(mode),
-            tickets: Tickets::default(),
         }
     }
 

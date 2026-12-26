@@ -55,6 +55,7 @@ vox-tts = { path = "../../vox-tts" }
 webrtc = "=0.21.3"
 
 [dev-dependencies]
+futures-util = { version = "=0.3.34", features = ["sink"] }
 isis-sdk = { version = "=0.8.0", features = ["testing"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util", "time"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }

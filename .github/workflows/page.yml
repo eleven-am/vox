@@ -33,6 +33,7 @@ jobs:
             cp "$f" "$module"
             node --check "$module"
           done
+          node examples/rtc-browser-client/session-auth.test.mjs
       - name: Verify the isolated comparison job manifests and entrypoints
         run: |
           python -B -m unittest discover -s experiments/speech-cuda/vox-compare -p test_job.py -v

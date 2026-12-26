@@ -84,7 +84,6 @@ async fn admit(access: &Access, request: Request<Body>) -> Result<Request<Body>,
     let capability = match rule {
         Rule::Open => return Ok(request),
         Rule::Requires(capability) => capability,
-        Rule::Ticket => return Err(Status::internal("Method has no gRPC access rule")),
     };
     access
         .admit(request, peer, capability)

@@ -1,10 +1,11 @@
 /** PondSocket control channel signalling and ICE candidate delivery. */
 
 import { setControlsEnabled } from "./controls.js";
-import { httpBaseInput, sttModelInput, ttsModelInput, turnDetectorInput, turnPreviewsInput, turnProfileInput, voiceInput } from "./elements.js";
+import { sttModelInput, ttsModelInput, turnDetectorInput, turnPreviewsInput, turnProfileInput, voiceInput } from "./elements.js";
 import { handleWireEvent } from "./events.js";
 import { log, timeline } from "./log.js";
 import { session } from "./session.js";
+import { openRtcSocket } from "./session-auth.mjs";
 
 function nextRequestId() {
   if (window.crypto && typeof window.crypto.randomUUID === "function") {
@@ -67,12 +68,6 @@ function sendControlJoin() {
     event: "join",
     payload: {}
   }));
-}
-
-function wsBase(httpBase) {
-  const url = new URL(httpBase);
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  return url.toString().replace(/\/$/, "");
 }
 
 function sendRtcCandidate(candidate) {
@@ -187,14 +182,12 @@ async function handleControlSocketMessage(payload, joined) {
   handleWireEvent(event);
 }
 
-export function openControlChannel() {
+export function openControlChannel(url, socketToken) {
   return new Promise((resolve, reject) => {
     session.controlChannelName = `/rtc/${session.sessionId}`;
     session.controlJoined = false;
     session.controlJoinRequested = false;
-    const socketUrl = new URL(`${wsBase(httpBaseInput.value)}/v1/socket`);
-    socketUrl.searchParams.set("ticket", session.socketTicket);
-    session.controlSocket = new WebSocket(socketUrl.toString());
+    session.controlSocket = openRtcSocket(url, socketToken);
     session.controlSocket.onmessage = (event) => {
       const payload = JSON.parse(event.data);
       session.controlMessageChain = session.controlMessageChain

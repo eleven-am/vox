@@ -4,19 +4,22 @@ use std::net::{IpAddr, SocketAddr};
 
 use axum::{
     extract::{ConnectInfo, MatchedPath, Request, State},
-    http::{Extensions, StatusCode},
+    http::{header, Extensions, StatusCode},
     middleware::{self, Next},
     response::Response,
     Router,
 };
 
-use super::ApiError;
+use super::{
+    policy::{socket_origin_allowed, BrowserOrigins},
+    ApiError,
+};
 use crate::access::{http_rule, Access, Refusal, RefusalKind, Rule};
 
 /// Puts every route of `router` behind `access`: before a route reads its
 /// body, the caller must hold a scope that grants its capability, and the admitted
 /// [`Principal`](crate::access::Principal) is added to the request. Routes
-/// the table marks open or ticketed are not checked here; a route the table
+/// the table marks open are not checked here; a route the table
 /// does not list answers `500` rather than run unchecked.
 pub(crate) fn guard<S>(router: Router<S>, access: Access) -> Router<S>
 where
@@ -36,16 +39,31 @@ async fn admit(
             "Route has no access rule",
         )
     })?;
-    match rule {
+    let request = match rule {
         Rule::Requires(capability) => {
-            let request = access
+            let is_websocket = request
+                .headers()
+                .get(header::UPGRADE)
+                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"));
+            if is_websocket
+                && !socket_origin_allowed(
+                    request.headers(),
+                    access.public_origin(),
+                    request.extensions().get::<BrowserOrigins>(),
+                )
+            {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "WebSocket origin is not allowed",
+                ));
+            }
+            access
                 .admit(request, peer, capability)
                 .await
-                .map_err(refused)?;
-            return Ok(next.run(request).await);
+                .map_err(refused)?
         }
-        Rule::Open | Rule::Ticket => {}
-    }
+        Rule::Open => request,
+    };
     Ok(next.run(request).await)
 }
 

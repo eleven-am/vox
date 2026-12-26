@@ -8,7 +8,6 @@ export const session = {
   controlJoined: false,
   dataChannel: null,
   sessionId: null,
-  socketTicket: null,
   micStream: null,
   remoteStream: null,
   pendingCandidates: [],

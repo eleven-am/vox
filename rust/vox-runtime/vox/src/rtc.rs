@@ -165,8 +165,7 @@ impl Rtc {
     }
 
     /// The PondSocket HTTP routes, admitting callers through `access`:
-    /// sessions are created by an authenticated caller, who receives the
-    /// ticket that opens the socket.
+    /// the authenticated caller creates and attaches to their own sessions.
     pub async fn router(self: &Arc<Self>, access: Access) -> io::Result<axum::Router> {
         pond::router(self.clone(), access).await
     }

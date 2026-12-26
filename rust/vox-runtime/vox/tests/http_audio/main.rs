@@ -157,20 +157,10 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
     assert!(bootstrap["attach_ttl_seconds"]
         .as_u64()
         .is_some_and(|ttl| ttl > 0));
-    let conversation_ticket = socket_ticket(&base_url).await["socket_ticket"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    assert!(bootstrap.get("socket_ticket").is_none());
     timeout(
         Duration::from_secs(30),
-        verify_pond_control(
-            &base_url,
-            bootstrap["session_id"].as_str().unwrap(),
-            [
-                bootstrap["socket_ticket"].as_str().unwrap(),
-                conversation_ticket.as_str(),
-            ],
-        ),
+        verify_pond_control(&base_url, bootstrap["session_id"].as_str().unwrap()),
     )
     .await
     .expect("PondSocket control regression timed out");
@@ -318,22 +308,10 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
     engine.shutdown().await;
 }
 
-/// Creates an RTC session as the acceptance caller, returning its bootstrap
-/// with the socket ticket.
+/// Creates an RTC session as the acceptance caller.
 async fn bootstrap_session(base_url: &str) -> serde_json::Value {
-    post_as_caller(&format!("{base_url}/v1/rtc/sessions")).await
-}
-
-/// Issues the acceptance caller a socket ticket for a PCM conversation,
-/// without an RTC session.
-async fn socket_ticket(base_url: &str) -> serde_json::Value {
-    post_as_caller(&format!("{base_url}/v1/socket/tickets")).await
-}
-
-/// Posts an empty body to `url` as the acceptance caller and parses the JSON
-/// reply.
-async fn post_as_caller(url: &str) -> serde_json::Value {
-    let credential = isis::header("POST", url);
-    let reply = curl(["-X", "POST", "-H", credential.as_str(), url]).await;
+    let url = format!("{base_url}/v1/rtc/sessions");
+    let credential = isis::header("POST", &url);
+    let reply = curl(["-X", "POST", "-H", credential.as_str(), &url]).await;
     serde_json::from_slice(&reply).unwrap()
 }
