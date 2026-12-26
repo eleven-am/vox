@@ -95,10 +95,17 @@ impl Connection {
 
     #[cfg(test)]
     pub(super) async fn connected_for_test(generation: u64) -> Self {
+        Self {
+            path: Path::Connected,
+            ..Self::connecting_for_test(generation).await
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn connecting_for_test(generation: u64) -> Self {
         let (events, callbacks) = mpsc::channel(8);
         Self {
             peer: Some(Peer::idle_for_test(events, generation).await),
-            path: Path::Connected,
             callbacks,
             ..Self::new()
         }
@@ -191,14 +198,11 @@ impl Connection {
             .ok_or_else(|| Error::Invalid("Missing RTC offer".into()))?;
         let answer = match self.peer.as_mut() {
             Some(peer) => {
-                if generation.is_none()
-                    || generation <= peer.generation
-                    || (restarting && self.path == Path::Connecting)
-                {
+                if generation.is_none() || generation <= peer.generation {
                     return Err(Error::Conflict("Invalid RTC negotiation generation".into()));
                 }
                 let answer = peer.reoffer(description, generation, rtc.network).await?;
-                if restarting {
+                if restarting && self.path != Path::Connecting {
                     self.path = Path::Restarting;
                 }
                 answer

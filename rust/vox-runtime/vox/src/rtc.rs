@@ -2,6 +2,7 @@
 
 mod bundle;
 mod echo;
+mod engine;
 mod grpc;
 mod ice;
 mod media;
@@ -50,7 +51,7 @@ enum ControlCommand {
 
 enum ControlEvent {
     Attached,
-    SocketReady,
+    SocketReady(Option<u64>),
     Answer {
         answer: wire::RtcSessionDescription,
         generation: Option<u64>,
@@ -153,8 +154,7 @@ pub struct Settings {
 
 /// WebRTC and PCM conversation sessions, controlled over PondSocket or gRPC.
 pub struct Rtc {
-    vox: Arc<Vox>,
-    smart_turn: SmartTurn,
+    engine: Arc<dyn engine::Engine>,
     registry: Registry,
     network: Network,
 }
@@ -165,8 +165,7 @@ impl Rtc {
     pub fn new(vox: Arc<Vox>, smart_turn: SmartTurn, settings: Settings) -> io::Result<Arc<Self>> {
         settings.ice.check()?;
         Ok(Arc::new(Self {
-            vox,
-            smart_turn,
+            engine: Arc::new(engine::Speech { vox, smart_turn }),
             network: Network {
                 udp: settings.udp,
                 trace_negotiation: settings.trace_negotiation,

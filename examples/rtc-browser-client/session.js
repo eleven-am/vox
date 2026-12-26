@@ -15,6 +15,7 @@ export const session = {
   micStream: null,
   remoteStream: null,
   pendingCandidates: [],
+  handoffGeneration: null,
   negotiationGeneration: 0,
   controlMessageChain: Promise.resolve(),
   answerWaiter: null,

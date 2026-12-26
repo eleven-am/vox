@@ -8,9 +8,9 @@ import { log, setStatus, timeline } from "./log.js";
 import { openMicStream, startMicMeter, stopMicMeter, updateMicStatus } from "./microphone.js";
 import { applyOutputDevice, attachAssistantAudio, restoreAssistantAudio, setAssistantSpeaking } from "./playout.js";
 import { controlChannel, session } from "./session.js";
-import { CONTROL_LABEL, deliverHangup, Phase, RESCUE_RESTART_TIMEOUT_MS, runRescue } from "./rtc-lifecycle.mjs";
+import { budget, ControlSocketLost, withinBudget, CONTROL_LABEL, deliverHangup, Phase, RESCUE_RESTART_TIMEOUT_MS, runRescue } from "./rtc-lifecycle.mjs";
 import { createBackendSession, createLocalSession, rescueSocketToken } from "./session-auth.mjs";
-import { candidateType, closeControlChannel, countSdpCandidates, flushCandidates, openControlChannel, rejectNegotiation, rejectPendingAnswer, sendControlMessage, sendOrQueueCandidate, sendSocketCommand, sessionSettings, waitForAnswer, waitForDataControl } from "./signalling.js";
+import { candidateType, closeControlChannel, countSdpCandidates, flushCandidates, openControlChannel, rejectNegotiation, rejectPendingAnswer, sendControlMessage, sendOrQueueCandidate, sendSocketCommand, sessionSettings, waitForAnswer, waitForDataControl, waitWhileJoined } from "./signalling.js";
 import { stopRtcStats } from "./stats.js";
 
 const SETUP_TIMEOUT_MS = 20_000;
@@ -44,8 +44,18 @@ export async function connect() {
   sendSocketCommand("session.update", { session: sessionSettings() });
   await refreshDevices();
   await applyOutputDevice().catch((error) => log("speaker.output_error", { message: error.message }));
-  await negotiate(false, SETUP_TIMEOUT_MS);
-  await waitForDataControl(SETUP_TIMEOUT_MS);
+  const remaining = budget(SETUP_TIMEOUT_MS);
+  const peer = session.pc;
+  const offer = await withinBudget(() => peer.createOffer(), remaining);
+  try {
+    await sendOffer(peer, offer, remaining);
+    await waitForDataControl(remaining());
+  } catch (error) {
+    if (!(error instanceof ControlSocketLost) || !session.lifecycle.isCurrent(setup)) throw error;
+    const rescue = session.lifecycle.enter(Phase.rescuing());
+    await reconnect(session.pc, session.sessionId, () => session.lifecycle.isCurrent(rescue));
+  }
+  if (!session.lifecycle.ready) return;
   applyAudioBtn.disabled = false;
 }
 
@@ -103,12 +113,13 @@ function iceUsername(sdp) {
 async function renegotiate(peer) {
   const phase = session.lifecycle.enter(Phase.negotiating());
   try {
-    const offer = await peer.createOffer();
+    const remaining = budget(SETUP_TIMEOUT_MS);
+    const offer = await withinBudget(() => peer.createOffer(), remaining);
     if (session.pc !== peer || !session.lifecycle.isCurrent(phase)) return;
     if (iceUsername(offer.sdp) !== iceUsername(peer.currentLocalDescription?.sdp)) {
       await replaceInBand(peer);
     } else {
-      await negotiate(false, SETUP_TIMEOUT_MS, offer);
+      await sendOffer(peer, offer, remaining);
     }
   } finally {
     session.lifecycle.finishNegotiation(phase);
@@ -119,15 +130,14 @@ async function replaceInBand(peer) {
   const prior = { peer, channel: session.dataChannel };
   const abort = new AbortController();
   const phase = session.lifecycle.continueOnPath(Phase.restarting(prior, abort));
-  const expires = performance.now() + RESCUE_RESTART_TIMEOUT_MS;
-  const remaining = () => Math.max(1, Math.ceil(expires - performance.now()));
+  const remaining = budget(RESCUE_RESTART_TIMEOUT_MS);
   const playReplacement = createPeer();
   const interruption = new Promise((_, reject) => {
     abort.signal.addEventListener("abort", () => reject(abort.signal.reason), { once: true });
   });
   reportPath(peer, peer.iceConnectionState);
   const negotiation = async () => {
-    await negotiate(true, remaining());
+    await restartIce(session.pc, remaining);
     if (session.lifecycle.isCurrent(phase)) await waitForDataControl(remaining());
   };
   try {
@@ -148,13 +158,17 @@ async function replaceInBand(peer) {
   }
 }
 
-async function negotiate(restart, timeoutMs, proposedOffer) {
-  const peer = session.pc;
+async function restartIce(peer, remaining) {
+  const options = { iceRestart: true };
+  const offer = await withinBudget(() => peer.createOffer(options), remaining);
+  await sendOffer(peer, offer, remaining, options);
+}
+
+async function sendOffer(peer, offer, remaining, { iceRestart = false } = {}) {
+  if (session.pc !== peer || session.lifecycle.phase.kind === "closing") return;
   session.pendingCandidates = [];
   session.negotiationGeneration += 1;
-  const offer = proposedOffer || await peer.createOffer({ iceRestart: restart });
-  if (session.pc !== peer || session.lifecycle.phase.kind === "closing") return;
-  await peer.setLocalDescription(offer);
+  await withinBudget(() => peer.setLocalDescription(offer), remaining);
   if (session.pc !== peer || session.lifecycle.phase.kind === "closing") return;
   const localDescription = peer.localDescription;
   if (!localDescription || !localDescription.sdp) {
@@ -166,14 +180,15 @@ async function negotiate(restart, timeoutMs, proposedOffer) {
     trickle: true
   });
   timeline("offer.ready", { candidateType: String(countSdpCandidates(localDescription.sdp)) });
-  const answer = waitForAnswer(session.negotiationGeneration, timeoutMs);
+  session.handoffGeneration = session.lifecycle.ready ? null : session.negotiationGeneration;
+  const answer = waitForAnswer(session.negotiationGeneration, remaining());
   const sent = sendControlMessage("rtc.offer", {
     offer: {
       type: localDescription.type,
       sdp: localDescription.sdp
     },
     generation: session.negotiationGeneration,
-    restart
+    restart: iceRestart
   });
   if (!sent) {
     rejectPendingAnswer(new Error("RTC control transport is unavailable"));
@@ -208,20 +223,26 @@ function reportPath(peer, state) {
 }
 
 async function reconnect(peer, id, current) {
+  let previousSignaling = Promise.resolve();
   const sameCall = () => current() && session.sessionId === id && session.pc === peer;
   await runRescue({
     current: sameCall,
-    cleanup: closeControlChannel,
+    cleanup: () => {
+      previousSignaling = Promise.all([previousSignaling, session.controlMessageChain]);
+      closeControlChannel();
+    },
     join: async (remaining, socketTimeout) => {
       const token = await rescueSocketToken(session.backendPath, id, remaining());
       if (!sameCall()) return;
       await openControlChannel(session.socketUrl, token, Math.min(socketTimeout, remaining()));
     },
     restart: async (remaining) => {
-      if (peer.signalingState === "have-local-offer") await peer.setLocalDescription({ type: "rollback" });
+      await withinBudget(() => waitWhileJoined(previousSignaling), remaining);
+      if (!sameCall()) return;
+      if (peer.signalingState === "have-local-offer") await withinBudget(() => peer.setLocalDescription({ type: "rollback" }), remaining);
       if (!sameCall()) return;
       if (!["open", "connecting"].includes(session.dataChannel?.readyState)) attachControlChannel(peer);
-      await negotiate(true, remaining());
+      await restartIce(peer, remaining);
       if (sameCall()) await waitForDataControl(remaining());
     }
   });

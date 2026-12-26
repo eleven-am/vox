@@ -1,5 +1,6 @@
 //! Runs one RTC or PondSocket PCM session and relays its conversation events.
 
+mod backlog;
 mod browser;
 mod commands;
 mod conversation_link;
@@ -9,6 +10,7 @@ mod replacement;
 pub(super) mod route;
 #[cfg(test)]
 mod tests;
+mod transport;
 
 use std::{sync::Arc, time::Duration};
 
@@ -16,6 +18,7 @@ use serde_json::json;
 use tokio::{sync::mpsc, time::timeout};
 
 use self::{
+    backlog::Backlog,
     browser::Browser,
     conversation_link::ConversationLink,
     negotiation::Connection,
@@ -24,9 +27,7 @@ use self::{
 };
 use super::{media::Playout, protocol, registry::Attachment, ControlCommand, ControlEvent, Rtc};
 use crate::{
-    access::Owner,
-    conversation::Error,
-    grpc::wire::{converse_client_message::Msg as Command, converse_server_message::Msg as Event},
+    access::Owner, conversation::Error, grpc::wire::converse_server_message::Msg as Event,
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -70,7 +71,7 @@ pub(super) async fn run(launch: Launch) {
         browser: Browser::new(),
         previous: None,
         conversation: ConversationLink::new(),
-        pending: None,
+        backlog: Backlog::default(),
     };
     let result = session.drive(&rtc, &mut commands).await;
     let uses_data_channel = session.uses_data_channel();
@@ -97,7 +98,7 @@ struct Session {
     browser: Browser,
     previous: Option<Previous>,
     conversation: ConversationLink,
-    pending: Option<Command>,
+    backlog: Backlog,
 }
 
 impl Session {
@@ -142,14 +143,23 @@ impl Session {
         if handoff == Handoff::None {
             return Ok(());
         }
-        let (event, payload) = protocol::outgoing(ControlEvent::SocketReady, &self.id);
+        let (event, payload) = protocol::outgoing(
+            ControlEvent::SocketReady(self.connection.generation()),
+            &self.id,
+        );
         if let Err(error) = self.browser.control(event, payload).await {
             if self.previous.is_some() {
                 self.rollback_replacement("Replacement control channel could not send ready")
                     .await;
                 return Ok(());
             }
-            self.recover_path();
+            if self.recover_path() {
+                self.browser.retire().await;
+                if let Some(route) = &self.route {
+                    route.release_failed_handoff().await;
+                }
+                return Ok(());
+            }
             return Err(error);
         }
         if self.previous.is_some() {
@@ -157,7 +167,8 @@ impl Session {
             self.connection.activate(&self.playout);
         }
         if handoff == Handoff::Socket {
-            self.publish_socket(ControlEvent::SocketReady).await?;
+            self.publish_socket(ControlEvent::SocketReady(self.connection.generation()))
+                .await?;
         }
         Ok(())
     }
@@ -198,13 +209,16 @@ impl Session {
         }
     }
 
-    async fn publish_data(&self, event: ControlEvent) -> Result<(), Error> {
+    /// The retained path carries control and application events until handoff.
+    fn control_browser(&mut self) -> &mut Browser {
+        self.previous
+            .as_mut()
+            .map_or(&mut self.browser, |prior| &mut prior.browser)
+    }
+
+    async fn publish_data(&mut self, event: ControlEvent) -> Result<(), Error> {
         let (event, payload) = protocol::outgoing(event, &self.id);
-        let browser = self
-            .previous
-            .as_ref()
-            .map_or(&self.browser, |previous| &previous.browser);
-        browser.control(event, payload).await
+        self.control_browser().control(event, payload).await
     }
 
     async fn publish_socket(&self, event: ControlEvent) -> Result<(), Error> {

@@ -49,7 +49,7 @@ impl ConversationLink {
     }
 
     /// Installs the bounded command queue and returns its conversation end.
-    pub(super) fn open_input(&mut self) -> mpsc::Receiver<Option<Command>> {
+    fn open_input(&mut self) -> mpsc::Receiver<Option<Command>> {
         let (input, commands) = mpsc::channel(COMMAND_CAPACITY);
         self.input = Some(input);
         commands
@@ -93,14 +93,8 @@ impl ConversationLink {
         let commands = self.open_input();
         let (output, events) = mpsc::channel(8);
         self.events = events;
-        self.task.spawn(conversation::run(
-            rtc.vox.clone(),
-            rtc.smart_turn.clone(),
-            update,
-            commands,
-            output,
-            playout,
-        ));
+        self.task
+            .spawn(rtc.engine.clone().run(update, commands, output, playout));
     }
 
     /// The `session.configured` event for the conversation's `session.created`.
@@ -136,18 +130,6 @@ impl ConversationLink {
     pub(super) fn abort(&mut self) {
         self.task.abort_all();
     }
-}
-
-/// Reserves room in the conversation's command queue.
-pub(super) async fn reserve_conversation(
-    input: Option<&mpsc::Sender<Option<Command>>>,
-) -> Result<mpsc::Permit<'_, Option<Command>>, Error> {
-    let input =
-        input.ok_or_else(|| Error::Internal("RTC conversation input unavailable".into()))?;
-    input
-        .reserve()
-        .await
-        .map_err(|_| Error::Closed("RTC conversation closed".into()))
 }
 
 /// Sets the audio rate of the browser's microphone track, leaving model and

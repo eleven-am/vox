@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 
 use super::{
     browser::{BrowserChannelEvent, BrowserMessage},
-    conversation_link::{reserve_conversation, LinkEvent},
+    conversation_link::LinkEvent,
     negotiation::{ConnectionEvent, PeerUpdate, OLD_ICE_PATH_LOST},
     replacement::{next_previous, PreviousEvent},
     route::{wait_for_deadline, RouteEnd, SocketControl},
@@ -39,27 +39,35 @@ impl Session {
             let input = self.conversation.input();
             let deadline = self.connect_deadline(input.is_some());
             let route = self.route.clone();
-            let accepts_input = self.pending.is_none();
+            let accept_audio = self.backlog.is_empty();
+            let flush_browser = self.control_browser().has_backlog();
             let exit = tokio::select! {
                 reason = wait_for_route_end(route) => self.route_end(reason).await,
                 _ = self.output.closed() => Some("transport_closed".into()),
-                () = wait_for_deadline(deadline) => return Err(Error::Deadline("RTC connection timed out".into())),
-                command = commands.recv(), if accepts_input => {
+                () = wait_for_deadline(deadline) => {
+                    if self.connect_deadline(input.is_some()).is_none() {
+                        continue;
+                    }
+                    return Err(Error::Deadline("RTC connection timed out".into()));
+                }
+                command = commands.recv() => {
                     match command {
                         Some(command) => self.socket_command(rtc, command).await?,
                         None => Some("transport_closed".into()),
                     }
                 },
-                event = self.connection.next_event(accepts_input) => self.connection_event(event).await?,
-                Some(event) = self.browser.next_event(), if accepts_input => self.browser_event(rtc, event).await?,
-                event = next_previous(self.previous.as_mut(), accepts_input) => self.previous_event(rtc, event).await?,
-                _ = browser_writable.tick(), if self.browser.has_backlog() => {
-                    self.browser.flush().await?;
+                event = self.connection.next_event(accept_audio) => self.connection_event(event).await?,
+                Some(event) = self.browser.next_event() => self.browser_event(rtc, event).await?,
+                event = next_previous(self.previous.as_mut(), accept_audio) => self.previous_event(rtc, event).await?,
+                _ = browser_writable.tick(), if flush_browser => {
+                    self.control_browser().flush().await?;
                     None
                 },
                 event = self.conversation.next_event() => self.link_event(event).await?,
-                permit = reserve_conversation(input.as_ref()), if self.pending.is_some() => {
-                    permit?.send(self.pending.take());
+                result = self.backlog.forward(input.as_ref()) => {
+                    if let Err(error) = result {
+                        self.report_queue_error(error).await?;
+                    }
                     None
                 },
             };
@@ -79,6 +87,9 @@ impl Session {
     }
 
     fn connect_deadline(&self, has_input: bool) -> Option<tokio::time::Instant> {
+        if self.phase().is_recovering() {
+            return None;
+        }
         ((self.media && self.connection.awaiting_connection()) || (!self.media && !has_input))
             .then(|| self.connection.connect_deadline())
     }
@@ -93,6 +104,10 @@ impl Session {
                     .connection
                     .peer_event(event, &mut self.browser, &self.playout)
                     .await;
+                if let Some(reason) = update.path_loss().filter(|_| self.previous.is_some()) {
+                    self.rollback_replacement(reason).await;
+                    return Ok(None);
+                }
                 match update {
                     PeerUpdate::None => (),
                     PeerUpdate::Report(event) => self.publish(event).await?,
@@ -103,9 +118,6 @@ impl Session {
                             return Ok(Some(reason.into()));
                         }
                     }
-                    PeerUpdate::Ended(reason) if self.previous.is_some() => {
-                        self.rollback_replacement(reason).await;
-                    }
                     PeerUpdate::Ended(reason) => {
                         self.publish(ControlEvent::Disconnected(reason.into()))
                             .await?;
@@ -115,11 +127,11 @@ impl Session {
                 self.handoff().await?;
             }
             ConnectionEvent::Microphone(audio) if self.conversation.input().is_some() => {
-                self.pending = Some(audio)
+                self.enqueue(audio)?
             }
             ConnectionEvent::Microphone(_) => (),
             ConnectionEvent::IceDisconnectTimedOut => {
-                self.recover_path();
+                self.current_path_lost("RTC ICE path lost").await;
             }
             ConnectionEvent::MediaStopped(result) => result?,
         }
@@ -144,12 +156,15 @@ impl Session {
                     .in_band_frame(rtc, event, FramePermission::Control)
                     .await
             }
-            PreviousEvent::Connection(event) => self.previous_connection_event(*event).await,
+            PreviousEvent::Connection(event) => self.previous_connection_event(*event).await?,
         }
         Ok(None)
     }
 
-    pub(super) async fn previous_connection_event(&mut self, event: ConnectionEvent) {
+    pub(super) async fn previous_connection_event(
+        &mut self,
+        event: ConnectionEvent,
+    ) -> Result<(), Error> {
         match event {
             ConnectionEvent::Peer(event) => {
                 if let Some(previous) = &mut self.previous {
@@ -163,7 +178,7 @@ impl Session {
                 }
             }
             ConnectionEvent::Microphone(audio) if self.conversation.input().is_some() => {
-                self.pending = Some(audio);
+                self.enqueue(audio)?;
             }
             ConnectionEvent::IceDisconnectTimedOut => {
                 self.lose_previous_path(OLD_ICE_PATH_LOST).await;
@@ -173,6 +188,7 @@ impl Session {
             }
             _ => (),
         }
+        Ok(())
     }
 
     async fn browser_event(
@@ -187,7 +203,7 @@ impl Session {
             }
             BrowserChannelEvent::Closed => {
                 self.browser.detach();
-                if !self.recover_path() {
+                if !self.current_path_lost("RTC control channel closed").await {
                     self.publish(ControlEvent::Disconnected("data_channel_closed".into()))
                         .await?;
                     return Ok(Some("data_channel_closed".into()));

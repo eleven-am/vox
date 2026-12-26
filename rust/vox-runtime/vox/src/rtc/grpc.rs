@@ -236,7 +236,7 @@ fn to_event(event: ControlEvent, id: &str) -> Output {
         }
         event @ (ControlEvent::Disconnected(_)
         | ControlEvent::PeerState { .. }
-        | ControlEvent::SocketReady) => {
+        | ControlEvent::SocketReady(_)) => {
             let (event, payload) = protocol::outgoing(event, id);
             Output::Event(wire::RtcWireEvent {
                 r#type: event.into(),

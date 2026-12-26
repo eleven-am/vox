@@ -12,6 +12,37 @@ export const BROWSER_DISCONNECTED = "browser_disconnected";
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const now = () => performance.now();
 
+function timeLeft(end, clock) {
+  const ms = end - clock();
+  if (ms <= 0) throw new Error("RTC negotiation timed out");
+  return Math.ceil(ms);
+}
+
+/** Reports the time left in one negotiation, including offer creation. */
+export function budget(duration) {
+  const end = now() + duration;
+  return () => timeLeft(end, now);
+}
+
+/** Bounds a browser WebRTC operation that has no built-in timeout. */
+export async function withinBudget(operation, remaining) {
+  const timeoutMs = remaining();
+  let timer;
+  const expiry = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("RTC negotiation timed out")), timeoutMs);
+  });
+  try {
+    const value = await Promise.race([operation(), expiry]);
+    remaining();
+    return value;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Loss of the setup or rescue socket before the data channel is ready. */
+export class ControlSocketLost extends Error {}
+
 /** A refusal that retrying with another one-time token cannot fix. */
 export class ControlRefusal extends Error {}
 
@@ -120,7 +151,7 @@ export class CallLifecycle {
 
   /** Accepts a ready event only while this call is live. */
   handoff() {
-    if (!capabilities(this.phase).live) return false;
+    if (!capabilities(this.phase).live || this.ready) return false;
     this.enter(Phase.active());
     return true;
   }
@@ -165,7 +196,7 @@ export async function runRescue({ current, join, restart, cleanup, clock = now, 
   let expires = clock() + RESCUE_GRACE_MS;
   let joined = false;
   let lastCause;
-  const remaining = () => Math.max(1, Math.ceil(expires - clock()));
+  const remaining = () => timeLeft(expires, clock);
   while (current() && clock() < expires) {
     cleanup();
     try {
@@ -184,7 +215,8 @@ export async function runRescue({ current, join, restart, cleanup, clock = now, 
         throw cause;
       }
       lastCause = cause;
-      if (clock() < expires) await sleep(Math.min(RESCUE_BACKOFF_MS, remaining()));
+      const delayMs = expires - clock();
+      if (delayMs > 0) await sleep(Math.min(RESCUE_BACKOFF_MS, delayMs));
     }
   }
   if (!current()) return;

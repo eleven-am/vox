@@ -8,9 +8,10 @@ import { startRtcStats, stopRtcStats } from "./stats.js";
 
 /** Sends an application event when the data channel is open. */
 export function sendDataChannelEvent(event, payload = {}) {
-  if (!session.dataChannel || session.dataChannel.readyState !== "open") return false;
+  const channel = controlChannel();
+  if (channel?.readyState !== "open") return false;
   const envelope = { event, payload };
-  session.dataChannel.send(JSON.stringify(envelope));
+  channel.send(JSON.stringify(envelope));
   appendDataEvent("browser->backend", envelope);
   return true;
 }
@@ -21,11 +22,11 @@ export function bindDataChannel(channel, onLoss) {
   setStatus(dataChannelStateEl, channel.readyState || "connecting");
   log("datachannel.bound", { label: channel.label, readyState: channel.readyState });
   timeline("datachannel.bound", { state: channel.readyState || "connecting" });
-  sendDataEventBtn.disabled = channel.readyState !== "open";
+  sendDataEventBtn.disabled = controlChannel()?.readyState !== "open";
   channel.onopen = () => {
     if (session.dataChannel !== channel) return;
     setStatus(dataChannelStateEl, "open");
-    sendDataEventBtn.disabled = false;
+    sendDataEventBtn.disabled = controlChannel()?.readyState !== "open";
     log("datachannel.open", { label: channel.label });
     timeline("datachannel.open", { state: "open" });
     startRtcStats();
@@ -36,7 +37,7 @@ export function bindDataChannel(channel, onLoss) {
       return;
     }
     setStatus(dataChannelStateEl, "closed");
-    sendDataEventBtn.disabled = true;
+    sendDataEventBtn.disabled = controlChannel()?.readyState !== "open";
     stopRtcStats();
     log("datachannel.close", { label: channel.label });
     timeline("datachannel.close", { state: "closed" });
@@ -60,7 +61,7 @@ export function bindDataChannel(channel, onLoss) {
       }
     }
     if (payload?.control === true && typeof payload.event === "string") {
-      receiveDataControl(payload);
+      receiveDataControl(payload, channel);
       return;
     }
     log("datachannel.message", payload);

@@ -133,8 +133,11 @@ older generation are ignored after a restart.
 
 The browser example opens a dedicated setup WebSocket and negotiates the
 `vox-control` data channel. After both WebRTC and that channel connect, Vox
-sends `rtc.control.ready` and closes the setup WebSocket. Audio continues
-on the established peer. The data channel carries commands and events as
+sends `rtc.control.ready` on both transports and closes the setup WebSocket.
+Each notification carries the offer's `generation` if supplied. Process the
+first matching ready event once. Ignore duplicates, older generations and
+ready events from a retained peer during replacement. Audio continues on
+the established peer. The data channel carries commands and events as
 `{"control":true,"event":"rtc.close","payload":{}}` envelopes. Use it for
 hang-up, conversation commands, late ICE candidates, and `rtc.offer` and
 `rtc.answer` exchanges while the channel is available. Application data
@@ -166,8 +169,13 @@ WebSocket events emitted before the rescue socket acknowledges its join. Send a 
 on the existing peer with `restart: true` and a higher generation. If the
 data channel closed, create a replacement `vox-control` channel on that peer.
 Vox sends `rtc.control.ready` and closes the rescue socket after the ICE path
-and data channel are ready. If the grace or restart deadline expires, Vox
-ends the call. A hang-up received over the data channel can end the call
+and data channel are ready. If the setup or rescue socket closes after
+the answer but before readiness, retry with a fresh socket credential for
+the same call. A setup socket lost before the first offer requires a new
+session. The browser rejoins before waiting for pending WebRTC operations
+on the same peer. Those operations and the ICE restart share the restart
+deadline. If the grace or restart deadline expires, Vox ends the call.
+A hang-up received over the data channel can end the call
 throughout the grace period.
 
 PCM conversations and RTC clients using the existing `vox-events` data
@@ -178,6 +186,12 @@ After signaling, the channel also accepts `session.update`, `response.start`,
 emits the conversation events plus `browser.event` for browser data-channel
 payloads. It never emits `response.audio.delta`; assistant audio belongs on the
 direct WebRTC media path.
+
+When the conversation is busy, Vox holds up to 16 more commands in arrival
+order. A command that cannot enter the conversation within two seconds expires.
+Vox reports expiry or a full queue with a recoverable conversation `error`
+(`command_failed`) on the live control path, including after handoff. Hang-up, negotiation, ICE and
+channel events continue while commands wait.
 
 ### Browser-native events
 

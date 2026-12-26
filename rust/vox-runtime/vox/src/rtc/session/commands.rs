@@ -1,7 +1,5 @@
 //! Routes socket and data-channel commands and reports errors to the sender.
 
-use tokio::sync::mpsc::error::TrySendError;
-
 use crate::{
     conversation::{self, Error},
     grpc::wire::{self, converse_client_message::Msg as Command},
@@ -110,7 +108,9 @@ impl Session {
                     .open(rtc, update, self.media, &self.playout);
             }
             ControlCommand::Conversation(command) if self.conversation.input().is_some() => {
-                self.stage_command(command)?;
+                if let Err(error) = self.enqueue(command) {
+                    self.report_queue_error(error).await?;
+                }
             }
             ControlCommand::Conversation(command) => {
                 let error = conversation::command_error(
@@ -125,8 +125,9 @@ impl Session {
                 generation,
             } => self.connection.candidate(candidate, generation).await?,
             ControlCommand::ToBrowser(event) if event.valid() => {
-                self.browser.queue(&event)?;
-                self.browser.flush().await?;
+                let browser = self.control_browser();
+                browser.queue(&event)?;
+                browser.flush().await?;
             }
             ControlCommand::ToBrowser(_) => {
                 return Err(Error::Invalid("Invalid browser event name".into()))
@@ -138,9 +139,8 @@ impl Session {
         Ok(None)
     }
 
-    /// Sends in arrival order, staging one command only when the bounded queue fills.
-    pub(super) fn stage_command(&mut self, command: Command) -> Result<(), Error> {
-        debug_assert!(self.pending.is_none());
+    /// Enqueues conversation input independently of signaling and hang-up.
+    pub(super) fn enqueue(&mut self, command: Command) -> Result<(), Error> {
         let input = self
             .conversation
             .input()
@@ -151,13 +151,16 @@ impl Session {
             }
             command => command,
         };
-        match input.try_send(Some(command)) {
-            Ok(()) => (),
-            Err(TrySendError::Full(command)) => self.pending = command,
-            Err(TrySendError::Closed(_)) => {
-                return Err(Error::Closed("RTC conversation closed".into()))
-            }
-        }
-        Ok(())
+        self.backlog.submit(&input, command)
+    }
+
+    /// Conversation errors follow the live control path without failing negotiation.
+    pub(super) async fn report_queue_error(&mut self, error: Error) -> Result<(), Error> {
+        let event = ControlEvent::Conversation(conversation::command_error(
+            "command_failed",
+            error.message(),
+            "",
+        ));
+        self.publish(event).await
     }
 }

@@ -8,6 +8,10 @@ use super::RESCUE_RESTART_TIMEOUT;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::rtc) enum SocketPhase {
     Setup,
+    Answered,
+    AwaitingRejoin {
+        deadline: Instant,
+    },
     DataChannel,
     InBandRestart {
         deadline: Instant,
@@ -44,7 +48,8 @@ pub(in crate::rtc::session) enum Handoff {
 impl SocketPhase {
     pub(super) fn deadline(self) -> Option<Instant> {
         match self {
-            Self::Rescue { deadline }
+            Self::AwaitingRejoin { deadline }
+            | Self::Rescue { deadline }
             | Self::Retry { deadline }
             | Self::Restart { deadline, .. }
             | Self::InBandRestart { deadline } => Some(deadline),
@@ -62,10 +67,11 @@ impl SocketPhase {
         )
     }
 
-    pub(super) fn is_recovering(self) -> bool {
+    pub(in crate::rtc::session) fn is_recovering(self) -> bool {
         matches!(
             self,
-            Self::Rescue { .. }
+            Self::AwaitingRejoin { .. }
+                | Self::Rescue { .. }
                 | Self::Retry { .. }
                 | Self::Restart { .. }
                 | Self::InBandRestart { .. }
@@ -74,7 +80,9 @@ impl SocketPhase {
 
     pub(super) fn restart(self, now: Instant) -> Option<Self> {
         let deadline = match self {
-            Self::Rescue { deadline } if now < deadline => now + RESCUE_RESTART_TIMEOUT,
+            Self::AwaitingRejoin { deadline } | Self::Rescue { deadline } if now < deadline => {
+                now + RESCUE_RESTART_TIMEOUT
+            }
             Self::Retry { deadline } if now < deadline => deadline,
             _ => return None,
         };
@@ -87,13 +95,12 @@ impl SocketPhase {
     pub(super) fn ready(self) -> Handoff {
         match self {
             Self::Setup
+            | Self::Answered
             | Self::Restart {
                 stage: RestartStage::AwaitingPath,
                 ..
             } => Handoff::Socket,
-            Self::Rescue { .. } | Self::Retry { .. } | Self::InBandRestart { .. } => {
-                Handoff::DataChannel
-            }
+            Self::Rescue { .. } | Self::InBandRestart { .. } => Handoff::DataChannel,
             _ => Handoff::None,
         }
     }

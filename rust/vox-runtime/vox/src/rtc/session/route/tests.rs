@@ -63,3 +63,14 @@ async fn recovery_or_teardown_before_reservation_refuses_a_late_socket() {
     assert!(!route.reserve(ChannelSocket::for_test("ended"), Instant::now()));
     assert_eq!(route.phase(), SocketPhase::Ended);
 }
+
+#[tokio::test(start_paused = true)]
+async fn dropped_restart_waits_for_a_fresh_socket_even_if_the_channel_opens() {
+    let route = lost_path();
+    assert!(route.reserve(ChannelSocket::for_test("first"), Instant::now()));
+    assert!(route.confirm("first"));
+    route.offered();
+    route.detach("first");
+    assert_eq!(route.handoff(), Handoff::None);
+    assert!(route.reserve(ChannelSocket::for_test("retry"), Instant::now()));
+}

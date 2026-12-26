@@ -14,7 +14,7 @@ pub(in crate::rtc) const SESSION_CLOSED: &str = "rtc.session.closed";
 /// The PondSocket event name and payload of `event` in session `id`.
 pub(in crate::rtc) fn outgoing(event: ControlEvent, id: &str) -> (&'static str, Value) {
     let (name, mut payload) = match event {
-        ControlEvent::SocketReady => (CONTROL_READY, json!({})),
+        ControlEvent::SocketReady(generation) => (CONTROL_READY, json!({"generation":generation})),
         ControlEvent::Attached => ("rtc.session.attached", json!({"provider":"pondsocket"})),
         ControlEvent::Answer { answer, generation } => (
             "rtc.answer",

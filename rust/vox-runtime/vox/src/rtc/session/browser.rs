@@ -3,17 +3,16 @@
 
 use std::{collections::VecDeque, sync::Arc};
 
-use rtc::data_channel::RTCDataChannelState;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::{sync::mpsc, task::JoinHandle};
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 
-use super::send;
-use crate::{
-    conversation::Error,
-    rtc::{protocol::ApplicationEvent, CONTROL_LABEL},
+use super::{
+    send,
+    transport::{Transport, WebRtc},
 };
+use crate::{conversation::Error, rtc::protocol::ApplicationEvent};
 
 const BROWSER_MESSAGE_BYTES: usize = 64 * 1024;
 const MAX_QUEUED_BROWSER_EVENTS: usize = 128;
@@ -46,27 +45,23 @@ struct Envelope {
 }
 
 enum Channel {
-    #[cfg(test)]
-    TestControl(mpsc::Sender<String>),
     Detached,
-    Opening(Arc<dyn DataChannel>),
-    Application(Arc<dyn DataChannel>),
-    Control(Arc<dyn DataChannel>),
+    Opening(Arc<dyn Transport>),
+    Application(Arc<dyn Transport>),
+    Control(Arc<dyn Transport>),
 }
 
 impl Channel {
-    fn channel(&self) -> Option<&Arc<dyn DataChannel>> {
+    fn channel(&self) -> Option<&Arc<dyn Transport>> {
         match self {
             Self::Opening(channel) | Self::Application(channel) | Self::Control(channel) => {
                 Some(channel)
             }
-            #[cfg(test)]
-            Self::TestControl(_) => None,
             Self::Detached => None,
         }
     }
 
-    fn open(&self) -> Option<&Arc<dyn DataChannel>> {
+    fn open(&self) -> Option<&Arc<dyn Transport>> {
         match self {
             Self::Application(channel) | Self::Control(channel) => Some(channel),
             _ => None,
@@ -111,13 +106,29 @@ impl Browser {
         self.events = events;
     }
 
+    /// Retires a failed channel so the next restart can negotiate a fresh one.
+    pub(super) async fn retire(&mut self) {
+        let channel = self.channel.channel().cloned();
+        self.detach();
+        if let Some(channel) = channel {
+            let _ = tokio::time::timeout(super::IO_TIMEOUT, channel.close()).await;
+        }
+    }
+
+    /// Transfers unsent application events after a successful peer replacement.
+    pub(super) fn inherit_pending(&mut self, prior: &mut Self) {
+        self.pending = std::mem::take(&mut prior.pending);
+        self.pending_bytes = std::mem::take(&mut prior.pending_bytes);
+    }
+
     /// Adopts the peer's first data channel. Later channels are ignored.
     pub(super) async fn attach(&mut self, channel: Arc<dyn DataChannel>) {
+        self.attach_transport(Arc::new(WebRtc(channel))).await;
+    }
+
+    pub(super) async fn attach_transport(&mut self, channel: Arc<dyn Transport>) {
         if let Some(current) = self.channel.channel() {
-            if !matches!(
-                current.ready_state().await,
-                Ok(RTCDataChannelState::Closing | RTCDataChannelState::Closed)
-            ) {
+            if !current.closed().await {
                 return;
             }
             self.detach();
@@ -141,11 +152,7 @@ impl Browser {
         let Channel::Opening(channel) = &self.channel else {
             return Ok(());
         };
-        self.channel = if channel
-            .label()
-            .await
-            .is_ok_and(|label| label == CONTROL_LABEL)
-        {
+        self.channel = if channel.controls_rtc().await {
             Channel::Control(channel.clone())
         } else {
             Channel::Application(channel.clone())
@@ -153,33 +160,18 @@ impl Browser {
         self.flush().await
     }
 
-    #[cfg(test)]
-    pub(super) fn test_control(&mut self) -> mpsc::Receiver<String> {
-        let (sender, receiver) = mpsc::channel(4);
-        self.channel = Channel::TestControl(sender);
-        receiver
-    }
-
     /// Whether the open browser channel negotiated in-band control.
     pub(super) fn controls_rtc(&self) -> bool {
-        #[cfg(test)]
-        if matches!(self.channel, Channel::TestControl(_)) {
-            return true;
-        }
         matches!(self.channel, Channel::Control(_))
     }
 
     /// Sends a control event on the negotiated data channel.
     pub(super) async fn control(&self, event: &str, payload: Value) -> Result<(), Error> {
-        #[cfg(test)]
-        if let Channel::TestControl(sender) = &self.channel {
-            return send(sender, event.to_owned()).await;
-        }
         let Channel::Control(channel) = &self.channel else {
             return Err(Error::Closed("RTC control data channel is closed".into()));
         };
         let frame = json!({"control": true, "event": event, "payload": payload}).to_string();
-        tokio::time::timeout(super::IO_TIMEOUT, channel.send_text(&frame))
+        tokio::time::timeout(super::IO_TIMEOUT, channel.send(&frame))
             .await
             .map_err(|_| Error::Busy("RTC control data channel stalled".into()))?
             .map_err(|_| Error::Closed("RTC control data channel is closed".into()))
@@ -215,7 +207,7 @@ impl Browser {
         let Some(payload) = self.pending.front() else {
             return Ok(());
         };
-        if channel.try_send_text(payload).await.is_ok() {
+        if channel.try_send(payload).await.is_ok() {
             self.pending_bytes -= payload.len();
             self.pending.pop_front();
         }
@@ -226,7 +218,7 @@ impl Browser {
     /// or reporting whether it was accepted.
     pub(super) async fn mirror(&self, text: &str) {
         if let Some(channel) = self.channel.open() {
-            let _ = channel.try_send_text(text).await;
+            let _ = channel.try_send(text).await;
         }
     }
 }
@@ -242,7 +234,7 @@ impl Drop for Browser {
 /// Forwards valid application events from the browser's data channel until
 /// it closes.
 async fn receive_browser(
-    channel: Arc<dyn DataChannel>,
+    channel: Arc<dyn Transport>,
     output: mpsc::Sender<BrowserChannelEvent>,
 ) -> Result<(), Error> {
     while let Some(event) = channel.poll().await {

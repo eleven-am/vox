@@ -109,7 +109,7 @@ impl ChannelSocket {
         true
     }
 
-    pub(super) async fn close(&self) {
+    pub(in crate::rtc) async fn close(&self) {
         let _ = timeout(SEND_TIMEOUT, self.transport.close()).await;
     }
 }

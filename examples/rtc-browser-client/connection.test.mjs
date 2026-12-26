@@ -2,140 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  BROWSER_DISCONNECTED, CallLifecycle, CONTROL_LABEL, ControlRefusal, DISCONNECT_GRACE_MS,
-  HANGUP_POLL_MS, RESCUE_BACKOFF_MS, runRescue, SOCKET_JOIN_TIMEOUT_MS
+  BROWSER_DISCONNECTED, ControlRefusal, DISCONNECT_GRACE_MS,
+  HANGUP_POLL_MS, RESCUE_BACKOFF_MS, RESCUE_RESTART_TIMEOUT_MS, runRescue, SOCKET_JOIN_TIMEOUT_MS
 } from "./rtc-lifecycle.mjs";
 import { rescueSocketToken } from "./session-auth.mjs";
 
-const SESSION_ID = "rtc_fixture";
-const SOCKET_URL = "ws://localhost:11435/v1/socket";
-const CHANNEL_NAME = `/rtc/${SESSION_ID}`;
-const WEBSOCKET_CLOSED = 3;
-const nodes = new Map();
-const element = () => ({ value: "", textContent: "", style: {}, dataset: {}, children: [], append() {}, prepend() {} });
-globalThis.document = {
-  querySelector(name) {
-    if (!nodes.has(name)) nodes.set(name, element());
-    return nodes.get(name);
-  },
-  createElement: element
-};
-globalThis.window = { location: { origin: "https://app.example" } };
-Object.defineProperty(globalThis, "navigator", {
-  configurable: true,
-  value: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [], getAudioTracks: () => [] }) } }
-});
+import {
+  disconnect, FakePeer, loseNextSocketAfterAnswer, session, SESSION_ID, SOCKET_URL,
+  startCall, stubSockets, WEBSOCKET_CLOSED
+} from "./connection.fixture.mjs";
 
-const { connect, disconnect } = await import("./connection.js");
-const { session } = await import("./session.js");
 const { closeControlChannel, openControlChannel } = await import("./signalling.js");
-
-class FakeChannel {
-  readyState = "open";
-  bufferedAmount = 0;
-  label = CONTROL_LABEL;
-
-  constructor(onSend) { this.onSend = onSend; }
-  send(text) { this.onSend(JSON.parse(text)); }
-  receive(event, payload = {}) {
-    this.onmessage({ data: JSON.stringify({ control: true, event, payload }) });
-  }
-  close() {
-    if (this.readyState === "closed") return;
-    this.readyState = "closed";
-    this.onclose?.();
-  }
-}
-
-class FakePeer {
-  signalingState = "stable";
-  iceConnectionState = "connected";
-  iceGatheringState = "complete";
-  closed = false;
-  offered = 0;
-  nextUsername = "initial";
-
-  createDataChannel() {
-    this.channel = new FakeChannel((frame) => {
-      if (frame.event === "rtc.offer") {
-        this.channel.receive("rtc.answer", { answer: { type: "answer", sdp: "fixture" }, generation: frame.payload.generation });
-      }
-    });
-    return this.channel;
-  }
-
-  async createOffer() {
-    this.offered++;
-    await this.offerGate;
-    return { type: "offer", sdp: `a=ice-ufrag:${this.nextUsername}` };
-  }
-  async setLocalDescription(offer) { this.localDescription = this.currentLocalDescription = offer; }
-  async setRemoteDescription(answer) { this.remoteDescription = answer; }
-  close() { this.closed = true; }
-  ice(state) {
-    this.iceConnectionState = state;
-    this.oniceconnectionstatechange();
-  }
-}
-
-class FakeSocket {
-  static OPEN = 1;
-  readyState = FakeSocket.OPEN;
-
-  constructor(url, protocols, refusal) {
-    this.protocols = protocols;
-    this.refusal = refusal;
-    queueMicrotask(() => { if (this.readyState === FakeSocket.OPEN) this.receive({ action: "CONNECT", event: "CONNECTION" }); });
-  }
-  receive(message) { this.onmessage({ data: JSON.stringify({ channelName: CHANNEL_NAME, ...message }) }); }
-  send(text) {
-    const message = JSON.parse(text);
-    if (message.action === "JOIN_CHANNEL") {
-      if (this.refusal) this.receive({ event: "UNAUTHORIZED", payload: this.refusal });
-      else this.receive({ event: "ACKNOWLEDGE" });
-    }
-    if (message.event === "rtc.offer") {
-      this.receive({ event: "rtc.answer", payload: { generation: message.payload.generation, answer: { type: "answer", sdp: "fixture" } } });
-      session.dataChannel.receive("rtc.control.ready");
-      session.controlMessageChain.then(() => this.close());
-    }
-  }
-  close() {
-    if (this.readyState !== FakeSocket.OPEN) return;
-    this.readyState = WEBSOCKET_CLOSED;
-    this.onclose({ code: 1000 });
-  }
-}
-
-function stubSockets(t, responses = []) {
-  const sockets = [];
-  t.mock.method(globalThis, "WebSocket", function (url, protocols) {
-    const socket = new FakeSocket(url, protocols, responses[sockets.length]);
-    sockets.push(socket);
-    return socket;
-  });
-  return sockets;
-}
-
-async function startCall(t) {
-  session.lifecycle = new CallLifecycle();
-  const peers = [];
-  const sockets = stubSockets(t);
-  t.mock.method(globalThis, "RTCPeerConnection", function () {
-    const peer = new FakePeer();
-    peers.push(peer);
-    return peer;
-  });
-  document.querySelector("#httpBase").value = "http://localhost:11435";
-  t.mock.method(globalThis, "fetch", async () => Response.json({ session_id: SESSION_ID, ice_servers: [] }));
-  t.after(() => disconnect());
-  await connect();
-  return { peer: peers[0], peers, sockets };
-}
-
-globalThis.RTCPeerConnection ??= FakePeer;
-
-document.querySelector("#assistantAudio").play = async () => {};
 
 test("disconnect hands off hang-up before closing the current peer", async (t) => {
   const { peer } = await startCall(t);
@@ -342,4 +219,58 @@ test("rolling back a replacement preserves the old ICE disconnect deadline", asy
   t.mock.timers.tick(1);
   await new Promise(setImmediate);
   assert.equal(sockets.length, 2);
+});
+
+test("a dropped rescue socket after the answer allows a fresh join", async (t) => {
+  const { peer, sockets } = await startCall(t);
+  loseNextSocketAfterAnswer(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  peer.ice("failed");
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  t.mock.timers.tick(RESCUE_BACKOFF_MS);
+  await new Promise(setImmediate);
+  assert.equal(sockets.length, 3);
+  assert.equal(session.lifecycle.ready, true);
+});
+
+test("setup socket loss after the answer rescues the same call", async (t) => {
+  loseNextSocketAfterAnswer(t);
+  const started = startCall(t);
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  assert.equal(session.lifecycle.ready, true);
+  const { sockets } = await started;
+  assert.equal(sockets.length, 2);
+});
+
+test("an old channel cannot complete a replacement handoff", async (t) => {
+  const { peer, peers } = await startCall(t);
+  peer.nextUsername = "replacement";
+  const negotiating = peer.onnegotiationneeded();
+  await new Promise(setImmediate);
+  peer.channel.receive("rtc.control.ready");
+  peers[1].channel.receive("rtc.control.ready", {});
+  await new Promise(setImmediate);
+  assert.equal(peer.closed, false);
+  peers[1].channel.receive("rtc.control.ready");
+  await negotiating;
+  assert.equal(peer.closed, true);
+});
+
+test("a replacement stuck creating an offer cannot outlive the restart budget", async (t) => {
+  const { peer, peers } = await startCall(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const create = FakePeer.prototype.createOffer;
+  t.mock.method(FakePeer.prototype, "createOffer", function () {
+    return this === peer ? create.call(this) : new Promise(() => {});
+  });
+  peer.nextUsername = "replacement";
+  const negotiating = peer.onnegotiationneeded();
+  await new Promise(setImmediate);
+  t.mock.timers.tick(RESCUE_RESTART_TIMEOUT_MS);
+  await new Promise(setImmediate);
+  assert.equal(peers[1].closed, true);
+  assert.equal(session.pc, peer);
+  await negotiating;
 });

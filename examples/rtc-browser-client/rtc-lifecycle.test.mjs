@@ -142,3 +142,15 @@ test("a late accepted join gets a new bounded restart budget", async () => {
   });
   assert.equal(budget, RESCUE_RESTART_TIMEOUT_MS);
 });
+
+test("duplicate ready cannot cancel an ongoing disconnect timer", async () => {
+  const clock = new FakeClock();
+  const lifecycle = liveCall(clock);
+  let attempts = 0;
+  const peer = new FakePeer(lifecycle, () => { attempts += 1; });
+  peer.transition("disconnected");
+  assert.equal(lifecycle.handoff(), false);
+  clock.advance(DISCONNECT_GRACE_MS);
+  await Promise.resolve();
+  assert.equal(attempts, 1);
+});

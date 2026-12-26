@@ -27,14 +27,14 @@ pub(super) enum PreviousEvent {
 
 pub(super) async fn next_previous(
     previous: Option<&mut Previous>,
-    accept_input: bool,
+    accept_audio: bool,
 ) -> PreviousEvent {
     let Some(previous) = previous else {
         return pending().await;
     };
     tokio::select! {
-        Some(event) = previous.browser.next_event(), if accept_input => PreviousEvent::Browser(event),
-        event = previous.connection.next_event(accept_input) => PreviousEvent::Connection(Box::new(event)),
+        Some(event) = previous.browser.next_event() => PreviousEvent::Browser(event),
+        event = previous.connection.next_event(accept_audio) => PreviousEvent::Connection(Box::new(event)),
     }
 }
 
@@ -80,6 +80,15 @@ impl Session {
         Ok(())
     }
 
+    /// Restores the retained path on replacement failure, otherwise opens rescue.
+    pub(super) async fn current_path_lost(&mut self, reason: &'static str) -> bool {
+        if self.previous.is_some() {
+            self.rollback_replacement(reason).await;
+            return true;
+        }
+        self.recover_path()
+    }
+
     /// Abandons the replacement and immediately opens socket rescue for a lost old path.
     pub(super) async fn lose_previous_path(&mut self, reason: &'static str) {
         if let Some(prior) = &mut self.previous {
@@ -115,6 +124,9 @@ impl Session {
 
     /// Retires the old peer and clears its playout before the replacement starts media.
     pub(super) async fn stop_previous_media(&mut self) {
+        if let Some(previous) = &mut self.previous {
+            self.browser.inherit_pending(&mut previous.browser);
+        }
         self.close_previous().await;
         self.playout.sender_aborted();
     }

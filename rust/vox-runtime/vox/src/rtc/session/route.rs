@@ -103,9 +103,13 @@ impl SocketControl {
                 return false;
             }
             state.socket = None;
-            if let SocketPhase::Restart { deadline, .. } = state.phase {
-                state.phase = SocketPhase::Retry { deadline };
-            }
+            state.phase = match state.phase {
+                SocketPhase::Restart { deadline, .. } => SocketPhase::Retry { deadline },
+                SocketPhase::Answered => SocketPhase::AwaitingRejoin {
+                    deadline: Instant::now() + RESCUE_GRACE,
+                },
+                phase => phase,
+            };
             true
         });
     }
@@ -127,6 +131,21 @@ impl SocketControl {
         recovering
     }
 
+    /// Releases the setup or rescue socket whose data-channel handoff failed.
+    pub(super) async fn release_failed_handoff(&self) {
+        let mut failed = None;
+        self.0.send_if_modified(|state| {
+            if !matches!(state.phase, SocketPhase::Rescue { .. }) {
+                return false;
+            }
+            failed = state.socket.take();
+            failed.is_some()
+        });
+        if let Some(socket) = failed {
+            socket.close().await;
+        }
+    }
+
     pub(super) fn in_band_restart(&self) {
         self.0.send_if_modified(|state| {
             if state.phase != SocketPhase::DataChannel {
@@ -141,6 +160,10 @@ impl SocketControl {
 
     pub(super) fn offered(&self) {
         self.0.send_if_modified(|state| match &mut state.phase {
+            SocketPhase::Setup if state.socket.is_some() => {
+                state.phase = SocketPhase::Answered;
+                true
+            }
             SocketPhase::Restart { stage, .. } if *stage == RestartStage::AwaitingOffer => {
                 *stage = RestartStage::AwaitingPath;
                 true
