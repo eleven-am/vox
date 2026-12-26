@@ -38,12 +38,15 @@ live state before scheduling.
 3. Stage the Rust deployment manifest with the candidate digest and keep its
    replicas at zero. Set `VOX_ISIS_AUDIENCE` to the registered service origin
    and `VOX_ISIS_TRUSTED_PROXIES` to the verified proxy CIDR. The previously
-   identified pod CIDR was `10.244.0.0/24`. Clear the retired
-   `VOX_API_KEY` setting and replace wildcard CORS with the actual browser
-   origins. Preserve TURN via secret references. Have the ISIS operator
-   prepare HTTP and gRPC forwarding, configure `vox:transcribe`, `vox:speak`,
-   `vox:converse`, and `vox:admin` for the appropriate callers, and enable
-   one-time WebSocket tokens.
+   identified pod CIDR was `10.244.0.0/24`. Clear `VOX_API_KEY` and the
+   retired `VOX_RTC_TURN_USERNAME`, `VOX_RTC_TURN_CREDENTIAL`, and
+   `VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS` settings. Use the actual browser
+   origins for CORS and preserve TURN via secret references. Register one
+   Vox resource at the ISIS origin root with `vox:transcribe`, `vox:speak`,
+   `vox:converse`, and `vox:admin`. Preserve the public method and path in
+   HTTP and gRPC forwarding. Enable the one-time WebSocket token exchange,
+   keep health probes open at the gateway, and configure client credentials
+   and grants for Readable, Ferret, and any other calling services.
 4. Stage a separate persistent Rust voice store. If an import is needed,
    point `vox import-python-voices` at a private read-only snapshot and
    the Rust destination. Verify the expected voice IDs. Keep the Python
