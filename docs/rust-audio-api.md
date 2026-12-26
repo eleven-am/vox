@@ -71,9 +71,8 @@ method and path, including the gRPC service and method path. HTTP `HEAD`
 uses the corresponding `GET` route's capability and requires an assertion
 bound to `HEAD`.
 
-The SDK uses a 30-second clock leeway. Its replay store is local to the
-Vox process and shared by HTTP and gRPC. Run one replica unless the server
-has been configured with a shared atomic store via `IssuerOptions::replay_store`.
+The SDK uses a 30-second clock leeway. Run one Vox replica because the
+replay store is local to the process and shared by HTTP and gRPC.
 
 | ISIS scope | Operations |
 | --- | --- |
