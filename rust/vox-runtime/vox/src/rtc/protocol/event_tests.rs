@@ -8,28 +8,18 @@ use crate::{
 };
 
 #[test]
-fn current_turn_annotations_reach_control_and_native_browser_events() {
+fn retired_annotation_fields_are_empty_in_control_and_native_events() {
     let event = Event::TranscriptDone(wire::ConversationTranscriptDone {
         transcript: "é Paris".into(),
         language: "fr".into(),
-        entities: vec![wire::Entity {
-            r#type: "LOCATION".into(),
-            text: "Paris".into(),
-            start_char: 2,
-            end_char: 7,
-        }],
-        topics: vec!["paris".into()],
         ..Default::default()
     });
     let native = native_event(&event, "rtc_test").unwrap();
     let (name, control) = outgoing(ControlEvent::Conversation(event), "rtc_test");
     assert_eq!(native.event, name);
     assert_eq!(native.payload, control);
-    assert_eq!(
-        control["entities"],
-        json!([{"type":"LOCATION", "text":"Paris", "start_char":2, "end_char":7}])
-    );
-    assert_eq!(control["topics"], json!(["paris"]));
+    assert_eq!(control["entities"], json!([]));
+    assert_eq!(control["topics"], json!([]));
 }
 
 #[test]

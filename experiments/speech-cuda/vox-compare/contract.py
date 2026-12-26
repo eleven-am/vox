@@ -294,7 +294,9 @@ def verbose_recording_observation(recording, expected_words):
         for start, end in word_times
     ):
         raise ValueError("Verbose word timing exceeds its segment")
-    return {"keys": sorted(recording), "matches_reference": True, "word_timings": True}
+    if any(not isinstance(recording.get(field, []), list) for field in optional):
+        raise ValueError("Invalid retired annotation fields")
+    return {"keys": sorted(required), "matches_reference": True, "word_timings": True}
 
 
 def timed_transcript(entries, text_field, duration, expected_words):

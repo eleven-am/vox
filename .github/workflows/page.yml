@@ -38,7 +38,10 @@ jobs:
           done
           node --test examples/rtc-browser-client/*.test.mjs
       - name: Verify the isolated comparison job manifests and entrypoints
+        env:
+          PYTHONPATH: proto/python
         run: |
           python -B -m unittest discover -s experiments/speech-cuda/vox-compare -p test_job.py -v
+          python -B -m unittest discover -s experiments/speech-cuda/vox-compare -p test_contract.py -v
           bash -n experiments/speech-cuda/vox-compare/run.sh
           bash -n experiments/speech-cuda/vox-compare/serve.sh

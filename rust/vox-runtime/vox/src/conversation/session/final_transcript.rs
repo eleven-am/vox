@@ -1,14 +1,12 @@
 //! Completing the user's turn into its final transcript, enriched with
-//! annotation and speech context when they finish within the live budget.
+//! with speech context when it finishes within the live budget.
 
 use std::{
     future::{pending, Future},
     pin::Pin,
-    sync::Arc,
 };
 
 use sync_wrapper::SyncWrapper;
-use tokio::time::Instant;
 
 use super::Session;
 use crate::{
@@ -19,11 +17,11 @@ use crate::{
         turn::TurnText,
     },
     grpc::wire::{self, converse_server_message::Msg as Event},
-    speech::{timestamps::Word, LiveMetadata, LIVE_METADATA_BUDGET},
-    speech_context, Vox,
+    speech::{timestamps::Word, LiveMetadata},
+    speech_context,
 };
 
-/// A final transcript waiting for its annotation and speech context.
+/// A final transcript waiting for its speech context.
 pub(super) struct PendingTranscript {
     final_text: wire::ConversationTranscriptDone,
     capture_context: bool,
@@ -32,22 +30,14 @@ pub(super) struct PendingTranscript {
 
 impl PendingTranscript {
     fn new(
-        vox: Arc<Vox>,
         final_text: wire::ConversationTranscriptDone,
         context: Option<speech_context::Pending>,
         capture_context: bool,
     ) -> Self {
-        let text = final_text.transcript.clone();
-        let language = final_text.language.clone();
-        let deadline = Instant::now() + LIVE_METADATA_BUDGET;
-        let analysis: Pin<Box<dyn Future<Output = LiveMetadata> + Send>> = Box::pin(async move {
-            vox.live_metadata(&text, &language, context, capture_context, deadline)
-                .await
-        });
         Self {
             final_text,
             capture_context,
-            analysis: SyncWrapper::new(analysis),
+            analysis: SyncWrapper::new(Box::pin(LiveMetadata::resolve(context, capture_context))),
         }
     }
 
@@ -68,13 +58,6 @@ impl PendingTranscript {
     /// The final transcript carrying `metadata`.
     pub(super) fn finish(self, metadata: LiveMetadata) -> wire::ConversationTranscriptDone {
         let mut transcript = self.final_text;
-        transcript.entities = metadata
-            .annotation
-            .entities
-            .into_iter()
-            .map(Into::into)
-            .collect();
-        transcript.topics = metadata.annotation.topics;
         transcript.speech_context = metadata.context;
         transcript
     }
@@ -151,15 +134,11 @@ impl Session {
             .as_ref()
             .filter(|_| capture_context)
             .map(|analyzer| analyzer.submit_live(turn.context_audio));
-        if self.vox.annotation.is_none() && !capture_context {
+        if !capture_context {
             return self.publish_final_transcript(final_text).await;
         }
-        self.pending_transcript = Some(PendingTranscript::new(
-            self.vox.clone(),
-            final_text,
-            context,
-            capture_context,
-        ));
+        self.pending_transcript =
+            Some(PendingTranscript::new(final_text, context, capture_context));
         Ok(())
     }
 
@@ -182,7 +161,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn taking_an_older_pending_final_does_not_wait_for_annotation_or_invent_it() {
+    async fn taking_an_older_pending_final_does_not_wait_for_context() {
         for capture_context in [false, true] {
             let transcript = PendingTranscript {
                 final_text: wire::ConversationTranscriptDone {

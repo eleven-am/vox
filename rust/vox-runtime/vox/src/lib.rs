@@ -6,7 +6,6 @@
 
 /// Who may call Vox: ISIS identities and operation capabilities.
 pub mod access;
-mod annotation;
 mod conversation;
 /// The gRPC services and their server.
 pub mod grpc;
@@ -50,7 +49,6 @@ pub struct Vox {
     cuda_device: u32,
     memory_probe: tokio::sync::Mutex<()>,
     speech_context: Option<std::sync::Arc<speech_context::Analyzer>>,
-    annotation: Option<std::sync::Arc<annotation::Analyzer>>,
     trace_interruptions: bool,
 }
 
@@ -165,7 +163,6 @@ impl Vox {
             cuda_device,
             memory_probe: tokio::sync::Mutex::new(()),
             speech_context: None,
-            annotation: None,
             trace_interruptions: false,
         })
     }
@@ -186,16 +183,12 @@ impl Vox {
         Ok(())
     }
 
-    /// Stops the models and cancels the speech-context analysis in flight; the
-    /// annotation analyzer is awaited until it exits.
+    /// Stops the models and cancels speech-context analysis in flight.
     pub async fn shutdown(&self) {
         self.tts.shutdown();
         self.stt.shutdown();
         if let Some(analyzer) = &self.speech_context {
             analyzer.shutdown();
-        }
-        if let Some(analyzer) = &self.annotation {
-            analyzer.shutdown().await;
         }
     }
 
@@ -203,16 +196,5 @@ impl Vox {
     /// on, with the candidate's age and remaining hold.
     pub fn trace_interruptions(&mut self) {
         self.trace_interruptions = true;
-    }
-
-    /// Starts the Python annotation analyzer, running `script` with `python`.
-    /// Fails when the analyzer process cannot start.
-    pub async fn configure_annotation(
-        &mut self,
-        python: std::path::PathBuf,
-        script: std::path::PathBuf,
-    ) -> std::io::Result<()> {
-        self.annotation = Some(annotation::Analyzer::start(python, script).await?);
-        Ok(())
     }
 }

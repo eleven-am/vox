@@ -39,8 +39,6 @@
 !rust/vox-chatterbox/src/**
 !rust/vox-chatterbox/fetch.sh
 !rust/vox-chatterbox/runtime.sh
-!src/
-!src/vox/
 !proto/
 !proto/vox.proto
 !experiments/

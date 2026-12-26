@@ -54,7 +54,7 @@ impl LiveCall {
         }
     }
 
-    pub(crate) async fn final_transcript(&mut self, pcm: &[u8], require_annotation: bool) {
+    pub(crate) async fn final_transcript(&mut self, pcm: &[u8]) {
         let Self {
             sender,
             reply,
@@ -81,13 +81,7 @@ impl LiveCall {
                 match reply.message().await.unwrap().unwrap().msg.unwrap() {
                     Server::TranscriptDone(event) => {
                         assert_eq!(event.language, "en-gb");
-                        if require_annotation {
-                            assert!(
-                                event.topics.iter().any(|topic| topic.contains("country")),
-                                "missing live topics: {:?}",
-                                event.topics
-                            );
-                        }
+                        assert!(event.entities.is_empty() && event.topics.is_empty());
                         let aligned = event
                             .words
                             .iter()
@@ -121,7 +115,7 @@ impl LiveCall {
     }
 
     pub(crate) async fn exchange(&mut self, pcm: &[u8]) {
-        self.final_transcript(pcm, false).await;
+        self.final_transcript(pcm).await;
         let Self { sender, reply, .. } = self;
         let generation_id = "http-overlap".to_owned();
         send(

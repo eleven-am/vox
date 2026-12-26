@@ -14,9 +14,9 @@ use axum::{
 };
 use tokio::{sync::Semaphore, time::timeout};
 
-use self::{form::read_upload, response::AudioFormat};
+use self::form::read_upload;
 use super::{ApiError, App};
-use crate::{annotation::Annotation, speech::Error};
+use crate::speech::Error;
 
 const MULTIPART_OVERHEAD_BYTES: usize = 64 * 1024;
 const MAX_UPLOADS: usize = 2;
@@ -51,8 +51,7 @@ impl Uploads {
 
 /// Transcribes an uploaded recording, answering in the requested format.
 ///
-/// Waits up to five minutes for an upload slot and for the upload itself;
-/// verbose responses are annotated when annotation is configured.
+/// Waits up to five minutes for an upload slot and for the upload itself.
 pub(super) async fn transcribe(
     State(app): State<App>,
     form: Result<Multipart, MultipartRejection>,
@@ -71,9 +70,5 @@ pub(super) async fn transcribe(
         .transcribe(upload.recording, upload.format.includes_segments())
         .await?;
     drop(slot);
-    let annotation = match &upload.format {
-        AudioFormat::Verbose(_) => app.vox.annotate_recording(&transcript).await,
-        _ => Annotation::default(),
-    };
-    Ok(upload.format.respond(transcript, annotation))
+    Ok(upload.format.respond(transcript))
 }

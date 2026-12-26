@@ -262,6 +262,9 @@ class ContractTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exceeds its segment"):
             verbose_recording_observation(response, reference)
         response["words"][1]["end"] = 0.52
+        before = verbose_recording_observation(response, reference)
+        response.update(entities=[], topics=[])
+        self.assertEqual(verbose_recording_observation(response, reference), before)
         response["speech_context"] = None
         with self.assertRaisesRegex(ValueError, "Unexpected verbose recording JSON fields"):
             verbose_recording_observation(response, reference)

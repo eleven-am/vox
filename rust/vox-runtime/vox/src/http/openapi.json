@@ -258,8 +258,8 @@
               "processing_ms": {"type": "integer"},
               "segments": {"type": "array", "items": {"$ref": "#/components/schemas/VerboseSegment"}},
               "words": {"type": "array", "items": {"$ref": "#/components/schemas/VerboseWord"}},
-              "entities": {"type": "array", "items": {"$ref": "#/components/schemas/Entity"}},
-              "topics": {"$ref": "#/components/schemas/StringList"}
+              "entities": {"type": "array", "maxItems": 0, "items": {"$ref": "#/components/schemas/Entity"}, "description": "Reserved field, always empty."},
+              "topics": {"type": "array", "maxItems": 0, "items": {"type": "string"}, "description": "Reserved field, always empty."}
             }
           }
         ]

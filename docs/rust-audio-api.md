@@ -7,7 +7,7 @@ admission; they do not get the live conversation slots. No cloud API is called.
 
 ## Build and image selection
 
-`codex/rust-turn-replay` is the integration branch. The [Cargo workspace](../rust/Cargo.toml)
+The [Cargo workspace](../rust/Cargo.toml)
 builds one `vox` server with the STT and TTS crates and their worker binaries.
 Build on Linux with the [Rust Vox workflow](../.github/workflows/rust.yml)
 and [Dockerfile](../rust/Dockerfile). Every push to `main` and every pull request
@@ -17,15 +17,15 @@ bundle, and checks that the GPU acceptance test binaries and the Chatterbox
 worker build. The publishable test images are built on a manual run. The
 [CI workflow](../.github/workflows/ci.yml) decides which of these tiers a change
 needs and reports one `ci-ok` check, which passes only when every needed tier
-passed. The serving targets differ
-in packaging, not in the server or its HTTP, gRPC and WebRTC contracts:
+passed. The serving targets package the same HTTP, gRPC and WebRTC server.
 
 | Target | Use |
 | --- | --- |
 | `bundled` | Standard standalone image. Includes Parakeet, Kokoro, Chatterbox Turbo, Silero, Smart Turn and the SenseVoice-Small and CED-small speech-context models. Run `vox serve`. |
-| `compatibility` | Same server and models, plus the Python text-annotation worker. Use this target for Readable and Ferret acceptance testing. |
+| `compatibility` | Alias of `bundled` for existing compatibility workflows. |
 | `service` | `bundled` without the model weights, including the Chatterbox worker. Mount the models at `/opt/vox/models` and run `vox serve`. |
-| `vox` / `release` | Runtime without the bundled model weights. Mount assets and run `vox serve --models <dir>`. |
+| `vox` | Runtime without the bundled model weights. Mount assets and run `vox serve --models <dir>`. |
+| `release` | CI build target derived from `bundled`. Publish the explicitly selected `bundled` target for deployment. |
 
 The runtime targets run as the non-root user `vox` (UID 10001) and start
 `vox serve --host 0.0.0.0`, so the container **requires `VOX_ISIS_AUDIENCE` and `VOX_ISIS_TRUSTED_PROXIES`**;
@@ -310,14 +310,12 @@ an empty hint and HTTP uploads use automatic detection. Prompts, diarization,
 subtitle formats, and SSE transcription are not supported.
 `stream=false` is the HTTP default.
 
-With the `compatibility` target, verbose HTTP recordings and gRPC transcription
-use Python Vox's entity and topic extraction. gRPC `Annotate` uses the same analyzer.
-It starts on first use, has one CPU request slot, and is separate from the
-native speech-context analysis. If the analyzer is unavailable, busy, or over its
-text limit, a successful transcription still returns its text and timing
-without entity and topic results. Standalone `Annotate` reports errors explicitly.
-Annotation requests are limited to 64 KiB of text; regular JSON and text
-transcriptions do not use the annotation worker.
+Entity and topic extraction has been retired. Verbose HTTP responses,
+final streaming and RTC transcripts, and gRPC transcription retain the
+`entities` and `topics` fields as empty lists. gRPC `Annotate` returns an
+empty successful response for an admitted caller. The protobuf schema retains
+the original field numbers and RPC. Plain JSON and text transcription keep
+their existing response shapes.
 
 Speech context runs inside the server on the CPU, with no Python worker and
 no `VOX_SPEECH_CONTEXT_*` settings. It is on when the models directory holds a

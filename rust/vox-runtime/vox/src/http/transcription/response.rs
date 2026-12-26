@@ -6,7 +6,7 @@ use axum::{
 };
 
 use super::verbose::VerboseTranscript;
-use crate::{annotation::Annotation, speech::DetailedTranscript};
+use crate::speech::DetailedTranscript;
 
 /// The `response_format` of a transcription.
 pub(super) enum AudioFormat {
@@ -25,11 +25,7 @@ impl AudioFormat {
     }
 
     /// The response for `transcript` in this format.
-    pub(super) fn respond(
-        self,
-        transcript: DetailedTranscript,
-        annotation: Annotation,
-    ) -> Response {
+    pub(super) fn respond(self, transcript: DetailedTranscript) -> Response {
         match self {
             Self::Json => Json(transcript.into_plain_json()).into_response(),
             Self::Text => transcript.text.into_response(),
@@ -40,7 +36,6 @@ impl AudioFormat {
                     &transcript,
                     timestamps,
                     speech_context,
-                    annotation,
                 ))
                 .into_response()
             }

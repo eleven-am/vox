@@ -21,9 +21,9 @@ python -B job.py wire-python "$comparison_image" "$run_id" --python-runtime-id "
 python -B job.py wire-rust "$comparison_image" "$run_id" --compatibility-image "$compatibility_image"
 ```
 
-Use the digest of the Rust `compatibility` target, not the plain `bundled`
-target. The `publish_compatibility_vox` workflow input, when explicitly run,
-builds and checks that target and publishes only its isolated tag. Render both
+Use the digest of the Rust `bundled` image. The `compatibility` target
+is an alias for the same image, and the `--compatibility-image` option
+accepts either digest. Render both
 manifests before starting either job. Run them one at a time with the replay
 GPU headroom above. Both wire jobs use the staged, checksum-pinned public
 Parakeet WAV and require the expected transcript independently of server
@@ -50,7 +50,7 @@ normalization. Verbose HTTP and gRPC segments and words must also match the
 reference and have ordered word timings within each server's segments. The context requests
 must return all three v2 tracks in a complete response. Use a short public
 fixture within the analyzer and recording limits. Reports include input and
-reference hashes. Use the compatibility image with configured context
+reference hashes. Use the bundled image with configured context
 analyzers for the Rust arm. This probe does not replace checks in the
 unmodified applications.
 

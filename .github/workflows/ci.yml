@@ -24,7 +24,6 @@ jobs:
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       page: ${{ steps.filter.outputs.page }}
-      python_image: ${{ steps.filter.outputs.python_image }}
     steps:
       - uses: actions/checkout@v4
         if: github.event_name == 'push'
@@ -53,16 +52,6 @@ jobs:
               - 'proto/vox.proto'
               - '.github/workflows/ci.yml'
               - '.github/workflows/page.yml'
-            python_image:
-              - 'Dockerfile'
-              - 'Dockerfile.spark'
-              - 'docker/**'
-              - 'pyproject.toml'
-              - 'uv.lock'
-              - 'src/**'
-              - 'README.md'
-              - '.github/workflows/ci.yml'
-              - '.github/workflows/docker-build.yml'
 
   rust:
     needs: changes
@@ -77,14 +66,9 @@ jobs:
     if: needs.changes.outputs.page == 'true' && !github.event.pull_request.draft
     uses: ./.github/workflows/page.yml
 
-  python-image:
-    needs: changes
-    if: needs.changes.outputs.python_image == 'true' && github.event_name == 'pull_request' && !github.event.pull_request.draft
-    uses: ./.github/workflows/docker-build.yml
-
   ci-ok:
     if: always()
-    needs: [changes, rust, page, python-image]
+    needs: [changes, rust, page]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:

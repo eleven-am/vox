@@ -21,11 +21,7 @@ pub(crate) async fn curl<'a>(arguments: impl IntoIterator<Item = &'a str>) -> Ve
     output.stdout
 }
 
-pub(crate) async fn sdk_transcribe(
-    base_url: &str,
-    recording: &std::path::Path,
-    with_annotation: bool,
-) -> Vec<u8> {
+pub(crate) async fn sdk_transcribe(base_url: &str, recording: &std::path::Path) -> Vec<u8> {
     let sdk_url = format!("{base_url}/v1");
     let output = Command::new("python3")
         .args([
@@ -54,17 +50,13 @@ assert any(word.end > word.start for word in verbose.words)
 assert all(left.end <= right.start for left, right in zip(verbose.words, verbose.words[1:]))
 assert " ".join(word.word for word in verbose.words) == verbose.text
 extras = verbose.model_extra or {}
-if sys.argv[4] == "annotation":
-    assert any("country" in topic for topic in extras.get("topics", [])), extras
-else:
-    assert "topics" not in extras and "entities" not in extras, extras
+assert extras["entities"] == [] and extras["topics"] == [], extras
 print(result.model_dump_json(exclude_unset=True))
 "#,
             &sdk_url,
             &isis::assertions([("POST", "/v1/audio/transcriptions"); 2]),
         ])
         .arg(recording)
-        .arg(if with_annotation { "annotation" } else { "no-annotation" })
         .kill_on_drop(true)
         .output()
         .await

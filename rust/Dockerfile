@@ -129,32 +129,7 @@ COPY --from=bundled-models /opt/vox/models/ /opt/vox/models/
 COPY --from=bundled-models /usr/local/share/vox/licenses/ /usr/local/share/vox/licenses/
 RUN ["/usr/local/bin/vox", "check-bundle"]
 
-FROM ghcr.io/astral-sh/uv:0.10.0 AS context-uv
-
-FROM ubuntu:24.04 AS compatibility-assets
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl python3 python3-venv
-COPY --from=context-uv /uv /usr/local/bin/uv
-WORKDIR /opt/vox/context
-COPY src/vox/__init__.py ./src/vox/
-COPY src/vox/core/adapter_runtime.py src/vox/core/atomic_install.py src/vox/core/errors.py src/vox/core/ner.py src/vox/core/worker_host.py ./src/vox/core/
-COPY rust/vox-runtime/vox/src/annotation/annotation.py ./
-ENV PYTHONPATH=/opt/vox/context/src VOX_HOME=/opt/vox/context PYTHONDONTWRITEBYTECODE=1
-RUN uv venv --python /usr/bin/python3 /opt/vox/context/annotation && \
-    curl --fail --silent --show-error --location --retry 3 \
-        'https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl' \
-        --output /tmp/en_core_web_sm-3.8.0-py3-none-any.whl && \
-    printf '%s  %s\n' 1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85 /tmp/en_core_web_sm-3.8.0-py3-none-any.whl | sha256sum -c - && \
-    uv pip install --python /opt/vox/context/annotation/bin/python 'spacy==3.8.14' /tmp/en_core_web_sm-3.8.0-py3-none-any.whl && \
-    mkdir -p /opt/vox/context/runtime/ner && \
-    /opt/vox/context/annotation/bin/python -c 'from vox.core.ner import preload_model; assert preload_model()'
-
 FROM bundled AS compatibility
-USER root
-RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
-USER vox
-COPY --from=compatibility-assets /opt/vox/context/ /opt/vox/context/
-ENV VOX_ANNOTATION_PYTHON=/opt/vox/context/annotation/bin/python \
-    VOX_ANNOTATION_BRIDGE=/opt/vox/context/annotation.py
 
 FROM test AS voice-test-binary
 RUN apt-get update && apt-get install -y --no-install-recommends jq && \
@@ -177,7 +152,7 @@ RUN cargo test -p vox --test http_audio --release --no-run --locked --message-fo
 
 FROM compatibility AS compatibility-test
 USER root
-RUN apt-get update && apt-get install -y --no-install-recommends curl python3-venv && \
+RUN apt-get update && apt-get install -y --no-install-recommends curl python3 python3-venv && \
     python3 -m venv /opt/vox-contract-python && \
     /opt/vox-contract-python/bin/pip install --no-cache-dir 'openai==2.15.0' 'websockets==16.0' && \
     rm -rf /var/lib/apt/lists/*

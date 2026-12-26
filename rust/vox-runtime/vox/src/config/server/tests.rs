@@ -17,7 +17,7 @@ fn defaults_serve_locally_without_isis_storage_or_analyzers() {
     let server = read(&[], &[]).unwrap();
     assert_eq!(server.upload_limit, vox::http::DEFAULT_UPLOAD_BYTES);
     assert!(!server.access.may_store_voices() && server.voice_directory.is_none());
-    assert!(server.chatterbox.is_none() && server.annotation.is_none());
+    assert!(server.chatterbox.is_none());
     assert!(server.speech_context.is_none() && !server.trace_interruptions);
     assert_eq!(server.cors_origins, "");
 }
@@ -162,13 +162,7 @@ fn isis_servers_store_voices_under_a_created_vox_home() {
 }
 
 #[test]
-fn annotation_bridge_and_chatterbox_settings_are_validated() {
-    assert_eq!(
-        read(&[], &[("VOX_ANNOTATION_PYTHON", "python")])
-            .err()
-            .unwrap(),
-        "VOX_ANNOTATION_PYTHON and VOX_ANNOTATION_BRIDGE must be configured together"
-    );
+fn chatterbox_settings_are_validated() {
     assert!(read(&[], &[("VOX_CHATTERBOX_MIN_FREE_VRAM_MIB", "lots")]).is_ok());
     let error = read(
         &[],
