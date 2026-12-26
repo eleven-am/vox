@@ -83,12 +83,14 @@ after Roy approves each window.
 ### Reverse an origin change
 
 Use the selected origin's record from step 1.2, including partially applied
-changes. Disable new HTTP and gRPC routes first and verify traffic has
-stopped. Disable each new gateway policy, grant, credential and ISIS
-registration. Restore any pre-existing registration, credentials, grants
-and gateway policies to their recorded state before restoring previously
-active routes. Skip unchanged resources. Verify the resulting configuration
-against the record. Keep traffic drained and escalate to homelab if a
+changes. Stop candidate forwarding on every new or modified HTTP and
+gRPC route and verify traffic has stopped. Leave all new routes disabled.
+Disable each new gateway policy, grant, credential and ISIS registration.
+Restore pre-existing registrations, credentials, grants and gateway policies
+to their recorded state. Then restore every modified pre-existing route
+to its original configuration and activation state, including routes that
+were inactive before the window. Skip unchanged resources. Verify the
+resulting configuration against the record. Keep traffic drained and escalate to homelab if a
 change cannot be reversed.
 
 ## 2. Run GPU acceptance before switching the route
@@ -199,7 +201,7 @@ switch and follow the [full rollback procedure](#4-roll-back).
    and stable origins. For the stable route restoration step, apply only
    the saved original HTTP and gRPC manifests using
    `kubectl -n vox apply -f "$ROLLBACK_DIR"`. Verify that no candidate
-   route remains active and the restored routes point to Python.
+   route remains active and the original Python traffic reaches Python.
 4. Restore the recorded client and browser backend versions, endpoints,
    Python credential references and socket configuration. Restart callers
    that read credentials at startup. Verify transcription, synthesis and a
