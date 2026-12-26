@@ -15,7 +15,6 @@ RUN mkdir -p /opt/sherpa && \
 WORKDIR /work
 COPY rust/ rust/
 COPY proto/vox.proto proto/vox.proto
-COPY src/vox/streaming/assets/silero_vad.onnx src/vox/streaming/assets/silero_vad.onnx
 COPY experiments/speech-cuda/turn-replay/ experiments/speech-cuda/turn-replay/
 RUN cargo test --manifest-path rust/Cargo.toml -p vox-stt --release --locked --features turn-replay --no-run && \
     cargo build --manifest-path rust/Cargo.toml --release --locked -p vox-stt --bin vox-stt-cuda-worker && \
@@ -31,7 +30,7 @@ WORKDIR /work
 COPY --from=build /opt/sherpa/lib/ /opt/sherpa/lib/
 COPY --from=build /work/rust/target/release/vox-stt-cuda-worker /usr/local/bin/vox-stt-cuda-worker
 COPY --from=build /work/experiments/speech-cuda/turn-replay/target/release/vox-turn-replay /usr/local/bin/vox-turn-replay
-COPY --from=build /work/src/vox/streaming/assets/silero_vad.onnx /usr/local/share/vox-turn-replay/silero.onnx
+COPY --from=build /work/rust/assets/silero_vad.onnx /usr/local/share/vox-turn-replay/silero.onnx
 COPY experiments/speech-cuda/replay-clips.tsv experiments/speech-cuda/fetch-replay.sh experiments/speech-cuda/fetch-model.sh experiments/speech-cuda/replay_fixtures.py experiments/speech-cuda/rust-turn-fixtures.py /work/fixtures/
 COPY rust/vox-runtime/src/cuda/parakeet.sha256 rust/vox-runtime/src/cuda/kokoro.sha256 /work/fixtures/
 COPY experiments/speech-cuda/turn-replay/fixtures.json experiments/speech-cuda/turn-replay/stage.sh experiments/speech-cuda/turn-replay/parity.py experiments/speech-cuda/turn-replay/run.sh /work/fixtures/turn-replay/

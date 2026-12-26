@@ -28,8 +28,7 @@ fn settings() -> (Config, PathBuf) {
             silero_model: env::var_os("VOX_STT_CUDA_TEST_SILERO")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| {
-                    Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../src/vox/streaming/assets/silero_vad.onnx")
+                    Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/silero_vad.onnx")
                 }),
             cuda_warmup_wav: speech.clone(),
             limits: Limits {

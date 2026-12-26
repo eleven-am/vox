@@ -18,7 +18,6 @@ RUN mkdir -p /opt/sherpa && \
 WORKDIR /work/rust
 COPY rust/ ./
 COPY proto/vox.proto /work/proto/vox.proto
-COPY src/vox/streaming/assets/silero_vad.onnx /work/src/vox/streaming/assets/silero_vad.onnx
 RUN rustup component add rustfmt && cargo fmt --all --check && \
     cargo build --workspace --release --locked && cargo test --workspace --release --no-run --locked
 
@@ -57,7 +56,7 @@ COPY --from=build /opt/sherpa/lib/ /opt/sherpa/lib/
 COPY --from=build /work/rust/target/release/vox-stt-cuda-worker /usr/local/bin/vox-stt-cuda-worker
 COPY --from=build /work/rust/target/release/vox-kokoro-cuda-worker /usr/local/bin/
 COPY --from=build /work/rust/target/release/vox /usr/local/bin/vox
-COPY --from=build /work/src/vox/streaming/assets/silero_vad.onnx /usr/local/share/vox-stt/silero_vad.onnx
+COPY --from=build /work/rust/assets/silero_vad.onnx /usr/local/share/vox-stt/silero_vad.onnx
 COPY --from=build /usr/local/cargo/ /usr/local/cargo/
 COPY --from=build /usr/local/rustup/ /usr/local/rustup/
 COPY --from=build /work/ /work/

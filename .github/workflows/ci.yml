@@ -40,7 +40,6 @@ jobs:
             rust:
               - 'rust/**'
               - 'proto/vox.proto'
-              - 'src/vox/streaming/assets/silero_vad.onnx'
               - 'experiments/speech-cuda/fetch-model.sh'
               - 'experiments/speech-cuda/turn-replay/fixtures.json'
               - 'LICENSE'

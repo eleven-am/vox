@@ -3,6 +3,8 @@
 !rust/
 !rust/Cargo.toml
 !rust/Cargo.lock
+!rust/assets/
+!rust/assets/silero_vad.onnx
 !rust/bundle/
 !rust/bundle/fetch.sh
 !rust/bundle/chatterbox-worker.sh
@@ -39,9 +41,6 @@
 !rust/vox-chatterbox/runtime.sh
 !src/
 !src/vox/
-!src/vox/streaming/
-!src/vox/streaming/assets/
-!src/vox/streaming/assets/silero_vad.onnx
 !proto/
 !proto/vox.proto
 !experiments/
