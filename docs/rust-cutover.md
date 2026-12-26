@@ -39,7 +39,7 @@ live state before scheduling.
      > "$ROLLBACK_DIR/$ROUTE.json"
    ```
 3. Prepare the acceptance and production manifests for `deployment/vox-rust`
-   in namespace `vox`. Keep the live deployment scaled to zero during staging.
+   in namespace `vox`. Render the manifests without applying them during staging.
    Both manifests must use the same full `CANDIDATE_IMAGE` reference pinned
    by digest, one replica and the Recreate rollout strategy. Verify the
    rendered image reference before each apply and the deployed pod image
@@ -77,11 +77,14 @@ live state before scheduling.
    Verify each supported flow with a test identity, including transcription,
    speech and a fresh RTC call through the restored browser backend.
    Record the results. Stop before changing deployments if any flow fails.
-2. Drain client traffic. If a separate GPU is unavailable, record both
-   replica counts and run
+2. Drain client traffic. Preserve the replica counts recorded in step 1.2.
+   Scale down the previous Rust deployment. On a shared GPU, stop both with
    `kubectl -n vox scale deployment/vox-deployment deployment/vox-rust --replicas=0`.
-   Wait for both deployments' GPU pods to exit and confirm available memory
-   before starting each test. A previous concurrent run exhausted GPU memory.
+   If Python stays up, use
+   `kubectl -n vox scale deployment/vox-rust --replicas=0` and pin all
+   acceptance Jobs and the candidate to a verified separate GPU.
+   Wait for scaled-down pods to exit and confirm available memory before
+   starting each test. A previous concurrent run exhausted GPU memory.
 3. Run the three acceptance images as one-shot jobs, one at a time, requesting
    one NVIDIA GPU with the cluster's confirmed NVIDIA runtime class.
    Use a disposable store and retain logs. Record each Job name in namespace
@@ -129,9 +132,10 @@ Keep traffic drained until all checks pass. On any failure or timeout in
 this section, including deployment, route and client changes, stop the
 switch and follow the [full rollback procedure](#4-roll-back).
 
-1. Confirm Python is at zero replicas. Stop the acceptance deployment with
-   `kubectl -n vox scale deployment/vox-rust --replicas=0`. Wait for every
-   acceptance pod to exit and confirm GPU capacity. Check the production
+1. Stop both deployments even if acceptance used a separate GPU. Run
+   `kubectl -n vox scale deployment/vox-deployment deployment/vox-rust --replicas=0`.
+   Wait for all Python and acceptance pods to exit. Confirm zero replicas
+   and available production GPU capacity. Check the production
    image against the accepted digest as required in step 1.3. Apply the
    reviewed production manifest with the stable ISIS audience using
    `kubectl -n vox apply -f "$RUST_DEPLOYMENT_MANIFEST"`. Run
