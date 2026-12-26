@@ -40,10 +40,11 @@ Readable-style article MP3, the HTTP WAV default, and gRPC audio framing
 without recording the speech payload. Pass `--fixture` with the same public
 recording, with `--reference expected.txt` pointing to its independently
 verified UTF-8 transcript, on both runs. The probe sends the same bytes over
-HTTP (JSON with speech context off and on) and unary gRPC (with speech
-context and word timings). All transcripts must match the reference after
-case/punctuation normalization. The gRPC segments and words must also match
-the reference and have ordered, in-range word timings. The context requests
+HTTP (text, verbose JSON with word and segment timings, and JSON with speech
+context off and on) and unary gRPC (with speech context and word timings).
+All transcripts must match the reference after case and punctuation
+normalization. Verbose HTTP and gRPC segments and words must also match the
+reference and have ordered word timings within each server's segments. The context requests
 must return all three v2 tracks in a complete response. Use a short public
 fixture within the analyzer and recording limits. Reports include input and
 reference hashes. Use the compatibility image with configured context

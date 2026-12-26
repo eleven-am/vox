@@ -7,6 +7,7 @@ import struct
 import uuid
 from dataclasses import dataclass
 from functools import partial
+from math import isfinite
 from pathlib import Path
 
 from transcript import words
@@ -185,7 +186,7 @@ def load_reference(path):
     return reference
 
 
-def readable_recording_payload(filename, audio, boundary, speech_context):
+def readable_recording_payload(filename, audio, boundary, speech_context, *, response_format="json"):
     prefix = (
         f"--{boundary}\r\n"
         f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
@@ -194,10 +195,12 @@ def readable_recording_payload(filename, audio, boundary, speech_context):
     fields = {
         "model": RECORDING_MODEL,
         "language": "en",
-        "response_format": "json",
+        "response_format": response_format,
         "temperature": "0",
         "speech_context": "true" if speech_context else "false",
     }
+    if response_format == "verbose_json":
+        fields["timestamp_granularities[]"] = "segment,word"
     suffix = "".join(
         f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}'
         for name, value in fields.items()
@@ -211,22 +214,33 @@ def observe_recordings(connection, fixture, *, api_key=None):
         "reference_sha256": hashlib.sha256(" ".join(fixture.expected_words).encode()).hexdigest(),
         "plain": observe_recording(connection, fixture, speech_context=False, api_key=api_key),
         "with_context": observe_recording(connection, fixture, speech_context=True, api_key=api_key),
+        "text": observe_recording(connection, fixture, response_format="text", api_key=api_key),
+        "verbose": observe_recording(connection, fixture, response_format="verbose_json", api_key=api_key),
     }
 
 
-def observe_recording(connection, fixture, *, speech_context, api_key=None):
+def observe_recording(connection, fixture, *, speech_context=False, response_format="json", api_key=None):
     boundary = uuid.uuid4().hex
     status, headers, raw = request(
         connection,
         "POST",
         "/v1/audio/transcriptions",
-        readable_recording_payload(fixture.filename, fixture.audio, boundary, speech_context),
+        readable_recording_payload(
+            fixture.filename, fixture.audio, boundary, speech_context, response_format=response_format,
+        ),
         {"Content-Type": f"multipart/form-data; boundary={boundary}"},
         api_key=api_key,
     )
-    if status != 200 or headers.get_content_type() != "application/json":
-        raise ValueError(f"Readable-style transcription did not return JSON with HTTP 200 (status={status})")
+    content_type = "text/plain" if response_format == "text" else "application/json"
+    if status != 200 or headers.get_content_type() != content_type:
+        raise ValueError(f"HTTP {response_format} transcription did not return {content_type} with status 200")
+    if response_format == "text":
+        if words(raw.decode("utf-8")) != fixture.expected_words:
+            raise ValueError("Text transcription did not match the normalized reference")
+        return {"content_type": content_type, "matches_reference": True}
     recording = json.loads(raw)
+    if response_format == "verbose_json":
+        return verbose_recording_observation(recording, fixture.expected_words)
     return recording_observation(recording, fixture.expected_words, speech_context=speech_context)
 
 
@@ -241,6 +255,64 @@ def recording_observation(recording, expected_words, *, speech_context):
     if speech_context:
         observation["context"] = context_observation(recording["speech_context"])
     return observation
+
+
+def verbose_recording_observation(recording, expected_words):
+    required = {"model", "text", "language", "duration", "processing_ms", "segments", "words"}
+    optional = {"entities", "topics"}
+    if not isinstance(recording, dict) or not required <= recording.keys() <= required | optional:
+        raise ValueError("Unexpected verbose recording JSON fields")
+    if recording["model"] != RECORDING_MODEL or recording["language"] != "en":
+        raise ValueError("Unexpected verbose recording model or language")
+    text = recording["text"]
+    if not isinstance(text, str) or not expected_words or words(text) != expected_words:
+        raise ValueError("Verbose transcription did not match the normalized reference")
+    duration = recording["duration"]
+    processing = recording["processing_ms"]
+    if (
+        type(duration) not in (int, float)
+        or not isfinite(duration)
+        or duration <= 0
+        or type(processing) is not int
+        or processing < 0
+    ):
+        raise ValueError("Invalid verbose recording duration or processing time")
+
+    segments = timed_transcript(recording["segments"], "text", duration, expected_words)
+    word_times = timed_transcript(recording["words"], "word", duration, expected_words)
+    if not any(start < end for start, end in word_times):
+        raise ValueError("Verbose recording has no positive word timing interval")
+    if not all(
+        any(lower <= start <= end <= upper for lower, upper in segments)
+        for start, end in word_times
+    ):
+        raise ValueError("Verbose word timing exceeds its segment")
+    return {"keys": sorted(recording), "matches_reference": True, "word_timings": True}
+
+
+def timed_transcript(entries, text_field, duration, expected_words):
+    if not isinstance(entries, list) or not entries:
+        raise ValueError(f"Missing timed transcription entries: {text_field}")
+    times = []
+    texts = []
+    previous_end = 0
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid timed transcription entry: {text_field}")
+        text, start, end = (entry.get(field) for field in (text_field, "start", "end"))
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError(f"Missing timed transcription text: {text_field}")
+        if (
+            any(type(value) not in (int, float) for value in (start, end))
+            or not previous_end <= start <= end <= duration
+        ):
+            raise ValueError(f"Invalid transcription timing: {text_field}")
+        times.append((start, end))
+        texts.append(text)
+        previous_end = end
+    if words(" ".join(texts)) != expected_words:
+        raise ValueError(f"Timed transcription did not match the normalized reference: {text_field}")
+    return times
 
 
 def integer_value(value, *, protobuf):

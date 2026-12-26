@@ -23,6 +23,7 @@ from contract import (
     readable_recording_payload,
     recording_observation,
     request,
+    verbose_recording_observation,
     wav_observation,
 )
 
@@ -48,6 +49,21 @@ def aligned_grpc_recording(wire):
     )
     response.speech_context.update(complete_context())
     return response
+
+
+def verbose_recording():
+    return {
+        "model": "parakeet-stt:tdt-0.6b-v3",
+        "language": "en",
+        "duration": 0.7,
+        "processing_ms": 5,
+        "text": "D’accord, café.",
+        "segments": [{"text": "D’accord, café.", "start": 0.01, "end": 0.69}],
+        "words": [
+            {"word": "D’accord", "start": 0.02, "end": 0.2},
+            {"word": "café", "start": 0.3, "end": 0.52},
+        ],
+    }
 
 
 class ContractTest(unittest.TestCase):
@@ -166,23 +182,41 @@ class ContractTest(unittest.TestCase):
         self.assertIn(b'name="temperature"\r\n\r\n0', payload)
         self.assertTrue(payload.endswith(b"\r\n--fixture-boundary--\r\n"))
 
-    def test_recording_checks_both_modes_against_one_reference_without_logging_payloads(self):
+    def test_recording_checks_all_formats_against_one_reference_without_logging_payloads(self):
         fixture = RecordingFixture("public.wav", b"audio-content", ["d'accord", "café"])
         headers = Mock()
-        headers.get_content_type.return_value = "application/json"
+        headers.get_content_type.side_effect = ["application/json", "application/json", "text/plain", "application/json"]
         with patch("contract.request") as request:
             request.side_effect = [
                 (200, headers, json.dumps({"text": "D’accord, café."}).encode()),
                 (200, headers, json.dumps({"text": "D'accord café", "speech_context": complete_context()}).encode()),
+                (200, headers, "D’accord, café.".encode()),
+                (200, headers, json.dumps(verbose_recording()).encode()),
             ]
             result = observe_recordings(None, fixture)
         self.assertIn(b'name="speech_context"\r\n\r\nfalse', request.call_args_list[0].args[3])
         self.assertIn(b'name="speech_context"\r\n\r\ntrue', request.call_args_list[1].args[3])
+        self.assertIn(b'name="response_format"\r\n\r\ntext', request.call_args_list[2].args[3])
+        self.assertIn(b'name="response_format"\r\n\r\nverbose_json', request.call_args_list[3].args[3])
+        self.assertIn(b'name="timestamp_granularities[]"\r\n\r\nsegment,word', request.call_args_list[3].args[3])
         self.assertTrue(result["plain"]["matches_reference"])
         self.assertEqual(result["with_context"]["context"]["status"], "complete")
+        self.assertTrue(result["text"]["matches_reference"])
+        self.assertTrue(result["verbose"]["word_timings"])
         report = json.dumps(result, ensure_ascii=False)
         for value in ("café", "neutral", "audio-content"):
             self.assertNotIn(value, report)
+
+    def test_verbose_recording_requires_aligned_word_timings_and_omits_unsolicited_context(self):
+        response = verbose_recording()
+        reference = ["d'accord", "café"]
+        response["words"][1]["end"] = 0.7
+        with self.assertRaisesRegex(ValueError, "exceeds its segment"):
+            verbose_recording_observation(response, reference)
+        response["words"][1]["end"] = 0.52
+        response["speech_context"] = None
+        with self.assertRaisesRegex(ValueError, "Unexpected verbose recording JSON fields"):
+            verbose_recording_observation(response, reference)
 
     def test_nonempty_wrong_transcripts_do_not_pass(self):
         with self.assertRaisesRegex(ValueError, "normalized reference"):
