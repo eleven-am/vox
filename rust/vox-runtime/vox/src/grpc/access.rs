@@ -64,24 +64,24 @@ where
         self.inner.poll_ready(context)
     }
 
-    fn call(&mut self, mut request: Request<Body>) -> Self::Future {
+    fn call(&mut self, request: Request<Body>) -> Self::Future {
         let ready = self.inner.clone();
         let mut inner = mem::replace(&mut self.inner, ready);
         let access = self.access.clone();
         Box::pin(async move {
-            match admit(&access, &mut request).await {
-                Ok(()) => inner.call(request).await,
+            match admit(&access, request).await {
+                Ok(request) => inner.call(request).await,
                 Err(status) => Ok(status.into_http()),
             }
         })
     }
 }
 
-async fn admit(access: &Access, request: &mut Request<Body>) -> Result<(), Status> {
+async fn admit(access: &Access, request: Request<Body>) -> Result<Request<Body>, Status> {
     let rule = grpc_rule(request.uri().path())
         .ok_or_else(|| Status::unimplemented("Unknown gRPC method"))?;
     let capability = match rule {
-        Rule::Open => return Ok(()),
+        Rule::Open => return Ok(request),
         Rule::Requires(capability) => capability,
         Rule::Ticket => return Err(Status::internal("Method has no gRPC access rule")),
     };
@@ -90,12 +90,13 @@ async fn admit(access: &Access, request: &mut Request<Body>) -> Result<(), Statu
         .get::<TcpConnectInfo>()
         .and_then(TcpConnectInfo::remote_addr)
         .map(|address| address.ip());
+    let (mut parts, body) = request.into_parts();
     let principal = access
-        .admit(request.headers(), peer, capability)
+        .admit(&parts, peer, capability)
         .await
         .map_err(refused)?;
-    request.extensions_mut().insert(principal);
-    Ok(())
+    parts.extensions.insert(principal);
+    Ok(Request::from_parts(parts, body))
 }
 
 fn refused(refusal: Refusal) -> Status {

@@ -89,6 +89,7 @@ async fn the_scope_table_decides_what_each_caller_may_do() {
     let assertion = [("x-isis-assertion", isis.assertion(&speaker))];
     let (status, _) = send(&isis.access, Method::POST, "/v1/audio/speech", &assertion).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    let assertion = [("x-isis-assertion", isis.assertion(&speaker))];
     let (status, _) = send(&isis.access, Method::GET, "/v1/audio/voices", &assertion).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let transcriber = FakeIsis::caller("bob", &["vox:transcribe"], None);
@@ -112,8 +113,8 @@ async fn each_scope_grants_its_capability_and_read_access() {
     ];
     for (_, _, scope) in &operations {
         let caller = FakeIsis::caller("alice", &[*scope], None);
-        let assertion = [("x-isis-assertion", isis.assertion(&caller))];
         for (method, path, required) in &operations {
+            let assertion = [("x-isis-assertion", isis.assertion(&caller))];
             let (status, _) = send(&isis.access, method.clone(), path, &assertion).await;
             let expected = if scope == required {
                 StatusCode::NO_CONTENT
@@ -122,6 +123,7 @@ async fn each_scope_grants_its_capability_and_read_access() {
             };
             assert_eq!(status, expected, "{scope} {method} {path}");
         }
+        let assertion = [("x-isis-assertion", isis.assertion(&caller))];
         let (status, _) = send(&isis.access, Method::GET, "/v1/models", &assertion).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{scope}");
     }
@@ -130,11 +132,12 @@ async fn each_scope_grants_its_capability_and_read_access() {
         &["vox:voices.write", "vox:models.read", "vox:conversation"],
         None,
     );
-    let assertion = [("x-isis-assertion", isis.assertion(&caller))];
     for (method, path, _) in operations {
+        let assertion = [("x-isis-assertion", isis.assertion(&caller))];
         let (status, _) = send(&isis.access, method.clone(), path, &assertion).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
     }
+    let assertion = [("x-isis-assertion", isis.assertion(&caller))];
     let (status, body) = send(&isis.access, Method::GET, "/v1/models", &assertion).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(
@@ -335,4 +338,24 @@ async fn an_admitted_websocket_outlives_the_callers_credential() {
         .unwrap();
     assert_eq!(next.unwrap().unwrap(), Wire::Text("after expiry".into()));
     assert!(SystemTime::now() >= expiry);
+}
+
+#[tokio::test]
+async fn a_request_bound_assertion_admits_the_matching_http_operation_once() {
+    use crate::access::testing::AUDIENCE;
+
+    let isis = FakeIsis::new().await;
+    let caller = FakeIsis::caller("alice", &["vox:speak"], None);
+    let path = "/v1/audio/speech";
+    let assertion = isis
+        .issuer
+        .assertion_bound_to(AUDIENCE, &caller, "POST", &format!("{AUDIENCE}{path}"))
+        .unwrap();
+    let headers = [("x-isis-assertion", assertion)];
+    let (status, _) = send(&isis.access, Method::GET, "/v1/audio/voices", &headers).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = send(&isis.access, Method::POST, path, &headers).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = send(&isis.access, Method::POST, path, &headers).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }

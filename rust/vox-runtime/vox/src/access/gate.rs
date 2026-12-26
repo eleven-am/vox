@@ -239,12 +239,12 @@ mod tests {
         };
         let access = Access::with_issuer(issuer, &admission).unwrap();
         let caller = FakeIsis::caller("alice", &["vox:speak"], None);
-        let mut headers = axum::http::HeaderMap::new();
-        headers.insert("x-isis-assertion", isis.assertion(&caller).parse().unwrap());
-        let principal = access
-            .admit(&headers, None, Capability::Speak)
-            .await
-            .unwrap();
+        let (parts, ()) = axum::http::Request::get("/v1/audio/voices")
+            .header("x-isis-assertion", isis.assertion(&caller))
+            .body(())
+            .unwrap()
+            .into_parts();
+        let principal = access.admit(&parts, None, Capability::Speak).await.unwrap();
         assert_eq!(principal.caller.subject, "alice");
     }
 

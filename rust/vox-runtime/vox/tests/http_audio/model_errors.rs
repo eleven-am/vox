@@ -97,11 +97,12 @@ import json
 import subprocess
 import sys
 
-address, key, fixture = sys.argv[1:]
+address, keys, fixture = sys.argv[1:]
+assertions = iter(json.loads(keys))
 
 def assert_error(path, expected, *args):
     result = subprocess.check_output([
-        'curl', '-sS', '--max-time', '10', '-H', f'x-isis-assertion: {key}',
+        'curl', '-sS', '--max-time', '10', '-H', f'x-isis-assertion: {next(assertions)}',
         '-w', '\n%{http_code}', *args, f'{address}/v1/audio/{path}',
     ])
     body, status = result.rsplit(b'\n', 1)
@@ -121,7 +122,7 @@ for model, status in (('kokoro:v2', 404), ('chatterbox', 404), ('parakeet', 400)
             "-c",
             script,
             address,
-            &isis::assertion(),
+            &isis::assertions(8),
             fixture.to_str().unwrap(),
         ])
         .kill_on_drop(true)

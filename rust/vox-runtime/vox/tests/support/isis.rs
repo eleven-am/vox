@@ -68,6 +68,31 @@ pub(crate) fn assertion() -> String {
         .unwrap()
 }
 
+/// Distinct assertions for a subprocess making several requests.
+#[allow(dead_code)]
+pub(crate) fn assertions(count: usize) -> String {
+    let issuer = &installed().issuer;
+    let caller = acceptance_caller();
+    let assertions: Vec<_> = (0..count)
+        .map(|_| {
+            let mut claims = issuer.standard_claims(AUDIENCE, Duration::from_secs(5 * 60));
+            claims.extend([
+                ("sub".into(), serde_json::json!(caller.subject)),
+                (
+                    "credential".into(),
+                    serde_json::json!(caller.credential.as_str()),
+                ),
+                ("subject_type".into(), serde_json::json!("user")),
+                ("scope".into(), serde_json::json!(caller.scopes.join(" "))),
+            ]);
+            issuer
+                .sign(isis_sdk::testing::TYPE_ASSERTION, claims)
+                .unwrap()
+        })
+        .collect();
+    serde_json::to_string(&assertions).unwrap()
+}
+
 /// The `x-isis-assertion` header line carrying a fresh assertion, for curl.
 pub(crate) fn header() -> String {
     format!("x-isis-assertion: {}", assertion())

@@ -80,10 +80,9 @@ async fn each_scope_grants_its_capability_and_read_access() {
     let read = "/vox.ModelService/List";
     for (_, scope) in operations {
         let caller = FakeIsis::caller("alice", &[scope], None);
-        let assertion = isis.assertion(&caller);
         for (operation, required) in operations {
             let response = service(isis.access.clone())
-                .oneshot(call(operation, Some(assertion.clone())))
+                .oneshot(call(operation, Some(isis.assertion(&caller))))
                 .await
                 .unwrap();
             if scope == required {
@@ -93,7 +92,7 @@ async fn each_scope_grants_its_capability_and_read_access() {
             }
         }
         let response = service(isis.access.clone())
-            .oneshot(call(read, Some(assertion)))
+            .oneshot(call(read, Some(isis.assertion(&caller))))
             .await
             .unwrap();
         assert_eq!(response.headers()["x-admitted"], "true");
@@ -254,4 +253,26 @@ async fn peers_outside_the_trusted_proxies_are_refused_permission_denied() {
             .map_or("0", |status| status.to_str().unwrap());
         assert_eq!(status, expected, "{peer:?}");
     }
+}
+
+#[tokio::test]
+async fn a_request_bound_assertion_admits_the_matching_grpc_method_once() {
+    use crate::access::testing::AUDIENCE;
+
+    let isis = FakeIsis::new().await;
+    let caller = FakeIsis::caller("alice", &["vox:speak"], None);
+    let bound = isis
+        .issuer
+        .assertion_bound_to(AUDIENCE, &caller, "POST", &format!("{AUDIENCE}{SPEAK}"))
+        .unwrap();
+    assert_eq!(
+        grpc_status(isis.access.clone(), TRANSCRIBE, Some(bound.clone())).await,
+        "16"
+    );
+    let response = service(isis.access.clone())
+        .oneshot(call(SPEAK, Some(bound.clone())))
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["x-admitted"], "true");
+    assert_eq!(grpc_status(isis.access, SPEAK, Some(bound)).await, "16");
 }

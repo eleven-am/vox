@@ -64,16 +64,14 @@ async fn a_ticketed_rtc_owner_outlives_the_minting_credential() {
     let isis = FakeIsis::new().await;
     let caller = FakeIsis::caller("alice", &["vox:converse"], Some(Duration::from_secs(2)));
     let credential_expiry = caller.credential_expires.unwrap();
-    let headers = Request::post("/v1/rtc/sessions")
+    let (parts, ()) = Request::post("/v1/rtc/sessions")
         .header("x-isis-assertion", isis.assertion(&caller))
         .body(())
         .unwrap()
-        .into_parts()
-        .0
-        .headers;
+        .into_parts();
     let principal = isis
         .access
-        .admit(&headers, None, Capability::Converse)
+        .admit(&parts, None, Capability::Converse)
         .await
         .unwrap();
     let registry = Registry::new(Ice::default());

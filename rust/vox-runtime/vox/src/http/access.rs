@@ -27,7 +27,7 @@ where
 
 async fn admit(
     State(access): State<Access>,
-    mut request: Request,
+    request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
     let rule = route_rule(&request).ok_or_else(|| {
@@ -38,11 +38,14 @@ async fn admit(
     })?;
     match rule {
         Rule::Requires(capability) => {
+            let peer = peer(&request);
+            let (mut parts, body) = request.into_parts();
             let principal = access
-                .admit(request.headers(), peer(&request), capability)
+                .admit(&parts, peer, capability)
                 .await
                 .map_err(refused)?;
-            request.extensions_mut().insert(principal);
+            parts.extensions.insert(principal);
+            return Ok(next.run(Request::from_parts(parts, body)).await);
         }
         Rule::Open | Rule::Ticket => {}
     }

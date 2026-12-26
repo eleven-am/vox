@@ -2,7 +2,7 @@
 
 use std::{fmt, net::IpAddr};
 
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{request::Parts, StatusCode};
 use isis_sdk::{Caller, Credential, SubjectKind};
 
 use super::{Access, Capability, Mode};
@@ -88,13 +88,13 @@ impl Principal {
 }
 
 impl Access {
-    /// The caller `headers` carries, verified against ISIS's keys, with
+    /// The caller the `request` carries, verified against ISIS's keys, with
     /// `peer` checked against the trusted proxies. An open server answers
     /// with an anonymous caller. Fails with [`Refusal::Unauthenticated`] for
     /// a missing or invalid assertion, [`Refusal::UntrustedSource`] for an
     /// untrusted peer, and [`Refusal::KeysUnavailable`] while the keys are
     /// not loaded.
-    async fn verify(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> Result<Caller, Refusal> {
+    async fn verify(&self, request: &Parts, peer: Option<IpAddr>) -> Result<Caller, Refusal> {
         let Mode::Isis { gate, .. } = &*self.mode else {
             return Ok(Caller::new(
                 OPEN_SUBJECT,
@@ -102,7 +102,7 @@ impl Access {
                 Credential::Session,
             ));
         };
-        gate.verify_from_peer(headers, peer).await.map_err(|error| {
+        gate.verify_request(request, peer).await.map_err(|error| {
             let refusal = match gate.refusal(&error).status {
                 StatusCode::SERVICE_UNAVAILABLE => Refusal::KeysUnavailable,
                 StatusCode::FORBIDDEN => Refusal::UntrustedSource,
@@ -121,11 +121,11 @@ impl Access {
     /// [`Refusal::MissingCapability`] when the verified caller lacks the capability.
     pub async fn admit(
         &self,
-        headers: &HeaderMap,
+        request: &Parts,
         peer: Option<IpAddr>,
         capability: Capability,
     ) -> Result<Principal, Refusal> {
-        let caller = self.verify(headers, peer).await?;
+        let caller = self.verify(request, peer).await?;
         if self.is_enforced() && !capability.granted_by(&caller) {
             return Err(Refusal::MissingCapability(capability));
         }

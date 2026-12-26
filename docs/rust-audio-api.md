@@ -62,8 +62,10 @@ Every surface except health requires an ISIS identity. Set
 `VOX_ISIS_ISSUER` (default `https://isis.maix.ovh`) and
 `VOX_ISIS_TRUSTED_PROXIES` (comma-separated CIDRs the signed assertion may
 arrive from) refine it, and both need the audience. ISIS forwards
-the caller as the signed `x-isis-assertion` header; raw `x-isis-*` headers
-are never trusted. HTTP and gRPC use the same capability checks.
+the caller as the signed `x-isis-assertion` header. Keep the public request
+method and path when forwarding to Vox so it can verify request-bound
+assertions. Vox accepts each assertion ID once. HTTP and gRPC use the same
+capability checks.
 
 | ISIS scope | Operations |
 | --- | --- |
