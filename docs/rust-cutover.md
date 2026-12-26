@@ -37,16 +37,20 @@ live state before scheduling.
    ```
 3. Stage the Rust deployment manifest with the candidate digest and keep its
    replicas at zero. Set `VOX_ISIS_AUDIENCE` to the registered service origin
-   and `VOX_ISIS_TRUSTED_PROXIES` to the verified proxy CIDR. The previously
-   identified pod CIDR was `10.244.0.0/24`. Clear `VOX_API_KEY` and the
-   retired `VOX_RTC_TURN_USERNAME`, `VOX_RTC_TURN_CREDENTIAL`, and
+   and `VOX_ISIS_TRUSTED_PROXIES` to the verified Envoy Gateway peer CIDR.
+   The previously identified pod CIDR was `10.244.0.0/24`. Set
+   `VOX_ISIS_ISSUER` if the resource uses a different issuer from
+   `https://isis.maix.ovh`. Clear `VOX_API_KEY` and the retired
+   `VOX_RTC_TURN_USERNAME`, `VOX_RTC_TURN_CREDENTIAL`, and
    `VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS` settings. Use the actual browser
-   origins for CORS and preserve TURN via secret references. Register one
-   Vox resource at the ISIS origin root with `vox:transcribe`, `vox:speak`,
-   `vox:converse`, and `vox:admin`. Preserve the public method and path in
-   HTTP and gRPC forwarding. Enable the one-time WebSocket token exchange,
-   keep health probes open at the gateway, and configure client credentials
-   and grants for Readable, Ferret, and any other calling services.
+   origins for CORS and preserve TURN via secret references.
+   Register one Vox resource at the ISIS origin root with `vox:transcribe`,
+   `vox:speak`, `vox:converse`, and `vox:admin`. Forward the public method
+   and path for both HTTP and gRPC without rewriting them. Run one Rust
+   replica while replay tracking is process-local. Enable the one-time
+   WebSocket token exchange. Route `/health`, `/healthz`, `/v1/health`,
+   and `/readyz` without ISIS authorization. Configure service OAuth
+   credentials and grants for Readable, Ferret, and any other calling services.
 4. Stage a separate persistent Rust voice store. If an import is needed,
    point `vox import-python-voices` at a private read-only snapshot and
    the Rust destination. Verify the expected voice IDs. Keep the Python
