@@ -23,8 +23,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 pub(super) use self::channels::ChannelSocket;
-use self::{active::RtcChannel, channels::RtcOutgoing, pcm::PcmChannel, socket::Socket};
-use super::Rtc;
+use self::{active::RtcChannel, channels::FinishRtcSocket, pcm::PcmChannel, socket::Socket};
+use super::{protocol, Rtc};
 use crate::{
     access::{Access, Principal},
     conversation::Error,
@@ -55,7 +55,12 @@ pub(super) async fn router(rtc: Arc<Rtc>, access: Access) -> io::Result<Router> 
         .await
         .map_err(pond_error)?;
     lobby.on_message("*", rtc_channel.clone()).await;
-    lobby.on_outgoing("*", RtcOutgoing).await;
+    lobby
+        .on_outgoing(protocol::CONTROL_READY, FinishRtcSocket)
+        .await;
+    lobby
+        .on_outgoing(protocol::SESSION_CLOSED, FinishRtcSocket)
+        .await;
     lobby.on_leave(rtc_channel).await;
 
     let pcm_channel = PcmChannel::new(rtc.clone());

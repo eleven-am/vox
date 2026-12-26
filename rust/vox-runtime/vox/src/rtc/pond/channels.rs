@@ -16,38 +16,23 @@ use crate::{
     rtc::{error_outcome, protocol, ControlCommand, ControlEvent},
 };
 
-const RTC_EVENT_PREFIX: &str = "vox.rtc.delivery:";
-const RTC_FINAL_PREFIX: &str = "vox.rtc.final:";
-
-pub(super) enum RtcDelivery {
-    Sent,
-    Closed,
-    Failed,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Delivery {
+    Normal,
+    Final,
 }
 
-/// Routes RTC events through the recipient worker while keeping their broadcast envelope.
-pub(super) struct RtcOutgoing;
+/// Sends the terminal RTC broadcast and closes the socket on the recipient worker.
+pub(super) struct FinishRtcSocket;
 
 #[async_trait::async_trait]
-impl OutgoingHandler for RtcOutgoing {
+impl OutgoingHandler for FinishRtcSocket {
     async fn call(&self, ctx: &mut OutgoingContext) -> pondsocket::Result<()> {
-        let prefix = if ctx.event.event.starts_with(RTC_FINAL_PREFIX) {
-            RTC_FINAL_PREFIX
-        } else {
-            RTC_EVENT_PREFIX
-        };
-        let Some(event) = ctx.event.event.strip_prefix(prefix) else {
-            return Ok(());
-        };
-        ctx.event.event = event.to_owned();
         ctx.event.action = "BROADCAST".into();
         ctx.event.recipients.push(ctx.user.id.clone());
-        if prefix == RTC_FINAL_PREFIX {
-            ctx.block();
-            ctx.transport.send_event(ctx.event.clone()).await?;
-            ctx.transport.close().await?;
-        }
-        Ok(())
+        ctx.block();
+        ctx.transport.send_event(ctx.event.clone()).await?;
+        ctx.transport.close().await
     }
 }
 
@@ -93,42 +78,32 @@ impl ChannelSocket {
         self.transport.id()
     }
 
-    pub(super) async fn broadcast(&self, id: &str, event: ControlEvent) -> bool {
+    /// Broadcasts an event or waits for the recipient worker to finish the socket.
+    pub(super) async fn deliver(&self, id: &str, event: ControlEvent, delivery: Delivery) -> bool {
         let (name, payload) = protocol::outgoing(event, id);
         let user = self.user().to_owned();
-        matches!(
-            timeout(
-                SEND_TIMEOUT,
-                self.channel
-                    .broadcast_to(name, payload, std::slice::from_ref(&user))
-            )
-            .await,
-            Ok(Ok(()))
-        )
-    }
-
-    /// Waits for the recipient worker to queue the event on the socket writer.
-    pub(super) async fn send_rtc(&self, id: &str, event: ControlEvent) -> RtcDelivery {
-        let terminal = matches!(event, ControlEvent::SocketReady | ControlEvent::Closed(_));
-        let prefix = if terminal {
-            RTC_FINAL_PREFIX
-        } else {
-            RTC_EVENT_PREFIX
-        };
-        let (name, payload) = protocol::outgoing(event, id);
-        let event = format!("{prefix}{name}");
-        let user = self.user().to_owned();
-        let request_id = Uuid::new_v4().to_string();
-        match timeout(
-            SEND_TIMEOUT,
-            self.channel
-                .send_system(&event, payload, &request_id, &[user]),
-        )
-        .await
-        {
-            Ok(Ok(())) if terminal => RtcDelivery::Closed,
-            Ok(Ok(())) => RtcDelivery::Sent,
-            _ => RtcDelivery::Failed,
+        let recipients = std::slice::from_ref(&user);
+        match delivery {
+            Delivery::Normal => matches!(
+                timeout(
+                    SEND_TIMEOUT,
+                    self.channel.broadcast_to(name, payload, recipients)
+                )
+                .await,
+                Ok(Ok(()))
+            ),
+            Delivery::Final => {
+                let request_id = Uuid::new_v4().to_string();
+                if let Err(error) = self
+                    .channel
+                    .send_system(name, payload, &request_id, recipients)
+                    .await
+                {
+                    tracing::warn!(session_id = %id, event = name, %error, "RTC terminal event delivery unconfirmed before socket close");
+                    return false;
+                }
+                true
+            }
         }
     }
 
@@ -214,7 +189,7 @@ mod tests {
         channel::{ChannelConfig, OutgoingRegistration},
         MemoryTransport,
     };
-    use tokio::sync::Notify;
+    use tokio::{sync::Notify, time::advance};
 
     #[derive(Default)]
     struct BlockEarlierReply {
@@ -224,16 +199,14 @@ mod tests {
 
     #[async_trait::async_trait]
     impl OutgoingHandler for BlockEarlierReply {
-        async fn call(&self, ctx: &mut OutgoingContext) -> pondsocket::Result<()> {
-            if ctx.event.event == "error" {
-                self.entered.notify_one();
-                self.release.notified().await;
-            }
-            RtcOutgoing.call(ctx).await
+        async fn call(&self, _: &mut OutgoingContext) -> pondsocket::Result<()> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(())
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_terminal_rtc_event_cannot_overtake_a_queued_channel_reply() {
         let earlier = Arc::new(BlockEarlierReply::default());
         let channel = Channel::new(ChannelConfig {
@@ -242,10 +215,16 @@ mod tests {
             options: Default::default(),
             pubsub: None,
             event_handlers: Vec::new(),
-            outgoing_handlers: vec![OutgoingRegistration {
-                pattern: "*".into(),
-                handler: earlier.clone(),
-            }],
+            outgoing_handlers: vec![
+                OutgoingRegistration {
+                    pattern: "error".into(),
+                    handler: earlier.clone(),
+                },
+                OutgoingRegistration {
+                    pattern: protocol::SESSION_CLOSED.into(),
+                    handler: Arc::new(FinishRtcSocket),
+                },
+            ],
             leave_handler: None,
             lobby: Default::default(),
         });
@@ -263,14 +242,20 @@ mod tests {
                 .unwrap();
         });
         earlier.entered.notified().await;
-        let terminal = socket.send_rtc("test", ControlEvent::Closed("finished".into()));
+        let terminal = socket.deliver(
+            "test",
+            ControlEvent::Closed("finished".into()),
+            Delivery::Final,
+        );
         tokio::pin!(terminal);
+        assert!(futures_util::poll!(&mut terminal).is_pending());
+        advance(SEND_TIMEOUT).await;
         assert!(futures_util::poll!(&mut terminal).is_pending());
         assert!(transport.is_active().await);
         earlier.release.notify_one();
 
         reply.await.unwrap();
-        assert!(matches!(terminal.await, RtcDelivery::Closed));
+        assert!(terminal.await);
         assert!(!transport.is_active().await);
         let first = transport.recv().await.unwrap();
         let last = transport.recv().await.unwrap();
@@ -280,7 +265,7 @@ mod tests {
         );
         assert_eq!(
             (last.action.as_str(), last.event.as_str()),
-            ("BROADCAST", "rtc.session.closed")
+            ("BROADCAST", protocol::SESSION_CLOSED)
         );
         socket.channel.close().await.unwrap();
     }

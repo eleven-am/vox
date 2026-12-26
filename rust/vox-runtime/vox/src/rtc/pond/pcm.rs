@@ -90,7 +90,7 @@ impl JoinHandler for PcmChannel {
                 {
                     break;
                 }
-                if !socket.broadcast(&id, event).await {
+                if !socket.deliver(&id, event, channels::Delivery::Normal).await {
                     break;
                 }
             }

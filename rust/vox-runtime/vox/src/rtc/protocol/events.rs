@@ -8,10 +8,13 @@ use super::{
 };
 use crate::{grpc::wire::converse_server_message::Msg as Event, rtc::ControlEvent};
 
+pub(in crate::rtc) const CONTROL_READY: &str = "rtc.control.ready";
+pub(in crate::rtc) const SESSION_CLOSED: &str = "rtc.session.closed";
+
 /// The PondSocket event name and payload of `event` in session `id`.
 pub(in crate::rtc) fn outgoing(event: ControlEvent, id: &str) -> (&'static str, Value) {
     let (name, mut payload) = match event {
-        ControlEvent::SocketReady => ("rtc.control.ready", json!({})),
+        ControlEvent::SocketReady => (CONTROL_READY, json!({})),
         ControlEvent::Attached => ("rtc.session.attached", json!({"provider":"pondsocket"})),
         ControlEvent::Answer { answer, generation } => (
             "rtc.answer",
@@ -39,7 +42,7 @@ pub(in crate::rtc) fn outgoing(event: ControlEvent, id: &str) -> (&'static str, 
             json!({"code":code,"message":message,"recoverable":recoverable,"generation":generation}),
         ),
         ControlEvent::Disconnected(reason) => ("rtc.client.disconnected", json!({"reason":reason})),
-        ControlEvent::Closed(reason) => ("rtc.session.closed", json!({"reason":reason})),
+        ControlEvent::Closed(reason) => (SESSION_CLOSED, json!({"reason":reason})),
         ControlEvent::FromBrowser(event) => (
             "browser.event",
             json!({"event":event.event,"payload":event.payload}),

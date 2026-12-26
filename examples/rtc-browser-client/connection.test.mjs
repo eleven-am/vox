@@ -321,3 +321,25 @@ test("a sustained old ICE disconnect starts rescue after one grace period", asyn
   assert.equal(session.pc, peer);
   assert.equal(sockets.length, 2);
 });
+
+test("rolling back a replacement preserves the old ICE disconnect deadline", async (t) => {
+  const { peer, peers, sockets } = await startCall(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  session.lifecycle.schedule = setTimeout;
+  session.lifecycle.cancel = clearTimeout;
+  peer.nextUsername = "replacement";
+  const negotiating = peer.onnegotiationneeded();
+  await new Promise(setImmediate);
+
+  peer.ice("disconnected");
+  t.mock.timers.tick(DISCONNECT_GRACE_MS / 2);
+  peers[1].ice("failed");
+  await negotiating;
+  assert.equal(session.pc, peer);
+
+  t.mock.timers.tick(DISCONNECT_GRACE_MS / 2 - 1);
+  assert.equal(sockets.length, 1);
+  t.mock.timers.tick(1);
+  await new Promise(setImmediate);
+  assert.equal(sockets.length, 2);
+});

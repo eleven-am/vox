@@ -83,7 +83,10 @@ impl Session {
             .then(|| self.connection.connect_deadline())
     }
 
-    async fn connection_event(&mut self, event: ConnectionEvent) -> Result<Option<String>, Error> {
+    pub(super) async fn connection_event(
+        &mut self,
+        event: ConnectionEvent,
+    ) -> Result<Option<String>, Error> {
         match event {
             ConnectionEvent::Peer(event) => {
                 let update = self

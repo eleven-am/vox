@@ -31,7 +31,7 @@ export const Phase = Object.freeze({
   idle: () => ({ kind: "idle" }),
   setup: () => ({ kind: "setup" }),
   active: () => ({ kind: "active" }),
-  degraded: (resume, timer) => ({ kind: "degraded", resume, timer }),
+  degraded: (resume, timer, onLost) => ({ kind: "degraded", resume, timer, onLost }),
   negotiating: () => ({ kind: "negotiating" }),
   restarting: (prior, abort) => ({ kind: "restarting", prior, abort }),
   rescuing: () => ({ kind: "rescuing" }),
@@ -106,10 +106,16 @@ export class CallLifecycle {
     return this.#underlyingPhase === phase;
   }
 
+  /** Changes the operation on the same path without resetting its disconnect timer. */
+  continueOnPath(phase) {
+    if (this.phase.kind !== "degraded") return this.enter(phase);
+    this.phase = Phase.degraded(phase, this.phase.timer, this.phase.onLost);
+    return phase;
+  }
+
   /** Releases a negotiation without cancelling ongoing disconnect detection. */
   finishNegotiation(phase) {
-    if (this.phase === phase) this.enter(Phase.active());
-    else if (this.isCurrent(phase)) this.phase = Phase.degraded(Phase.active(), this.phase.timer);
+    if (this.isCurrent(phase)) this.continueOnPath(Phase.active());
   }
 
   /** Accepts a ready event only while this call is live. */
@@ -127,12 +133,15 @@ export class CallLifecycle {
     }
     if (!this.inBand) return;
     if (state === "failed" || state === "closed") return onLost();
-    if (state === "disconnected" && this.phase.kind !== "degraded") {
-      const timer = this.schedule(() => {
-        if (this.phase.kind === "degraded" && this.phase.timer === timer) onLost();
-      }, DISCONNECT_GRACE_MS);
-      this.enter(Phase.degraded(this.phase, timer));
+    if (state !== "disconnected") return;
+    if (this.phase.kind === "degraded") {
+      this.phase = Phase.degraded(this.phase.resume, this.phase.timer, onLost);
+      return;
     }
+    const timer = this.schedule(() => {
+      if (this.phase.kind === "degraded" && this.phase.timer === timer) this.phase.onLost();
+    }, DISCONNECT_GRACE_MS);
+    this.enter(Phase.degraded(this.phase, timer, onLost));
   }
 
   /** Starts rescue after the observed path is lost. */

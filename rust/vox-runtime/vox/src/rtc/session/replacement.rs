@@ -45,16 +45,8 @@ impl Session {
         rtc: &Rtc,
         mut offer: wire::RtcControlOffer,
     ) -> Result<ControlEvent, Error> {
-        if self.previous.is_some()
-            || !self.connection.is_connected()
-            || offer.generation.is_none()
-            || offer.generation <= self.connection.generation()
-        {
-            return Err(Error::Conflict(
-                "RTC restart already in progress or generation is invalid".into(),
-            ));
-        }
         let generation = offer.generation;
+        self.check_replacement(generation)?;
         let mut replacement = Connection::standby();
         let candidates = self.connection.take_candidates(generation);
         replacement.set_candidates(candidates.clone());
@@ -73,6 +65,19 @@ impl Session {
         });
         self.start_replacement();
         Ok(answer)
+    }
+
+    pub(super) fn check_replacement(&self, generation: Option<u64>) -> Result<(), Error> {
+        if self.previous.is_some()
+            || !self.connection.can_carry_control()
+            || generation.is_none()
+            || generation <= self.connection.generation()
+        {
+            return Err(Error::Conflict(
+                "RTC restart already in progress or generation is invalid".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Abandons the replacement and immediately opens socket rescue for a lost old path.

@@ -118,13 +118,14 @@ async function renegotiate(peer) {
 async function replaceInBand(peer) {
   const prior = { peer, channel: session.dataChannel };
   const abort = new AbortController();
-  const phase = session.lifecycle.enter(Phase.restarting(prior, abort));
+  const phase = session.lifecycle.continueOnPath(Phase.restarting(prior, abort));
   const expires = performance.now() + RESCUE_RESTART_TIMEOUT_MS;
   const remaining = () => Math.max(1, Math.ceil(expires - performance.now()));
   const playReplacement = createPeer();
   const interruption = new Promise((_, reject) => {
     abort.signal.addEventListener("abort", () => reject(abort.signal.reason), { once: true });
   });
+  reportPath(peer, peer.iceConnectionState);
   const negotiation = async () => {
     await negotiate(true, remaining());
     if (session.lifecycle.isCurrent(phase)) await waitForDataControl(remaining());
@@ -139,7 +140,7 @@ async function replaceInBand(peer) {
       session.pc.close();
       session.pc = peer;
       session.dataChannel = prior.channel;
-      session.lifecycle.enter(Phase.active());
+      session.lifecycle.continueOnPath(Phase.active());
       const priorLost = error instanceof PriorPathLost || prior.channel?.readyState !== "open";
       reportPath(peer, priorLost ? "failed" : peer.iceConnectionState);
     }
