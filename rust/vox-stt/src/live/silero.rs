@@ -56,12 +56,31 @@ impl Silero {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Barrier, thread};
+    use std::{env, process::Command, sync::Barrier, thread};
 
     use super::{super::test_support, LiveMode};
 
+    /// Uses a fresh process so another test cannot initialize ONNX first.
     #[test]
     fn detectors_can_be_created_and_dropped_by_concurrent_sessions() {
+        const CHILD: &str = "VOX_SILERO_ENVIRONMENT_TEST_CHILD";
+        if env::var_os(CHILD).is_none() {
+            let current = thread::current();
+            let test = current.name().expect("named Silero test thread");
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["--exact", test])
+                .env(CHILD, "1")
+                .output()
+                .expect("run Silero with a fresh process-wide ONNX environment");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "isolated Silero test did not pass:\n{stdout}{stderr}"
+            );
+            return;
+        }
+
         const REPEATS: usize = 40;
         let silero = test_support::silero();
         let start = Barrier::new(2);
@@ -90,5 +109,9 @@ mod tests {
             );
             assert!(failure.is_none(), "opening following detector: {failure:?}");
         });
+        assert!(
+            !ort::init().commit(),
+            "Silero must initialize the shared ONNX environment before opening detectors"
+        );
     }
 }
