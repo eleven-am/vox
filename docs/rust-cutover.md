@@ -38,8 +38,12 @@ live state before scheduling.
              .metadata.creationTimestamp, .metadata.managedFields)' \
      > "$ROLLBACK_DIR/$ROUTE.json"
    ```
-3. Stage the Rust deployment manifest with the candidate digest and keep its
-   replicas at zero. Set `VOX_ISIS_AUDIENCE` to the registered service origin
+3. Prepare the acceptance and production manifests for `deployment/vox-rust`
+   in namespace `vox`. Keep the live deployment scaled to zero during staging.
+   Both manifests must use the same full `CANDIDATE_IMAGE` reference pinned
+   by digest, one replica and the Recreate rollout strategy. Verify the
+   rendered image reference before each apply and the deployed pod image
+   after each rollout. A different digest requires a new acceptance run. Set `VOX_ISIS_AUDIENCE` to the registered service origin
    and `VOX_ISIS_TRUSTED_PROXIES` to the verified Envoy Gateway peer CIDR.
    The previously identified pod CIDR was `10.244.0.0/24`. Set
    `VOX_ISIS_ISSUER` if the resource uses a different issuer from
@@ -121,10 +125,17 @@ live state before scheduling.
 
 ## 3. Switch and verify
 
-1. Keep traffic drained and Python scaled to zero. Apply the reviewed
-   production deployment with one Rust replica and the stable ISIS audience
-   using `kubectl -n vox apply -f "$RUST_DEPLOYMENT_MANIFEST"`. Avoid
-   overlapping GPU pods during the rollout. Run `kubectl -n vox rollout status deployment/vox-rust --timeout=10m`
+Keep traffic drained until all checks pass. On any failure or timeout in
+this section, including deployment, route and client changes, stop the
+switch and follow the [full rollback procedure](#4-roll-back).
+
+1. Confirm Python is at zero replicas. Stop the acceptance deployment with
+   `kubectl -n vox scale deployment/vox-rust --replicas=0`. Wait for every
+   acceptance pod to exit and confirm GPU capacity. Check the production
+   image against the accepted digest as required in step 1.3. Apply the
+   reviewed production manifest with the stable ISIS audience using
+   `kubectl -n vox apply -f "$RUST_DEPLOYMENT_MANIFEST"`. Run
+   `kubectl -n vox rollout status deployment/vox-rust --timeout=10m`
    and check `/health` and `/readyz`.
 2. Apply the reviewed ISIS-fronted route manifests for the stable Vox
    hostname, pointing the HTTP and gRPC backend references to the Rust
@@ -132,12 +143,12 @@ live state before scheduling.
    Check the route conditions for `Accepted` and `ResolvedRefs`.
    Keep the Python deployment at zero replicas during the GPU cutover.
 3. Activate the exact client and backend versions recorded in step 2.5
-   with the stable endpoint,
-   ISIS credential references and socket-token exchange. Restart callers
+   with the stable endpoint, ISIS credential references and socket-token
+   exchange. Restart callers
    that read credentials at startup.
 4. Repeat the authenticated upload, speech, model and voice list, and RTC
-   call from the approved applications on the stable hostname. Roll back on
-   failure. Reopen traffic only after these checks pass. Monitor response errors, readiness,
+   call from the approved applications on the stable hostname. Reopen traffic
+   only after these checks pass. Monitor response errors, readiness,
    model worker restarts, and CUDA OOM during the agreed watch window.
 
 ## 4. Roll back
