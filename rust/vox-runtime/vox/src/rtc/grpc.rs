@@ -234,7 +234,9 @@ fn to_event(event: ControlEvent, id: &str) -> Output {
                 msg: Some(wire::converse_server_message::Msg::SessionCreated(session)),
             })
         }
-        event @ (ControlEvent::Disconnected(_) | ControlEvent::PeerState { .. }) => {
+        event @ (ControlEvent::Disconnected(_)
+        | ControlEvent::PeerState { .. }
+        | ControlEvent::SocketReady) => {
             let (event, payload) = protocol::outgoing(event, id);
             Output::Event(wire::RtcWireEvent {
                 r#type: event.into(),

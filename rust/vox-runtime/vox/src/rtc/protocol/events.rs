@@ -11,6 +11,7 @@ use crate::{grpc::wire::converse_server_message::Msg as Event, rtc::ControlEvent
 /// The PondSocket event name and payload of `event` in session `id`.
 pub(in crate::rtc) fn outgoing(event: ControlEvent, id: &str) -> (&'static str, Value) {
     let (name, mut payload) = match event {
+        ControlEvent::SocketReady => ("rtc.control.ready", json!({})),
         ControlEvent::Attached => ("rtc.session.attached", json!({"provider":"pondsocket"})),
         ControlEvent::Answer { answer, generation } => (
             "rtc.answer",

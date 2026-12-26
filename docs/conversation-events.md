@@ -129,6 +129,36 @@ memory. Every generated negotiation carries a generation number; candidates,
 completion markers, descriptions, media callbacks, and close callbacks from an
 older generation are ignored after a restart.
 
+### Data-channel call control and rescue
+
+The browser example opens a dedicated setup WebSocket and negotiates the
+`vox-control` data channel. After both WebRTC and that channel connect, Vox
+sends `rtc.control.ready` and closes the setup WebSocket. Audio continues
+on the established peer. The data channel carries commands and events as
+`{"control":true,"event":"rtc.close","payload":{}}` envelopes. Use it for
+hang-up, conversation commands, late ICE candidates, and `rtc.offer` and
+`rtc.answer` exchanges while the channel is available. Application data
+messages keep their existing `event` and `payload` envelope.
+
+For an in-band ICE restart, offer a replacement WebRTC peer with
+`restart: true` and a higher generation. Keep the current peer's data
+channel open for the offer, answer and ICE candidates until the replacement
+channel receives `rtc.control.ready`.
+
+If ICE or the data channel fails, Vox keeps the call for 15 seconds. The
+browser obtains a fresh ISIS socket credential from its application backend
+and joins `/rtc/{session_id}` on a new WebSocket. Only the original ISIS
+subject may rejoin. The browser example sends `{"session_id":"rtc_..."}`
+to its same-origin application backend for each rescue attempt. The backend
+authorizes access to that session and returns a fresh `socket_token`.
+Send an offer with `restart: true` and a higher generation. When
+WebRTC and `vox-control` are ready again, Vox closes the rescue WebSocket.
+Without recovery in the grace period, Vox ends the call.
+
+PCM conversations and RTC clients using the existing `vox-events` data
+channel keep their PondSocket control connection.
+
+
 After signaling, the channel also accepts `session.update`, `response.start`,
 `response.delta`, `response.commit`, `response.cancel`, and `client.event`. It
 emits the conversation events plus `browser.event` for browser data-channel

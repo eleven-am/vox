@@ -1,15 +1,17 @@
 //! The browser's data channel: queued application events to the browser,
 //! and validated events from it.
 
-use std::{collections::VecDeque, future::Future, sync::Arc};
+use std::{collections::VecDeque, sync::Arc};
 
-use serde_json::json;
-use tokio::sync::mpsc;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::{sync::mpsc, task::JoinHandle};
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 
 use super::send;
 use crate::{conversation::Error, rtc::protocol::ApplicationEvent};
 
+const CONTROL_LABEL: &str = "vox-control";
 const BROWSER_MESSAGE_BYTES: usize = 64 * 1024;
 const MAX_QUEUED_BROWSER_EVENTS: usize = 128;
 const MAX_QUEUED_BROWSER_BYTES: usize = 256 * 1024;
@@ -19,9 +21,18 @@ pub(super) enum BrowserChannelEvent {
     /// The channel opened and can send queued events.
     Open,
     /// A valid application event from the browser.
-    Message(ApplicationEvent),
+    Message(BrowserMessage),
     /// The channel closed or failed.
     Closed,
+}
+
+/// A browser application event or an in-band RTC control command.
+#[derive(Deserialize)]
+pub(super) struct BrowserMessage {
+    #[serde(flatten)]
+    pub(super) event: ApplicationEvent,
+    #[serde(default)]
+    pub(super) control: bool,
 }
 
 /// The current peer's data channel to the browser and the application
@@ -29,10 +40,12 @@ pub(super) enum BrowserChannelEvent {
 pub(super) struct Browser {
     channel: Option<Arc<dyn DataChannel>>,
     open: bool,
+    control: bool,
     pending: VecDeque<String>,
     pending_bytes: usize,
     events: mpsc::Receiver<BrowserChannelEvent>,
     event_sender: mpsc::Sender<BrowserChannelEvent>,
+    relay: Option<JoinHandle<()>>,
 }
 
 impl Browser {
@@ -42,34 +55,41 @@ impl Browser {
         Self {
             channel: None,
             open: false,
+            control: false,
             pending: VecDeque::new(),
             pending_bytes: 0,
             events,
             event_sender,
+            relay: None,
         }
     }
 
     /// Forgets the previous peer's data channel and its reports, keeping
     /// queued events for the next one.
     pub(super) fn detach(&mut self) {
+        if let Some(relay) = self.relay.take() {
+            relay.abort();
+        }
         self.channel = None;
         self.open = false;
+        self.control = false;
         let (event_sender, events) = mpsc::channel(16);
         self.event_sender = event_sender;
         self.events = events;
     }
 
-    /// Adopts the peer's first data channel and returns the task that
-    /// forwards its reports; later channels are ignored.
-    pub(super) fn attach(
-        &mut self,
-        channel: Arc<dyn DataChannel>,
-    ) -> Option<impl Future<Output = Result<(), Error>> + Send + 'static> {
+    /// Adopts the peer's first data channel. Later channels are ignored.
+    pub(super) fn attach(&mut self, channel: Arc<dyn DataChannel>) {
         if self.channel.is_some() {
-            return None;
+            return;
         }
         self.channel = Some(channel.clone());
-        Some(receive_browser(channel, self.event_sender.clone()))
+        let output = self.event_sender.clone();
+        self.relay = Some(tokio::spawn(async move {
+            if receive_browser(channel, output.clone()).await.is_err() {
+                let _ = output.send(BrowserChannelEvent::Closed).await;
+            }
+        }));
     }
 
     /// The next report of the current data channel.
@@ -80,7 +100,32 @@ impl Browser {
     /// Marks the data channel open and sends the oldest queued event.
     pub(super) async fn opened(&mut self) -> Result<(), Error> {
         self.open = true;
+        if let Some(channel) = &self.channel {
+            self.control = channel
+                .label()
+                .await
+                .is_ok_and(|label| label == CONTROL_LABEL);
+        }
         self.flush().await
+    }
+
+    /// Whether the open browser channel negotiated in-band control.
+    pub(super) fn controls_rtc(&self) -> bool {
+        self.open && self.control
+    }
+
+    /// Sends a control event on the negotiated data channel.
+    pub(super) async fn control(&self, event: &str, payload: Value) -> Result<(), Error> {
+        let channel = self
+            .channel
+            .as_ref()
+            .filter(|_| self.controls_rtc())
+            .ok_or_else(|| Error::Closed("RTC control data channel is closed".into()))?;
+        let frame = json!({"control": true, "event": event, "payload": payload}).to_string();
+        tokio::time::timeout(super::IO_TIMEOUT, channel.send_text(&frame))
+            .await
+            .map_err(|_| Error::Busy("RTC control data channel stalled".into()))?
+            .map_err(|_| Error::Closed("RTC control data channel is closed".into()))
     }
 
     /// Whether queued events wait for the open data channel to accept them.
@@ -129,6 +174,14 @@ impl Browser {
     }
 }
 
+impl Drop for Browser {
+    fn drop(&mut self) {
+        if let Some(relay) = self.relay.take() {
+            relay.abort();
+        }
+    }
+}
+
 /// Forwards valid application events from the browser's data channel until
 /// it closes.
 async fn receive_browser(
@@ -139,10 +192,10 @@ async fn receive_browser(
         match event {
             DataChannelEvent::OnOpen => send(&output, BrowserChannelEvent::Open).await?,
             DataChannelEvent::OnMessage(message) if message.data.len() <= BROWSER_MESSAGE_BYTES => {
-                if let Ok(mut event) = serde_json::from_slice::<ApplicationEvent>(&message.data) {
-                    if event.valid() {
-                        event.event = event.event.trim().into();
-                        send(&output, BrowserChannelEvent::Message(event)).await?;
+                if let Ok(mut frame) = serde_json::from_slice::<BrowserMessage>(&message.data) {
+                    if frame.event.valid() {
+                        frame.event.event = frame.event.event.trim().into();
+                        send(&output, BrowserChannelEvent::Message(frame)).await?;
                     }
                 }
             }

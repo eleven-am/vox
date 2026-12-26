@@ -13,7 +13,10 @@ mod session;
 
 use std::{io, net::SocketAddr, sync::Arc};
 
-use tokio::sync::mpsc;
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
 use vox_stt::SmartTurn;
 use webrtc::peer_connection::RTCIceCandidateInit;
 
@@ -32,6 +35,24 @@ enum Control {
     Grpc,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SocketPhase {
+    Setup,
+    DataChannel,
+    Rescue { deadline: Instant },
+}
+
+impl SocketPhase {
+    fn can_rescue(self, now: Instant) -> bool {
+        matches!(self, Self::Rescue { deadline } if now < deadline)
+    }
+}
+
+struct SocketControl {
+    phase: watch::Sender<SocketPhase>,
+    attached: watch::Receiver<bool>,
+}
+
 enum ControlCommand {
     Offer(wire::RtcControlOffer),
     Candidate {
@@ -45,6 +66,7 @@ enum ControlCommand {
 
 enum ControlEvent {
     Attached,
+    SocketReady,
     Answer {
         answer: wire::RtcSessionDescription,
         generation: Option<u64>,
@@ -181,7 +203,28 @@ impl Rtc {
         Ok(self.start(id, self.registry.attach(id, control, owner)?))
     }
 
+    fn attach_pond(
+        self: &Arc<Self>,
+        id: &str,
+        owner: &Owner,
+        attached: watch::Receiver<bool>,
+    ) -> Result<(Call, watch::Receiver<SocketPhase>), Error> {
+        let attachment = self.registry.attach(id, Control::PondSocket, owner)?;
+        let (phase, observed) = watch::channel(SocketPhase::Setup);
+        let control = SocketControl { phase, attached };
+        Ok((self.start_session(id, attachment, Some(control)), observed))
+    }
+
     fn start(self: &Arc<Self>, id: &str, attachment: registry::Attachment) -> Call {
+        self.start_session(id, attachment, None)
+    }
+
+    fn start_session(
+        self: &Arc<Self>,
+        id: &str,
+        attachment: registry::Attachment,
+        socket_control: Option<SocketControl>,
+    ) -> Call {
         let (commands, input) = mpsc::channel(16);
         let (output, events) = mpsc::channel(32);
         tokio::spawn(session::run(
@@ -190,6 +233,7 @@ impl Rtc {
             attachment,
             input,
             output,
+            socket_control,
         ));
         Call { commands, events }
     }

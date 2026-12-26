@@ -12,12 +12,13 @@ use serde_json::{json, Value};
 use tokio::{sync::Mutex, time::timeout};
 
 use super::{
+    active::RtcCalls,
     calls::{Attached, CallKey, Calls, SUBJECT_ASSIGN},
     http_status, socket_owner, SEND_TIMEOUT,
 };
 use crate::{
     conversation::Error,
-    rtc::{error_outcome, protocol, Call, Control, ControlEvent, Rtc},
+    rtc::{error_outcome, protocol, Call, ControlEvent, Rtc},
 };
 
 /// The control connections attached to one channel kind.
@@ -25,6 +26,7 @@ pub(super) struct Routes {
     pub(super) rtc: Arc<Rtc>,
     pub(super) media: bool,
     pub(super) calls: Calls,
+    pub(super) rtc_calls: RtcCalls,
 }
 
 /// Attaches a control connection to its session.
@@ -48,24 +50,23 @@ impl JoinHandler for Join {
         let Some(owner) = socket_owner::of(ctx.transport.as_ref()).await else {
             return ctx.decline(401, "Socket has no owner").await;
         };
+        if self.0.media {
+            return self.0.rtc_calls.join(&self.0.rtc, ctx, id, owner).await;
+        }
         let key = CallKey {
             subject: owner.subject.clone(),
             channel: ctx.channel.name.clone(),
         };
         let user = ctx.transport.id().to_owned();
-        let kind = if self.0.media { "rtc" } else { "conversation" };
         if self.0.calls.contains(&key).await {
             return ctx.decline(409, "Control channel already attached").await;
         }
-        let call = if self.0.media {
-            self.0.rtc.attach(&id, Control::PondSocket, &owner)
-        } else {
-            self.0
-                .rtc
-                .registry
-                .attach_pcm(&owner)
-                .map(|attachment| self.0.rtc.start(&id, attachment))
-        };
+        let call = self
+            .0
+            .rtc
+            .registry
+            .attach_pcm(&owner)
+            .map(|attachment| self.0.rtc.start(&id, attachment));
         let Call {
             commands,
             mut events,
@@ -88,7 +89,7 @@ impl JoinHandler for Join {
         }
         let assigns = [
             ("session_id".into(), json!(id)),
-            ("kind".into(), json!(kind)),
+            ("kind".into(), json!("conversation")),
             (SUBJECT_ASSIGN.into(), json!(owner.subject)),
         ]
         .into_iter()
@@ -105,7 +106,7 @@ impl JoinHandler for Join {
                 if !routes.calls.is_current(&key, &delivery).await {
                     break;
                 }
-                if matches!(event, ControlEvent::Closed(_)) && !routes.media {
+                if matches!(event, ControlEvent::Closed(_)) {
                     break;
                 }
                 let (event, payload) = protocol::outgoing(event, &id);
@@ -129,7 +130,14 @@ impl JoinHandler for Join {
 #[async_trait::async_trait]
 impl LeaveHandler for Leave {
     async fn call(&self, ctx: &mut LeaveContext) -> pondsocket::Result<()> {
-        self.0.calls.detach(&ctx.channel.name, &ctx.user).await;
+        if self.0.media {
+            self.0
+                .rtc_calls
+                .leave(&ctx.channel.name, &ctx.user.id)
+                .await;
+        } else {
+            self.0.calls.detach(&ctx.channel.name, &ctx.user).await;
+        }
         Ok(())
     }
 }
@@ -137,7 +145,14 @@ impl LeaveHandler for Leave {
 #[async_trait::async_trait]
 impl EventHandler for Receive {
     async fn call(&self, ctx: &mut EventContext) -> pondsocket::Result<()> {
-        let commands = self.0.calls.commands_of(&ctx.channel.name, &ctx.user).await;
+        let commands = if self.0.media {
+            self.0
+                .rtc_calls
+                .commands(&ctx.channel.name, &ctx.user.id)
+                .await
+        } else {
+            self.0.calls.commands_of(&ctx.channel.name, &ctx.user).await
+        };
         let result: Result<(), Error> = match commands {
             Some(commands) => match protocol::browser_command(
                 &ctx.event.event,

@@ -3,7 +3,7 @@
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 
 use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
@@ -49,7 +49,7 @@ pub(in crate::rtc) enum PeerEvent {
 /// behind, the peer is closed for backpressure once.
 pub(super) struct Handler {
     events: mpsc::Sender<PeerEvent>,
-    generation: Option<u64>,
+    generation: Arc<Mutex<Option<u64>>>,
     overflow: AtomicBool,
 }
 
@@ -58,9 +58,20 @@ impl Handler {
     pub(super) fn new(events: mpsc::Sender<PeerEvent>, generation: Option<u64>) -> Self {
         Self {
             events,
-            generation,
+            generation: Arc::new(Mutex::new(generation)),
             overflow: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn negotiation_generation(&self) -> Arc<Mutex<Option<u64>>> {
+        self.generation.clone()
+    }
+
+    fn generation(&self) -> Option<u64> {
+        *self
+            .generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn emit(&self, event: PeerEvent) {
@@ -69,7 +80,7 @@ impl Handler {
             && !self.overflow.swap(true, Ordering::Relaxed)
         {
             let events = self.events.clone();
-            let generation = self.generation;
+            let generation = self.generation();
             tokio::spawn(async move {
                 let _ = events
                     .send(PeerEvent::Closed {
@@ -90,12 +101,12 @@ impl PeerConnectionEventHandler for Handler {
                 candidate.sdp_mid = None;
                 candidate.sdp_mline_index = Some(0);
                 self.emit(PeerEvent::Candidate {
-                    generation: self.generation,
+                    generation: self.generation(),
                     candidate: Some(candidate),
                 });
             }
             Err(_) => self.emit(PeerEvent::Closed {
-                generation: self.generation,
+                generation: self.generation(),
                 reason: "signaling_error",
             }),
         }
@@ -105,11 +116,11 @@ impl PeerConnectionEventHandler for Handler {
         self.emit(PeerEvent::State {
             event: "rtc.ice_gathering_state",
             state: state.to_string(),
-            generation: self.generation,
+            generation: self.generation(),
         });
         if state == RTCIceGatheringState::Complete {
             self.emit(PeerEvent::Candidate {
-                generation: self.generation,
+                generation: self.generation(),
                 candidate: None,
             });
         }
@@ -119,21 +130,21 @@ impl PeerConnectionEventHandler for Handler {
         self.emit(PeerEvent::State {
             event: "rtc.connection_state",
             state: state.to_string(),
-            generation: self.generation,
+            generation: self.generation(),
         });
         let reason = match state {
             RTCPeerConnectionState::Failed => "peer_connection_failed",
             RTCPeerConnectionState::Closed => "peer_connection_closed",
             RTCPeerConnectionState::Connected => {
                 self.emit(PeerEvent::Connected {
-                    generation: self.generation,
+                    generation: self.generation(),
                 });
                 return;
             }
             _ => return,
         };
         self.emit(PeerEvent::Closed {
-            generation: self.generation,
+            generation: self.generation(),
             reason,
         });
     }
@@ -142,14 +153,14 @@ impl PeerConnectionEventHandler for Handler {
         self.emit(PeerEvent::State {
             event: "rtc.ice_connection_state",
             state: state.to_string(),
-            generation: self.generation,
+            generation: self.generation(),
         });
     }
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
         if track.kind().await == RtpCodecKind::Audio {
             self.emit(PeerEvent::Track {
-                generation: self.generation,
+                generation: self.generation(),
                 track,
             });
         }
@@ -157,7 +168,7 @@ impl PeerConnectionEventHandler for Handler {
 
     async fn on_data_channel(&self, channel: Arc<dyn DataChannel>) {
         self.emit(PeerEvent::Data {
-            generation: self.generation,
+            generation: self.generation(),
             channel,
         });
     }

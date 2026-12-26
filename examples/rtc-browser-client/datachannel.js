@@ -2,6 +2,7 @@
 
 import { dataChannelStateEl, sendDataEventBtn } from "./elements.js";
 import { appendDataEvent, log, setStatus, timeline } from "./log.js";
+import { receiveDataControl } from "./signalling.js";
 import { session } from "./session.js";
 import { startRtcStats, stopRtcStats } from "./stats.js";
 
@@ -13,13 +14,14 @@ export function sendDataChannelEvent(event, payload = {}) {
   return true;
 }
 
-export function bindDataChannel(channel) {
+export function bindDataChannel(channel, onLoss) {
   session.dataChannel = channel;
   setStatus(dataChannelStateEl, channel.readyState || "connecting");
   log("datachannel.bound", { label: channel.label, readyState: channel.readyState });
   timeline("datachannel.bound", { state: channel.readyState || "connecting" });
   sendDataEventBtn.disabled = channel.readyState !== "open";
   channel.onopen = () => {
+    if (session.dataChannel !== channel) return;
     setStatus(dataChannelStateEl, "open");
     sendDataEventBtn.disabled = false;
     log("datachannel.open", { label: channel.label });
@@ -27,18 +29,23 @@ export function bindDataChannel(channel) {
     startRtcStats();
   };
   channel.onclose = () => {
+    if (session.dataChannel !== channel) return;
     setStatus(dataChannelStateEl, "closed");
     sendDataEventBtn.disabled = true;
     stopRtcStats();
     log("datachannel.close", { label: channel.label });
     timeline("datachannel.close", { state: "closed" });
-    if (session.dataChannel === channel) session.dataChannel = null;
+    session.dataChannel = null;
+    onLoss();
   };
   channel.onerror = () => {
+    if (session.dataChannel !== channel) return;
     log("datachannel.error", { label: channel.label });
     timeline("datachannel.error", { state: "error" });
+    onLoss();
   };
   channel.onmessage = (event) => {
+    if (session.dataChannel !== channel && session.previousControl !== channel) return;
     let payload = event.data;
     if (typeof event.data === "string") {
       try {
@@ -46,6 +53,10 @@ export function bindDataChannel(channel) {
       } catch {
         payload = { raw: event.data };
       }
+    }
+    if (payload?.control === true && typeof payload.event === "string") {
+      receiveDataControl(payload);
+      return;
     }
     log("datachannel.message", payload);
     timeline("datachannel.message", {});

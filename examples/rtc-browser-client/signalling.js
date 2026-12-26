@@ -48,7 +48,18 @@ function sendControlSocketEnvelope(action, event, payload = {}) {
 }
 
 export function sendControlMessage(event, payload = {}) {
+  const channel = session.previousControl || (session.inBandReady && session.dataChannel);
+  if (channel?.readyState === "open") {
+    channel.send(JSON.stringify({ control: true, event, payload }));
+    return true;
+  }
   return sendControlSocketEnvelope("BROADCAST", event, payload);
+}
+
+export function hasControl() {
+  return session.previousControl?.readyState === "open"
+    || (session.inBandReady && session.dataChannel?.readyState === "open")
+    || session.controlJoined;
 }
 
 function sendControlJoin() {
@@ -89,7 +100,7 @@ export function sendOrQueueCandidate(candidate) {
 }
 
 export function flushCandidates() {
-  if (!session.controlJoined) return;
+  if (!hasControl()) return;
   const candidates = session.pendingCandidates;
   session.pendingCandidates = [];
   for (const candidate of candidates) {
@@ -97,9 +108,14 @@ export function flushCandidates() {
   }
 }
 
-export function waitForAnswer(generation) {
+export function waitForAnswer(generation, timeoutMs) {
   return new Promise((resolve, reject) => {
-    session.answerWaiter = { generation, resolve, reject };
+    const timer = setTimeout(() => rejectPendingAnswer(new Error("RTC answer timed out")), timeoutMs);
+    session.answerWaiter = {
+      generation,
+      resolve: (event) => { clearTimeout(timer); resolve(event); },
+      reject: (error) => { clearTimeout(timer); reject(error); }
+    };
   });
 }
 
@@ -109,40 +125,57 @@ export function rejectPendingAnswer(error) {
   session.answerWaiter = null;
 }
 
-async function handleControlSocketMessage(payload, joined) {
-  log("socket", payload);
-
-  if (payload.action === "CONNECT" && payload.event === "CONNECTION") {
-    timeline("socket.connected");
-    sendControlJoin();
-    return;
-  }
-
-  if (payload.event === "ACKNOWLEDGE" && payload.channelName === session.controlChannelName) {
-    session.controlJoined = true;
-    timeline("socket.joined", { state: session.controlChannelName });
-    sendControlMessage("session.update", {
-      session: {
-        stt_model: sttModelInput.value,
-        tts_model: ttsModelInput.value,
-        voice: voiceInput.value,
-        turn_profile: turnProfileInput.value,
-        vad_backend: "silero",
-        turn_detector: turnDetectorInput.value,
-        ...(turnPreviewsInput.checked ? { turn_previews: true } : {})
+export function waitForDataControl(timeoutMs) {
+  if (session.inBandReady) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => finishDataControl(new Error("RTC data channel timed out")), timeoutMs);
+    session.dataControlWaiter = {
+      finish: (error) => {
+        clearTimeout(timer);
+        if (error) reject(error);
+        else resolve();
       }
+    };
+  });
+}
+
+function finishDataControl(error) {
+  const waiter = session.dataControlWaiter;
+  session.dataControlWaiter = null;
+  waiter?.finish(error);
+}
+
+function sessionSettings() {
+  return {
+    stt_model: sttModelInput.value,
+    tts_model: ttsModelInput.value,
+    voice: voiceInput.value,
+    turn_profile: turnProfileInput.value,
+    vad_backend: "silero",
+    turn_detector: turnDetectorInput.value,
+    ...(turnPreviewsInput.checked ? { turn_previews: true } : {})
+  };
+}
+
+export function receiveDataControl(message) {
+  session.controlMessageChain = session.controlMessageChain
+    .then(() => handleWireControl(controlMessageToWire(message)))
+    .catch((error) => {
+      log("datachannel.message_error", { message: error.message });
+      rejectPendingAnswer(error);
     });
+}
+
+async function handleWireControl(event) {
+  if (event.type === "rtc.control.ready") {
+    session.inBandReady = true;
+    session.previousControl = null;
+    session.hasConnected = true;
+    finishDataControl();
     flushCandidates();
     setControlsEnabled(true);
-    joined();
     return;
   }
-
-  if (payload.channelName !== session.controlChannelName || typeof payload.event !== "string") {
-    return;
-  }
-
-  const event = controlMessageToWire(payload);
   const eventGeneration = Number.isInteger(event.generation) ? event.generation : null;
   if (eventGeneration !== null && eventGeneration !== session.negotiationGeneration) {
     log("socket.stale_generation", {
@@ -182,55 +215,70 @@ async function handleControlSocketMessage(payload, joined) {
   handleWireEvent(event);
 }
 
-export function openControlChannel(url, socketToken) {
+export function openControlChannel(socketUrl, socketToken, { configure, timeoutMs }) {
   return new Promise((resolve, reject) => {
     session.controlChannelName = `/rtc/${session.sessionId}`;
     session.controlJoined = false;
     session.controlJoinRequested = false;
-    session.controlSocket = openRtcSocket(url, socketToken);
-    session.controlSocket.onmessage = (event) => {
-      const payload = JSON.parse(event.data);
-      session.controlMessageChain = session.controlMessageChain
-        .then(() => handleControlSocketMessage(payload, resolve))
-        .catch((error) => {
-          log("socket.message_error", { message: error.message });
-          rejectPendingAnswer(error);
-          reject(error);
-        });
+    const socket = openRtcSocket(socketUrl, socketToken);
+    session.controlSocket = socket;
+    const finish = (error) => {
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve();
     };
-    session.controlSocket.onopen = () => {
-      log("socket.open", { path: "/v1/socket" });
+    const timer = setTimeout(() => {
+      finish(new Error("RTC setup or rescue timed out"));
+      socket.close();
+    }, timeoutMs);
+    socket.onmessage = (event) => {
+      if (session.controlSocket !== socket) return;
+      session.controlMessageChain = session.controlMessageChain.then(async () => {
+        const payload = JSON.parse(event.data);
+        if (payload.action === "CONNECT" && payload.event === "CONNECTION") {
+          sendControlJoin();
+          return;
+        }
+        if (payload.event === "ACKNOWLEDGE" && payload.channelName === session.controlChannelName && !session.controlJoined) {
+          session.controlJoined = true;
+          if (configure) sendControlMessage("session.update", { session: sessionSettings() });
+          flushCandidates();
+          finish();
+          return;
+        }
+        if (payload.event === "UNAUTHORIZED" && payload.channelName === session.controlChannelName) {
+          finish(new Error(payload.payload?.message || "RTC socket join was refused"));
+          return;
+        }
+        if (payload.channelName === session.controlChannelName && typeof payload.event === "string") {
+          await handleWireControl(controlMessageToWire(payload));
+        }
+      }).catch((error) => {
+        rejectPendingAnswer(error);
+        finish(error);
+      });
     };
-    session.controlSocket.onerror = () => {
-      const error = new Error("PondSocket signaling connection failed");
-      log("socket.error", { path: "/v1/socket" });
-      timeline("socket.error");
-      rejectPendingAnswer(error);
-      reject(error);
-    };
-    session.controlSocket.onclose = (event) => {
+    socket.onerror = () => finish(new Error("PondSocket signaling connection failed"));
+    socket.onclose = (event) => {
+      if (session.controlSocket !== socket) return;
+      session.controlJoined = false;
+      session.controlSocket = null;
       const error = new Error(event.reason || `PondSocket closed with code ${event.code}`);
-      log("socket.close", { code: event.code, reason: event.reason });
-      timeline("socket.close", { code: event.code });
-      rejectPendingAnswer(error);
-      if (!session.controlJoined) reject(error);
+      if (!session.inBandReady) rejectPendingAnswer(error);
+      finish(error);
     };
   });
 }
 
-/**
- * Tells a joined backend the browser is leaving, closes the control socket and
- * resets the control channel state: queued candidates are dropped, and a
- * pending answer waiter is discarded without being settled.
- */
 export function closeControlChannel() {
-  if (session.controlJoined) sendControlMessage("rtc.close", { reason: "browser_disconnected" });
-  if (session.controlSocket && session.controlSocket.readyState === WebSocket.OPEN) session.controlSocket.close();
+  session.controlSocket?.close();
   session.controlSocket = null;
   session.controlChannelName = null;
   session.controlJoinRequested = false;
   session.controlJoined = false;
   session.pendingCandidates = [];
-  session.answerWaiter = null;
+  const error = new Error("RTC control connection closed");
+  rejectPendingAnswer(error);
+  finishDataControl(error);
   session.controlMessageChain = Promise.resolve();
 }

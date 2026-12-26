@@ -1,5 +1,6 @@
 //! The PondSocket transport of RTC and PCM conversation control.
 
+mod active;
 mod calls;
 mod channels;
 mod socket;
@@ -21,6 +22,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use self::{
+    active::RtcCalls,
     calls::Calls,
     channels::{Join, Leave, Receive, Routes},
     socket::Socket,
@@ -57,6 +59,7 @@ pub(super) async fn router(rtc: Arc<Rtc>, access: Access) -> io::Result<Router> 
             rtc: rtc.clone(),
             media,
             calls: Calls::default(),
+            rtc_calls: RtcCalls::default(),
         });
         let lobby = socket
             .endpoint
