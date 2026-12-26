@@ -1,8 +1,23 @@
-//! HTTP credential validation and request binding.
+//! HTTP credential validation, request binding, and verification failures.
 
-use axum::http::{header, Method, StatusCode};
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
-use super::{send, FakeIsis};
+use axum::{
+    body::Body,
+    extract::ConnectInfo,
+    http::{header, Method, Request as HttpRequest, StatusCode},
+    routing::post,
+    Router,
+};
+use isis_sdk::{CappedReplayStore, IssuerOptions};
+use tower::Service;
+
+use super::{guard, send, FakeIsis};
+use crate::access::Keys;
 
 #[tokio::test]
 async fn a_missing_or_invalid_credential_is_refused_before_the_route_runs() {
@@ -133,4 +148,68 @@ async fn voice_listing_head_requests_need_their_own_method_binding() {
     let head = [("x-isis-assertion", isis.bound(&caller, "HEAD", path))];
     let (status, _) = send(&isis.access, Method::HEAD, path, &head).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn an_unloaded_key_set_answers_503_for_gated_routes_and_nothing_else() {
+    let isis = FakeIsis::new().await;
+    let speaker = FakeIsis::caller("alice", &["vox:speak"], None);
+    let assertion = [(
+        "x-isis-assertion",
+        isis.bound(&speaker, "POST", "/v1/audio/speech"),
+    )];
+    let unloaded = isis.unloaded();
+    let (status, _) = send(&unloaded, Method::POST, "/v1/audio/speech", &assertion).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, _) = send(&unloaded, Method::GET, "/health", &[]).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn unavailable_replay_protection_returns_503_with_loaded_keys() {
+    let store = CappedReplayStore::new(0, Arc::new(SystemTime::now));
+    let isis = FakeIsis::with_options(IssuerOptions::new().replay_store(Arc::new(store))).await;
+    assert_eq!(isis.access.keys().await, Keys::Loaded);
+    let path = "/v1/audio/speech";
+    let speaker = FakeIsis::caller("alice", &["vox:speak"], None);
+    let headers = [("x-isis-assertion", isis.bound(&speaker, "POST", path))];
+    let (status, body) = send(&isis.access, Method::POST, path, &headers).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body,
+        serde_json::json!({"detail":"ISIS verification is unavailable"})
+    );
+}
+
+#[tokio::test]
+async fn untrusted_peers_are_refused_even_with_a_valid_assertion() {
+    let trusted: isis_sdk::IpPrefix = "10.244.0.0/24".parse().unwrap();
+    let isis = FakeIsis::trusting(vec![trusted]).await;
+    let speaker = FakeIsis::caller("alice", &["vox:speak"], Some(Duration::from_secs(60)));
+    let mut service = guard(
+        Router::new().route(
+            "/v1/audio/speech",
+            post(|| async { StatusCode::NO_CONTENT }),
+        ),
+        isis.access.clone(),
+    )
+    .into_service::<Body>();
+    for (peer, expected) in [
+        (Some("10.244.0.9:4000"), StatusCode::NO_CONTENT),
+        (Some("192.168.1.9:4000"), StatusCode::FORBIDDEN),
+        (None, StatusCode::FORBIDDEN),
+    ] {
+        let mut request = HttpRequest::post("/v1/audio/speech")
+            .header(
+                "x-isis-assertion",
+                isis.bound(&speaker, "POST", "/v1/audio/speech"),
+            )
+            .body(Body::empty())
+            .unwrap();
+        if let Some(peer) = peer {
+            let peer: SocketAddr = peer.parse().unwrap();
+            request.extensions_mut().insert(ConnectInfo(peer));
+        }
+        assert_eq!(service.call(request).await.unwrap().status(), expected);
+    }
 }

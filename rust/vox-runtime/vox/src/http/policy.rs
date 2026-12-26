@@ -13,8 +13,11 @@ use super::request_id::{request_id, REQUEST_ID};
 /// Applies HTTP CORS, request IDs, and access logging to `router`. Installs
 /// `BrowserOrigins` from the comma-separated `allowed_origins` for guarded
 /// WebSocket upgrades. A wildcard allows any HTTP CORS origin. WebSocket
-/// origin admission uses explicit entries and the server's own origin.
-/// Invalid origin headers are rejected before the router is used.
+/// origin admission accepts explicit entries, the ISIS audience, or the
+/// matching loopback origin in open mode.
+/// Returns an error if a `VOX_CORS_ORIGINS` entry cannot be used as an HTTP
+/// header value. `vox serve` calls [`check_cors_origins`] before binding any
+/// listener.
 pub fn with_request_policy(router: Router, allowed_origins: &str) -> io::Result<Router> {
     let origins = BrowserOrigins(origins(allowed_origins)?);
     let router = match cors(&origins.0) {
@@ -57,11 +60,11 @@ impl BrowserOrigins {
 
 /// Checks the origin for any guarded WebSocket upgrade. Clients may omit it.
 /// A browser must send one non-null origin matching an explicit allowlist
-/// entry, the public ISIS origin, or the same HTTP origin on a loopback host
+/// entry, the configured ISIS audience, or the same HTTP origin on a loopback host
 /// when ISIS is disabled.
 pub(super) fn socket_origin_allowed(
     headers: &HeaderMap,
-    public_origin: Option<&str>,
+    audience: Option<&str>,
     allowed: Option<&BrowserOrigins>,
 ) -> bool {
     let mut origins = headers.get_all(header::ORIGIN).iter();
@@ -74,8 +77,8 @@ pub(super) fn socket_origin_allowed(
     if allowed.is_some_and(|allowed| allowed.allows(origin)) {
         return true;
     }
-    if let Some(public_origin) = public_origin {
-        return origin == public_origin;
+    if let Some(audience) = audience {
+        return origin == audience;
     }
     let Some(host) = headers
         .get(header::HOST)
