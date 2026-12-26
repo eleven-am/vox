@@ -110,7 +110,12 @@ async fn a_request_bound_assertion_admits_the_matching_http_operation_once() {
 async fn a_request_requires_binding_and_a_replay_id() {
     let isis = FakeIsis::new().await;
     let path = "/v1/audio/speech";
-    for (fields, assertion) in isis.incomplete_bindings("POST", path) {
+    let (control, defective) = isis.binding_assertions("POST", path);
+    let headers = [("x-isis-assertion", control)];
+    let (status, _) = send(&isis.access, Method::POST, path, &headers).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "intact binding");
+
+    for (fields, assertion) in defective {
         let headers = [("x-isis-assertion", assertion)];
         let (status, _) = send(&isis.access, Method::POST, path, &headers).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{fields:?}");

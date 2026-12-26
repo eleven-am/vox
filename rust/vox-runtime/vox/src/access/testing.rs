@@ -14,7 +14,6 @@ use serde_json::{json, Map, Value};
 
 use super::{Access, Admission};
 
-#[path = "../../tests/support/assertion_claims.rs"]
 mod assertion_claims;
 
 use assertion_claims::bound_claims;
@@ -151,12 +150,15 @@ impl FakeIsis {
             .unwrap()
     }
 
-    /// Signed fixtures with each required binding claim omitted or empty.
-    pub(crate) fn incomplete_bindings(
+    /// An intact service assertion and fresh assertions with defects in the same bindings.
+    pub(crate) fn binding_assertions(
         &self,
         method: &str,
         path: &str,
-    ) -> impl Iterator<Item = (&'static [&'static str], String)> + '_ {
+    ) -> (
+        String,
+        impl Iterator<Item = (&'static [&'static str], String)> + '_,
+    ) {
         let cases = [
             (&["jti"][..], Defect::Missing),
             (&["jti"][..], Defect::Empty),
@@ -164,22 +166,27 @@ impl FakeIsis {
             (&["htu"][..], Defect::Missing),
             (&["htm", "htu"][..], Defect::Missing),
         ];
-        let caller = Self::caller("alice", &["vox:speak"], None);
+        let caller = Self::service_caller("readable", &["vox:speak"]);
         let method = method.to_owned();
         let url = format!("{AUDIENCE}{path}");
-        cases.into_iter().map(move |(fields, defect)| {
-            let mut claims = bound_claims(
+        let claims = move || {
+            bound_claims(
                 &self.issuer,
                 AUDIENCE,
                 &caller,
                 &method,
                 &url,
                 SDK_ASSERTION_LIFETIME,
-            );
+            )
+        };
+        let control = self.issuer.sign(TYPE_ASSERTION, claims()).unwrap();
+        let defective = cases.into_iter().map(move |(fields, defect)| {
+            let mut claims = claims();
             apply_defect(&mut claims, fields, defect);
             let assertion = self.issuer.sign(TYPE_ASSERTION, claims).unwrap();
             (fields, assertion)
-        })
+        });
+        (control, defective)
     }
 
     /// An assertion for `caller` addressed to a different audience.

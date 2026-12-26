@@ -13,7 +13,7 @@ use isis_sdk::{
 };
 use vox::access::{Access, Admission};
 
-#[path = "assertion_claims.rs"]
+#[path = "../../src/access/testing/assertion_claims.rs"]
 mod assertion_claims;
 
 use assertion_claims::bound_claims;

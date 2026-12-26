@@ -89,7 +89,14 @@ async fn a_request_bound_assertion_admits_the_matching_grpc_method_once() {
 #[tokio::test]
 async fn grpc_requires_binding_and_a_replay_id_and_refuses_interactive_sessions() {
     let isis = FakeIsis::new().await;
-    for (fields, assertion) in isis.incomplete_bindings("POST", SPEAK) {
+    let (control, defective) = isis.binding_assertions("POST", SPEAK);
+    let response = service(isis.access.clone())
+        .oneshot(call(SPEAK, Some(control)))
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["x-admitted"], "true", "intact binding");
+
+    for (fields, assertion) in defective {
         assert_eq!(
             grpc_status(isis.access.clone(), SPEAK, Some(assertion)).await,
             "16",
