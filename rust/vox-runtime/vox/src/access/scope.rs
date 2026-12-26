@@ -1,6 +1,7 @@
 //! Capabilities granted by ISIS scopes and required by Vox operations.
 
 use axum::http::Method;
+use isis_sdk::Caller;
 
 /// What a caller may do on the Vox resource.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,19 +18,37 @@ pub enum Capability {
     Admin,
 }
 
-const SCOPES: [(&str, Capability); 4] = [
-    ("vox:transcribe", Capability::Transcribe),
-    ("vox:speak", Capability::Speak),
-    ("vox:converse", Capability::Converse),
-    ("vox:admin", Capability::Admin),
+const SCOPES: [(&str, &[Capability]); 4] = [
+    (
+        "vox:transcribe",
+        &[Capability::Transcribe, Capability::Read],
+    ),
+    ("vox:speak", &[Capability::Speak, Capability::Read]),
+    ("vox:converse", &[Capability::Converse, Capability::Read]),
+    ("vox:admin", &[Capability::Admin, Capability::Read]),
 ];
 
 impl Capability {
-    /// The ISIS scopes that grant this capability. Any Vox scope grants read access.
-    pub fn scope_names(self) -> impl Iterator<Item = &'static str> {
-        SCOPES.into_iter().filter_map(move |(name, capability)| {
-            (self == capability || self == Self::Read).then_some(name)
-        })
+    /// The ISIS scopes that grant this capability.
+    pub(crate) fn scope_names(self) -> impl Iterator<Item = &'static str> {
+        SCOPES
+            .into_iter()
+            .filter_map(move |(name, capabilities)| capabilities.contains(&self).then_some(name))
+    }
+
+    /// Whether the verified caller holds a scope that grants this capability.
+    pub(super) fn granted_by(self, caller: &Caller) -> bool {
+        self.scope_names().any(|scope| caller.has_scope(scope))
+    }
+
+    /// The scope requirement described in a refusal.
+    pub(super) fn requirement(self) -> String {
+        let scopes = self.scope_names().collect::<Vec<_>>();
+        match scopes.as_slice() {
+            [] => unreachable!("every Vox capability has a granting scope"),
+            [scope] => format!("scope {scope}"),
+            scopes => format!("one of {}", scopes.join(", ")),
+        }
     }
 }
 
@@ -212,6 +231,76 @@ mod tests {
         assert_eq!(
             Capability::Read.scope_names().collect::<BTreeSet<_>>(),
             expected.map(|(_, scope)| scope).into(),
+        );
+    }
+
+    #[test]
+    fn every_operation_keeps_its_expected_capability() {
+        use Capability::*;
+        use Rule::*;
+
+        assert_eq!(
+            HTTP_ROUTES,
+            &[
+                ("GET", "/health", Open),
+                ("GET", "/healthz", Open),
+                ("GET", "/v1/health", Open),
+                ("GET", "/readyz", Open),
+                ("GET", "/openapi.json", Requires(Read)),
+                ("GET", "/v1/models", Requires(Read)),
+                ("GET", "/v1/models/loaded", Requires(Read)),
+                ("GET", "/v1/models/{*name}", Requires(Read)),
+                ("GET", "/v1/system/memory", Requires(Read)),
+                ("POST", "/v1/models/pull", Requires(Admin)),
+                ("POST", "/v1/models/unload_idle", Requires(Admin)),
+                ("POST", "/v1/models/{*name}", Requires(Admin)),
+                ("DELETE", "/v1/models/{*name}", Requires(Admin)),
+                ("POST", "/v1/system/trim", Requires(Admin)),
+                ("POST", "/v1/audio/transcriptions", Requires(Transcribe),),
+                ("GET", "/v1/audio/stream", Requires(Transcribe)),
+                (
+                    "GET",
+                    "/v1/audio/transcriptions/stream",
+                    Requires(Transcribe),
+                ),
+                ("POST", "/v1/audio/speech", Requires(Speak)),
+                ("GET", "/v1/audio/speech/stream", Requires(Speak)),
+                ("GET", "/v1/audio/voices", Requires(Speak)),
+                ("POST", "/v1/audio/voices", Requires(Admin)),
+                ("DELETE", "/v1/audio/voices/{id}", Requires(Admin)),
+                ("GET", "/v1/audio/voices/{id}/reference", Requires(Admin),),
+                ("POST", "/v1/rtc/sessions", Requires(Converse)),
+                ("GET", "/v1/socket", Ticket),
+                ("POST", "/v1/socket/tickets", Requires(Converse)),
+            ]
+        );
+        assert_eq!(
+            GRPC_METHODS,
+            &[
+                ("/vox.HealthService/Health", Open),
+                ("/vox.HealthService/ListLoaded", Requires(Read)),
+                ("/vox.ModelService/List", Requires(Read)),
+                ("/vox.ModelService/Show", Requires(Read)),
+                ("/vox.ModelService/Pull", Requires(Admin)),
+                ("/vox.ModelService/Delete", Requires(Admin)),
+                ("/vox.TranscriptionService/Transcribe", Requires(Transcribe),),
+                ("/vox.TranscriptionService/Annotate", Requires(Transcribe),),
+                (
+                    "/vox.StreamingService/StreamTranscribe",
+                    Requires(Transcribe),
+                ),
+                ("/vox.SynthesisService/Synthesize", Requires(Speak)),
+                ("/vox.SynthesisService/ListVoices", Requires(Speak)),
+                ("/vox.SynthesisService/CreateVoice", Requires(Admin),),
+                ("/vox.SynthesisService/DeleteVoice", Requires(Admin),),
+                ("/vox.ConversationService/Converse", Requires(Converse),),
+                ("/vox.RtcService/CreateSession", Requires(Converse)),
+                ("/vox.RtcService/Control", Requires(Converse)),
+                (
+                    "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo",
+                    Requires(Read),
+                ),
+            ]
         );
     }
 

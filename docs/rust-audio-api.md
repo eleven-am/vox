@@ -98,9 +98,9 @@ waiting to be attached. A caller holds at most 64 unspent tickets.
 Sessions can be attached
 only by the caller that created them. TURN credentials follow coturn's
 REST scheme: the username is `<expiry>:<subject>`, and the credential lasts
-24 hours from issuance. Rust uses this fixed lifetime even when a deployment
-still sets `VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS`. TURN URLs require
-`VOX_RTC_TURN_SECRET`.
+24 hours from issuance. TURN URLs require `VOX_RTC_TURN_SECRET`. Remove
+`VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS` from Rust deployments because Vox
+refuses this retired variable at startup.
 
 With ISIS enabled, stored Chatterbox voices live in
 `$VOX_HOME/voices` (default `~/.vox/voices`), as in Python Vox;

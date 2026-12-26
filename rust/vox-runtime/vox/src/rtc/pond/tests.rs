@@ -51,3 +51,43 @@ async fn a_socket_ticket_needs_the_conversation_scope() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body, json!({"detail":"scope vox:converse is required"}));
 }
+
+#[tokio::test]
+async fn a_ticketed_rtc_owner_outlives_the_minting_credential() {
+    use std::time::SystemTime;
+
+    use crate::{
+        access::Capability,
+        rtc::{registry::Registry, Control, Ice},
+    };
+
+    let isis = FakeIsis::new().await;
+    let caller = FakeIsis::caller("alice", &["vox:converse"], Some(Duration::from_secs(2)));
+    let credential_expiry = caller.credential_expires.unwrap();
+    let headers = Request::post("/v1/rtc/sessions")
+        .header("x-isis-assertion", isis.assertion(&caller))
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0
+        .headers;
+    let principal = isis
+        .access
+        .admit(&headers, None, Capability::Converse)
+        .await
+        .unwrap();
+    let registry = Registry::new(Ice::default());
+    let opened = bootstrap::open(&registry, isis.access.tickets(), None, principal.owner())
+        .ok()
+        .expect("an admitted caller can create an RTC session");
+    let remaining = credential_expiry
+        .duration_since(SystemTime::now())
+        .unwrap_or_default();
+    tokio::time::sleep(remaining + Duration::from_millis(100)).await;
+    let owner = isis.access.tickets().redeem(&opened.ticket.value).unwrap();
+    let attachment = registry
+        .attach(&opened.session.session_id, Control::PondSocket, &owner)
+        .unwrap();
+    assert!(attachment.media);
+    assert_eq!(attachment.owner, principal.owner());
+}

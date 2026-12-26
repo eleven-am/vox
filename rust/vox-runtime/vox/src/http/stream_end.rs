@@ -44,11 +44,11 @@ mod tests {
 
     use super::*;
 
-    async fn serve(handler: Router, path: &str) -> String {
+    async fn serve(handler: Router) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, handler).await.unwrap() });
-        format!("ws://{address}{path}")
+        format!("ws://{address}/stream")
     }
 
     async fn closing(url: &str) -> (u16, String) {
@@ -81,17 +81,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_finished_stream_closes_normally() {
-        let url = serve(stream_that(|| Ok(())), "/stream").await;
+        let url = serve(stream_that(|| Ok(()))).await;
         assert_eq!(closing(&url).await, (1000, String::new()));
     }
 
     #[tokio::test]
     async fn a_failed_stream_reports_the_error_before_closing() {
-        let url = serve(
-            stream_that(|| Err("Missing stream config".into())),
-            "/stream",
-        )
-        .await;
+        let url = serve(stream_that(|| Err("Missing stream config".into()))).await;
         let (mut client, _) = connect_async(&url).await.unwrap();
         assert_eq!(
             client.next().await.unwrap().unwrap(),
@@ -101,50 +97,5 @@ mod tests {
             client.next().await.unwrap().unwrap(),
             Wire::Close(Some(frame)) if u16::from(frame.code) == 1000
         ));
-    }
-
-    #[tokio::test]
-    async fn an_admitted_websocket_outlives_the_callers_credential() {
-        use std::time::{Duration, SystemTime};
-
-        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error};
-
-        use crate::access::testing::FakeIsis;
-
-        let isis = FakeIsis::new().await;
-        let path = "/v1/audio/speech/stream";
-        let router = Router::new().route(
-            path,
-            get(|upgrade: WebSocketUpgrade| async move {
-                upgrade.on_upgrade(|mut ws| async move {
-                    run_and_close(
-                        &mut ws,
-                        async |ws| {
-                            tokio::time::sleep(Duration::from_millis(2200)).await;
-                            send_message(ws, Message::Text("after expiry".into())).await
-                        },
-                        |_| "stream failed",
-                    )
-                    .await;
-                })
-            }),
-        );
-        let url = serve(super::super::guard(router, isis.access.clone()), path).await;
-        assert!(matches!(
-            connect_async(&url).await,
-            Err(Error::Http(response)) if response.status() == 401
-        ));
-        let caller = FakeIsis::caller("alice", &["vox:speak"], Some(Duration::from_secs(2)));
-        let expiry = caller.credential_expires.unwrap();
-        let mut request = url.into_client_request().unwrap();
-        request
-            .headers_mut()
-            .insert("x-isis-assertion", isis.assertion(&caller).parse().unwrap());
-        let (mut client, _) = connect_async(request).await.unwrap();
-        let next = timeout(Duration::from_secs(5), client.next())
-            .await
-            .unwrap();
-        assert_eq!(next.unwrap().unwrap(), Wire::Text("after expiry".into()));
-        assert!(SystemTime::now() >= expiry);
     }
 }

@@ -33,13 +33,8 @@ pub(super) type CloseStreams = BoxCloneSyncServiceLayer<
 pub(super) fn close_streams(shutdown: ShutdownSignal) -> CloseStreams {
     BoxCloneSyncServiceLayer::new(MapResponseLayer::new(
         move |response: Response<tonic::body::Body>| {
-            response.map(|body| {
-                tonic::body::Body::new(Closing::after_shutdown(
-                    body,
-                    shutdown.clone(),
-                    STREAM_GRACE,
-                ))
-            })
+            response
+                .map(|body| tonic::body::Body::new(Closing::after_shutdown(body, shutdown.clone())))
         },
     ))
 }
@@ -56,12 +51,12 @@ pin_project! {
 }
 
 impl<B> Closing<B> {
-    /// Wraps `body` so it ends `UNAVAILABLE` `grace` after shutdown begins.
-    pub(super) fn after_shutdown(body: B, shutdown: ShutdownSignal, grace: Duration) -> Self {
+    /// Wraps `body` so it ends `UNAVAILABLE` after the shutdown grace period.
+    pub(super) fn after_shutdown(body: B, shutdown: ShutdownSignal) -> Self {
         Self {
             body,
             closing: Box::pin(async move {
-                tokio::time::sleep_until(shutdown.requested_at().await + grace).await;
+                tokio::time::sleep_until(shutdown.requested_at().await + STREAM_GRACE).await;
             }),
             ended: false,
         }
@@ -150,7 +145,6 @@ mod tests {
         let mut body = Box::pin(Closing::after_shutdown(
             Channel { frames: receiver },
             shutdown.signal(),
-            STREAM_GRACE,
         ));
         frames.send(Bytes::from_static(b"first")).await.unwrap();
         assert_eq!(next(&mut body).await.unwrap().into_data().unwrap(), "first");
@@ -178,7 +172,6 @@ mod tests {
         let mut body = Box::pin(Closing::after_shutdown(
             Channel { frames: receiver },
             ShutdownSignal::never(),
-            STREAM_GRACE,
         ));
         let waited = tokio::time::timeout(Duration::from_secs(60), next(&mut body)).await;
         assert!(waited.is_err());

@@ -223,7 +223,8 @@ VOX_RTC_TURN_URLS=turn:turn.horus:3478?transport=udp,turns:turn.horus:5349
 VOX_RTC_TURN_SECRET=<coturn static-auth-secret>
 ```
 
-Rust Vox issues TURN credentials valid for 24 hours.
+Rust Vox issues TURN credentials valid for 24 hours and refuses the retired
+`VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS` setting at startup.
 
 For local-only use, leave these unset and Vox returns `ice_servers: []`.
 

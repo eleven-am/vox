@@ -40,7 +40,7 @@ pub(super) struct Attachment {
     pub(super) browser_events: bool,
     /// Whether this is an RTC session rather than a PCM conversation.
     pub(super) media: bool,
-    /// Whose session this is and when it must end.
+    /// Whose session this is.
     pub(super) owner: Owner,
 }
 

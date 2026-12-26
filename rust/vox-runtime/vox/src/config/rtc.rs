@@ -11,14 +11,16 @@ use super::Environment;
 ///
 /// URL lists are comma-separated. TURN credentials are signed with
 /// `VOX_RTC_TURN_SECRET` and live for 24 hours. Fails for an unparsable bind
-/// address, TURN URLs without a secret, or the retired static
-/// `VOX_RTC_TURN_USERNAME` and
-/// `VOX_RTC_TURN_CREDENTIAL`.
+/// address, TURN URLs without a secret, or retired TURN settings.
 pub(super) fn settings(environment: &Environment) -> io::Result<Settings> {
     environment
         .reject_retired(
-            &["VOX_RTC_TURN_USERNAME", "VOX_RTC_TURN_CREDENTIAL"],
-            "Vox signs each caller's TURN credential with VOX_RTC_TURN_SECRET",
+            &[
+                "VOX_RTC_TURN_USERNAME",
+                "VOX_RTC_TURN_CREDENTIAL",
+                "VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS",
+            ],
+            "Vox signs each caller's 24-hour TURN credential with VOX_RTC_TURN_SECRET",
         )
         .map_err(io::Error::other)?;
     let udp = environment
@@ -98,17 +100,21 @@ mod tests {
     }
 
     #[test]
-    fn the_retired_static_turn_credentials_are_refused() {
-        for name in ["VOX_RTC_TURN_USERNAME", "VOX_RTC_TURN_CREDENTIAL"] {
+    fn the_retired_turn_settings_are_refused() {
+        for name in [
+            "VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS",
+            "VOX_RTC_TURN_USERNAME",
+            "VOX_RTC_TURN_CREDENTIAL",
+        ] {
             let error = settings(&Environment::from_pairs([
                 (name, "static"),
                 ("VOX_RTC_TURN_SECRET", "s"),
             ]))
             .err()
-            .unwrap();
+            .unwrap_or_else(|| panic!("{name} must be refused"));
             assert_eq!(
                 error.to_string(),
-                format!("{name} is retired; Vox signs each caller's TURN credential with VOX_RTC_TURN_SECRET")
+                format!("{name} is retired; Vox signs each caller's 24-hour TURN credential with VOX_RTC_TURN_SECRET")
             );
         }
         assert!(settings(&Environment::from_pairs([("VOX_RTC_TURN_USERNAME", " ")])).is_ok());

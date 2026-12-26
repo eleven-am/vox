@@ -135,8 +135,12 @@ async fn each_scope_grants_its_capability_and_read_access() {
         let (status, _) = send(&isis.access, method.clone(), path, &assertion).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
     }
-    let (status, _) = send(&isis.access, Method::GET, "/v1/models", &assertion).await;
+    let (status, body) = send(&isis.access, Method::GET, "/v1/models", &assertion).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        body,
+        serde_json::json!({"detail": "one of vox:transcribe, vox:speak, vox:converse, vox:admin is required"})
+    );
 }
 
 #[tokio::test]
@@ -285,4 +289,50 @@ async fn a_session_must_come_from_a_configured_origin() {
         let (status, _) = send(&isis.access, Method::POST, "/v1/audio/speech", &headers).await;
         assert_eq!(status, expected, "{origin:?}");
     }
+}
+
+#[tokio::test]
+async fn an_admitted_websocket_outlives_the_callers_credential() {
+    use std::time::SystemTime;
+
+    use axum::extract::ws::{Message, WebSocketUpgrade};
+    use tokio::{net::TcpListener, time::timeout};
+    use tokio_stream::StreamExt;
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{client::IntoClientRequest, Error, Message as Wire},
+    };
+
+    let isis = FakeIsis::new().await;
+    let caller = FakeIsis::caller("alice", &["vox:speak"], Some(Duration::from_secs(2)));
+    let expiry = caller.credential_expires.unwrap();
+    let path = "/v1/audio/speech/stream";
+    let router = Router::new().route(
+        path,
+        get(move |upgrade: WebSocketUpgrade| async move {
+            upgrade.on_upgrade(move |mut ws| async move {
+                let remaining = expiry.duration_since(SystemTime::now()).unwrap_or_default();
+                tokio::time::sleep(remaining + Duration::from_millis(100)).await;
+                ws.send(Message::Text("after expiry".into())).await.unwrap();
+            })
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}{path}", listener.local_addr().unwrap());
+    let app = guard(router, isis.access.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    assert!(matches!(
+        connect_async(&url).await,
+        Err(Error::Http(response)) if response.status() == 401
+    ));
+    let mut request = url.into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("x-isis-assertion", isis.assertion(&caller).parse().unwrap());
+    let (mut client, _) = connect_async(request).await.unwrap();
+    let next = timeout(Duration::from_secs(5), client.next())
+        .await
+        .unwrap();
+    assert_eq!(next.unwrap().unwrap(), Wire::Text("after expiry".into()));
+    assert!(SystemTime::now() >= expiry);
 }

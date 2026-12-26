@@ -32,16 +32,8 @@ impl fmt::Display for Refusal {
             Self::UntrustedSource => {
                 formatter.write_str("request did not come from a trusted proxy")
             }
-            Self::MissingCapability(Capability::Read) => {
-                formatter.write_str("a Vox scope is required")
-            }
             Self::MissingCapability(capability) => {
-                let mut scopes = capability.scope_names();
-                write!(
-                    formatter,
-                    "scope {} is required",
-                    scopes.next().unwrap_or_default()
-                )
+                write!(formatter, "{} is required", capability.requirement())
             }
             Self::KeysUnavailable => formatter.write_str("ISIS signing keys are not loaded"),
         }
@@ -122,6 +114,11 @@ impl Access {
     }
 
     /// Verifies the caller and checks the capability when the operation begins.
+    ///
+    /// Fails with [`Refusal::Unauthenticated`] for a missing or invalid
+    /// assertion, [`Refusal::UntrustedSource`] for an untrusted source,
+    /// [`Refusal::KeysUnavailable`] while the keys are not loaded, or
+    /// [`Refusal::MissingCapability`] when the verified caller lacks the capability.
     pub async fn admit(
         &self,
         headers: &HeaderMap,
@@ -129,11 +126,7 @@ impl Access {
         capability: Capability,
     ) -> Result<Principal, Refusal> {
         let caller = self.verify(headers, peer).await?;
-        if matches!(&*self.mode, Mode::Isis { .. })
-            && !capability
-                .scope_names()
-                .any(|scope| caller.has_scope(scope))
-        {
+        if self.is_enforced() && !capability.granted_by(&caller) {
             return Err(Refusal::MissingCapability(capability));
         }
         Ok(Principal { caller })
