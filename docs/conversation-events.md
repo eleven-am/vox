@@ -140,24 +140,34 @@ hang-up, conversation commands, late ICE candidates, and `rtc.offer` and
 `rtc.answer` exchanges while the channel is available. Application data
 messages keep their existing `event` and `payload` envelope.
 
-For an in-band ICE restart, offer a replacement WebRTC peer with
-`restart: true` and a higher generation. Keep the current peer's data
-channel open for the offer, answer and ICE candidates until the replacement
-channel receives `rtc.control.ready`.
+For an in-band ICE restart, offer a replacement `RTCPeerConnection` with
+`restart: true` and a higher generation. The original data channel carries
+the replacement's offer, answer, and ICE candidates. The pinned ICE stack
+clears the selected candidate pair while applying a same-peer restart, so
+it cannot deliver the answer over that peer's data channel. Vox keeps the
+original media running until the replacement connects and receives
+`rtc.control.ready`. An unsuccessful replacement leaves that path in use.
 
-If ICE or the data channel fails, Vox keeps the call for 15 seconds. The
-browser obtains a fresh ISIS socket credential from its application backend
-and joins `/rtc/{session_id}` on a new WebSocket. Only the original ISIS
-subject may rejoin. The browser example sends `{"session_id":"rtc_..."}`
-to its same-origin application backend for each rescue attempt. The backend
-authorizes access to that session and returns a fresh `socket_token`.
-Send an offer with `restart: true` and a higher generation. When
-WebRTC and `vox-control` are ready again, Vox closes the rescue WebSocket.
-Without recovery in the grace period, Vox ends the call.
+If ICE or the data channel fails, Vox keeps the call open for a 15-second
+rescue window. A brief browser ICE disconnect gets one second to recover
+before the example attempts a rescue. The browser requests a fresh ISIS
+socket credential from its application backend and joins `/rtc/{session_id}`
+on a new WebSocket. Only the original ISIS subject may join. The browser
+example sends `{"session_id":"rtc_..."}` to its same-origin application backend
+on each attempt. The backend authorizes the session and returns a fresh
+`socket_token`.
+
+A successful join replaces the grace clock with a separate 15-second
+restart deadline. Subsequent attempts share that deadline. Send a new offer
+on the existing peer with `restart: true` and a higher generation. If the
+data channel closed, create a replacement `vox-control` channel on that peer.
+Vox sends `rtc.control.ready` and closes the rescue socket after the ICE path
+and data channel are ready. If the grace or restart deadline expires, Vox
+ends the call. A hang-up received over the data channel can end the call
+throughout the grace period.
 
 PCM conversations and RTC clients using the existing `vox-events` data
 channel keep their PondSocket control connection.
-
 
 After signaling, the channel also accepts `session.update`, `response.start`,
 `response.delta`, `response.commit`, `response.cancel`, and `client.event`. It

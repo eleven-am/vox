@@ -511,6 +511,17 @@ The HTTP CORS wildcard does not grant WebSocket access, and `Origin: null`
 is refused. Service clients may omit `Origin`. Set `VOX_RTC_UDP_BIND` to
 choose a server bind address instead of automatic UDP addresses and ports.
 
+Browser clients can negotiate the `vox-control` data channel. After the ICE
+path and channel connect, Vox sends `rtc.control.ready` and closes the setup
+WebSocket. Use the data channel for call control, including hang-up and
+signaling a replacement peer for an in-band ICE restart. Vox keeps the
+old media path until the replacement is ready. If the media path or control
+channel fails, the creator has 15 seconds to rejoin the same session through
+`/v1/socket` with a fresh ISIS socket credential. An admitted rescue gets a
+separate 15-second restart deadline. Vox closes the rescue socket after the
+same peer's ICE restart and `vox-control` handoff complete. See the
+[data-channel control and rescue contract](conversation-events.md#data-channel-call-control-and-rescue).
+
 Set `include_word_timestamps` on a conversation session to receive `words`
 on the completed transcript, in session-relative milliseconds. Vox uses
 the same Parakeet result that supplies the committed text. This does not

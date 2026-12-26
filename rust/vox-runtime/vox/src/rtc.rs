@@ -13,15 +13,17 @@ mod session;
 
 use std::{io, net::SocketAddr, sync::Arc};
 
-use tokio::{
-    sync::{mpsc, watch},
-    time::Instant,
-};
+use tokio::sync::mpsc;
 use vox_stt::SmartTurn;
 use webrtc::peer_connection::RTCIceCandidateInit;
 
 pub use self::ice::{Ice, TurnAuth};
-use self::{peer::Network, protocol::ApplicationEvent, registry::Registry};
+use self::{
+    peer::Network,
+    protocol::ApplicationEvent,
+    registry::Registry,
+    session::route::{SocketControl, SocketPhase},
+};
 use crate::{
     access::{Access, Owner},
     conversation::Error,
@@ -33,24 +35,6 @@ use crate::{
 enum Control {
     PondSocket,
     Grpc,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SocketPhase {
-    Setup,
-    DataChannel,
-    Rescue { deadline: Instant },
-}
-
-impl SocketPhase {
-    fn can_rescue(self, now: Instant) -> bool {
-        matches!(self, Self::Rescue { deadline } if now < deadline)
-    }
-}
-
-struct SocketControl {
-    phase: watch::Sender<SocketPhase>,
-    attached: watch::Receiver<bool>,
 }
 
 enum ControlCommand {
@@ -200,41 +184,37 @@ impl Rtc {
     }
 
     fn attach(self: &Arc<Self>, id: &str, control: Control, owner: &Owner) -> Result<Call, Error> {
-        Ok(self.start(id, self.registry.attach(id, control, owner)?))
+        Ok(self.start_session(id, self.registry.attach(id, control, owner)?, None))
     }
 
+    /// Attaches the creator's initial PondSocket and shares its rescue state with the session.
     fn attach_pond(
         self: &Arc<Self>,
         id: &str,
         owner: &Owner,
-        attached: watch::Receiver<bool>,
-    ) -> Result<(Call, watch::Receiver<SocketPhase>), Error> {
+        control: SocketControl,
+    ) -> Result<Call, Error> {
         let attachment = self.registry.attach(id, Control::PondSocket, owner)?;
-        let (phase, observed) = watch::channel(SocketPhase::Setup);
-        let control = SocketControl { phase, attached };
-        Ok((self.start_session(id, attachment, Some(control)), observed))
+        Ok(self.start_session(id, attachment, Some(control)))
     }
 
-    fn start(self: &Arc<Self>, id: &str, attachment: registry::Attachment) -> Call {
-        self.start_session(id, attachment, None)
-    }
-
+    /// Spawns one session with its attachment and its command and event queues.
     fn start_session(
         self: &Arc<Self>,
         id: &str,
         attachment: registry::Attachment,
-        socket_control: Option<SocketControl>,
+        route: Option<SocketControl>,
     ) -> Call {
         let (commands, input) = mpsc::channel(16);
         let (output, events) = mpsc::channel(32);
-        tokio::spawn(session::run(
-            self.clone(),
-            id.to_owned(),
+        tokio::spawn(session::run(session::Launch {
+            rtc: self.clone(),
+            id: id.to_owned(),
             attachment,
-            input,
+            commands: input,
             output,
-            socket_control,
-        ));
+            route,
+        }));
         Call { commands, events }
     }
 }

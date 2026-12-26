@@ -1,18 +1,12 @@
 /** Mutable state shared across the modules of the RTC browser client. */
 
+import { CallLifecycle } from "./rtc-lifecycle.mjs";
+
 export const session = {
   pc: null,
-  controlSocket: null,
-  controlChannelName: null,
-  controlJoinRequested: false,
-  controlJoined: false,
+  socketControl: null,
   dataChannel: null,
-  previousControl: null,
-  inBandReady: false,
-  hasConnected: false,
-  rescue: null,
-  renegotiating: false,
-  disconnecting: false,
+  lifecycle: new CallLifecycle(),
   iceServers: [],
   sessionId: null,
   backendPath: null,

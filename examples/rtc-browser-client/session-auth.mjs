@@ -1,5 +1,7 @@
 /** Opens a local RTC session or obtains a session and socket credential from the app backend. */
 
+import { ControlRefusal } from "./rtc-lifecycle.mjs";
+
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const VOX_PROTOCOL = "vox.v1";
 const ISIS_SOCKET_PREFIX = "isis.socket.";
@@ -48,7 +50,9 @@ async function postSession(endpoint, { credentials, body = {}, timeoutMs }) {
     signal: timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs)
   });
   if (!response.ok) {
-    throw new Error(`Session setup failed (${response.status})`);
+    const message = `Session setup failed (${response.status})`;
+    if ([401, 403, 404].includes(response.status)) throw new ControlRefusal(message);
+    throw new Error(message);
   }
   return response.json();
 }

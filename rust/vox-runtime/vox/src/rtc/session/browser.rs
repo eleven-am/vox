@@ -3,6 +3,7 @@
 
 use std::{collections::VecDeque, sync::Arc};
 
+use rtc::data_channel::RTCDataChannelState;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::{sync::mpsc, task::JoinHandle};
@@ -22,25 +23,55 @@ pub(super) enum BrowserChannelEvent {
     Open,
     /// A valid application event from the browser.
     Message(BrowserMessage),
+    /// An invalid WebSocket-style command envelope arrived on the data channel.
+    Invalid,
     /// The channel closed or failed.
     Closed,
 }
 
 /// A browser application event or an in-band RTC control command.
+pub(super) enum BrowserMessage {
+    Control(ApplicationEvent),
+    Application(ApplicationEvent),
+}
+
 #[derive(Deserialize)]
-pub(super) struct BrowserMessage {
+struct Envelope {
     #[serde(flatten)]
-    pub(super) event: ApplicationEvent,
+    event: ApplicationEvent,
     #[serde(default)]
-    pub(super) control: bool,
+    control: bool,
+}
+
+enum Channel {
+    Detached,
+    Opening(Arc<dyn DataChannel>),
+    Application(Arc<dyn DataChannel>),
+    Control(Arc<dyn DataChannel>),
+}
+
+impl Channel {
+    fn channel(&self) -> Option<&Arc<dyn DataChannel>> {
+        match self {
+            Self::Opening(channel) | Self::Application(channel) | Self::Control(channel) => {
+                Some(channel)
+            }
+            Self::Detached => None,
+        }
+    }
+
+    fn open(&self) -> Option<&Arc<dyn DataChannel>> {
+        match self {
+            Self::Application(channel) | Self::Control(channel) => Some(channel),
+            _ => None,
+        }
+    }
 }
 
 /// The current peer's data channel to the browser and the application
 /// events queued for it, which outlive a renegotiated peer.
 pub(super) struct Browser {
-    channel: Option<Arc<dyn DataChannel>>,
-    open: bool,
-    control: bool,
+    channel: Channel,
     pending: VecDeque<String>,
     pending_bytes: usize,
     events: mpsc::Receiver<BrowserChannelEvent>,
@@ -53,9 +84,7 @@ impl Browser {
     pub(super) fn new() -> Self {
         let (event_sender, events) = mpsc::channel(16);
         Self {
-            channel: None,
-            open: false,
-            control: false,
+            channel: Channel::Detached,
             pending: VecDeque::new(),
             pending_bytes: 0,
             events,
@@ -70,20 +99,24 @@ impl Browser {
         if let Some(relay) = self.relay.take() {
             relay.abort();
         }
-        self.channel = None;
-        self.open = false;
-        self.control = false;
+        self.channel = Channel::Detached;
         let (event_sender, events) = mpsc::channel(16);
         self.event_sender = event_sender;
         self.events = events;
     }
 
     /// Adopts the peer's first data channel. Later channels are ignored.
-    pub(super) fn attach(&mut self, channel: Arc<dyn DataChannel>) {
-        if self.channel.is_some() {
-            return;
+    pub(super) async fn attach(&mut self, channel: Arc<dyn DataChannel>) {
+        if let Some(current) = self.channel.channel() {
+            if !matches!(
+                current.ready_state().await,
+                Ok(RTCDataChannelState::Closing | RTCDataChannelState::Closed)
+            ) {
+                return;
+            }
+            self.detach();
         }
-        self.channel = Some(channel.clone());
+        self.channel = Channel::Opening(channel.clone());
         let output = self.event_sender.clone();
         self.relay = Some(tokio::spawn(async move {
             if receive_browser(channel, output.clone()).await.is_err() {
@@ -99,28 +132,31 @@ impl Browser {
 
     /// Marks the data channel open and sends the oldest queued event.
     pub(super) async fn opened(&mut self) -> Result<(), Error> {
-        self.open = true;
-        if let Some(channel) = &self.channel {
-            self.control = channel
-                .label()
-                .await
-                .is_ok_and(|label| label == CONTROL_LABEL);
-        }
+        let Channel::Opening(channel) = &self.channel else {
+            return Ok(());
+        };
+        self.channel = if channel
+            .label()
+            .await
+            .is_ok_and(|label| label == CONTROL_LABEL)
+        {
+            Channel::Control(channel.clone())
+        } else {
+            Channel::Application(channel.clone())
+        };
         self.flush().await
     }
 
     /// Whether the open browser channel negotiated in-band control.
     pub(super) fn controls_rtc(&self) -> bool {
-        self.open && self.control
+        matches!(self.channel, Channel::Control(_))
     }
 
     /// Sends a control event on the negotiated data channel.
     pub(super) async fn control(&self, event: &str, payload: Value) -> Result<(), Error> {
-        let channel = self
-            .channel
-            .as_ref()
-            .filter(|_| self.controls_rtc())
-            .ok_or_else(|| Error::Closed("RTC control data channel is closed".into()))?;
+        let Channel::Control(channel) = &self.channel else {
+            return Err(Error::Closed("RTC control data channel is closed".into()));
+        };
         let frame = json!({"control": true, "event": event, "payload": payload}).to_string();
         tokio::time::timeout(super::IO_TIMEOUT, channel.send_text(&frame))
             .await
@@ -130,7 +166,7 @@ impl Browser {
 
     /// Whether queued events wait for the open data channel to accept them.
     pub(super) fn has_backlog(&self) -> bool {
-        self.open && !self.pending.is_empty()
+        self.channel.open().is_some() && !self.pending.is_empty()
     }
 
     /// Queues an application event for the browser, rejecting one over 64 KiB
@@ -152,13 +188,13 @@ impl Browser {
 
     /// Sends the oldest queued event if the data channel is open and accepts it.
     pub(super) async fn flush(&mut self) -> Result<(), Error> {
-        let Some(channel) = &self.channel else {
+        let Some(channel) = self.channel.open() else {
             return Ok(());
         };
         let Some(payload) = self.pending.front() else {
             return Ok(());
         };
-        if self.open && channel.try_send_text(payload).await.is_ok() {
+        if channel.try_send_text(payload).await.is_ok() {
             self.pending_bytes -= payload.len();
             self.pending.pop_front();
         }
@@ -168,7 +204,7 @@ impl Browser {
     /// Sends `text` on the data channel if there is one, without queueing it
     /// or reporting whether it was accepted.
     pub(super) async fn mirror(&self, text: &str) {
-        if let Some(channel) = &self.channel {
+        if let Some(channel) = self.channel.open() {
             let _ = channel.try_send_text(text).await;
         }
     }
@@ -191,17 +227,28 @@ async fn receive_browser(
     while let Some(event) = channel.poll().await {
         match event {
             DataChannelEvent::OnOpen => send(&output, BrowserChannelEvent::Open).await?,
-            DataChannelEvent::OnMessage(message) if message.data.len() <= BROWSER_MESSAGE_BYTES => {
-                if let Ok(mut frame) = serde_json::from_slice::<BrowserMessage>(&message.data) {
-                    if frame.event.valid() {
-                        frame.event.event = frame.event.event.trim().into();
-                        send(&output, BrowserChannelEvent::Message(frame)).await?;
-                    }
-                }
+            DataChannelEvent::OnMessage(message) => {
+                send(&output, decode(&message.data)).await?;
             }
             DataChannelEvent::OnClose | DataChannelEvent::OnError => break,
             _ => (),
         }
     }
     send(&output, BrowserChannelEvent::Closed).await
+}
+
+fn decode(bytes: &[u8]) -> BrowserChannelEvent {
+    if bytes.len() <= BROWSER_MESSAGE_BYTES {
+        if let Ok(Envelope { mut event, control }) = serde_json::from_slice(bytes) {
+            if event.valid() {
+                event.event = event.event.trim().into();
+                return BrowserChannelEvent::Message(if control {
+                    BrowserMessage::Control(event)
+                } else {
+                    BrowserMessage::Application(event)
+                });
+            }
+        }
+    }
+    BrowserChannelEvent::Invalid
 }

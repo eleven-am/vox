@@ -6,6 +6,7 @@ import { handleWireEvent } from "./events.js";
 import { log, timeline } from "./log.js";
 import { session } from "./session.js";
 import { openRtcSocket } from "./session-auth.mjs";
+import { socketJoinError } from "./rtc-lifecycle.mjs";
 
 function nextRequestId() {
   if (window.crypto && typeof window.crypto.randomUUID === "function") {
@@ -14,6 +15,7 @@ function nextRequestId() {
   return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
+/** Extracts the candidate type used by the diagnostics panel. */
 export function candidateType(candidate) {
   if (!candidate) return "end";
   const text = typeof candidate === "string" ? candidate : candidate.candidate || "";
@@ -21,6 +23,7 @@ export function candidateType(candidate) {
   return match ? match[1] : "unknown";
 }
 
+/** Counts inline ICE candidates in the local offer. */
 export function countSdpCandidates(sdp) {
   if (!sdp) return 0;
   return sdp.split(/\r?\n/).filter((line) => line.startsWith("a=candidate:")).length;
@@ -34,50 +37,39 @@ function controlMessageToWire(message) {
 }
 
 function sendControlSocketEnvelope(action, event, payload = {}) {
-  if (!session.controlSocket || session.controlSocket.readyState !== WebSocket.OPEN || !session.controlJoined || !session.controlChannelName) {
-    return false;
-  }
-  session.controlSocket.send(JSON.stringify({
-    action,
-    channelName: session.controlChannelName,
-    requestId: nextRequestId(),
-    event,
-    payload
-  }));
+  const control = session.socketControl;
+  if (control?.kind !== "joined" || control.socket.readyState !== WebSocket.OPEN) return false;
+  control.socket.send(JSON.stringify({ action, channelName: control.channel, requestId: nextRequestId(), event, payload }));
   return true;
 }
 
+/** Sends a command on the current control transport. */
 export function sendControlMessage(event, payload = {}) {
-  const channel = session.previousControl || (session.inBandReady && session.dataChannel);
-  if (channel?.readyState === "open") {
+  const channel = session.lifecycle.phase.prior?.channel || session.dataChannel;
+  if (session.lifecycle.inBand && channel?.readyState === "open") {
     channel.send(JSON.stringify({ control: true, event, payload }));
     return true;
   }
+  return sendSocketCommand(event, payload);
+}
+
+/** Sends a command on the attached setup or rescue socket. */
+export function sendSocketCommand(event, payload = {}) {
   return sendControlSocketEnvelope("BROADCAST", event, payload);
 }
 
+/** Whether the call currently has a usable control transport. */
 export function hasControl() {
-  return session.previousControl?.readyState === "open"
-    || (session.inBandReady && session.dataChannel?.readyState === "open")
-    || session.controlJoined;
+  const channel = session.lifecycle.phase.prior?.channel || session.dataChannel;
+  return (session.lifecycle.inBand && channel?.readyState === "open")
+    || session.socketControl?.kind === "joined";
 }
 
-function sendControlJoin() {
-  if (
-    !session.controlSocket
-    || session.controlSocket.readyState !== WebSocket.OPEN
-    || !session.controlChannelName
-    || session.controlJoinRequested
-  ) {
-    return;
-  }
-  session.controlJoinRequested = true;
-  session.controlSocket.send(JSON.stringify({
-    action: "JOIN_CHANNEL",
-    channelName: session.controlChannelName,
-    requestId: nextRequestId(),
-    event: "join",
-    payload: {}
+function sendControlJoin(control) {
+  if (control.kind !== "waiting" || control.socket.readyState !== WebSocket.OPEN) return;
+  control.kind = "joining";
+  control.socket.send(JSON.stringify({
+    action: "JOIN_CHANNEL", channelName: control.channel, requestId: nextRequestId(), event: "join", payload: {}
   }));
 }
 
@@ -99,6 +91,7 @@ export function sendOrQueueCandidate(candidate) {
   }
 }
 
+/** Retries ICE candidates queued while the control transport was unavailable. */
 export function flushCandidates() {
   if (!hasControl()) return;
   const candidates = session.pendingCandidates;
@@ -108,6 +101,7 @@ export function flushCandidates() {
   }
 }
 
+/** Waits for the answer to one negotiation generation. */
 export function waitForAnswer(generation, timeoutMs) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => rejectPendingAnswer(new Error("RTC answer timed out")), timeoutMs);
@@ -119,14 +113,16 @@ export function waitForAnswer(generation, timeoutMs) {
   });
 }
 
+/** Fails the active answer waiter, if any. */
 export function rejectPendingAnswer(error) {
   if (!session.answerWaiter) return;
   session.answerWaiter.reject(error);
   session.answerWaiter = null;
 }
 
+/** Waits for Vox to confirm a connected data control path. */
 export function waitForDataControl(timeoutMs) {
-  if (session.inBandReady) return Promise.resolve();
+  if (session.lifecycle.ready) return Promise.resolve();
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => finishDataControl(new Error("RTC data channel timed out")), timeoutMs);
     session.dataControlWaiter = {
@@ -157,6 +153,7 @@ function sessionSettings() {
   };
 }
 
+/** Delivers a data-channel event through the serialized signaling queue. */
 export function receiveDataControl(message) {
   session.controlMessageChain = session.controlMessageChain
     .then(() => handleWireControl(controlMessageToWire(message)))
@@ -168,9 +165,7 @@ export function receiveDataControl(message) {
 
 async function handleWireControl(event) {
   if (event.type === "rtc.control.ready") {
-    session.inBandReady = true;
-    session.previousControl = null;
-    session.hasConnected = true;
+    if (!session.lifecycle.handoff()) return;
     finishDataControl();
     flushCandidates();
     setControlsEnabled(true);
@@ -210,18 +205,19 @@ async function handleWireControl(event) {
     return;
   }
   if (event.type === "rtc.signaling_error") {
-    rejectPendingAnswer(new Error(event.message || "RTC signaling failed"));
+    const error = new Error(event.message || "RTC signaling failed");
+    rejectPendingAnswer(error);
+    finishDataControl(error);
   }
   handleWireEvent(event);
 }
 
+/** Joins the setup or rescue socket within its handshake budget. */
 export function openControlChannel(socketUrl, socketToken, { configure, timeoutMs }) {
   return new Promise((resolve, reject) => {
-    session.controlChannelName = `/rtc/${session.sessionId}`;
-    session.controlJoined = false;
-    session.controlJoinRequested = false;
     const socket = openRtcSocket(socketUrl, socketToken);
-    session.controlSocket = socket;
+    const control = { kind: "waiting", socket, channel: `/rtc/${session.sessionId}` };
+    session.socketControl = control;
     const finish = (error) => {
       clearTimeout(timer);
       if (error) reject(error);
@@ -232,27 +228,27 @@ export function openControlChannel(socketUrl, socketToken, { configure, timeoutM
       socket.close();
     }, timeoutMs);
     socket.onmessage = (event) => {
-      if (session.controlSocket !== socket) return;
+      if (session.socketControl !== control) return;
       session.controlMessageChain = session.controlMessageChain.then(async () => {
+        if (session.socketControl !== control) return;
         const payload = JSON.parse(event.data);
         if (payload.action === "CONNECT" && payload.event === "CONNECTION") {
-          sendControlJoin();
+          sendControlJoin(control);
           return;
         }
-        if (payload.event === "ACKNOWLEDGE" && payload.channelName === session.controlChannelName && !session.controlJoined) {
-          session.controlJoined = true;
-          if (configure) sendControlMessage("session.update", { session: sessionSettings() });
+        if (payload.channelName !== control.channel) return;
+        if (payload.event === "ACKNOWLEDGE" && control.kind === "joining") {
+          control.kind = "joined";
+          if (configure) sendSocketCommand("session.update", { session: sessionSettings() });
           flushCandidates();
           finish();
           return;
         }
-        if (payload.event === "UNAUTHORIZED" && payload.channelName === session.controlChannelName) {
-          finish(new Error(payload.payload?.message || "RTC socket join was refused"));
+        if (payload.event === "UNAUTHORIZED") {
+          finish(socketJoinError(payload.payload));
           return;
         }
-        if (payload.channelName === session.controlChannelName && typeof payload.event === "string") {
-          await handleWireControl(controlMessageToWire(payload));
-        }
+        if (typeof payload.event === "string") await handleWireControl(controlMessageToWire(payload));
       }).catch((error) => {
         rejectPendingAnswer(error);
         finish(error);
@@ -260,22 +256,20 @@ export function openControlChannel(socketUrl, socketToken, { configure, timeoutM
     };
     socket.onerror = () => finish(new Error("PondSocket signaling connection failed"));
     socket.onclose = (event) => {
-      if (session.controlSocket !== socket) return;
-      session.controlJoined = false;
-      session.controlSocket = null;
+      if (session.socketControl !== control) return;
+      session.socketControl = null;
       const error = new Error(event.reason || `PondSocket closed with code ${event.code}`);
-      if (!session.inBandReady) rejectPendingAnswer(error);
+      if (!session.lifecycle.ready) rejectPendingAnswer(error);
       finish(error);
     };
   });
 }
 
+/** Closes the current setup or rescue socket and releases its waiters. */
 export function closeControlChannel() {
-  session.controlSocket?.close();
-  session.controlSocket = null;
-  session.controlChannelName = null;
-  session.controlJoinRequested = false;
-  session.controlJoined = false;
+  const control = session.socketControl;
+  session.socketControl = null;
+  control?.socket.close();
   session.pendingCandidates = [];
   const error = new Error("RTC control connection closed");
   rejectPendingAnswer(error);

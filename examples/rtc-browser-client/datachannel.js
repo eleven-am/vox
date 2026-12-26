@@ -6,6 +6,7 @@ import { receiveDataControl } from "./signalling.js";
 import { session } from "./session.js";
 import { startRtcStats, stopRtcStats } from "./stats.js";
 
+/** Sends an application event when the data channel is open. */
 export function sendDataChannelEvent(event, payload = {}) {
   if (!session.dataChannel || session.dataChannel.readyState !== "open") return false;
   const envelope = { event, payload };
@@ -14,6 +15,7 @@ export function sendDataChannelEvent(event, payload = {}) {
   return true;
 }
 
+/** Attaches diagnostics and control handlers to the current data channel. */
 export function bindDataChannel(channel, onLoss) {
   session.dataChannel = channel;
   setStatus(dataChannelStateEl, channel.readyState || "connecting");
@@ -45,7 +47,7 @@ export function bindDataChannel(channel, onLoss) {
     onLoss();
   };
   channel.onmessage = (event) => {
-    if (session.dataChannel !== channel && session.previousControl !== channel) return;
+    if (session.dataChannel !== channel && session.lifecycle.phase.prior?.channel !== channel) return;
     let payload = event.data;
     if (typeof event.data === "string") {
       try {

@@ -39,10 +39,32 @@ pub(in crate::rtc) enum PeerEvent {
         state: String,
         generation: Option<u64>,
     },
+    IceState {
+        state: RTCIceConnectionState,
+        generation: Option<u64>,
+    },
+    Failed {
+        generation: Option<u64>,
+    },
     Closed {
         generation: Option<u64>,
         reason: &'static str,
     },
+}
+
+impl PeerEvent {
+    pub(in crate::rtc) fn generation(&self) -> Option<u64> {
+        match self {
+            Self::Candidate { generation, .. }
+            | Self::Track { generation, .. }
+            | Self::Data { generation, .. }
+            | Self::Connected { generation }
+            | Self::State { generation, .. }
+            | Self::IceState { generation, .. }
+            | Self::Failed { generation }
+            | Self::Closed { generation, .. } => *generation,
+        }
+    }
 }
 
 /// Forwards one peer's callbacks without blocking; when the session falls
@@ -132,27 +154,24 @@ impl PeerConnectionEventHandler for Handler {
             state: state.to_string(),
             generation: self.generation(),
         });
-        let reason = match state {
-            RTCPeerConnectionState::Failed => "peer_connection_failed",
-            RTCPeerConnectionState::Closed => "peer_connection_closed",
-            RTCPeerConnectionState::Connected => {
-                self.emit(PeerEvent::Connected {
-                    generation: self.generation(),
-                });
-                return;
-            }
-            _ => return,
-        };
-        self.emit(PeerEvent::Closed {
-            generation: self.generation(),
-            reason,
-        });
+        match state {
+            RTCPeerConnectionState::Failed => self.emit(PeerEvent::Failed {
+                generation: self.generation(),
+            }),
+            RTCPeerConnectionState::Closed => self.emit(PeerEvent::Closed {
+                generation: self.generation(),
+                reason: "peer_connection_closed",
+            }),
+            RTCPeerConnectionState::Connected => self.emit(PeerEvent::Connected {
+                generation: self.generation(),
+            }),
+            _ => (),
+        }
     }
 
     async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
-        self.emit(PeerEvent::State {
-            event: "rtc.ice_connection_state",
-            state: state.to_string(),
+        self.emit(PeerEvent::IceState {
+            state,
             generation: self.generation(),
         });
     }

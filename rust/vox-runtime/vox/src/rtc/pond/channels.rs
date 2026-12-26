@@ -1,180 +1,138 @@
-//! The `/rtc/:id` and `/conversation/:id` channels: attaching one control
-//! connection per session, relaying its commands, and delivering its events.
+//! Shared PondSocket admission, control replies, and event delivery.
 
 use std::sync::Arc;
 
-use pondsocket::{
-    channel::{EventHandler, LeaveHandler},
-    EventContext, JoinContext, JoinHandler, LeaveContext,
-};
-use pondsocket_common::PondAssigns;
+use pondsocket::{Channel, EventContext, JoinContext, Transport};
 use serde_json::{json, Value};
-use tokio::{sync::Mutex, time::timeout};
+use tokio::{sync::mpsc, time::timeout};
 
-use super::{
-    active::RtcCalls,
-    calls::{Attached, CallKey, Calls, SUBJECT_ASSIGN},
-    http_status, socket_owner, SEND_TIMEOUT,
-};
+use super::{calls::SUBJECT_ASSIGN, socket_owner, SEND_TIMEOUT};
 use crate::{
+    access::Owner,
     conversation::Error,
-    rtc::{error_outcome, protocol, Call, ControlEvent, Rtc},
+    rtc::{error_outcome, protocol, ControlCommand, ControlEvent},
 };
 
-/// The control connections attached to one channel kind.
-pub(super) struct Routes {
-    pub(super) rtc: Arc<Rtc>,
-    pub(super) media: bool,
-    pub(super) calls: Calls,
-    pub(super) rtc_calls: RtcCalls,
+#[derive(Clone, Copy)]
+pub(super) enum ChannelKind {
+    Rtc,
+    Conversation,
 }
 
-/// Attaches a control connection to its session.
-pub(super) struct Join(pub(super) Arc<Routes>);
-/// Relays a client command to the attached session.
-pub(super) struct Receive(pub(super) Arc<Routes>);
-/// Detaches the leaving control connection.
-pub(super) struct Leave(pub(super) Arc<Routes>);
+/// The exact transport and channel of one accepted or reserved socket join.
+#[derive(Clone)]
+pub(in crate::rtc) struct ChannelSocket {
+    channel: Arc<Channel>,
+    transport: Arc<dyn Transport>,
+}
 
-#[async_trait::async_trait]
-impl JoinHandler for Join {
-    async fn call(&self, ctx: &mut JoinContext) -> pondsocket::Result<()> {
-        let Some(id) = ctx
-            .route
-            .param("session_id")
-            .filter(|id| id.len() <= 128)
-            .map(str::to_owned)
-        else {
-            return ctx.decline(400, "Invalid session id").await;
-        };
-        let Some(owner) = socket_owner::of(ctx.transport.as_ref()).await else {
-            return ctx.decline(401, "Socket has no owner").await;
-        };
-        if self.0.media {
-            return self.0.rtc_calls.join(&self.0.rtc, ctx, id, owner).await;
+impl ChannelSocket {
+    pub(super) fn from_join(ctx: &JoinContext) -> Self {
+        Self {
+            channel: ctx.channel.clone(),
+            transport: ctx.transport.clone(),
         }
-        let key = CallKey {
-            subject: owner.subject.clone(),
-            channel: ctx.channel.name.clone(),
-        };
-        let user = ctx.transport.id().to_owned();
-        if self.0.calls.contains(&key).await {
-            return ctx.decline(409, "Control channel already attached").await;
-        }
-        let call = self
-            .0
-            .rtc
-            .registry
-            .attach_pcm(&owner)
-            .map(|attachment| self.0.rtc.start(&id, attachment));
-        let Call {
-            commands,
-            mut events,
-        } = match call {
-            Ok(call) => call,
-            Err(error) => {
-                return ctx
-                    .decline(http_status(&error).as_u16(), error.message())
-                    .await;
-            }
-        };
-        let delivery = Arc::new(Mutex::new(()));
-        let attached = Attached {
-            user: user.clone(),
-            commands,
-            delivery: delivery.clone(),
-        };
-        if self.0.calls.attach(key.clone(), attached).await.is_err() {
-            return ctx.decline(409, "Control channel already attached").await;
-        }
-        let assigns = [
+    }
+
+    #[cfg(test)]
+    pub(in crate::rtc) fn for_test(user: &str) -> Self {
+        let channel = Channel::new(pondsocket::channel::ChannelConfig {
+            name: "/rtc/test".into(),
+            endpoint_path: "/".into(),
+            options: Default::default(),
+            pubsub: None,
+            event_handlers: Vec::new(),
+            outgoing_handlers: Vec::new(),
+            leave_handler: None,
+            lobby: Default::default(),
+        });
+        let transport = Arc::new(pondsocket::MemoryTransport::new(user, Default::default()));
+        Self { channel, transport }
+    }
+
+    /// Identifies this attachment even if another socket joins the same channel.
+    pub(in crate::rtc) fn user(&self) -> &str {
+        self.transport.id()
+    }
+
+    pub(super) async fn broadcast(&self, id: &str, event: ControlEvent) -> bool {
+        let (name, payload) = protocol::outgoing(event, id);
+        let user = self.user().to_owned();
+        matches!(
+            timeout(
+                SEND_TIMEOUT,
+                self.channel
+                    .broadcast_to(name, payload, std::slice::from_ref(&user))
+            )
+            .await,
+            Ok(Ok(()))
+        )
+    }
+
+    pub(super) async fn close(&self) {
+        let _ = timeout(SEND_TIMEOUT, self.transport.close()).await;
+    }
+}
+
+pub(super) async fn join_info(ctx: &JoinContext) -> Result<(String, Owner), (u16, &'static str)> {
+    let id = ctx
+        .route
+        .param("session_id")
+        .filter(|id| id.len() <= 128)
+        .ok_or((400, "Invalid session id"))?
+        .to_owned();
+    let owner = socket_owner::of(ctx.transport.as_ref())
+        .await
+        .ok_or((401, "Socket has no owner"))?;
+    Ok((id, owner))
+}
+
+pub(super) async fn accept(
+    ctx: &mut JoinContext,
+    id: &str,
+    owner: &Owner,
+    kind: ChannelKind,
+) -> pondsocket::Result<()> {
+    let kind = match kind {
+        ChannelKind::Rtc => "rtc",
+        ChannelKind::Conversation => "conversation",
+    };
+    ctx.accept(
+        [
             ("session_id".into(), json!(id)),
-            ("kind".into(), json!("conversation")),
+            ("kind".into(), json!(kind)),
             (SUBJECT_ASSIGN.into(), json!(owner.subject)),
         ]
         .into_iter()
-        .collect::<PondAssigns>();
-        if let Err(error) = ctx.accept(assigns).await {
-            self.0.calls.remove(&key, &user, &delivery).await;
-            return Err(error);
-        }
-        let routes = self.0.clone();
-        let channel = ctx.channel.clone();
-        tokio::spawn(async move {
-            while let Some(event) = events.recv().await {
-                let _delivery = delivery.lock().await;
-                if !routes.calls.is_current(&key, &delivery).await {
-                    break;
-                }
-                if matches!(event, ControlEvent::Closed(_)) {
-                    break;
-                }
-                let (event, payload) = protocol::outgoing(event, &id);
-                if !matches!(
-                    timeout(
-                        SEND_TIMEOUT,
-                        channel.broadcast_to(event, payload, std::slice::from_ref(&user))
-                    )
-                    .await,
-                    Ok(Ok(()))
-                ) {
-                    break;
-                }
-            }
-            routes.calls.remove(&key, &user, &delivery).await;
-        });
-        Ok(())
-    }
+        .collect(),
+    )
+    .await?;
+    Ok(())
 }
 
-#[async_trait::async_trait]
-impl LeaveHandler for Leave {
-    async fn call(&self, ctx: &mut LeaveContext) -> pondsocket::Result<()> {
-        if self.0.media {
-            self.0
-                .rtc_calls
-                .leave(&ctx.channel.name, &ctx.user.id)
-                .await;
-        } else {
-            self.0.calls.detach(&ctx.channel.name, &ctx.user).await;
-        }
-        Ok(())
-    }
-}
-
-#[async_trait::async_trait]
-impl EventHandler for Receive {
-    async fn call(&self, ctx: &mut EventContext) -> pondsocket::Result<()> {
-        let commands = if self.0.media {
-            self.0
-                .rtc_calls
-                .commands(&ctx.channel.name, &ctx.user.id)
-                .await
-        } else {
-            self.0.calls.commands_of(&ctx.channel.name, &ctx.user).await
-        };
-        let result: Result<(), Error> = match commands {
-            Some(commands) => match protocol::browser_command(
-                &ctx.event.event,
-                ctx.event.payload.clone(),
-                self.0.media,
-            ) {
-                Ok(command) => match timeout(SEND_TIMEOUT, commands.send(command)).await {
-                    Ok(Ok(())) => return Ok(()),
-                    Ok(Err(_)) => Err(Error::Closed("Control session is closed".into())),
-                    Err(_) => Err(Error::Busy("Control session queue stalled".into())),
-                },
-                Err(error) => Err(error),
+pub(super) async fn receive(
+    ctx: &mut EventContext,
+    commands: Option<mpsc::Sender<ControlCommand>>,
+    kind: ChannelKind,
+) -> pondsocket::Result<()> {
+    let error = match commands {
+        Some(commands) => match protocol::browser_command(
+            &ctx.event.event,
+            ctx.event.payload.clone(),
+            matches!(kind, ChannelKind::Rtc),
+        ) {
+            Ok(command) => match timeout(SEND_TIMEOUT, commands.send(command)).await {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(_)) => Error::Closed("Control session is closed".into()),
+                Err(_) => Error::Busy("Control session queue stalled".into()),
             },
-            None => Err(Error::NotFound("Control session is not attached".into())),
-        };
-        ctx.reply("error", command_error(&result.unwrap_err()))
-            .await
-    }
+            Err(error) => error,
+        },
+        None => Error::NotFound("Control session is not attached".into()),
+    };
+    ctx.reply("error", command_error(&error)).await
 }
 
-/// The `error` reply to a command that did not reach its session, coded as
-/// every control failure is by [`error_outcome`].
 fn command_error(error: &Error) -> Value {
     let (code, recoverable) = error_outcome(error, true);
     json!({"code":code, "message":error.message(), "recoverable":recoverable})

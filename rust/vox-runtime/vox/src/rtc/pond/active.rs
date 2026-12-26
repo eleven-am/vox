@@ -2,19 +2,25 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use pondsocket::{Channel, JoinContext, Transport};
-use serde_json::json;
+use pondsocket::{
+    channel::{EventHandler, LeaveHandler},
+    EventContext, JoinContext, JoinHandler, LeaveContext,
+};
 use tokio::{
-    sync::{mpsc, watch, Mutex},
-    time::{timeout, Instant},
+    sync::{mpsc, Mutex},
+    time::Instant,
 };
 
-use super::{calls::SUBJECT_ASSIGN, http_status, SEND_TIMEOUT};
+use super::{
+    channels::{self, ChannelKind, ChannelSocket},
+    http_status,
+};
 use crate::{
     access::Owner,
-    rtc::{protocol, Call, ControlCommand, ControlEvent, Rtc, SocketPhase},
+    rtc::{Call, ControlCommand, ControlEvent, Rtc, SocketControl, SocketPhase},
 };
 
+/// The registry of live calls on the RTC channel.
 #[derive(Default)]
 pub(super) struct RtcCalls {
     calls: Arc<Mutex<HashMap<String, Arc<ActiveCall>>>>,
@@ -23,19 +29,54 @@ pub(super) struct RtcCalls {
 struct ActiveCall {
     owner: String,
     commands: mpsc::Sender<ControlCommand>,
-    phase: watch::Receiver<SocketPhase>,
-    attached: watch::Sender<bool>,
-    socket: Mutex<Option<Socket>>,
+    control: SocketControl,
 }
 
+/// The join, command, and leave handlers for the RTC channel.
 #[derive(Clone)]
-struct Socket {
-    channel: Arc<Channel>,
-    transport: Arc<dyn Transport>,
+pub(super) struct RtcChannel {
+    rtc: Arc<Rtc>,
+    calls: Arc<RtcCalls>,
+}
+
+impl RtcChannel {
+    pub(super) fn new(rtc: Arc<Rtc>) -> Self {
+        Self {
+            rtc,
+            calls: Arc::default(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl JoinHandler for RtcChannel {
+    async fn call(&self, ctx: &mut JoinContext) -> pondsocket::Result<()> {
+        match channels::join_info(ctx).await {
+            Ok((id, owner)) => self.calls.join(&self.rtc, ctx, id, owner).await,
+            Err((status, detail)) => ctx.decline(status, detail).await,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl EventHandler for RtcChannel {
+    async fn call(&self, ctx: &mut EventContext) -> pondsocket::Result<()> {
+        let commands = self.calls.commands(&ctx.channel.name, &ctx.user.id).await;
+        channels::receive(ctx, commands, ChannelKind::Rtc).await
+    }
+}
+
+#[async_trait::async_trait]
+impl LeaveHandler for RtcChannel {
+    async fn call(&self, ctx: &mut LeaveContext) -> pondsocket::Result<()> {
+        self.calls.leave(&ctx.channel.name, &ctx.user.id).await;
+        Ok(())
+    }
 }
 
 impl RtcCalls {
-    pub(super) async fn join(
+    /// Attaches a setup socket or admits the session creator's rescue socket.
+    async fn join(
         &self,
         rtc: &Arc<Rtc>,
         ctx: &mut JoinContext,
@@ -43,23 +84,12 @@ impl RtcCalls {
         owner: Owner,
     ) -> pondsocket::Result<()> {
         let mut calls = self.calls.lock().await;
-        let current = calls.get(&id).cloned();
-        if let Some(call) = current {
+        if let Some(call) = calls.get(&id).cloned() {
             drop(calls);
-            let mut socket = call.socket.lock().await;
-            if let Err((status, detail)) =
-                call.admit_rescue(&owner, Instant::now(), socket.is_some())
-            {
-                drop(socket);
-                return ctx.decline(status, detail).await;
-            }
-            Self::accept(ctx, &id, &owner).await?;
-            *socket = Some(Socket::from_join(ctx));
-            call.attached.send_replace(true);
-            return Ok(());
+            return call.rescue(ctx, &id, &owner).await;
         }
-        let (attached, observed) = watch::channel(true);
-        let (Call { commands, events }, phase) = match rtc.attach_pond(&id, &owner, observed) {
+        let control = SocketControl::new(ChannelSocket::from_join(ctx));
+        let Call { commands, events } = match rtc.attach_pond(&id, &owner, control.clone()) {
             Ok(call) => call,
             Err(error) => {
                 return ctx
@@ -70,54 +100,44 @@ impl RtcCalls {
         let call = Arc::new(ActiveCall {
             owner: owner.subject.clone(),
             commands,
-            phase,
-            attached,
-            socket: Mutex::new(Some(Socket::from_join(ctx))),
+            control,
         });
         calls.insert(id.clone(), call.clone());
         drop(calls);
-        if let Err(error) = Self::accept(ctx, &id, &owner).await {
+        if let Err(error) = channels::accept(ctx, &id, &owner, ChannelKind::Rtc).await {
+            call.control.end();
             self.calls.lock().await.remove(&id);
             return Err(error);
         }
         let calls = self.calls.clone();
         tokio::spawn(async move {
             call.deliver(&id, events).await;
+            call.control.end();
+            if let Some(socket) = call.control.socket() {
+                call.control.detach(socket.user());
+                socket.close().await;
+            }
             calls.lock().await.remove(&id);
         });
         Ok(())
     }
 
-    async fn accept(ctx: &mut JoinContext, id: &str, owner: &Owner) -> pondsocket::Result<()> {
-        ctx.accept(
-            [
-                ("session_id".into(), json!(id)),
-                ("kind".into(), json!("rtc")),
-                (SUBJECT_ASSIGN.into(), json!(owner.subject)),
-            ]
-            .into_iter()
-            .collect(),
-        )
-        .await?;
-        Ok(())
-    }
-
-    pub(super) async fn commands(
-        &self,
-        channel: &str,
-        user: &str,
-    ) -> Option<mpsc::Sender<ControlCommand>> {
+    /// Returns commands only to the admitted socket attached to this channel.
+    async fn commands(&self, channel: &str, user: &str) -> Option<mpsc::Sender<ControlCommand>> {
         let call = self.find(channel).await?;
-        let socket = call.socket.lock().await;
-        socket
-            .as_ref()
-            .filter(|socket| socket.transport.id() == user)?;
+        if call.control.phase() == SocketPhase::Ended {
+            return None;
+        }
+        call.control
+            .socket()
+            .filter(|socket| socket.user() == user)?;
         Some(call.commands.clone())
     }
 
-    pub(super) async fn leave(&self, channel: &str, user: &str) {
+    /// Releases the leaving transport's attachment if it is still current.
+    async fn leave(&self, channel: &str, user: &str) {
         if let Some(call) = self.find(channel).await {
-            call.detach(user).await;
+            call.control.detach(user);
         }
     }
 
@@ -127,101 +147,46 @@ impl RtcCalls {
     }
 }
 
-impl Socket {
-    fn from_join(ctx: &JoinContext) -> Self {
-        Self {
-            channel: ctx.channel.clone(),
-            transport: ctx.transport.clone(),
-        }
-    }
-}
-
 impl ActiveCall {
-    fn admit_rescue(
+    async fn rescue(
         &self,
+        ctx: &mut JoinContext,
+        id: &str,
         owner: &Owner,
-        now: Instant,
-        attached: bool,
-    ) -> Result<(), (u16, &'static str)> {
+    ) -> pondsocket::Result<()> {
         if self.owner != owner.subject {
-            return Err((404, "RTC session not found"));
+            return ctx.decline(404, "RTC session not found").await;
         }
-        if attached || !self.phase.borrow().can_rescue(now) {
-            return Err((409, "RTC session is not ready for rescue"));
+        let socket = ChannelSocket::from_join(ctx);
+        if !self.control.reserve(socket.clone(), Instant::now()) {
+            return if self.control.phase() == SocketPhase::Ended {
+                ctx.decline(404, "RTC session not found").await
+            } else {
+                ctx.decline(409, "RTC session is not ready for rescue")
+                    .await
+            };
+        }
+        if let Err(error) = channels::accept(ctx, id, owner, ChannelKind::Rtc).await {
+            self.control.detach(socket.user());
+            return Err(error);
+        }
+        if !self.control.confirm(socket.user()) {
+            self.control.detach(socket.user());
+            socket.close().await;
         }
         Ok(())
     }
 
-    async fn detach(&self, user: &str) {
-        let mut socket = self.socket.lock().await;
-        if socket
-            .as_ref()
-            .is_some_and(|socket| socket.transport.id() == user)
-        {
-            socket.take();
-            self.attached.send_replace(false);
-        }
-    }
-
     async fn deliver(&self, id: &str, mut events: mpsc::Receiver<ControlEvent>) {
         while let Some(event) = events.recv().await {
-            let Some(socket) = self.socket.lock().await.clone() else {
+            let Some(socket) = self.control.socket() else {
                 continue;
             };
-            let ready = matches!(event, ControlEvent::SocketReady);
-            let (name, payload) = protocol::outgoing(event, id);
-            let user = socket.transport.id().to_owned();
-            let delivered = timeout(
-                SEND_TIMEOUT,
-                socket
-                    .channel
-                    .broadcast_to(name, payload, std::slice::from_ref(&user)),
-            )
-            .await;
-            if ready || !matches!(delivered, Ok(Ok(()))) {
-                self.detach(&user).await;
-                let _ = timeout(SEND_TIMEOUT, socket.transport.close()).await;
+            let finish = matches!(event, ControlEvent::SocketReady | ControlEvent::Closed(_));
+            if !socket.broadcast(id, event).await || finish {
+                self.control.detach(socket.user());
+                socket.close().await;
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn rescue_requires_the_original_owner_and_an_unoccupied_live_window() {
-        let owner = Owner {
-            subject: "alice".into(),
-        };
-        let other = Owner {
-            subject: "bob".into(),
-        };
-        let now = Instant::now();
-        let deadline = now + Duration::from_secs(15);
-        let (phase, observed) = watch::channel(SocketPhase::Setup);
-        let (commands, _input) = mpsc::channel(1);
-        let call = ActiveCall {
-            owner: owner.subject.clone(),
-            commands,
-            phase: observed,
-            attached: watch::channel(false).0,
-            socket: Mutex::new(None),
-        };
-        assert_eq!(call.admit_rescue(&owner, now, false).unwrap_err().0, 409);
-        phase.send_replace(SocketPhase::Rescue { deadline });
-        assert_eq!(call.admit_rescue(&other, now, false).unwrap_err().0, 404);
-        assert_eq!(call.admit_rescue(&owner, now, true).unwrap_err().0, 409);
-        assert!(call.admit_rescue(&owner, now, false).is_ok());
-        tokio::time::advance(Duration::from_secs(15)).await;
-        assert_eq!(
-            call.admit_rescue(&owner, Instant::now(), false)
-                .unwrap_err()
-                .0,
-            409
-        );
     }
 }

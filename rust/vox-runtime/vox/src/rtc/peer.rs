@@ -2,13 +2,13 @@
 //! offer with Opus audio, and adding its trickled ICE candidates.
 
 mod events;
+mod negotiation;
 #[cfg(test)]
 mod tests;
 
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
 use rtc::{
@@ -22,16 +22,19 @@ use rtc::{
 use tokio::sync::mpsc;
 use uuid::Uuid;
 use webrtc::{
-    media_stream::track_local::{static_rtp::TrackLocalStaticRTP, TrackLocal},
+    media_stream::track_local::static_rtp::TrackLocalStaticRTP,
     peer_connection::{
         register_default_interceptors, MediaEngine, PeerConnection, PeerConnectionBuilder,
-        RTCBundlePolicy, RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceServer,
-        RTCSessionDescription, Registry, SettingEngineBuilder,
+        RTCBundlePolicy, RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceServer, Registry,
+        SettingEngineBuilder,
     },
 };
 
-use self::events::Handler;
 pub(super) use self::events::PeerEvent;
+use self::{
+    events::Handler,
+    negotiation::{parse_offer, timed_negotiation},
+};
 use super::{bundle::BundleTransport, media::RATE};
 use crate::{conversation::Error, grpc::wire};
 
@@ -86,12 +89,7 @@ impl Peer {
         network: Network,
         events: mpsc::Sender<PeerEvent>,
     ) -> Result<(Self, wire::RtcSessionDescription), Error> {
-        if offer.r#type != "offer" || offer.sdp.is_empty() || offer.sdp.len() > 64 * 1024 {
-            return Err(Error::Invalid("RTC requires a bounded SDP offer".into()));
-        }
-        let offer = RTCSessionDescription::offer(offer.sdp)
-            .map_err(|_| Error::Invalid("Invalid RTC SDP offer".into()))?;
-        let (offer, bundle_transport) = BundleTransport::remote_offer(offer)?;
+        let (offer, bundle_transport) = parse_offer(offer)?;
         let mut engine = MediaEngine::default();
         engine
             .register_codec(
@@ -158,9 +156,7 @@ impl Peer {
             bundle_transport,
             event_generation,
         };
-        let accepted = tokio::time::timeout(Duration::from_secs(2), peer.accept(offer, network))
-            .await
-            .unwrap_or_else(|_| Err(Error::Deadline("RTC negotiation timed out".into())));
+        let accepted = timed_negotiation(peer.accept(offer, network)).await;
         match accepted {
             Ok((answer, payload_type)) => {
                 peer.payload_type = payload_type;
@@ -171,110 +167,6 @@ impl Peer {
                 Err(error)
             }
         }
-    }
-
-    async fn accept(
-        &self,
-        offer: RTCSessionDescription,
-        network: Network,
-    ) -> Result<(wire::RtcSessionDescription, u8), Error> {
-        self.connection
-            .set_remote_description(offer)
-            .await
-            .map_err(|error| network.failure("set_remote_description", error))?;
-        let sender = self
-            .connection
-            .add_track(self.output.clone() as Arc<dyn TrackLocal>)
-            .await
-            .map_err(|error| network.failure("add_output_track", error))?;
-        let answer = self
-            .connection
-            .create_answer(None)
-            .await
-            .map_err(|error| network.failure("create_answer", error))?;
-        if let Some(transport) = &self.bundle_transport {
-            transport.verify_answer(&answer)?;
-        }
-        self.connection
-            .set_local_description(answer.clone())
-            .await
-            .map_err(|error| network.failure("set_local_description", error))?;
-        let parameters = sender
-            .get_parameters()
-            .await
-            .map_err(|error| network.failure("get_sender_parameters", error))?;
-        let payload_type = parameters
-            .rtp_parameters
-            .codecs
-            .into_iter()
-            .find(|codec| codec.rtp_codec.mime_type.eq_ignore_ascii_case("audio/opus"))
-            .ok_or_else(|| Error::Invalid("RTC offer must negotiate Opus audio".into()))?
-            .payload_type;
-        Ok((
-            wire::RtcSessionDescription {
-                r#type: "answer".into(),
-                sdp: answer.sdp,
-            },
-            payload_type,
-        ))
-    }
-
-    /// Answers a new offer on this peer so its current data channel can carry the reply.
-    pub(super) async fn reoffer(
-        &mut self,
-        offer: wire::RtcSessionDescription,
-        generation: Option<u64>,
-        network: Network,
-    ) -> Result<wire::RtcSessionDescription, Error> {
-        if offer.r#type != "offer" || offer.sdp.is_empty() || offer.sdp.len() > 64 * 1024 {
-            return Err(Error::Invalid("RTC requires a bounded SDP offer".into()));
-        }
-        let offer = RTCSessionDescription::offer(offer.sdp)
-            .map_err(|_| Error::Invalid("Invalid RTC SDP offer".into()))?;
-        let (offer, bundle_transport) = BundleTransport::remote_offer(offer)?;
-        self.set_event_generation(generation);
-        let result = tokio::time::timeout(Duration::from_secs(2), async {
-            self.connection
-                .set_remote_description(offer)
-                .await
-                .map_err(|error| network.failure("set_remote_description", error))?;
-            let answer = self
-                .connection
-                .create_answer(None)
-                .await
-                .map_err(|error| network.failure("create_answer", error))?;
-            if let Some(transport) = &bundle_transport {
-                transport.verify_answer(&answer)?;
-            }
-            self.connection
-                .set_local_description(answer.clone())
-                .await
-                .map_err(|error| network.failure("set_local_description", error))?;
-            Ok::<_, Error>(answer)
-        })
-        .await
-        .unwrap_or_else(|_| Err(Error::Deadline("RTC negotiation timed out".into())));
-        match result {
-            Ok(answer) => {
-                self.generation = generation;
-                self.bundle_transport = bundle_transport;
-                Ok(wire::RtcSessionDescription {
-                    r#type: "answer".into(),
-                    sdp: answer.sdp,
-                })
-            }
-            Err(error) => {
-                self.set_event_generation(self.generation);
-                Err(error)
-            }
-        }
-    }
-
-    fn set_event_generation(&self, generation: Option<u64>) {
-        *self
-            .event_generation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = generation;
     }
 
     /// Adds a remote ICE candidate; candidates for a transport the BUNDLE

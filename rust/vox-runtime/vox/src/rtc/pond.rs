@@ -3,6 +3,7 @@
 mod active;
 mod calls;
 mod channels;
+mod pcm;
 mod socket;
 mod socket_owner;
 
@@ -21,12 +22,8 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 
-use self::{
-    active::RtcCalls,
-    calls::Calls,
-    channels::{Join, Leave, Receive, Routes},
-    socket::Socket,
-};
+pub(super) use self::channels::ChannelSocket;
+use self::{active::RtcChannel, pcm::PcmChannel, socket::Socket};
 use super::Rtc;
 use crate::{
     access::{Access, Principal},
@@ -51,24 +48,23 @@ impl FromRef<App> for Socket {
 /// Creates sessions and upgrades the authenticated caller's control socket.
 pub(super) async fn router(rtc: Arc<Rtc>, access: Access) -> io::Result<Router> {
     let socket = Socket::new().await?;
-    for (path, media) in [
-        ("/rtc/:session_id", true),
-        ("/conversation/:session_id", false),
-    ] {
-        let routes = Arc::new(Routes {
-            rtc: rtc.clone(),
-            media,
-            calls: Calls::default(),
-            rtc_calls: RtcCalls::default(),
-        });
-        let lobby = socket
-            .endpoint
-            .create_channel(path, Join(routes.clone()))
-            .await
-            .map_err(pond_error)?;
-        lobby.on_message("*", Receive(routes.clone())).await;
-        lobby.on_leave(Leave(routes)).await;
-    }
+    let rtc_channel = RtcChannel::new(rtc.clone());
+    let lobby = socket
+        .endpoint
+        .create_channel("/rtc/:session_id", rtc_channel.clone())
+        .await
+        .map_err(pond_error)?;
+    lobby.on_message("*", rtc_channel.clone()).await;
+    lobby.on_leave(rtc_channel).await;
+
+    let pcm_channel = PcmChannel::new(rtc.clone());
+    let lobby = socket
+        .endpoint
+        .create_channel("/conversation/:session_id", pcm_channel.clone())
+        .await
+        .map_err(pond_error)?;
+    lobby.on_message("*", pcm_channel.clone()).await;
+    lobby.on_leave(pcm_channel).await;
     Ok(guard(routes(), access).with_state(App { rtc, socket }))
 }
 

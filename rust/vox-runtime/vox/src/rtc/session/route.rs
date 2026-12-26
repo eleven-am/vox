@@ -1,0 +1,244 @@
+//! The PondSocket attachment and handoff share one atomic state.
+
+use std::{future::pending, time::Duration};
+
+use tokio::{
+    sync::watch,
+    time::{sleep_until, Instant},
+};
+
+use crate::rtc::pond::ChannelSocket;
+
+mod phase;
+
+pub(super) use phase::{Handoff, RouteEnd};
+pub(in crate::rtc) use phase::{RestartStage, SocketPhase};
+
+const RESCUE_GRACE: Duration = Duration::from_secs(15);
+const RESCUE_RESTART_TIMEOUT: Duration = Duration::from_secs(15);
+
+struct State {
+    phase: SocketPhase,
+    socket: Option<ChannelSocket>,
+}
+
+/// Shares the phase and the sole attached PondSocket between joins and the session.
+#[derive(Clone)]
+pub(in crate::rtc) struct SocketControl(watch::Sender<State>);
+
+impl SocketControl {
+    /// Installs the initial setup socket.
+    pub(in crate::rtc) fn new(socket: ChannelSocket) -> Self {
+        Self(
+            watch::channel(State {
+                phase: SocketPhase::Setup,
+                socket: Some(socket),
+            })
+            .0,
+        )
+    }
+
+    /// The current routing phase.
+    pub(in crate::rtc) fn phase(&self) -> SocketPhase {
+        self.0.borrow().phase
+    }
+
+    /// The attachment that completed admission, if it is still present.
+    pub(in crate::rtc) fn socket(&self) -> Option<ChannelSocket> {
+        let state = self.0.borrow();
+        if matches!(
+            state.phase,
+            SocketPhase::Restart {
+                stage: RestartStage::Joining,
+                ..
+            }
+        ) {
+            return None;
+        }
+        state.socket.clone()
+    }
+
+    /// Reserves a rescue socket and replaces the grace clock atomically.
+    pub(in crate::rtc) fn reserve(&self, socket: ChannelSocket, now: Instant) -> bool {
+        self.0.send_if_modified(|state| {
+            let Some(restart) = state.phase.restart(now).filter(|_| state.socket.is_none()) else {
+                return false;
+            };
+            state.phase = restart;
+            state.socket = Some(socket);
+            true
+        })
+    }
+
+    /// Makes a reserved socket usable after the transport acknowledges its join.
+    pub(in crate::rtc) fn confirm(&self, user: &str) -> bool {
+        self.0.send_if_modified(|state| {
+            if !state
+                .socket
+                .as_ref()
+                .is_some_and(|socket| socket.user() == user)
+            {
+                return false;
+            }
+            match &mut state.phase {
+                SocketPhase::Restart { deadline, stage }
+                    if *stage == RestartStage::Joining && Instant::now() < *deadline =>
+                {
+                    *stage = RestartStage::AwaitingOffer;
+                    true
+                }
+                _ => false,
+            }
+        })
+    }
+
+    /// Releases the matching socket without affecting a replacement attachment.
+    pub(in crate::rtc) fn detach(&self, user: &str) {
+        self.0.send_if_modified(|state| {
+            if !state
+                .socket
+                .as_ref()
+                .is_some_and(|socket| socket.user() == user)
+            {
+                return false;
+            }
+            state.socket = None;
+            if let SocketPhase::Restart { deadline, .. } = state.phase {
+                state.phase = SocketPhase::Retry { deadline };
+            }
+            true
+        });
+    }
+
+    pub(super) fn begin_rescue(&self) -> bool {
+        self.0.send_if_modified(|state| {
+            if state.phase != SocketPhase::DataChannel {
+                return false;
+            }
+            state.phase = SocketPhase::Rescue {
+                deadline: Instant::now() + RESCUE_GRACE,
+            };
+            true
+        });
+        matches!(
+            self.phase(),
+            SocketPhase::Rescue { .. }
+                | SocketPhase::Retry { .. }
+                | SocketPhase::Restart { .. }
+                | SocketPhase::InBandRestart { .. }
+        )
+    }
+
+    pub(super) fn in_band_restart(&self) {
+        self.0.send_if_modified(|state| {
+            if state.phase != SocketPhase::DataChannel {
+                return false;
+            }
+            state.phase = SocketPhase::InBandRestart {
+                deadline: Instant::now() + RESCUE_RESTART_TIMEOUT,
+            };
+            true
+        });
+    }
+
+    pub(super) fn offered(&self) {
+        self.0.send_if_modified(|state| match &mut state.phase {
+            SocketPhase::Restart { stage, .. } if *stage == RestartStage::AwaitingOffer => {
+                *stage = RestartStage::AwaitingPath;
+                true
+            }
+            _ => false,
+        });
+    }
+
+    pub(super) fn handoff(&self) -> Handoff {
+        let mut outcome = Handoff::None;
+        self.0.send_if_modified(|state| {
+            if state
+                .phase
+                .deadline()
+                .is_some_and(|deadline| deadline <= Instant::now())
+            {
+                return false;
+            }
+            outcome = state.phase.ready();
+            if outcome == Handoff::None {
+                return false;
+            }
+            state.phase = SocketPhase::DataChannel;
+            true
+        });
+        outcome
+    }
+
+    /// Rejects all later joins before teardown starts.
+    pub(in crate::rtc) fn end(&self) {
+        self.0.send_if_modified(|state| {
+            if state.phase == SocketPhase::Ended {
+                return false;
+            }
+            state.phase = SocketPhase::Ended;
+            true
+        });
+    }
+
+    pub(super) fn keep_data_channel(&self) {
+        self.0.send_if_modified(|state| {
+            if !matches!(state.phase, SocketPhase::InBandRestart { .. }) {
+                return false;
+            }
+            state.phase = SocketPhase::DataChannel;
+            true
+        });
+    }
+
+    fn expiry(&self, now: Instant) -> Option<RouteEnd> {
+        let mut reason = None;
+        self.0.send_if_modified(|state| {
+            reason = match state.phase {
+                SocketPhase::Setup if state.socket.is_none() => Some(RouteEnd::TransportClosed),
+                SocketPhase::Ended => Some(RouteEnd::TransportClosed),
+                SocketPhase::InBandRestart { deadline } if deadline <= now => {
+                    state.phase = SocketPhase::DataChannel;
+                    reason = Some(RouteEnd::RestartTimeout);
+                    return true;
+                }
+                phase if phase.deadline().is_some_and(|deadline| deadline <= now) => {
+                    Some(RouteEnd::RescueTimeout)
+                }
+                _ => None,
+            };
+            if reason.is_none() || state.phase == SocketPhase::Ended {
+                return false;
+            }
+            state.phase = SocketPhase::Ended;
+            true
+        });
+        reason
+    }
+
+    pub(super) async fn wait_for_end(&self) -> RouteEnd {
+        let mut changed = self.0.subscribe();
+        loop {
+            let deadline = changed.borrow_and_update().phase.deadline();
+            if let Some(reason) = self.expiry(Instant::now()) {
+                return reason;
+            }
+            tokio::select! {
+                _ = changed.changed() => (),
+                () = wait_for_deadline(deadline) => (),
+            }
+        }
+    }
+}
+
+pub(super) async fn wait_for_deadline(deadline: Option<Instant>) {
+    if let Some(deadline) = deadline {
+        sleep_until(deadline).await;
+    } else {
+        pending().await
+    }
+}
+
+#[cfg(test)]
+mod tests;
