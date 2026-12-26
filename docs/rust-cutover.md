@@ -13,6 +13,11 @@ live state before scheduling.
 
 ## 1. Stage the candidate and a rollback
 
+During staging, inspect live state read-only. Prepare all routing, ISIS,
+deployment and caller changes offline. Homelab activates the isolated
+configuration in step 2.4 and the stable configuration in section 3 only
+after Roy approves each window.
+
 1. After approval to publish, build the reviewed commit with
    `heavy docker build --platform linux/amd64 --target bundled -f rust/Dockerfile -t "$CANDIDATE_TAG" .`.
    Publish the reviewed image and record its full digest as `CANDIDATE_IMAGE`.
@@ -27,7 +32,9 @@ live state before scheduling.
    For each service and browser backend, record the working client version,
    endpoint, authentication mode, socket setup and secret references. Stage
    its previous configuration or a tested fallback to Python authentication.
-   Keep secret values out of the card.
+   Save the existing ISIS registration, grants and gateway policy references
+   for rollback. Record which proposed resources are new and how to disable
+   them. Keep secret values out of the card.
 
    For each HTTPRoute involved, set `ROUTE` from the inspection and save it
    in the private, preselected rollback directory:
@@ -43,7 +50,8 @@ live state before scheduling.
    Both manifests must use the same full `CANDIDATE_IMAGE` reference pinned
    by digest, one replica and the Recreate rollout strategy. Verify the
    rendered image reference before each apply and the deployed pod image
-   after each rollout. A different digest requires a new acceptance run. Set `VOX_ISIS_AUDIENCE` to the registered service origin
+   after each rollout. A different digest requires a new acceptance run.
+   Set `VOX_ISIS_AUDIENCE` to the corresponding test or stable service origin
    and `VOX_ISIS_TRUSTED_PROXIES` to the verified Envoy Gateway peer CIDR.
    The previously identified pod CIDR was `10.244.0.0/24`. Set
    `VOX_ISIS_ISSUER` if the resource uses a different issuer from
@@ -51,7 +59,8 @@ live state before scheduling.
    `VOX_RTC_TURN_USERNAME`, `VOX_RTC_TURN_CREDENTIAL`, and
    `VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS` settings. Use the actual browser
    origins for CORS and preserve TURN via secret references.
-   Register one Vox resource at the ISIS origin root with `vox:transcribe`,
+   Prepare separate test and stable gateway and ISIS configurations.
+   Each configuration defines one resource at the Vox origin root with `vox:transcribe`,
    `vox:speak`, `vox:converse`, and `vox:admin`. Forward the public method
    and path for both HTTP and gRPC without rewriting them. Run one Rust
    replica while replay tracking is process-local. Keep the `GET /v1/socket`
@@ -59,7 +68,7 @@ live state before scheduling.
    apply its protocol-header replacement and removals, redact the protocol
    offer from logs, and disable retries of the check and upgrade.
    Route `/health`, `/healthz`, `/v1/health`, and `/readyz` without ISIS
-   authorization. Configure service OAuth credentials and grants for
+   authorization. Prepare service OAuth credential references and grants for
    Readable, Ferret, and any other calling services. Browser backends
    exchange those credentials for fresh `vox:converse` socket tokens. Service
    clients send the Bearer credential in the upgrade headers.
@@ -97,7 +106,9 @@ live state before scheduling.
    | `voice-test` | Use its default command. Mount two test voice references read-only and set `VOX_VOICE_TEST_REFERENCE_A` and `VOX_VOICE_TEST_REFERENCE_B` to those paths. |
    | `live-grpc-test` | Stage an isolated writable `/assets` volume with the image's `stage` argument. Then run the same digest with `args: ["run"]` and the staged volume mounted at `/assets`. |
 
-4. Start only the staged candidate on the test route. Run
+4. Activate only the isolated test ISIS registration and grants. Apply the
+   test gateway policy and routes for that origin. Verify they cannot
+   receive stable traffic and leave stable credentials unchanged. Run
    `kubectl -n vox apply -f "$RUST_TEST_DEPLOYMENT_MANIFEST"` with one replica,
    then `kubectl -n vox rollout status deployment/vox-rust --timeout=10m` and verify
    `/readyz`. Through ISIS, run the
@@ -136,20 +147,21 @@ switch and follow the [full rollback procedure](#4-roll-back).
    `kubectl -n vox scale deployment/vox-deployment deployment/vox-rust --replicas=0`.
    Wait for all Python and acceptance pods to exit. Confirm zero replicas
    and available production GPU capacity. Check the production
-   image against the accepted digest as required in step 1.3. Apply the
+   image against the accepted digest as required in step 1.3. Disable the
+   test routes and test grants before reusing the Rust service. Activate
+   the stable ISIS registration and caller grants from step 1.3. Apply the
    reviewed production manifest with the stable ISIS audience using
    `kubectl -n vox apply -f "$RUST_DEPLOYMENT_MANIFEST"`. Run
    `kubectl -n vox rollout status deployment/vox-rust --timeout=10m`
    and check `/health` and `/readyz`.
-2. Apply the reviewed ISIS-fronted route manifests for the stable Vox
+2. Activate the reviewed gateway policy and route manifests for the stable Vox
    hostname, pointing the HTTP and gRPC backend references to the Rust
    service, with `kubectl -n vox apply -f "$RUST_ROUTE_MANIFESTS"`.
    Check the route conditions for `Accepted` and `ResolvedRefs`.
    Keep the Python deployment at zero replicas during the GPU cutover.
 3. Activate the exact client and backend versions recorded in step 2.5
    with the stable endpoint, ISIS credential references and socket-token
-   exchange. Restart callers
-   that read credentials at startup.
+   exchange. Restart callers that read credentials at startup.
 4. Repeat the authenticated upload, speech, model and voice list, and RTC
    call from the approved applications on the stable hostname. Reopen traffic
    only after these checks pass. Monitor response errors, readiness,
@@ -168,7 +180,9 @@ switch and follow the [full rollback procedure](#4-roll-back).
 2. Restore `vox-deployment` to its recorded replica count with
    `kubectl -n vox scale deployment/vox-deployment --replicas="$PYTHON_REPLICAS"`.
    Wait with `kubectl -n vox rollout status deployment/vox-deployment --timeout=10m`.
-3. Apply the saved HTTP and gRPC route manifests with
+3. Disable any test-only routes and grants still active. Revert changes to
+   the stable ISIS registration and grants using the record from step 1.2.
+   Apply the saved HTTP and gRPC route manifests with
    `kubectl -n vox apply -f "$ROLLBACK_DIR"` and restore the previous ISIS
    route policy if it was changed.
 4. Restore the recorded client and browser backend versions, endpoints,
