@@ -60,9 +60,11 @@ struct State<A> {
 }
 
 impl<A> State<A> {
+    /// Removes the adapter from admission before notifying callers of shutdown.
     fn close(&self) {
+        let adapter = self.adapter.lock().unwrap().take();
         self.closed.send_replace(true);
-        self.adapter.lock().unwrap().take();
+        drop(adapter);
     }
 }
 
