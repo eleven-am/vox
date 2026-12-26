@@ -3,11 +3,11 @@
   "info": {
     "title": "Vox",
     "version": "0.1.0",
-    "description": "Rust Vox HTTP API. Health probes are open. Other routes require one of the Vox scopes listed in x-isis-scopes or a socket ticket, unless the server runs open on a loopback address. Any of the four Vox scopes may fetch this document. Voice storage requires ISIS. Bundled models vary by deployment. WebSocket protocols are listed separately in x-websocket-paths."
+    "description": "Rust Vox HTTP API. Health probes are open. Other routes require one of the Vox scopes listed in x-isis-scopes, unless the server runs open on a loopback address. Any of the four Vox scopes may fetch this document. Voice storage requires ISIS. Bundled models vary by deployment. WebSocket protocols are listed separately in x-websocket-paths."
   },
   "security": [{"isis": []}],
   "x-websocket-paths": {
-    "/v1/socket": "PondSocket signaling and conversation control; open it with the ticket query parameter set to the socket_ticket returned by POST /v1/rtc/sessions or POST /v1/socket/tickets using vox:converse",
+    "/v1/socket": "PondSocket signaling and conversation control requiring vox:converse. Offer vox.v1 and isis.socket.<token> to the ISIS gateway, which forwards a verified assertion. Vox selects only vox.v1.",
     "/v1/audio/stream": "Realtime PCM16 transcription (vox:transcribe)",
     "/v1/audio/transcriptions/stream": "Long-form recording upload and transcription (vox:transcribe)",
     "/v1/audio/speech/stream": "Long-form speech synthesis (vox:speak)"
@@ -188,15 +188,6 @@
         "type": "object", "properties": {"browser_events": {"type": ["boolean", "null"]}}
       }}}},
       "responses": {"200": {"description": "Session bootstrap", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RtcSession"}}}}, "default": {"$ref": "#/components/responses/Error"}}
-    }},
-    "/v1/socket/tickets": {"post": {
-      "operationId": "createSocketTicket",
-      "x-isis-scopes": ["vox:converse"],
-      "description": "Issue a single-use ticket that opens /v1/socket for this caller, without creating an RTC session. PCM conversations use it to join /conversation/{session_id}.",
-      "responses": {
-        "200": {"description": "Socket ticket", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SocketTicket"}}}},
-        "default": {"$ref": "#/components/responses/Error"}
-      }
     }}
   },
   "components": {
@@ -372,17 +363,10 @@
           ]}}
         }
       },
-      "SocketTicket": {
-        "type": "object", "required": ["socket_ticket", "socket_ticket_ttl_seconds"],
-        "properties": {
-          "socket_ticket": {"type": "string", "description": "Single-use ticket that opens /v1/socket for this caller."}, "socket_ticket_ttl_seconds": {"type": "integer"}
-        }
-      },
       "RtcSession": {
-        "type": "object", "required": ["session_id", "expires_at", "attach_ttl_seconds", "socket_ticket", "socket_ticket_ttl_seconds", "ice_servers"],
+        "type": "object", "required": ["session_id", "expires_at", "attach_ttl_seconds", "ice_servers"],
         "properties": {
           "session_id": {"type": "string"}, "expires_at": {"type": "string"}, "attach_ttl_seconds": {"type": "integer"},
-          "socket_ticket": {"type": "string", "description": "Single-use ticket that opens /v1/socket for this caller."}, "socket_ticket_ttl_seconds": {"type": "integer"},
           "ice_servers": {"type": "array", "items": {
             "type": "object", "required": ["urls"],
             "properties": {"urls": {"$ref": "#/components/schemas/StringList"}, "username": {"type": "string"}, "credential": {"type": "string"}}

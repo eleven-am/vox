@@ -57,9 +57,6 @@ impl Capability {
 pub enum Rule {
     /// Anyone may call it.
     Open,
-    /// The caller proves itself with a socket ticket the route redeems,
-    /// because a browser socket cannot carry an ISIS credential.
-    Ticket,
     /// The caller needs this capability.
     Requires(Capability),
 }
@@ -105,8 +102,7 @@ pub(crate) const HTTP_ROUTES: &[(&str, &str, Rule)] = &[
         needs(Capability::Admin),
     ),
     ("POST", "/v1/rtc/sessions", needs(Capability::Converse)),
-    ("GET", "/v1/socket", Rule::Ticket),
-    ("POST", "/v1/socket/tickets", needs(Capability::Converse)),
+    ("GET", "/v1/socket", needs(Capability::Converse)),
 ];
 
 pub(crate) const GRPC_METHODS: &[(&str, Rule)] = &[
@@ -270,8 +266,7 @@ mod tests {
                 ("DELETE", "/v1/audio/voices/{id}", Requires(Admin)),
                 ("GET", "/v1/audio/voices/{id}/reference", Requires(Admin)),
                 ("POST", "/v1/rtc/sessions", Requires(Converse)),
-                ("GET", "/v1/socket", Ticket),
-                ("POST", "/v1/socket/tickets", Requires(Converse)),
+                ("GET", "/v1/socket", Requires(Converse)),
             ]
         );
         assert_eq!(

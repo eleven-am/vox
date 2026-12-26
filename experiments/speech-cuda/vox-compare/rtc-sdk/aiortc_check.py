@@ -104,9 +104,9 @@ async def check(base_url, policy):
         await asyncio.gather(receive(), finish())
 
     try:
-        endpoint = base_url.replace("http://", "ws://", 1) + "/v1/socket?ticket=" + bootstrap["socket_ticket"]
+        endpoint = base_url.replace("http://", "ws://", 1) + "/v1/socket"
         try:
-            async with asyncio.timeout(18), connect(endpoint) as socket:
+            async with asyncio.timeout(18), connect(endpoint, subprotocols=["vox.v1"]) as socket:
                 await exchange(socket)
         except TimeoutError:
             print(json.dumps({"test": "aiortc", "policy": policy.value, "answered": answer_seen.is_set(),

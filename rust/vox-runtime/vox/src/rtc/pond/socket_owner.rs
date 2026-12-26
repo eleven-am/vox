@@ -1,4 +1,4 @@
-//! Carrying the owner of a socket from its ticket to the channels it joins.
+//! Carrying the authenticated socket owner to the channels it joins.
 
 use std::collections::HashMap;
 

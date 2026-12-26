@@ -59,12 +59,14 @@ stay resident. `--models` (env `VOX_MODELS`, default `/opt/vox/models`) names a
 directory with `parakeet/`, `kokoro/`, `chatterbox/` and `smart-turn.onnx`.
 Register one protected ISIS resource at the Vox public origin root. Set
 `VOX_ISIS_AUDIENCE` to that exact origin and `VOX_ISIS_ISSUER` to the HTTPS
-issuer URL (default `https://isis.maix.ovh`). Put the public health endpoints
-on a separate gateway route that bypasses ISIS authorization. Until ISIS
-one-time socket tokens are available, also bypass ISIS for the exact
-`GET /v1/socket` WebSocket upgrade route. Vox checks its single-use ticket
-during the upgrade. Keep `POST /v1/rtc/sessions` and `POST /v1/socket/tickets`
-behind ISIS so only authorized callers can mint tickets.
+issuer URL (default `https://isis.maix.ovh`). Put public health endpoints on
+a separate gateway route. Keep `GET /v1/socket` behind ISIS and enable
+WebSocket upgrades with ext_authz in the upgrade filter chain. Preserve the
+public path and method and the client’s `Connection`, `Upgrade` and
+`Sec-WebSocket-Protocol` headers through the ISIS check. The gateway must
+apply ISIS’s request header replacements and removals. Redact the protocol
+header from logs at every hop before the gate. Disable retries of the
+authorization check and upgrade. See the [ISIS v0.0.30 socket setup](https://github.com/eleven-am/isis/blob/v0.0.30/README.md#one-time-websocket-tokens).
 
 ISIS forwards a signed `x-isis-assertion` for service OAuth credentials
 and personal keys. Interactive sessions receive HTTP 403 (gRPC
@@ -82,7 +84,7 @@ replay store is local to the process and shared by HTTP and gRPC.
 | --- | --- |
 | `vox:transcribe` | Recording and streaming transcription, gRPC annotation |
 | `vox:speak` | Speech synthesis and voice listing |
-| `vox:converse` | Live conversations, RTC sessions and socket ticket issuance |
+| `vox:converse` | Live conversations, RTC sessions and the WebSocket control upgrade |
 | `vox:admin` | Voice creation, deletion and reference download, model mutations and system trim |
 | Any of the four | Model listing, details and loaded status, system memory, OpenAPI and gRPC reflection |
 
@@ -103,14 +105,32 @@ off. `VOX_CORS_ORIGINS` controls browser cross-origin access independently
 of ISIS admission. The credentialed examples go through the ISIS-fronted
 origin (`https://vox.example`).
 
-Browsers cannot send headers on a WebSocket, so `POST /v1/rtc/sessions`
-returns a single-use `socket_ticket` (valid `socket_ticket_ttl_seconds`, 60)
-bound to the caller; open `/v1/socket?ticket=…`. A PCM conversation, which
-needs no RTC session, takes its ticket from `POST /v1/socket/tickets`
-(`vox:converse`) instead, so it never holds one of the 64 RTC sessions
-waiting to be attached. A caller holds at most 64 unspent tickets.
-Sessions can be attached
-only by the caller that created them. TURN credentials follow coturn's
+The application backend creates an RTC session with `POST /v1/rtc/sessions`
+using its ISIS service access token with `vox:converse`. The response contains
+the session ID and ICE settings. For the browser, authenticate and authorize
+the user in the application first. Exchange that same backend service token
+at ISIS for a one-time socket credential with `vox:converse` and the Vox
+origin-root resource. Return only the socket credential and session details
+to the browser over HTTPS with `Cache-Control: no-store`. Keep service
+credentials on the backend. The [ISIS v0.0.30 exchange contract](https://github.com/eleven-am/isis/blob/v0.0.30/docs/contract.md#socket-token-exchange)
+specifies the form fields and a [server-side example](https://github.com/eleven-am/isis/blob/v0.0.30/examples/socketclient/example_test.go)
+shows the exchange.
+
+Open `wss://vox.example/v1/socket` with `vox.v1` and
+`isis.socket.<socket_token>` in the WebSocket subprotocol offer. The gateway
+redeems the credential once within 60 seconds, removes it from the offer, and
+forwards a request-bound assertion. Vox requires and selects `vox.v1`.
+Vox refuses the upgrade if an ISIS socket credential is still in the offer.
+Reconnect with a fresh socket credential even when the previous upgrade
+failed. Service clients offer `vox.v1` and send their ISIS Bearer credential
+in the `Authorization` header. Open loopback clients also offer `vox.v1`.
+Existing RTC SDK versions that send `api_key` in the socket URL need an
+updated transport before connecting through ISIS. A PCM conversation opens
+the same socket with `vox:converse` and joins
+`/conversation/{session_id}` without creating an RTC session. RTC sessions
+can be attached only by the caller that created them.
+
+TURN credentials follow coturn's
 REST scheme: the username is `<expiry>:<subject>`, and the credential lasts
 24 hours from issuance. TURN URLs require `VOX_RTC_TURN_SECRET`. Remove
 `VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS` from Rust deployments because Vox
@@ -483,10 +503,13 @@ Backend applications can instead use `RtcService.CreateSession` and
 `RtcService.Control`. Assistant audio and microphone audio use WebRTC Opus;
 native data-channel messages carry events, not audio bytes. See
 [conversation events](conversation-events.md) for signaling and preview
-semantics. Configure `VOX_CORS_ORIGINS` for the cross-origin browser test, and
-`VOX_RTC_UDP_BIND` to choose a server bind address instead of automatic UDP
-addresses and ports. Keep ISIS credentials on the application's backend in deployed
-clients; browsers use the socket ticket returned with the session.
+semantics. Guarded WebSocket upgrades that send `Origin` must send exactly
+one real origin. Vox accepts the registered public origin or an explicit
+`VOX_CORS_ORIGINS` entry. Open loopback mode also accepts the matching
+HTTP origin for `localhost`, `127.0.0.1`, or `[::1]`, including the port.
+The HTTP CORS wildcard does not grant WebSocket access, and `Origin: null`
+is refused. Service clients may omit `Origin`. Set `VOX_RTC_UDP_BIND` to
+choose a server bind address instead of automatic UDP addresses and ports.
 
 Set `include_word_timestamps` on a conversation session to receive `words`
 on the completed transcript, in session-relative milliseconds. Vox uses
@@ -495,8 +518,17 @@ run another decode or attach word timings to a preview. The default is off.
 
 For an isolated speaker check, use `examples/rtc-browser-client/` with
 **Smart Turn (Rust)**. Serve that folder over HTTP(S), for example with
-`python3 -m http.server 8000`, because module scripts do not load from
-`file://`. Check that speaker playback completes without mic speech,
+`python3 -m http.server 8000`. For an open loopback Vox, set the Vox HTTP
+base and allow the page’s origin in `VOX_CORS_ORIGINS`. For protected Vox,
+serve the example from the application and set its **Application backend
+path** to a same-origin POST endpoint. That endpoint must return the RTC
+bootstrap fields plus `vox_origin` and the fresh `socket_token`. The
+example opens its WebSocket at that backend-provided origin. If the
+application is served from a different origin, list the application's
+origin in `VOX_CORS_ORIGINS`. Vox returns HTTP 403 for upgrades from a
+separate application origin that is absent from the list.
+
+Check that speaker playback completes without mic speech,
 short interruptions do not clear a response, and real barge-in does. For a
 latency comparison, keep the same backend model, voice and playback path and
 pair previews on/off on the same recorded inputs. Compare last word to first

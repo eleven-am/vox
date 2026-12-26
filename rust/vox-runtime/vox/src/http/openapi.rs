@@ -63,7 +63,6 @@ mod tests {
                         serde_json::json!(capability.scope_names().collect::<Vec<_>>()),
                         "{method} {path}",
                     ),
-                    Rule::Ticket => panic!("socket upgrades are documented separately"),
                 }
             }
         }
@@ -107,12 +106,14 @@ mod tests {
                 ("/v1/system/memory", "get"),
                 ("/v1/system/trim", "post"),
                 ("/v1/rtc/sessions", "post"),
-                ("/v1/socket/tickets", "post"),
             ])
         );
         for path in document["x-websocket-paths"].as_object().unwrap().keys() {
             assert!(!paths.contains_key(path));
         }
+        assert!(document["x-websocket-paths"]["/v1/socket"]
+            .as_str()
+            .is_some_and(|description| description.contains("isis.socket.<token>")));
         assert_eq!(document["security"], serde_json::json!([{"isis": []}]));
         let schemes = document["components"]["securitySchemes"]
             .as_object()

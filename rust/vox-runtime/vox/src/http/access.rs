@@ -4,19 +4,24 @@ use std::net::{IpAddr, SocketAddr};
 
 use axum::{
     extract::{ConnectInfo, MatchedPath, Request, State},
-    http::{Extensions, StatusCode},
+    http::{header, Extensions, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::Response,
     Router,
 };
 
-use super::ApiError;
+use super::{
+    policy::{socket_origin_allowed, BrowserOrigins},
+    ApiError,
+};
 use crate::access::{http_rule, Access, Refusal, RefusalKind, Rule};
+
+const ISIS_SOCKET_PREFIX: &[u8] = b"isis.socket.";
 
 /// Puts every route of `router` behind `access`: before a route reads its
 /// body, the caller must hold a scope that grants its capability, and the admitted
 /// [`Principal`](crate::access::Principal) is added to the request. Routes
-/// the table marks open or ticketed are not checked here; a route the table
+/// the table marks open are not checked here; a route the table
 /// does not list answers `500` rather than run unchecked.
 pub(crate) fn guard<S>(router: Router<S>, access: Access) -> Router<S>
 where
@@ -36,17 +41,59 @@ async fn admit(
             "Route has no access rule",
         )
     })?;
-    match rule {
+    let request = match rule {
         Rule::Requires(capability) => {
-            let request = access
+            if is_websocket_upgrade(request.headers()) {
+                check_websocket_policy(&request, &access)?;
+            }
+            access
                 .admit(request, peer, capability)
                 .await
-                .map_err(refused)?;
-            return Ok(next.run(request).await);
+                .map_err(refused)?
         }
-        Rule::Open | Rule::Ticket => {}
-    }
+        Rule::Open => request,
+    };
     Ok(next.run(request).await)
+}
+
+fn check_websocket_policy(request: &Request, access: &Access) -> Result<(), ApiError> {
+    let headers = request.headers();
+    if offers_isis_socket_token(headers) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "ISIS socket protocol reached Vox",
+        ));
+    }
+    if !socket_origin_allowed(
+        headers,
+        access.audience(),
+        request.extensions().get::<BrowserOrigins>(),
+    ) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "WebSocket origin is not allowed",
+        ));
+    }
+    Ok(())
+}
+
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::UPGRADE)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
+}
+
+fn offers_isis_socket_token(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|&byte| byte == b','))
+        .any(|entry| {
+            entry
+                .trim_ascii()
+                .get(..ISIS_SOCKET_PREFIX.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(ISIS_SOCKET_PREFIX))
+        })
 }
 
 fn route_rule(request: &Request) -> Option<Rule> {

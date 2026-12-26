@@ -2,18 +2,22 @@
 
 use tokio::process::Command;
 
+use crate::isis;
+
 /// Drives the RTC channel of `session_id` and a PCM conversation channel,
-/// each over its own socket opened with one of the two single-use `tickets`.
-pub(crate) async fn verify_pond_control(base_url: &str, session_id: &str, tickets: [&str; 2]) {
+/// each with a fresh assertion as forwarded by the ISIS gateway.
+pub(crate) async fn verify_pond_control(base_url: &str, session_id: &str) {
     let output = Command::new("python3").args(["-B", "-c", r#"
 import json
 import sys
 from websockets.sync.client import connect
 
-base, session_id, first_ticket, second_ticket = sys.argv[1:]
-url = base.replace('http://', 'ws://', 1) + '/v1/socket?ticket=' + first_ticket
+base, session_id, assertions = sys.argv[1:]
+first, second = json.loads(assertions)
+url = base.replace('http://', 'ws://', 1) + '/v1/socket'
 topic = f'/rtc/{session_id}'
-with connect(url, open_timeout=10) as socket:
+with connect(url, subprotocols=['vox.v1'], additional_headers={'x-isis-assertion': first}, open_timeout=10) as socket:
+    assert socket.subprotocol == 'vox.v1'
     def request(action, event, payload, request_id):
         socket.send(json.dumps({
             'action': action, 'event': event, 'payload': payload,
@@ -55,8 +59,8 @@ with connect(url, open_timeout=10) as socket:
     assert receive('rtc.session.closed')['reason'] == 'session_alias_fixture_done'
 
 topic = '/conversation/reply-alias-fixture'
-url = base.replace('http://', 'ws://', 1) + '/v1/socket?ticket=' + second_ticket
-with connect(url, open_timeout=10) as socket:
+with connect(url, subprotocols=['vox.v1'], additional_headers={'x-isis-assertion': second}, open_timeout=10) as socket:
+    assert socket.subprotocol == 'vox.v1'
     receive('CONNECTION')
     request('JOIN_CHANNEL', 'join', {}, 'join')
     receive('ACKNOWLEDGE', lambda message: message.get('channelName') == topic)
@@ -94,7 +98,7 @@ with connect(url, open_timeout=10) as socket:
     assert committed['response_id'] == second['response_id'] and committed['generation_id'] == 'second', committed
     audio = receive('response.audio.delta')
     assert audio['response_id'] == second['response_id'] and audio['audio'], audio.keys()
-"#, base_url, session_id, tickets[0], tickets[1]]).kill_on_drop(true).output().await.unwrap();
+"#, base_url, session_id, &isis::assertions([("GET", "/v1/socket"); 2])]).kill_on_drop(true).output().await.unwrap();
     assert!(
         output.status.success(),
         "{}",
