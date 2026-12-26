@@ -12,11 +12,10 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import grpc
+from vox.grpc import vox_pb2 as wire, vox_pb2_grpc as services
 
 if TYPE_CHECKING:
     from rust_mic_agent import Draft, HistoryTurn
-
-wire, services = grpc.protos_and_services("vox.proto")
 
 RATE = 48_000
 FRAME = RATE // 50

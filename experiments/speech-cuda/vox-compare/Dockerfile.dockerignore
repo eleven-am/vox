@@ -1,9 +1,10 @@
 **
-!src/
-!src/vox/
-!src/vox/grpc/
-!src/vox/grpc/vox_pb2.py
-!src/vox/grpc/vox_pb2_grpc.py
+!proto/
+!proto/python/
+!proto/python/vox/
+!proto/python/vox/grpc/
+!proto/python/vox/grpc/vox_pb2.py
+!proto/python/vox/grpc/vox_pb2_grpc.py
 !experiments/
 !experiments/speech-cuda/
 !experiments/speech-cuda/vox-compare/
