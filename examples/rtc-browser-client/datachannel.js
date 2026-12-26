@@ -3,7 +3,7 @@
 import { dataChannelStateEl, sendDataEventBtn } from "./elements.js";
 import { appendDataEvent, log, setStatus, timeline } from "./log.js";
 import { receiveDataControl } from "./signalling.js";
-import { session } from "./session.js";
+import { controlChannel, session } from "./session.js";
 import { startRtcStats, stopRtcStats } from "./stats.js";
 
 /** Sends an application event when the data channel is open. */
@@ -47,7 +47,7 @@ export function bindDataChannel(channel, onLoss) {
     onLoss();
   };
   channel.onmessage = (event) => {
-    if (session.dataChannel !== channel && session.lifecycle.phase.prior?.channel !== channel) return;
+    if (session.dataChannel !== channel && controlChannel() !== channel) return;
     let payload = event.data;
     if (typeof event.data === "string") {
       try {

@@ -11,9 +11,10 @@ use tokio::sync::Mutex;
 use super::{
     calls::{Attached, CallKey, Calls},
     channels::{self, ChannelKind, ChannelSocket},
-    http_status,
 };
 use crate::rtc::{Call, ControlEvent, Rtc};
+
+const ALREADY_ATTACHED: (u16, &str) = (409, "Control channel already attached");
 
 /// The join, command, and leave handlers for the PCM conversation channel.
 #[derive(Clone)]
@@ -43,15 +44,11 @@ impl JoinHandler for PcmChannel {
             channel: ctx.channel.name.clone(),
         };
         if self.calls.contains(&key).await {
-            return ctx.decline(409, "Control channel already attached").await;
+            return ctx.decline(ALREADY_ATTACHED.0, ALREADY_ATTACHED.1).await;
         }
         let attachment = match self.rtc.registry.attach_pcm(&owner) {
             Ok(attachment) => attachment,
-            Err(error) => {
-                return ctx
-                    .decline(http_status(&error).as_u16(), error.message())
-                    .await
-            }
+            Err(error) => return channels::decline_error(ctx, &error).await,
         };
         let Call {
             commands,
@@ -66,7 +63,7 @@ impl JoinHandler for PcmChannel {
             delivery: delivery.clone(),
         };
         if self.calls.attach(key.clone(), attached).await.is_err() {
-            return ctx.decline(409, "Control channel already attached").await;
+            return ctx.decline(ALREADY_ATTACHED.0, ALREADY_ATTACHED.1).await;
         }
         if let Err(error) = channels::accept(ctx, &id, &owner, ChannelKind::Conversation).await {
             self.calls.remove(&key, &user, &delivery).await;

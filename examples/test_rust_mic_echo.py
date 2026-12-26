@@ -1,7 +1,7 @@
 import unittest
 from asyncio import Event
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import grpc
 from rust_mic_echo import RATE, SILENCE, Audio, Echo, EchoQueue, Playback, echo_messages, run_conversation, wire
@@ -292,13 +292,13 @@ class ReplayClientTest(unittest.IsolatedAsyncioTestCase):
 
     async def agent_reply_after_rejection(self, fixture):
         observed = []
-        from rust_mic_agent import LiteLLM
 
-        async def stream(model, messages):
+        async def stream(messages):
             observed.append(tuple(message["content"] for message in messages))
             yield "The reply."
 
-        with patch.object(LiteLLM, "stream", stream):
+        model = SimpleNamespace(stream=stream, close=AsyncMock())
+        with patch("rust_mic_agent.LiteLLM", return_value=model):
             captions = await self.run_echo_fixture(fixture, agent_key="synthetic-key")
         self.assertEqual(observed, [("Correct.",), ("Correct.", "Tuesday.")])
         self.assertEqual(fixture.echo[-2].response_delta.delta, "The reply.")

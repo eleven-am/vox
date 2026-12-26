@@ -4,9 +4,12 @@ import { setControlsEnabled } from "./controls.js";
 import { sttModelInput, ttsModelInput, turnDetectorInput, turnPreviewsInput, turnProfileInput, voiceInput } from "./elements.js";
 import { handleWireEvent } from "./events.js";
 import { log, timeline } from "./log.js";
-import { session } from "./session.js";
+import { openDataControl, session } from "./session.js";
 import { openRtcSocket } from "./session-auth.mjs";
-import { socketJoinError } from "./rtc-lifecycle.mjs";
+import { controlRefusal } from "./rtc-lifecycle.mjs";
+
+const SocketPhase = Object.freeze({ WAITING: "waiting", JOINING: "joining", JOINED: "joined" });
+const SILERO_VAD = "silero";
 
 function nextRequestId() {
   if (window.crypto && typeof window.crypto.randomUUID === "function") {
@@ -38,15 +41,15 @@ function controlMessageToWire(message) {
 
 function sendControlSocketEnvelope(action, event, payload = {}) {
   const control = session.socketControl;
-  if (control?.kind !== "joined" || control.socket.readyState !== WebSocket.OPEN) return false;
+  if (control?.kind !== SocketPhase.JOINED || control.socket.readyState !== WebSocket.OPEN) return false;
   control.socket.send(JSON.stringify({ action, channelName: control.channel, requestId: nextRequestId(), event, payload }));
   return true;
 }
 
 /** Sends a command on the current control transport. */
 export function sendControlMessage(event, payload = {}) {
-  const channel = session.lifecycle.phase.prior?.channel || session.dataChannel;
-  if (session.lifecycle.inBand && channel?.readyState === "open") {
+  const channel = openDataControl();
+  if (channel) {
     channel.send(JSON.stringify({ control: true, event, payload }));
     return true;
   }
@@ -60,14 +63,12 @@ export function sendSocketCommand(event, payload = {}) {
 
 /** Whether the call currently has a usable control transport. */
 export function hasControl() {
-  const channel = session.lifecycle.phase.prior?.channel || session.dataChannel;
-  return (session.lifecycle.inBand && channel?.readyState === "open")
-    || session.socketControl?.kind === "joined";
+  return Boolean(openDataControl()) || session.socketControl?.kind === SocketPhase.JOINED;
 }
 
 function sendControlJoin(control) {
-  if (control.kind !== "waiting" || control.socket.readyState !== WebSocket.OPEN) return;
-  control.kind = "joining";
+  if (control.kind !== SocketPhase.WAITING || control.socket.readyState !== WebSocket.OPEN) return;
+  control.kind = SocketPhase.JOINING;
   control.socket.send(JSON.stringify({
     action: "JOIN_CHANNEL", channelName: control.channel, requestId: nextRequestId(), event: "join", payload: {}
   }));
@@ -141,13 +142,14 @@ function finishDataControl(error) {
   waiter?.finish(error);
 }
 
-function sessionSettings() {
+/** Reads the setup options to send in the initial session update. */
+export function sessionSettings() {
   return {
     stt_model: sttModelInput.value,
     tts_model: ttsModelInput.value,
     voice: voiceInput.value,
     turn_profile: turnProfileInput.value,
-    vad_backend: "silero",
+    vad_backend: SILERO_VAD,
     turn_detector: turnDetectorInput.value,
     ...(turnPreviewsInput.checked ? { turn_previews: true } : {})
   };
@@ -213,11 +215,9 @@ async function handleWireControl(event) {
 }
 
 /** Joins the setup or rescue socket within its handshake budget. */
-export function openControlChannel(socketUrl, socketToken, { configure, timeoutMs }) {
+export function openControlChannel(socketUrl, socketToken, timeoutMs) {
   return new Promise((resolve, reject) => {
     const socket = openRtcSocket(socketUrl, socketToken);
-    const control = { kind: "waiting", socket, channel: `/rtc/${session.sessionId}` };
-    session.socketControl = control;
     const finish = (error) => {
       clearTimeout(timer);
       if (error) reject(error);
@@ -227,6 +227,8 @@ export function openControlChannel(socketUrl, socketToken, { configure, timeoutM
       finish(new Error("RTC setup or rescue timed out"));
       socket.close();
     }, timeoutMs);
+    const control = { kind: SocketPhase.WAITING, socket, channel: `/rtc/${session.sessionId}`, finish };
+    session.socketControl = control;
     socket.onmessage = (event) => {
       if (session.socketControl !== control) return;
       session.controlMessageChain = session.controlMessageChain.then(async () => {
@@ -237,15 +239,15 @@ export function openControlChannel(socketUrl, socketToken, { configure, timeoutM
           return;
         }
         if (payload.channelName !== control.channel) return;
-        if (payload.event === "ACKNOWLEDGE" && control.kind === "joining") {
-          control.kind = "joined";
-          if (configure) sendSocketCommand("session.update", { session: sessionSettings() });
+        if (payload.event === "ACKNOWLEDGE" && control.kind === SocketPhase.JOINING) {
+          control.kind = SocketPhase.JOINED;
           flushCandidates();
           finish();
           return;
         }
         if (payload.event === "UNAUTHORIZED") {
-          finish(socketJoinError(payload.payload));
+          const { code, message } = payload.payload ?? {};
+          finish(controlRefusal(code, message || "RTC socket join was refused"));
           return;
         }
         if (typeof payload.event === "string") await handleWireControl(controlMessageToWire(payload));
@@ -269,9 +271,10 @@ export function openControlChannel(socketUrl, socketToken, { configure, timeoutM
 export function closeControlChannel() {
   const control = session.socketControl;
   session.socketControl = null;
+  const error = new Error("RTC control connection closed");
+  control?.finish(error);
   control?.socket.close();
   session.pendingCandidates = [];
-  const error = new Error("RTC control connection closed");
   rejectPendingAnswer(error);
   finishDataControl(error);
   session.controlMessageChain = Promise.resolve();

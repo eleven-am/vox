@@ -2,11 +2,12 @@
 
 use std::sync::Arc;
 
-use pondsocket::{Channel, EventContext, JoinContext, Transport};
+use pondsocket::{Channel, Event, EventContext, JoinContext, Transport};
 use serde_json::{json, Value};
 use tokio::{sync::mpsc, time::timeout};
+use uuid::Uuid;
 
-use super::{calls::SUBJECT_ASSIGN, socket_owner, SEND_TIMEOUT};
+use super::{calls::SUBJECT_ASSIGN, http_status, socket_owner, SEND_TIMEOUT};
 use crate::{
     access::Owner,
     conversation::Error,
@@ -69,6 +70,21 @@ impl ChannelSocket {
         )
     }
 
+    /// Queues a terminal event on the socket writer before its close frame.
+    pub(super) async fn finish(&self, id: &str, event: ControlEvent) {
+        let (name, payload) = protocol::outgoing(event, id);
+        let mut frame = Event::new(
+            "BROADCAST",
+            &self.channel.name,
+            Uuid::new_v4().to_string(),
+            name,
+            payload,
+        );
+        frame.recipients.push(self.user().to_owned());
+        let _ = timeout(SEND_TIMEOUT, self.transport.send_event(frame)).await;
+        self.close().await;
+    }
+
     pub(super) async fn close(&self) {
         let _ = timeout(SEND_TIMEOUT, self.transport.close()).await;
     }
@@ -85,6 +101,11 @@ pub(super) async fn join_info(ctx: &JoinContext) -> Result<(String, Owner), (u16
         .await
         .ok_or((401, "Socket has no owner"))?;
     Ok((id, owner))
+}
+
+pub(super) async fn decline_error(ctx: &mut JoinContext, error: &Error) -> pondsocket::Result<()> {
+    ctx.decline(http_status(error).as_u16(), error.message())
+        .await
 }
 
 pub(super) async fn accept(

@@ -32,12 +32,13 @@ impl Session {
         loop {
             let input = self.conversation.input();
             let deadline = self.connect_deadline(input.is_some());
-            let route = self.route.clone();
+            let route = self.socket_route();
+            let accepts_commands = route.is_some() || self.pending.is_none();
             let exit = tokio::select! {
-                reason = wait_for_route_end(route) => self.route_end(reason).await?,
+                reason = wait_for_route_end(route) => self.route_end(reason).await,
                 _ = self.output.closed() => Some("transport_closed".into()),
                 () = wait_for_deadline(deadline) => return Err(Error::Deadline("RTC connection timed out".into())),
-                command = commands.recv(), if self.pending.is_none() || self.route.is_some() => {
+                command = commands.recv(), if accepts_commands => {
                     match command {
                         Some(command) => self.socket_command(command).await?,
                         None => Some("transport_closed".into()),
@@ -62,13 +63,13 @@ impl Session {
         }
     }
 
-    async fn route_end(&mut self, reason: RouteEnd) -> Result<Option<String>, Error> {
+    async fn route_end(&mut self, reason: RouteEnd) -> Option<String> {
         if reason == RouteEnd::RestartTimeout && self.previous.is_some() {
             self.rollback_replacement("RTC replacement did not connect")
-                .await?;
-            return Ok(None);
+                .await;
+            return None;
         }
-        Ok(Some(reason.reason().into()))
+        Some(reason.reason().into())
     }
 
     fn connect_deadline(&self, has_input: bool) -> Option<tokio::time::Instant> {
@@ -87,14 +88,14 @@ impl Session {
                     PeerUpdate::None => (),
                     PeerUpdate::Report(event) => self.publish(event).await?,
                     PeerUpdate::PathLost { report, failure } => {
-                        let recovering = self.begin_rescue();
+                        let recovering = self.recover_path();
                         self.publish(report).await?;
                         if let Some(reason) = failure.filter(|_| !recovering) {
                             return Ok(Some(reason.into()));
                         }
                     }
                     PeerUpdate::Ended(reason) if self.previous.is_some() => {
-                        self.rollback_replacement(reason).await?;
+                        self.rollback_replacement(reason).await;
                     }
                     PeerUpdate::Ended(reason) => {
                         self.publish(ControlEvent::Disconnected(reason.into()))
@@ -115,44 +116,43 @@ impl Session {
 
     async fn previous_event(&mut self, event: PreviousEvent) -> Result<Option<String>, Error> {
         match event {
-            PreviousEvent::Browser(BrowserChannelEvent::Message(BrowserMessage::Control(
-                frame,
-            ))) => match protocol::browser_command(&frame.event, frame.payload, true) {
-                Ok(command) => return self.data_command(command).await,
-                Err(error) => {
-                    self.report_data_error(error, self.connection.generation())
-                        .await
+            PreviousEvent::Browser(BrowserChannelEvent::Closed) => {
+                if let Some(previous) = &mut self.previous {
+                    previous.browser.detach();
+                    previous.connection.lose_path();
                 }
-            },
-            PreviousEvent::Browser(BrowserChannelEvent::Message(BrowserMessage::Application(
-                event,
-            ))) => {
-                self.publish(ControlEvent::FromBrowser(event)).await?;
+                self.recover_path();
             }
-            PreviousEvent::Browser(BrowserChannelEvent::Invalid) => {
-                self.report_data_error(
-                    Error::Invalid("Invalid RTC data channel message".into()),
-                    self.connection.generation(),
-                )
-                .await;
-            }
-            PreviousEvent::Connection(event) => match *event {
-                ConnectionEvent::Peer(event) => {
-                    if let Some(previous) = &mut self.previous {
-                        previous
-                            .connection
-                            .peer_event(event, &mut previous.browser, &self.playout)
-                            .await;
-                    }
-                }
-                ConnectionEvent::Microphone(audio) if self.conversation.input().is_some() => {
-                    self.pending = Some(audio);
-                }
-                _ => (),
-            },
-            _ => (),
+            PreviousEvent::Browser(event) => return self.in_band_frame(event, true).await,
+            PreviousEvent::Connection(event) => self.previous_connection_event(*event).await,
         }
         Ok(None)
+    }
+
+    async fn previous_connection_event(&mut self, event: ConnectionEvent) {
+        match event {
+            ConnectionEvent::Peer(event) => {
+                if let Some(previous) = &mut self.previous {
+                    let update = previous
+                        .connection
+                        .peer_event(event, &mut previous.browser, &self.playout)
+                        .await;
+                    if matches!(update, PeerUpdate::PathLost { .. } | PeerUpdate::Ended(_)) {
+                        self.recover_path();
+                    }
+                }
+            }
+            ConnectionEvent::Microphone(audio) if self.conversation.input().is_some() => {
+                self.pending = Some(audio);
+            }
+            ConnectionEvent::MediaStopped(Err(_)) => {
+                if let Some(previous) = &mut self.previous {
+                    previous.connection.lose_path();
+                }
+                self.recover_path();
+            }
+            _ => (),
+        }
     }
 
     async fn browser_event(&mut self, event: BrowserChannelEvent) -> Result<Option<String>, Error> {
@@ -161,43 +161,46 @@ impl Session {
                 self.browser.opened().await?;
                 self.handoff().await?;
             }
-            BrowserChannelEvent::Message(BrowserMessage::Control(frame)) => {
-                match protocol::browser_command(&frame.event, frame.payload, true) {
-                    Ok(command) if self.browser.controls_rtc() => {
-                        return self.data_command(command).await
-                    }
-                    Ok(_) => {
-                        self.report_data_error(
-                            Error::Invalid("RTC commands require the control channel".into()),
-                            self.connection.generation(),
-                        )
-                        .await
-                    }
-                    Err(error) => {
-                        self.report_data_error(error, self.connection.generation())
-                            .await
-                    }
-                }
-            }
-            BrowserChannelEvent::Message(BrowserMessage::Application(event)) => {
-                self.publish(ControlEvent::FromBrowser(event)).await?
-            }
-            BrowserChannelEvent::Invalid if self.browser.controls_rtc() => {
-                self.report_data_error(
-                    Error::Invalid("Invalid RTC data channel message".into()),
-                    self.connection.generation(),
-                )
-                .await;
-            }
-            BrowserChannelEvent::Invalid => (),
             BrowserChannelEvent::Closed => {
                 self.browser.detach();
-                if !self.begin_rescue() {
+                if !self.recover_path() {
                     self.publish(ControlEvent::Disconnected("data_channel_closed".into()))
                         .await?;
                     return Ok(Some("data_channel_closed".into()));
                 }
             }
+            frame => return self.in_band_frame(frame, self.browser.controls_rtc()).await,
+        }
+        Ok(None)
+    }
+
+    async fn in_band_frame(
+        &mut self,
+        event: BrowserChannelEvent,
+        controls_rtc: bool,
+    ) -> Result<Option<String>, Error> {
+        let error = match event {
+            BrowserChannelEvent::Message(BrowserMessage::Control(frame)) => {
+                match protocol::browser_command(&frame.event, frame.payload, true) {
+                    Ok(command) if controls_rtc => return self.data_command(command).await,
+                    Ok(_) => Some(Error::Invalid(
+                        "RTC commands require the control channel".into(),
+                    )),
+                    Err(error) => Some(error),
+                }
+            }
+            BrowserChannelEvent::Message(BrowserMessage::Application(event)) => {
+                self.publish(ControlEvent::FromBrowser(event)).await?;
+                None
+            }
+            BrowserChannelEvent::Invalid if controls_rtc => {
+                Some(Error::Invalid("Invalid RTC data channel message".into()))
+            }
+            _ => None,
+        };
+        if let Some(error) = error {
+            self.report_data_error(error, self.connection.generation())
+                .await;
         }
         Ok(None)
     }

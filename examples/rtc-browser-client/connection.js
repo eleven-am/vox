@@ -6,11 +6,11 @@ import { refreshDevices } from "./devices.js";
 import { aecStateEl, applyAudioBtn, backendPathInput, connectBtn, dataChannelStateEl, httpBaseInput, icePolicyInput, iceStateEl, micStateEl, peerStateEl, playbackStateEl, sendDataEventBtn, turnStateEl } from "./elements.js";
 import { log, setStatus, timeline } from "./log.js";
 import { openMicStream, startMicMeter, stopMicMeter, updateMicStatus } from "./microphone.js";
-import { applyOutputDevice, attachAssistantAudio, restoreAssistantAudio } from "./playout.js";
-import { session } from "./session.js";
-import { CONTROL_LABEL, deliverHangup, runRescue } from "./rtc-lifecycle.mjs";
+import { applyOutputDevice, attachAssistantAudio, restoreAssistantAudio, setAssistantSpeaking } from "./playout.js";
+import { controlChannel, session } from "./session.js";
+import { CONTROL_LABEL, deliverHangup, Phase, RESCUE_RESTART_TIMEOUT_MS, runRescue } from "./rtc-lifecycle.mjs";
 import { createBackendSession, createLocalSession, rescueSocketToken } from "./session-auth.mjs";
-import { candidateType, closeControlChannel, countSdpCandidates, flushCandidates, openControlChannel, rejectPendingAnswer, sendControlMessage, sendOrQueueCandidate, sendSocketCommand, waitForAnswer, waitForDataControl } from "./signalling.js";
+import { candidateType, closeControlChannel, countSdpCandidates, flushCandidates, openControlChannel, rejectPendingAnswer, sendControlMessage, sendOrQueueCandidate, sendSocketCommand, sessionSettings, waitForAnswer, waitForDataControl } from "./signalling.js";
 import { stopRtcStats } from "./stats.js";
 
 const SETUP_TIMEOUT_MS = 20_000;
@@ -18,7 +18,7 @@ const SETUP_TIMEOUT_MS = 20_000;
 /** Opens a session, negotiates WebRTC, and waits for data-channel control. */
 export async function connect() {
   connectBtn.disabled = true;
-  const setup = session.lifecycle.enter("setup");
+  const setup = session.lifecycle.enter(Phase.setup());
   const mic = await openMicStream();
   if (session.lifecycle.phase !== setup) {
     mic.getTracks().forEach((track) => track.stop());
@@ -38,7 +38,8 @@ export async function connect() {
   timeline("session", { session_id: session.sessionId });
   startMicMeter(session.micStream);
   createPeer();
-  await openControlChannel(socketUrl, socketToken, { configure: true, timeoutMs: SETUP_TIMEOUT_MS });
+  await openControlChannel(socketUrl, socketToken, SETUP_TIMEOUT_MS);
+  sendSocketCommand("session.update", { session: sessionSettings() });
   await refreshDevices();
   await applyOutputDevice().catch((error) => log("speaker.output_error", { message: error.message }));
   await negotiate(false, SETUP_TIMEOUT_MS);
@@ -50,6 +51,12 @@ function createPeer() {
   const peer = new RTCPeerConnection({ iceServers: session.iceServers, iceTransportPolicy: icePolicyInput.value });
   session.pc = peer;
   session.pendingCandidates = [];
+  let remoteStream;
+  const playPeerAudio = () => {
+    if (session.pc !== peer || !remoteStream) return;
+    session.remoteStream = remoteStream;
+    attachAssistantAudio();
+  };
   attachControlChannel(peer);
   for (const track of session.micStream.getAudioTracks()) {
     updateMicStatus(track);
@@ -57,8 +64,8 @@ function createPeer() {
   }
   peer.ontrack = (event) => {
     if (session.pc !== peer) return;
-    session.remoteStream = event.streams[0];
-    attachAssistantAudio();
+    remoteStream = event.streams[0];
+    if (!session.lifecycle.prior) playPeerAudio();
     timeline("track", { kind: event.track.kind });
   };
   peer.onicecandidate = (event) => {
@@ -79,9 +86,10 @@ function createPeer() {
   };
   peer.onnegotiationneeded = () => {
     if (session.pc === peer && session.lifecycle.phase.kind === "active" && peer.signalingState === "stable") {
-      renegotiate(peer).catch((error) => log("rtc.negotiation_error", { message: error.message }));
+      return renegotiate(peer).catch((error) => log("rtc.negotiation_error", { message: error.message }));
     }
   };
+  return playPeerAudio;
 }
 
 function attachControlChannel(peer) {
@@ -93,35 +101,38 @@ function iceUsername(sdp) {
 }
 
 async function renegotiate(peer) {
-  const phase = session.lifecycle.enter("negotiating");
+  const phase = session.lifecycle.enter(Phase.negotiating());
   try {
     const offer = await peer.createOffer();
-    if (session.pc !== peer || session.lifecycle.phase !== phase) return;
+    if (session.pc !== peer || !session.lifecycle.isCurrent(phase)) return;
     if (iceUsername(offer.sdp) !== iceUsername(peer.currentLocalDescription?.sdp)) {
       await replaceInBand(peer);
     } else {
       await negotiate(false, SETUP_TIMEOUT_MS, offer);
     }
   } finally {
-    if (session.lifecycle.phase === phase) session.lifecycle.enter("active");
+    session.lifecycle.finishNegotiation(phase);
   }
 }
 
 async function replaceInBand(peer) {
-  const phase = session.lifecycle.enter("restarting");
-  phase.prior = { peer, channel: session.dataChannel };
-  createPeer();
+  const prior = { peer, channel: session.dataChannel };
+  const phase = session.lifecycle.enter(Phase.restarting(prior));
+  const expires = performance.now() + RESCUE_RESTART_TIMEOUT_MS;
+  const remaining = () => Math.max(1, Math.ceil(expires - performance.now()));
+  const playReplacement = createPeer();
   try {
-    await negotiate(true, SETUP_TIMEOUT_MS);
-    await waitForDataControl(SETUP_TIMEOUT_MS);
+    await negotiate(true, remaining());
+    await waitForDataControl(remaining());
+    playReplacement();
     peer.close();
   } catch (error) {
     if (session.lifecycle.phase === phase) {
       session.pc.close();
       session.pc = peer;
-      session.dataChannel = phase.prior.channel;
-      session.lifecycle.enter("active");
-      reportPath(peer, peer.iceConnectionState);
+      session.dataChannel = prior.channel;
+      session.lifecycle.enter(Phase.active());
+      reportPath(peer, prior.channel?.readyState === "open" ? peer.iceConnectionState : "failed");
     }
     throw error;
   }
@@ -167,7 +178,7 @@ function reportPath(peer, state) {
   if (session.pc !== peer) return;
   if (session.lifecycle.phase.kind === "restarting") return;
   const id = session.sessionId;
-  session.lifecycle.pathChanged(state, (current) => reconnect(peer, id, current), (error) => {
+  return session.lifecycle.pathChanged(state, (current) => reconnect(peer, id, current), (error) => {
     log("rtc.rescue_failed", { message: error.message, cause: error.cause?.message });
     if (session.sessionId === id) {
       disconnect().catch((cleanupError) => log("rtc.cleanup_error", { message: cleanupError.message }));
@@ -183,7 +194,7 @@ async function reconnect(peer, id, current) {
     join: async (remaining, socketTimeout) => {
       const token = await rescueSocketToken(session.backendPath, id, remaining());
       if (!sameCall()) return;
-      await openControlChannel(session.socketUrl, token, { configure: false, timeoutMs: Math.min(socketTimeout, remaining()) });
+      await openControlChannel(session.socketUrl, token, Math.min(socketTimeout, remaining()));
     },
     restart: async (remaining) => {
       if (peer.signalingState === "have-local-offer") await peer.setLocalDescription({ type: "rollback" });
@@ -198,13 +209,21 @@ async function reconnect(peer, id, current) {
 /** Delivers hang-up before disposing of local media and control resources. */
 export async function disconnect() {
   if (session.lifecycle.phase.kind === "closing") return;
-  const prior = session.lifecycle.phase.prior;
-  session.lifecycle.enter("closing");
+  const prior = session.lifecycle.prior;
+  const channel = controlChannel();
+  session.lifecycle.enter(Phase.closing());
   setControlsEnabled(false);
   sendDataEventBtn.disabled = true;
   applyAudioBtn.disabled = true;
-  await deliverHangup(prior?.channel || session.dataChannel, sendSocketCommand)
-    .catch((error) => log("rtc.hangup_error", { message: error.message }));
+  if (session.sessionId) {
+    try {
+      if (!await deliverHangup(channel, sendSocketCommand)) {
+        log("rtc.hangup_error", { message: "RTC control is unavailable; hang-up could not be sent" });
+      }
+    } catch (error) {
+      log("rtc.hangup_error", { message: error.message });
+    }
+  }
   session.dataChannel?.close();
   closeControlChannel();
   session.pc?.close();
@@ -212,7 +231,7 @@ export async function disconnect() {
   if (session.micStream) session.micStream.getTracks().forEach((track) => track.stop());
   stopMicMeter();
   stopRtcStats();
-  session.assistantSpeaking = false;
+  setAssistantSpeaking(false);
   restoreAssistantAudio();
   session.dataChannel = null;
   session.pc = null;
@@ -221,7 +240,7 @@ export async function disconnect() {
   session.sessionId = null;
   session.backendPath = null;
   session.socketUrl = null;
-  session.lifecycle.enter("idle");
+  session.lifecycle.enter(Phase.idle());
   setStatus(peerStateEl, "idle");
   setStatus(iceStateEl, "idle");
   setStatus(dataChannelStateEl, "idle");

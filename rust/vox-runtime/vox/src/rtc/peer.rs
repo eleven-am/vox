@@ -38,6 +38,10 @@ use self::{
 use super::{bundle::BundleTransport, media::RATE};
 use crate::{conversation::Error, grpc::wire};
 
+const OPUS_MIME: &str = "audio/opus";
+const OPUS_PAYLOAD_TYPE: u8 = 111;
+const MAX_DATA_SEND_BUFFER: usize = 256 * 1024;
+
 /// Where the server peer listens and whether its negotiation failures are
 /// logged with their WebRTC error kind.
 #[derive(Clone, Copy)]
@@ -90,12 +94,33 @@ impl Peer {
         events: mpsc::Sender<PeerEvent>,
     ) -> Result<(Self, wire::RtcSessionDescription), Error> {
         let (offer, bundle_transport) = parse_offer(offer)?;
+        let mut peer = Self::build(generation, ice, network, events, bundle_transport).await?;
+        let accepted = timed_negotiation(peer.accept(offer, network)).await;
+        match accepted {
+            Ok((answer, payload_type)) => {
+                peer.payload_type = payload_type;
+                Ok((peer, answer))
+            }
+            Err(error) => {
+                peer.close().await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn build(
+        generation: Option<u64>,
+        ice: Vec<wire::RtcIceServer>,
+        network: Network,
+        events: mpsc::Sender<PeerEvent>,
+        bundle_transport: Option<BundleTransport>,
+    ) -> Result<Self, Error> {
         let mut engine = MediaEngine::default();
         engine
             .register_codec(
                 RTCRtpCodecParameters {
                     rtp_codec: opus(),
-                    payload_type: 111,
+                    payload_type: OPUS_PAYLOAD_TYPE,
                 },
                 RtpCodecKind::Audio,
             )
@@ -126,7 +151,7 @@ impl Peer {
                 .with_media_engine(engine)
                 .with_interceptor_registry(interceptors)
                 .with_handler(Arc::new(handler))
-                .with_data_channel_send_buffer_limit(256 * 1024)
+                .with_data_channel_send_buffer_limit(MAX_DATA_SEND_BUFFER)
                 .with_udp_addrs(vec![network.udp])
                 .build()
                 .await
@@ -147,26 +172,15 @@ impl Peer {
                 ..Default::default()
             }],
         )));
-        let mut peer = Self {
+        Ok(Self {
             connection,
             output,
             ssrc,
-            payload_type: 111,
+            payload_type: OPUS_PAYLOAD_TYPE,
             generation,
             bundle_transport,
             event_generation,
-        };
-        let accepted = timed_negotiation(peer.accept(offer, network)).await;
-        match accepted {
-            Ok((answer, payload_type)) => {
-                peer.payload_type = payload_type;
-                Ok((peer, answer))
-            }
-            Err(error) => {
-                peer.close().await;
-                Err(error)
-            }
-        }
+        })
     }
 
     /// Adds a remote ICE candidate; candidates for a transport the BUNDLE
@@ -206,7 +220,7 @@ impl Peer {
 
 fn opus() -> RTCRtpCodec {
     RTCRtpCodec {
-        mime_type: "audio/opus".into(),
+        mime_type: OPUS_MIME.into(),
         clock_rate: RATE,
         channels: 2,
         sdp_fmtp_line: "minptime=10;useinbandfec=1".into(),

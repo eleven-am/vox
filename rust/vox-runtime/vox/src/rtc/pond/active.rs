@@ -11,10 +11,7 @@ use tokio::{
     time::Instant,
 };
 
-use super::{
-    channels::{self, ChannelKind, ChannelSocket},
-    http_status,
-};
+use super::channels::{self, ChannelKind, ChannelSocket};
 use crate::{
     access::Owner,
     rtc::{Call, ControlCommand, ControlEvent, Rtc, SocketControl, SocketPhase},
@@ -91,11 +88,7 @@ impl RtcCalls {
         let control = SocketControl::new(ChannelSocket::from_join(ctx));
         let Call { commands, events } = match rtc.attach_pond(&id, &owner, control.clone()) {
             Ok(call) => call,
-            Err(error) => {
-                return ctx
-                    .decline(http_status(&error).as_u16(), error.message())
-                    .await
-            }
+            Err(error) => return channels::decline_error(ctx, &error).await,
         };
         let call = Arc::new(ActiveCall {
             owner: owner.subject.clone(),
@@ -182,8 +175,10 @@ impl ActiveCall {
             let Some(socket) = self.control.socket() else {
                 continue;
             };
-            let finish = matches!(event, ControlEvent::SocketReady | ControlEvent::Closed(_));
-            if !socket.broadcast(id, event).await || finish {
+            if matches!(event, ControlEvent::SocketReady | ControlEvent::Closed(_)) {
+                self.control.detach(socket.user());
+                socket.finish(id, event).await;
+            } else if !socket.broadcast(id, event).await {
                 self.control.detach(socket.user());
                 socket.close().await;
             }

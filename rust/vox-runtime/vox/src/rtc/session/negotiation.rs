@@ -1,6 +1,5 @@
 //! Negotiation and media for one peer, including ICE restarts on that peer.
 
-mod media_state;
 mod peer_updates;
 
 pub(super) use peer_updates::PeerUpdate;
@@ -21,12 +20,20 @@ use crate::{
     grpc::wire::{self, converse_client_message::Msg as Command},
     rtc::{
         echo::EchoCancellerSession,
+        media::{self, Playout},
         peer::{Peer, PeerEvent},
         ControlEvent, Rtc,
     },
 };
 
 const MAX_PENDING_CANDIDATES: usize = 256;
+
+/// One remote candidate or end-of-candidates marker, bound to its offer.
+#[derive(Clone)]
+pub(super) struct RemoteCandidate {
+    generation: Option<u64>,
+    value: Option<RTCIceCandidateInit>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Path {
@@ -46,7 +53,7 @@ pub(super) struct Connection {
     peer: Option<Peer>,
     path: Path,
     connect_until: Instant,
-    remote_candidates: Vec<(Option<u64>, Option<RTCIceCandidateInit>)>,
+    remote_candidates: Vec<RemoteCandidate>,
     callbacks: mpsc::Receiver<PeerEvent>,
     echo: Arc<EchoCancellerSession>,
     media: Media,
@@ -63,6 +70,7 @@ pub(super) enum ConnectionEvent {
 }
 
 impl Connection {
+    /// Creates a connection waiting for its initial offer.
     pub(super) fn new() -> Self {
         let (_, callbacks) = mpsc::channel(1);
         let (microphone_sender, microphone_audio) = mpsc::channel(16);
@@ -81,6 +89,7 @@ impl Connection {
         }
     }
 
+    /// Creates a replacement whose media starts after the handoff.
     pub(super) fn standby() -> Self {
         Self {
             media: Media::Standby,
@@ -88,13 +97,11 @@ impl Connection {
         }
     }
 
-    pub(super) fn take_candidates(
-        &mut self,
-        generation: Option<u64>,
-    ) -> Vec<(Option<u64>, Option<RTCIceCandidateInit>)> {
+    /// Moves candidates for this generation and later ones into the replacement.
+    pub(super) fn take_candidates(&mut self, generation: Option<u64>) -> Vec<RemoteCandidate> {
         let mut future = Vec::new();
         self.remote_candidates.retain(|candidate| {
-            if candidate.0 >= generation {
+            if candidate.generation >= generation {
                 future.push(candidate.clone());
                 false
             } else {
@@ -104,29 +111,32 @@ impl Connection {
         future
     }
 
-    pub(super) fn set_candidates(
-        &mut self,
-        candidates: Vec<(Option<u64>, Option<RTCIceCandidateInit>)>,
-    ) {
+    /// Restores buffered candidates or installs them on a new peer.
+    pub(super) fn set_candidates(&mut self, candidates: Vec<RemoteCandidate>) {
         self.remote_candidates = candidates;
     }
 
+    /// The most recent offer answered by this peer.
     pub(super) fn generation(&self) -> Option<u64> {
         self.peer.as_ref().and_then(|peer| peer.generation)
     }
 
+    /// Whether setup has answered its offer and still needs an ICE path.
     pub(super) fn awaiting_connection(&self) -> bool {
         self.peer.is_some() && self.path == Path::Connecting
     }
 
+    /// Whether the peer has a connected ICE path.
     pub(super) fn is_connected(&self) -> bool {
         self.path == Path::Connected
     }
 
+    /// When the initial ICE connection must be established.
     pub(super) fn connect_deadline(&self) -> Instant {
         self.connect_until
     }
 
+    /// Receives the next callback, permitted microphone frame, or finished media task.
     pub(super) async fn next_event(&mut self, accept_audio: bool) -> ConnectionEvent {
         tokio::select! {
             Some(event) = self.callbacks.recv() => ConnectionEvent::Peer(event),
@@ -177,18 +187,18 @@ impl Connection {
             None => return Err(Error::Conflict("An initial RTC offer is required".into())),
         };
         if let Some(peer) = &self.peer {
-            for (candidate_generation, candidate) in std::mem::take(&mut self.remote_candidates) {
-                if candidate_generation == generation {
-                    peer.add_candidate(candidate).await?;
-                } else if candidate_generation > generation {
-                    self.remote_candidates
-                        .push((candidate_generation, candidate));
+            for candidate in std::mem::take(&mut self.remote_candidates) {
+                if candidate.generation == generation {
+                    peer.add_candidate(candidate.value).await?;
+                } else if candidate.generation > generation {
+                    self.remote_candidates.push(candidate);
                 }
             }
         }
         Ok(ControlEvent::Answer { answer, generation })
     }
 
+    /// Applies a current candidate or buffers it for a future offer.
     pub(super) async fn candidate(
         &mut self,
         candidate: Option<RTCIceCandidateInit>,
@@ -211,10 +221,50 @@ impl Connection {
         if self.remote_candidates.len() >= MAX_PENDING_CANDIDATES {
             return Err(Error::Busy("Too many pending RTC ICE candidates".into()));
         }
-        self.remote_candidates.push((generation, candidate));
+        self.remote_candidates.push(RemoteCandidate {
+            generation,
+            value: candidate,
+        });
         Ok(())
     }
 
+    /// Records a lost path while preserving the original setup deadline.
+    pub(super) fn lose_path(&mut self) {
+        if self.path != Path::Connecting {
+            self.path = Path::Interrupted;
+        }
+    }
+
+    /// Starts media on the newly adopted path.
+    pub(super) fn activate(&mut self, playout: &Arc<Playout>) {
+        self.media = Media::Live;
+        self.start_output(playout);
+        if let Some(track) = &self.microphone {
+            self.start_input(track.clone());
+        }
+    }
+
+    fn start_output(&mut self, playout: &Arc<Playout>) {
+        if let Some(peer) = &self.peer {
+            self.media_tasks.spawn(media::send_audio(
+                playout.clone(),
+                peer.output(),
+                peer.ssrc,
+                peer.payload_type,
+                self.echo.clone(),
+            ));
+        }
+    }
+
+    fn start_input(&mut self, track: Arc<dyn TrackRemote>) {
+        self.media_tasks.spawn(media::receive_audio(
+            track,
+            self.microphone_sender.clone(),
+            self.echo.clone(),
+        ));
+    }
+
+    /// Stops the media tasks and closes the peer.
     pub(super) async fn close(&mut self) {
         self.media_tasks.shutdown().await;
         if let Some(peer) = self.peer.take() {

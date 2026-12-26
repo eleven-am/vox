@@ -519,7 +519,8 @@ old media path until the replacement is ready. If the media path or control
 channel fails, the creator has 15 seconds to rejoin the same session through
 `/v1/socket` with a fresh ISIS socket credential. An admitted rescue gets a
 separate 15-second restart deadline. Vox closes the rescue socket after the
-same peer's ICE restart and `vox-control` handoff complete. See the
+same peer's ICE restart and `vox-control` handoff complete. WebSocket events
+emitted before the rescue join is acknowledged are not replayed. See the
 [data-channel control and rescue contract](conversation-events.md#data-channel-call-control-and-rescue).
 
 Set `include_word_timestamps` on a conversation session to receive `words`

@@ -10,9 +10,11 @@ use tokio::{sync::mpsc, task::JoinHandle};
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 
 use super::send;
-use crate::{conversation::Error, rtc::protocol::ApplicationEvent};
+use crate::{
+    conversation::Error,
+    rtc::{protocol::ApplicationEvent, CONTROL_LABEL},
+};
 
-const CONTROL_LABEL: &str = "vox-control";
 const BROWSER_MESSAGE_BYTES: usize = 64 * 1024;
 const MAX_QUEUED_BROWSER_EVENTS: usize = 128;
 const MAX_QUEUED_BROWSER_BYTES: usize = 256 * 1024;

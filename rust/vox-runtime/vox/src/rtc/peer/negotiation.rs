@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use webrtc::{media_stream::track_local::TrackLocal, peer_connection::RTCSessionDescription};
 
-use super::{BundleTransport, Network, Peer};
+use super::{BundleTransport, Network, Peer, OPUS_MIME};
 use crate::{conversation::Error, grpc::wire};
 
 const MAX_OFFER_BYTES: usize = 64 * 1024;
@@ -33,16 +33,10 @@ impl Peer {
             .rtp_parameters
             .codecs
             .into_iter()
-            .find(|codec| codec.rtp_codec.mime_type.eq_ignore_ascii_case("audio/opus"))
+            .find(|codec| codec.rtp_codec.mime_type.eq_ignore_ascii_case(OPUS_MIME))
             .ok_or_else(|| Error::Invalid("RTC offer must negotiate Opus audio".into()))?
             .payload_type;
-        Ok((
-            wire::RtcSessionDescription {
-                r#type: "answer".into(),
-                sdp: answer.sdp,
-            },
-            payload_type,
-        ))
+        Ok((wire_answer(answer), payload_type))
     }
 
     /// Answers a new offer on this peer so its current data channel can carry the reply.
@@ -63,10 +57,7 @@ impl Peer {
             Ok(answer) => {
                 self.generation = generation;
                 self.bundle_transport = bundle_transport;
-                Ok(wire::RtcSessionDescription {
-                    r#type: "answer".into(),
-                    sdp: answer.sdp,
-                })
+                Ok(wire_answer(answer))
             }
             Err(error) => {
                 self.set_event_generation(self.generation);
@@ -107,6 +98,13 @@ impl Peer {
             .event_generation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = generation;
+    }
+}
+
+fn wire_answer(answer: RTCSessionDescription) -> wire::RtcSessionDescription {
+    wire::RtcSessionDescription {
+        r#type: "answer".into(),
+        sdp: answer.sdp,
     }
 }
 

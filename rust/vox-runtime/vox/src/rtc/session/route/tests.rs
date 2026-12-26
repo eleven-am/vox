@@ -4,7 +4,7 @@ fn lost_path() -> SocketControl {
     let route = SocketControl::new(ChannelSocket::for_test("setup"));
     assert_eq!(route.handoff(), Handoff::Socket);
     route.detach("setup");
-    assert!(route.begin_rescue());
+    assert!(route.start_or_continue_recovery());
     route
 }
 
@@ -46,7 +46,7 @@ async fn recovery_waits_for_a_reserved_socket_and_then_releases_it() {
     route.offered();
     assert_eq!(route.handoff(), Handoff::Socket);
     route.detach("rescue");
-    assert!(route.begin_rescue());
+    assert!(route.start_or_continue_recovery());
     assert!(route.reserve(ChannelSocket::for_test("second"), Instant::now()));
 }
 
@@ -55,7 +55,7 @@ async fn recovery_or_teardown_before_reservation_refuses_a_late_socket() {
     let route = lost_path();
     assert_eq!(route.handoff(), Handoff::DataChannel);
     assert!(!route.reserve(ChannelSocket::for_test("recovered"), Instant::now()));
-    assert!(route.begin_rescue());
+    assert!(route.start_or_continue_recovery());
     assert!(route.reserve(ChannelSocket::for_test("ending"), Instant::now()));
     route.end();
     assert!(!route.confirm("ending"));

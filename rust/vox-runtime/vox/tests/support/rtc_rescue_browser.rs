@@ -1,11 +1,12 @@
 //! A real WebRTC test peer that counts decoded Opus frames behind a UDP relay.
 
 use super::{
+    rtc_rescue_audio::{self, AudioProgress},
     rtc_rescue_network::{Network, Side},
     rtc_rescue_server::Socket,
+    rtc_rescue_wire::{control_frame, socket_frame},
 };
 use futures_util::SinkExt;
-use opus::{Channels, Decoder};
 use rtc::{
     media_stream::MediaStreamTrack,
     peer_connection::configuration::RTCOfferOptions,
@@ -16,33 +17,31 @@ use rtc::{
 use serde_json::{json, Value};
 use std::{
     net::{Ipv4Addr, SocketAddr},
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
-    sync::mpsc,
-    time::{sleep, timeout},
+    sync::{mpsc, watch},
+    time::timeout,
 };
 use tokio_stream::StreamExt;
 use tokio_tungstenite::tungstenite::Message;
 use webrtc::{
     data_channel::{DataChannel, DataChannelEvent},
-    media_stream::{
-        track_local::static_rtp::TrackLocalStaticRTP,
-        track_remote::{TrackRemote, TrackRemoteEvent},
-    },
+    media_stream::{track_local::static_rtp::TrackLocalStaticRTP, track_remote::TrackRemote},
     peer_connection::{
         MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
         RTCIceCandidateInit, RTCPeerConnectionIceEvent, RTCSessionDescription,
     },
 };
 
+use vox::rtc::CONTROL_LABEL;
+
+const NEGOTIATION_DEADLINE: Duration = Duration::from_secs(12);
+
 struct Receiver {
     candidates: mpsc::Sender<RTCIceCandidateInit>,
-    frames: Arc<AtomicUsize>,
+    audio: watch::Sender<AudioProgress>,
 }
 
 #[async_trait::async_trait]
@@ -55,40 +54,25 @@ impl PeerConnectionEventHandler for Receiver {
     }
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
-        let frames = self.frames.clone();
-        tokio::spawn(async move {
-            let mut decoder = Decoder::new(48_000, Channels::Mono).unwrap();
-            let mut samples = [0; 5760];
-            while let Some(event) = track.poll().await {
-                if let TrackRemoteEvent::OnRtpPacket(packet) = event {
-                    if decoder
-                        .decode(&packet.payload, &mut samples, false)
-                        .unwrap()
-                        > 0
-                    {
-                        frames.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-        });
+        tokio::spawn(rtc_rescue_audio::decode(track, self.audio.clone()));
     }
 }
 
 pub(super) struct Browser {
     peer: Box<dyn PeerConnection>,
     data: Arc<dyn DataChannel>,
-    frames: Arc<AtomicUsize>,
+    audio: watch::Receiver<AudioProgress>,
     local_candidates: mpsc::Receiver<RTCIceCandidateInit>,
     network: Network,
 }
 
 impl Browser {
     pub(super) async fn new() -> Self {
-        let frames = Arc::new(AtomicUsize::new(0));
+        let (progress, audio) = watch::channel(AudioProgress::default());
         let (candidates, local) = mpsc::channel(64);
         let handler = Receiver {
             candidates,
-            frames: frames.clone(),
+            audio: progress,
         };
         let mut media = MediaEngine::default();
         let codec = RTCRtpCodec {
@@ -114,7 +98,7 @@ impl Browser {
             .build()
             .await
             .unwrap();
-        let data = peer.create_data_channel("vox-control", None).await.unwrap();
+        let data = peer.create_data_channel(CONTROL_LABEL, None).await.unwrap();
         let track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
             "browser".into(),
             "mic".into(),
@@ -129,7 +113,7 @@ impl Browser {
         Self {
             peer: Box::new(peer),
             data,
-            frames,
+            audio,
             local_candidates: local,
             network: Network::start().await,
         }
@@ -145,7 +129,19 @@ impl Browser {
 
     pub(super) async fn hang_up(&self) {
         self.data
-            .send_text(r#"{"control":true,"event":"rtc.close","payload":{}}"#)
+            .send_text(&control_frame("rtc.close", json!({})))
+            .await
+            .unwrap();
+    }
+
+    pub(super) async fn close_control(&self) {
+        self.data.close().await.unwrap();
+    }
+
+    pub(super) async fn reopen_control(&mut self) {
+        self.data = self
+            .peer
+            .create_data_channel(CONTROL_LABEL, None)
             .await
             .unwrap();
     }
@@ -172,7 +168,7 @@ impl Browser {
             json!({"sdp": self.network.rewrite_sdp(Side::Browser, &offer.sdp), "restart": restart, "generation": generation}),
         )
         .await;
-        timeout(Duration::from_secs(12), async {
+        timeout(NEGOTIATION_DEADLINE, async {
             loop {
                 tokio::select! {
                     Some(mut candidate) = self.local_candidates.recv() => {
@@ -196,23 +192,48 @@ impl Browser {
         }).await.expect("RTC socket did not hand off to the data channel");
     }
 
-    pub(super) async fn restart_in_band(&self, generation: u64) -> Self {
-        let mut replacement = Self::new().await;
+    pub(super) async fn stage_replacement(&self, generation: u64) -> Self {
+        let replacement = Self::new().await;
         replacement.set_network_paused(true);
         let offer = replacement.offer(false).await;
-        self.data.send_text(&json!({"control":true, "event":"rtc.offer", "payload": {
-            "sdp":replacement.network.rewrite_sdp(Side::Browser, &offer.sdp), "restart":true, "generation":generation,
-        }}).to_string()).await.unwrap();
-        self.verify_audio().await;
+        self.data
+            .send_text(&control_frame(
+                "rtc.offer",
+                json!({
+                    "sdp": replacement.network.rewrite_sdp(Side::Browser, &offer.sdp),
+                    "restart": true, "generation": generation,
+                }),
+            ))
+            .await
+            .unwrap();
+        timeout(NEGOTIATION_DEADLINE, async {
+            while let Some(event) = self.data.poll().await {
+                if let DataChannelEvent::OnMessage(message) = event {
+                    let frame: Value = serde_json::from_slice(&message.data).unwrap();
+                    let answered = frame["event"] == "rtc.answer";
+                    replacement.signal(&frame).await;
+                    if answered {
+                        return;
+                    }
+                }
+            }
+            panic!("the old peer closed before receiving the replacement answer");
+        })
+        .await
+        .expect("Vox did not answer the replacement offer");
+        replacement
+    }
+
+    pub(super) async fn finish_replacement(&self, replacement: &mut Self, generation: u64) {
         replacement.set_network_paused(false);
-        timeout(Duration::from_secs(12), async {
+        timeout(NEGOTIATION_DEADLINE, async {
             loop {
                 tokio::select! {
                     Some(mut candidate) = replacement.local_candidates.recv() => {
                         replacement.network.rewrite(Side::Browser, &mut candidate);
-                        self.data.send_text(&json!({"control":true, "event":"rtc.ice_candidate", "payload": {
-                            "candidate":candidate, "generation":generation,
-                        }}).to_string()).await.unwrap();
+                        self.data.send_text(&control_frame("rtc.ice_candidate", json!({
+                            "candidate": candidate, "generation": generation,
+                        }))).await.unwrap();
                     }
                     Some(event) = self.data.poll() => {
                         if let DataChannelEvent::OnMessage(message) = event {
@@ -227,7 +248,6 @@ impl Browser {
                 }
             }
         }).await.expect("the replacement did not become ready while the old data channel was live");
-        replacement
     }
 
     async fn signal(&self, message: &Value) -> bool {
@@ -258,27 +278,18 @@ impl Browser {
         false
     }
 
-    pub(super) async fn verify_audio(&self) {
-        let before = self.frames.load(Ordering::Relaxed);
-        sleep(Duration::from_millis(650)).await;
-        assert!(
-            self.frames.load(Ordering::Relaxed) >= before + 10,
-            "decoded audio did not continue after closing the setup socket"
-        );
+    pub(super) async fn verify_audio(&self, step: &str) {
+        AudioProgress::verify_audio(self.audio.clone(), step).await;
     }
 
-    pub(super) async fn verify_stopped(&self) {
-        sleep(Duration::from_millis(500)).await;
-        let after = self.frames.load(Ordering::Relaxed);
-        sleep(Duration::from_millis(500)).await;
-        assert_eq!(
-            self.frames.load(Ordering::Relaxed),
-            after,
-            "media kept flowing"
-        );
+    pub(super) async fn verify_stopped(&self, step: &str) {
+        AudioProgress::verify_stopped(self.audio.clone(), step).await;
     }
 }
 
 async fn send(socket: &mut Socket, id: &str, event: &str, payload: Value) {
-    socket.send(Message::Text(json!({"action":"BROADCAST", "event":event, "payload":payload, "requestId":event, "channelName":format!("/rtc/{id}")}).to_string().into())).await.unwrap();
+    socket
+        .send(socket_frame(id, "BROADCAST", event, payload))
+        .await
+        .unwrap();
 }

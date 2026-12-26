@@ -11,9 +11,8 @@ use pondsocket::{ConnectionContext, ConnectionHandler, Endpoint, Options, PondSo
 use pondsocket_axum::{configure_websocket_upgrade, handle_socket_with_permit};
 
 use super::{api_error, pond_error, socket_owner};
-use crate::access::Principal;
+use crate::{access::Principal, rtc::SOCKET_PROTOCOL};
 
-const PROTOCOL: &str = "vox.v1";
 const MAX_CONTROL_CONNECTIONS: usize = 64;
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 
@@ -48,11 +47,11 @@ pub(super) async fn upgrade(
     Extension(principal): Extension<Principal>,
     websocket: WebSocketUpgrade,
 ) -> Response {
-    let websocket = websocket.protocols([PROTOCOL]);
+    let websocket = websocket.protocols([SOCKET_PROTOCOL]);
     if websocket.selected_protocol().is_none() {
         return api_error(
             StatusCode::BAD_REQUEST,
-            &format!("WebSocket must offer {PROTOCOL}"),
+            &format!("WebSocket must offer {SOCKET_PROTOCOL}"),
         );
     }
     let (websocket, permit) = match configure_websocket_upgrade(websocket, &socket.endpoint) {

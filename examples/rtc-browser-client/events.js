@@ -2,8 +2,7 @@
 
 import { falsePositiveCountEl, interruptCountEl, playbackStateEl, turnPreviewsInput, turnStateEl } from "./elements.js";
 import { appendDataEvent, log, setStatus, timeline } from "./log.js";
-import { attachAssistantAudio, clearAssistantAudio, duckAssistantAudio, restoreAssistantAudio, scheduleAssistantAudioRestore } from "./playout.js";
-import { session } from "./session.js";
+import { attachAssistantAudio, clearAssistantAudio, duckAssistantAudio, isAssistantSpeaking, restoreAssistantAudio, scheduleAssistantAudioRestore, setAssistantSpeaking } from "./playout.js";
 
 let interruptions = 0;
 let falsePositives = 0;
@@ -28,17 +27,17 @@ export function handleWireEvent(event) {
     attachAssistantAudio();
   }
   if (type === "response.done") {
-    session.assistantSpeaking = false;
+    setAssistantSpeaking(false);
     restoreAssistantAudio();
     setStatus(playbackStateEl, "done");
   }
   if (type === "response.cancelled") {
-    session.assistantSpeaking = false;
+    setAssistantSpeaking(false);
     restoreAssistantAudio();
     setStatus(playbackStateEl, "cancelled");
   }
   if (type === "response.audio.clear") clearAssistantAudio();
-  if (type === "input_audio_buffer.speech_started" && session.assistantSpeaking) {
+  if (type === "input_audio_buffer.speech_started" && isAssistantSpeaking()) {
     duckAssistantAudio("server_speech_started");
   }
   if (type === "interruption.detected") {
@@ -54,10 +53,10 @@ export function handleWireEvent(event) {
   if (type === "turn.state_changed") {
     setStatus(turnStateEl, event.state);
     if (event.state === "speaking") {
-      session.assistantSpeaking = true;
+      setAssistantSpeaking(true);
       restoreAssistantAudio();
     } else if (["idle", "listening", "thinking", "interrupted"].includes(event.state)) {
-      session.assistantSpeaking = false;
+      setAssistantSpeaking(false);
       if (event.state !== "interrupted") restoreAssistantAudio();
     }
   }

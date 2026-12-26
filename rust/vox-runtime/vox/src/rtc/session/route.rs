@@ -22,6 +22,14 @@ struct State {
     socket: Option<ChannelSocket>,
 }
 
+impl State {
+    fn attached_to(&self, user: &str) -> bool {
+        self.socket
+            .as_ref()
+            .is_some_and(|socket| socket.user() == user)
+    }
+}
+
 /// Shares the phase and the sole attached PondSocket between joins and the session.
 #[derive(Clone)]
 pub(in crate::rtc) struct SocketControl(watch::Sender<State>);
@@ -73,11 +81,7 @@ impl SocketControl {
     /// Makes a reserved socket usable after the transport acknowledges its join.
     pub(in crate::rtc) fn confirm(&self, user: &str) -> bool {
         self.0.send_if_modified(|state| {
-            if !state
-                .socket
-                .as_ref()
-                .is_some_and(|socket| socket.user() == user)
-            {
+            if !state.attached_to(user) {
                 return false;
             }
             match &mut state.phase {
@@ -95,11 +99,7 @@ impl SocketControl {
     /// Releases the matching socket without affecting a replacement attachment.
     pub(in crate::rtc) fn detach(&self, user: &str) {
         self.0.send_if_modified(|state| {
-            if !state
-                .socket
-                .as_ref()
-                .is_some_and(|socket| socket.user() == user)
-            {
+            if !state.attached_to(user) {
                 return false;
             }
             state.socket = None;
@@ -110,23 +110,21 @@ impl SocketControl {
         });
     }
 
-    pub(super) fn begin_rescue(&self) -> bool {
+    /// Starts the rescue clock or reports that a recovery is already in progress.
+    pub(super) fn start_or_continue_recovery(&self) -> bool {
+        let mut recovering = false;
         self.0.send_if_modified(|state| {
+            recovering = state.phase.is_recovering();
             if state.phase != SocketPhase::DataChannel {
                 return false;
             }
             state.phase = SocketPhase::Rescue {
                 deadline: Instant::now() + RESCUE_GRACE,
             };
+            recovering = true;
             true
         });
-        matches!(
-            self.phase(),
-            SocketPhase::Rescue { .. }
-                | SocketPhase::Retry { .. }
-                | SocketPhase::Restart { .. }
-                | SocketPhase::InBandRestart { .. }
-        )
+        recovering
     }
 
     pub(super) fn in_band_restart(&self) {
@@ -151,6 +149,7 @@ impl SocketControl {
         });
     }
 
+    /// Switches a ready path to data-channel control before its deadline.
     pub(super) fn handoff(&self) -> Handoff {
         let mut outcome = Handoff::None;
         self.0.send_if_modified(|state| {
@@ -217,6 +216,7 @@ impl SocketControl {
         reason
     }
 
+    /// Watches the current deadline and commits an expiry before reporting it.
     pub(super) async fn wait_for_end(&self) -> RouteEnd {
         let mut changed = self.0.subscribe();
         loop {

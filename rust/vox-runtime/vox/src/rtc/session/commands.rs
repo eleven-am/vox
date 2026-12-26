@@ -54,13 +54,8 @@ impl Session {
     }
 
     pub(super) async fn report_data_error(&self, error: Error, generation: Option<u64>) {
-        if self
-            .publish_data(ControlEvent::error(error, true, generation))
-            .await
-            .is_err()
-        {
-            self.begin_rescue();
-        }
+        self.publish_data_or_recover(ControlEvent::error(error, true, generation))
+            .await;
     }
 
     async fn socket_offer(&mut self, offer: wire::RtcControlOffer) -> Result<(), Error> {
@@ -77,9 +72,7 @@ impl Session {
             ));
         }
         let answer = self.connection.offer(&self.rtc, offer, &self.owner).await?;
-        if let Some(route) = &self.route {
-            route.offered();
-        }
+        self.record_socket_offer();
         self.publish_socket(answer).await
     }
 

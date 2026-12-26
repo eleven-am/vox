@@ -136,6 +136,11 @@ fn recoverable_code(error: &Error) -> &'static str {
     }
 }
 
+/// WebRTC data channel label for in-band RTC signaling.
+pub const CONTROL_LABEL: &str = "vox-control";
+/// WebSocket subprotocol for Vox's PondSocket control endpoint.
+pub const SOCKET_PROTOCOL: &str = "vox.v1";
+
 /// Network settings for RTC sessions.
 pub struct Settings {
     /// UDP address server peers bind for media.

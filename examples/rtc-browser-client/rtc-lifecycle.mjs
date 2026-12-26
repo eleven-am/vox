@@ -3,27 +3,65 @@
 export const CONTROL_LABEL = "vox-control";
 export const RESCUE_GRACE_MS = 15_000;
 export const RESCUE_RESTART_TIMEOUT_MS = 15_000;
-const DISCONNECT_GRACE_MS = 1_000;
-const SOCKET_JOIN_TIMEOUT_MS = 4_000;
-const RESCUE_BACKOFF_MS = 250;
-const HANGUP_DRAIN_MS = 500;
-const HANGUP_POLL_MS = 20;
+export const DISCONNECT_GRACE_MS = 1_000;
+export const SOCKET_JOIN_TIMEOUT_MS = 4_000;
+export const RESCUE_BACKOFF_MS = 250;
+export const HANGUP_DRAIN_MS = 500;
+export const HANGUP_POLL_MS = 20;
+export const BROWSER_DISCONNECTED = "browser_disconnected";
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const now = () => performance.now();
 
 /** A refusal that retrying with another one-time token cannot fix. */
 export class ControlRefusal extends Error {}
 
-/** Separates a retryable join conflict from a permanent PondSocket refusal. */
-export function socketJoinError(payload) {
-  const detail = payload?.message || "RTC socket join was refused";
-  return payload?.code === 409 ? new Error(detail) : new ControlRefusal(detail);
+const Status = Object.freeze({ CLIENT_ERROR: 400, TIMEOUT: 408, CONFLICT: 409, TOO_MANY_REQUESTS: 429, SERVER_ERROR: 500 });
+
+/** Classifies a backend or PondSocket refusal by its status code. */
+export function controlRefusal(code, message) {
+  const retryable = code === Status.TIMEOUT || code === Status.CONFLICT
+    || code === Status.TOO_MANY_REQUESTS || code >= Status.SERVER_ERROR;
+  return retryable || (Number.isInteger(code) && code < Status.CLIENT_ERROR)
+    ? new Error(message)
+    : new ControlRefusal(message);
+}
+
+/** Constructors for the call phases and the data each phase owns. */
+export const Phase = Object.freeze({
+  idle: () => ({ kind: "idle" }),
+  setup: () => ({ kind: "setup" }),
+  active: () => ({ kind: "active" }),
+  degraded: (resume, timer) => ({ kind: "degraded", resume, timer }),
+  negotiating: () => ({ kind: "negotiating" }),
+  restarting: (prior) => ({ kind: "restarting", prior }),
+  rescuing: () => ({ kind: "rescuing" }),
+  closing: () => ({ kind: "closing" })
+});
+
+function capabilities({ kind }) {
+  switch (kind) {
+    case "idle":
+    case "closing":
+      return { live: false, inBand: false, ready: false };
+    case "setup":
+    case "rescuing":
+      return { live: true, inBand: false, ready: false };
+    case "active":
+    case "negotiating":
+    case "degraded":
+      return { live: true, inBand: true, ready: true };
+    case "restarting":
+      return { live: true, inBand: true, ready: false };
+    default:
+      throw new Error(`Unknown RTC phase: ${kind}`);
+  }
 }
 
 /** The current call phase, with the timer owned by the phase that needs it. */
 export class CallLifecycle {
-  phase = { kind: "idle" };
+  phase = Phase.idle();
 
+  /** Creates the lifecycle with an injectable timer for disconnect detection. */
   constructor({ schedule = setTimeout, cancel = clearTimeout } = {}) {
     this.schedule = schedule;
     this.cancel = cancel;
@@ -31,25 +69,41 @@ export class CallLifecycle {
 
   /** Whether the established data channel can carry signaling. */
   get inBand() {
-    return ["active", "degraded", "negotiating", "restarting"].includes(this.phase.kind);
+    return capabilities(this.phase).inBand;
   }
 
   /** Whether the current media and data channel completed their handoff. */
   get ready() {
-    return ["active", "degraded", "negotiating"].includes(this.phase.kind);
+    return capabilities(this.phase).ready;
   }
 
   /** Enters a phase and cancels any disconnect timer from the previous phase. */
-  enter(kind) {
+  enter(phase) {
     if (this.phase.kind === "degraded") this.cancel(this.phase.timer);
-    this.phase = { kind };
-    return this.phase;
+    this.phase = phase;
+    return phase;
+  }
+
+  /** The old peer and data channel kept live during replacement. */
+  get prior() {
+    return this.phase.kind === "restarting" ? this.phase.prior : null;
+  }
+
+  /** Whether this operation still owns the call during a transient disconnect. */
+  isCurrent(phase) {
+    return this.phase === phase || (this.phase.kind === "degraded" && this.phase.resume === phase);
+  }
+
+  /** Releases a negotiation without cancelling ongoing disconnect detection. */
+  finishNegotiation(phase) {
+    if (this.phase === phase) this.enter(Phase.active());
+    else if (this.isCurrent(phase)) this.phase = Phase.degraded(Phase.active(), this.phase.timer);
   }
 
   /** Accepts a ready event only while this call is live. */
   handoff() {
-    if (["idle", "closing"].includes(this.phase.kind)) return false;
-    this.enter("active");
+    if (!capabilities(this.phase).live) return false;
+    this.enter(Phase.active());
     return true;
   }
 
@@ -62,19 +116,17 @@ export class CallLifecycle {
     if (!this.inBand) return;
     if (state === "failed") return this.rescue(rescue, onFailure);
     if (state === "disconnected" && this.phase.kind !== "degraded") {
-      const resume = this.phase.kind;
-      const phase = this.enter("degraded");
-      phase.resume = resume;
-      phase.timer = this.schedule(() => {
-        if (this.phase === phase) this.rescue(rescue, onFailure);
+      const timer = this.schedule(() => {
+        if (this.phase.kind === "degraded" && this.phase.timer === timer) this.rescue(rescue, onFailure);
       }, DISCONNECT_GRACE_MS);
+      this.enter(Phase.degraded(this.phase, timer));
     }
   }
 
   /** Runs at most one rescue and confines cleanup to the phase that started it. */
   rescue(attempt, onFailure) {
     if (!this.inBand) return undefined;
-    const phase = this.enter("rescuing");
+    const phase = this.enter(Phase.rescuing());
     const current = () => this.phase === phase;
     return Promise.resolve().then(() => current() && attempt(current)).catch(async (error) => {
       if (current()) await onFailure(error);
@@ -116,7 +168,7 @@ export async function runRescue({ current, join, restart, cleanup, clock = now, 
 
 /** Sends hang-up and lets the open data channel drain before the peer is closed. */
 export async function deliverHangup(channel, fallback, { clock = now, sleep = delay } = {}) {
-  const payload = { reason: "browser_disconnected" };
+  const payload = { reason: BROWSER_DISCONNECTED };
   if (channel?.readyState !== "open") return fallback("rtc.close", payload);
   try {
     channel.send(JSON.stringify({ control: true, event: "rtc.close", payload }));

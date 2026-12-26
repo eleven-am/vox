@@ -146,7 +146,8 @@ the replacement's offer, answer, and ICE candidates. The pinned ICE stack
 clears the selected candidate pair while applying a same-peer restart, so
 it cannot deliver the answer over that peer's data channel. Vox keeps the
 original media running until the replacement connects and receives
-`rtc.control.ready`. An unsuccessful replacement leaves that path in use.
+`rtc.control.ready`. If the replacement fails, Vox reuses the original path
+when it can still carry control, or starts the rescue window if it has also failed.
 
 If ICE or the data channel fails, Vox keeps the call open for a 15-second
 rescue window. A brief browser ICE disconnect gets one second to recover
@@ -158,7 +159,8 @@ on each attempt. The backend authorizes the session and returns a fresh
 `socket_token`.
 
 A successful join replaces the grace clock with a separate 15-second
-restart deadline. Subsequent attempts share that deadline. Send a new offer
+restart deadline. Subsequent attempts share that deadline. Vox does not replay
+WebSocket events emitted before the rescue socket acknowledges its join. Send a new offer
 on the existing peer with `restart: true` and a higher generation. If the
 data channel closed, create a replacement `vox-control` channel on that peer.
 Vox sends `rtc.control.ready` and closes the rescue socket after the ICE path

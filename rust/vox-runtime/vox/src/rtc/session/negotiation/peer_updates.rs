@@ -20,6 +20,7 @@ pub(in crate::rtc::session) enum PeerUpdate {
 }
 
 impl Connection {
+    /// Applies current-generation peer callbacks and reports transport changes.
     pub(in crate::rtc::session) async fn peer_event(
         &mut self,
         event: PeerEvent,
@@ -65,9 +66,7 @@ impl Connection {
             PeerEvent::Track { .. } => (),
             PeerEvent::Data { channel, .. } => browser.attach(channel).await,
             PeerEvent::Failed { .. } => {
-                if self.path != Path::Connecting {
-                    self.path = Path::Interrupted;
-                }
+                self.lose_path();
                 return PeerUpdate::PathLost {
                     report: ControlEvent::Disconnected("peer_connection_failed".into()),
                     failure: Some("peer_connection_failed"),
@@ -91,9 +90,7 @@ impl Connection {
             RTCIceConnectionState::Disconnected
             | RTCIceConnectionState::Failed
             | RTCIceConnectionState::Closed => {
-                if self.path != Path::Connecting {
-                    self.path = Path::Interrupted;
-                }
+                self.lose_path();
                 PeerUpdate::PathLost {
                     report,
                     failure: None,

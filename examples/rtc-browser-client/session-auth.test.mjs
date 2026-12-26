@@ -109,6 +109,10 @@ test("rescue requests a new credential for the existing session on each attempt"
   });
   assert.equal(await rescueSocketToken("/api/vox/rtc", "rtc_fixture", 500), "opaque-1");
   assert.equal(await rescueSocketToken("/api/vox/rtc", "rtc_fixture", 500), "opaque-2");
-  assert.equal(await rescueSocketToken("", "rtc_fixture", 500), null);
   assert.equal(attempts, 2);
+});
+
+test("an open loopback call needs no credential for rescue", async (t) => {
+  t.mock.method(globalThis, "fetch", () => assert.fail("unexpected credential request"));
+  assert.equal(await rescueSocketToken("", "rtc_fixture", 500), null);
 });

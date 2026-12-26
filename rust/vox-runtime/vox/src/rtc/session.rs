@@ -72,27 +72,13 @@ pub(super) async fn run(launch: Launch) {
         pending: None,
     };
     let result = session.drive(&mut commands).await;
-    let data = session.uses_data_channel();
-    if let Some(route) = &session.route {
-        route.end();
-    }
-    let reason = match result {
-        Ok(reason) => reason,
-        Err(error) => {
-            let event = ControlEvent::error(error, false, session.connection.generation());
-            let _ = session.publish_terminal(data, event).await;
-            "session_failed".into()
-        }
-    };
+    let uses_data_channel = session.uses_data_channel();
+    session.end_route();
     session.conversation.abort();
-    if !data {
-        session.connection.close().await;
-    }
-    let _ = session
-        .publish_terminal(data, ControlEvent::Closed(reason))
-        .await;
-    if data {
-        session.connection.close().await;
+    if uses_data_channel {
+        session.teardown_data(result).await;
+    } else {
+        session.teardown_socket(result).await;
     }
     session.close_previous().await;
     session.playout.sender_aborted();
@@ -121,24 +107,57 @@ impl Session {
             .is_some_and(|route| route.phase().uses_data_channel())
     }
 
-    fn begin_rescue(&self) -> bool {
-        self.route.as_ref().is_some_and(SocketControl::begin_rescue)
+    fn recover_path(&self) -> bool {
+        self.route
+            .as_ref()
+            .is_some_and(SocketControl::start_or_continue_recovery)
+    }
+
+    fn end_route(&self) {
+        if let Some(route) = &self.route {
+            route.end();
+        }
+    }
+
+    fn record_socket_offer(&self) {
+        if let Some(route) = &self.route {
+            route.offered();
+        }
+    }
+
+    fn start_replacement(&self) {
+        if let Some(route) = &self.route {
+            route.in_band_restart();
+        }
+    }
+
+    fn restore_prior_path(&self) {
+        if let Some(route) = &self.route {
+            route.keep_data_channel();
+        }
+        if !self.connection.is_connected() || !self.browser.controls_rtc() {
+            self.recover_path();
+        }
+    }
+
+    fn socket_route(&self) -> Option<SocketControl> {
+        self.route.clone()
     }
 
     async fn handoff(&mut self) -> Result<(), Error> {
-        let Some(route) = &self.route else {
-            return Ok(());
-        };
         if !self.connection.is_connected() || !self.browser.controls_rtc() {
             return Ok(());
         }
-        let handoff = route.handoff();
+        let handoff = self
+            .route
+            .as_ref()
+            .map_or(Handoff::None, SocketControl::handoff);
         if handoff == Handoff::None {
             return Ok(());
         }
         let (event, payload) = protocol::outgoing(ControlEvent::SocketReady, &self.id);
         if let Err(error) = self.browser.control(event, payload).await {
-            self.begin_rescue();
+            self.recover_path();
             return Err(error);
         }
         if self.previous.is_some() {
@@ -180,9 +199,7 @@ impl Session {
 
     async fn publish(&self, event: ControlEvent) -> Result<(), Error> {
         if self.uses_data_channel() {
-            if self.publish_data(event).await.is_err() {
-                self.begin_rescue();
-            }
+            self.publish_data_or_recover(event).await;
             Ok(())
         } else {
             self.publish_socket(event).await
@@ -202,11 +219,44 @@ impl Session {
         send(&self.output, event).await
     }
 
-    async fn publish_terminal(&self, data: bool, event: ControlEvent) -> Result<(), Error> {
-        if data {
-            self.publish_data(event).await
-        } else {
-            self.publish_socket(event).await
+    async fn publish_data_or_recover(&self, event: ControlEvent) {
+        if self.publish_data(event).await.is_err() {
+            self.recover_path();
+        }
+    }
+
+    async fn teardown_data(&mut self, result: Result<String, Error>) {
+        let (error, closed) = self.terminal_events(result);
+        if let Some(error) = error {
+            let _ = self.publish_data(error).await;
+        }
+        let _ = self.publish_data(closed).await;
+        self.connection.close().await;
+    }
+
+    async fn teardown_socket(&mut self, result: Result<String, Error>) {
+        let (error, closed) = self.terminal_events(result);
+        if let Some(error) = error {
+            let _ = self.publish_socket(error).await;
+        }
+        self.connection.close().await;
+        let _ = self.publish_socket(closed).await;
+    }
+
+    fn terminal_events(
+        &self,
+        result: Result<String, Error>,
+    ) -> (Option<ControlEvent>, ControlEvent) {
+        match result {
+            Ok(reason) => (None, ControlEvent::Closed(reason)),
+            Err(error) => (
+                Some(ControlEvent::error(
+                    error,
+                    false,
+                    self.connection.generation(),
+                )),
+                ControlEvent::Closed("session_failed".into()),
+            ),
         }
     }
 

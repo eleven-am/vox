@@ -62,6 +62,16 @@ impl SocketPhase {
         )
     }
 
+    pub(super) fn is_recovering(self) -> bool {
+        matches!(
+            self,
+            Self::Rescue { .. }
+                | Self::Retry { .. }
+                | Self::Restart { .. }
+                | Self::InBandRestart { .. }
+        )
+    }
+
     pub(super) fn restart(self, now: Instant) -> Option<Self> {
         let deadline = match self {
             Self::Rescue { deadline } if now < deadline => now + RESCUE_RESTART_TIMEOUT,

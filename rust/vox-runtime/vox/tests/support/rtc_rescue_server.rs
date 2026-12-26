@@ -6,7 +6,6 @@ use axum::{
     Router,
 };
 use futures_util::SinkExt;
-use isis_sdk::{testing::FakeIssuer, Caller, Credential, IssuerOptions, SubjectKind};
 use serde_json::{json, Value};
 use std::{
     env, fs,
@@ -28,19 +27,24 @@ use tokio_tungstenite::{
 };
 use tower::ServiceExt;
 use vox::{
-    access::{Access, Admission},
-    rtc::{Ice, Rtc, Settings},
+    rtc::{Ice, Rtc, Settings, SOCKET_PROTOCOL},
     Vox,
 };
+
+use super::{isis::Isis, rtc_rescue_wire::socket_frame};
 use vox_runtime::cuda::model_assets::{manifest_assets, KOKORO_MANIFEST, PARAKEET_MANIFEST};
 
-const AUDIENCE: &str = "https://vox.test";
+const RESCUE_JOIN_DEADLINE: Duration = Duration::from_secs(22);
+const JOIN_RETRY_DELAY: Duration = Duration::from_millis(100);
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+const SESSION_PATH: &str = "/v1/rtc/sessions";
+const SOCKET_PATH: &str = "/v1/socket";
 pub(super) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub(super) struct Server {
     router: Router,
     address: SocketAddr,
-    issuer: FakeIssuer,
+    isis: Isis,
     task: tokio::task::JoinHandle<()>,
     _files: tempfile::TempDir,
 }
@@ -49,16 +53,8 @@ impl Server {
     pub(super) async fn start() -> Self {
         let files = tempfile::tempdir().unwrap();
         let rtc = fixture_rtc(files.path());
-        let issuer = FakeIssuer::new().unwrap();
-        let access = Access::with_issuer(
-            issuer.issuer(IssuerOptions::new()).await.unwrap(),
-            &Admission {
-                audience: AUDIENCE.into(),
-                trusted_proxies: Vec::new(),
-            },
-        )
-        .unwrap();
-        let router = rtc.router(access).await.unwrap();
+        let isis = Isis::new().await;
+        let router = rtc.router(isis.access()).await.unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = router.clone();
@@ -66,27 +62,24 @@ impl Server {
         Self {
             router,
             address,
-            issuer,
+            isis,
             task,
             _files: files,
         }
     }
 
     fn assertion(&self, method: &str, path: &str, subject: &str) -> String {
-        let mut caller = Caller::new(subject, SubjectKind::Service, Credential::Oauth);
-        caller.scopes.push("vox:converse".into());
-        self.issuer
-            .assertion_bound_to(AUDIENCE, &caller, method, &format!("{AUDIENCE}{path}"))
-            .unwrap()
+        self.isis
+            .service_assertion(subject, "vox:converse", method, path)
     }
 
-    pub(super) async fn post(&self, path: &str, subject: &str) -> Value {
-        let assertion = self.assertion("POST", path, subject);
+    pub(super) async fn create(&self, subject: &str) -> String {
+        let assertion = self.assertion("POST", SESSION_PATH, subject);
         let response = self
             .router
             .clone()
             .oneshot(
-                Request::post(path)
+                Request::post(SESSION_PATH)
                     .header("x-isis-assertion", assertion)
                     .body(Body::empty())
                     .unwrap(),
@@ -94,32 +87,33 @@ impl Server {
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
-        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap()
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        body["session_id"].as_str().unwrap().to_owned()
     }
 
     pub(super) async fn join(&self, id: &str, subject: &str) -> Result<Socket, u64> {
-        let path = "/v1/socket";
-        let mut request = format!("ws://{}{path}", self.address)
+        let mut request = format!("ws://{}{SOCKET_PATH}", self.address)
             .into_client_request()
             .unwrap();
         request.headers_mut().insert(
             "x-isis-assertion",
-            self.assertion("GET", path, subject).parse().unwrap(),
+            self.assertion("GET", SOCKET_PATH, subject).parse().unwrap(),
         );
         request.headers_mut().insert(
             axum::http::header::SEC_WEBSOCKET_PROTOCOL,
-            "vox.v1".parse().unwrap(),
+            SOCKET_PROTOCOL.parse().unwrap(),
         );
         let (mut socket, response) = connect_async(request).await.unwrap();
         assert_eq!(
             response.headers()[axum::http::header::SEC_WEBSOCKET_PROTOCOL],
-            "vox.v1"
+            SOCKET_PROTOCOL
         );
-        socket.send(Message::Text(json!({"action":"JOIN_CHANNEL", "event":"join", "payload":{}, "requestId":"join", "channelName":format!("/rtc/{id}")}).to_string().into())).await.unwrap();
-        while let Some(frame) = timeout(Duration::from_secs(5), socket.next())
+        socket
+            .send(socket_frame(id, "JOIN_CHANNEL", "join", json!({})))
             .await
-            .unwrap()
-        {
+            .unwrap();
+        while let Some(frame) = timeout(RESPONSE_TIMEOUT, socket.next()).await.unwrap() {
             if let Message::Text(json) = frame.unwrap() {
                 let message: Value = serde_json::from_str(&json).unwrap();
                 match message["event"].as_str() {
@@ -132,6 +126,20 @@ impl Server {
             }
         }
         panic!("control socket closed before joining")
+    }
+
+    pub(super) async fn rescue(&self, id: &str, subject: &str) -> Socket {
+        timeout(RESCUE_JOIN_DEADLINE, async {
+            loop {
+                match self.join(id, subject).await {
+                    Ok(socket) => break socket,
+                    Err(409) => tokio::time::sleep(JOIN_RETRY_DELAY).await,
+                    Err(status) => panic!("the session creator was refused: {status}"),
+                }
+            }
+        })
+        .await
+        .expect("Vox never opened the rescue window")
     }
 }
 

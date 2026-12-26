@@ -65,28 +65,22 @@ impl Session {
             connection: std::mem::replace(&mut self.connection, replacement),
             browser: std::mem::replace(&mut self.browser, Browser::new()),
         });
-        if let Some(route) = &self.route {
-            route.in_band_restart();
-        }
+        self.start_replacement();
         Ok(answer)
     }
 
-    pub(super) async fn rollback_replacement(&mut self, reason: &'static str) -> Result<(), Error> {
+    /// Restores the old peer and enters socket rescue if its path cannot carry control.
+    pub(super) async fn rollback_replacement(&mut self, reason: &'static str) {
         let Some(prior) = self.previous.take() else {
-            return Ok(());
+            return;
         };
         let mut abandoned = std::mem::replace(&mut self.connection, prior.connection);
         self.browser = prior.browser;
-        if let Some(route) = &self.route {
-            route.keep_data_channel();
-            if !self.connection.is_connected() {
-                route.begin_rescue();
-            }
-        }
+        self.restore_prior_path();
         let generation = abandoned.generation();
         abandoned.close().await;
         let event = ControlEvent::error(Error::Unavailable(reason.into()), true, generation);
-        self.publish_data(event).await
+        self.publish_data_or_recover(event).await;
     }
 
     pub(super) async fn stop_previous_media(&mut self) {

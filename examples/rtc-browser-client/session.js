@@ -2,6 +2,7 @@
 
 import { CallLifecycle } from "./rtc-lifecycle.mjs";
 
+/** The current browser call, its transports, and the waiters for signaling replies. */
 export const session = {
   pc: null,
   socketControl: null,
@@ -18,5 +19,15 @@ export const session = {
   controlMessageChain: Promise.resolve(),
   answerWaiter: null,
   dataControlWaiter: null,
-  assistantSpeaking: false,
 };
+
+/** The selected data control channel, which stays on the prior peer during replacement. */
+export function controlChannel() {
+  return session.lifecycle.prior?.channel ?? session.dataChannel;
+}
+
+/** The data control channel when it can send a command. */
+export function openDataControl() {
+  const channel = controlChannel();
+  return session.lifecycle.inBand && channel?.readyState === "open" ? channel : null;
+}
