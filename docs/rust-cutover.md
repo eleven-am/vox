@@ -27,8 +27,7 @@ live state before scheduling.
    For each service and browser backend, record the working client version,
    endpoint, authentication mode, socket setup and secret references. Stage
    its previous configuration or a tested fallback to Python authentication.
-   Keep secret values out of the card. Verify that every caller can revert
-   before changing its credentials.
+   Keep secret values out of the card.
 
    For each HTTPRoute involved, set `ROUTE` from the inspection and save it
    in the private, preselected rollback directory:
@@ -67,12 +66,19 @@ live state before scheduling.
 
 ## 2. Run GPU acceptance before switching the route
 
-1. Use a Roy-approved window on the 5060 Ti. Drain client traffic.
-   If a separate GPU is unavailable, record both replica counts and run
+1. Use a Roy-approved window on the 5060 Ti. Before draining traffic,
+   rehearse client rollback against the working Python route. For each
+   caller, start an isolated copy with its proposed ISIS configuration,
+   restore the recorded Python version and settings, then restart it.
+   Verify each supported flow with a test identity, including transcription,
+   speech and a fresh RTC call through the restored browser backend.
+   Record the results. Stop before changing deployments if any flow fails.
+2. Drain client traffic. If a separate GPU is unavailable, record both
+   replica counts and run
    `kubectl -n vox scale deployment/vox-deployment deployment/vox-rust --replicas=0`.
    Wait for both deployments' GPU pods to exit and confirm available memory
    before starting each test. A previous concurrent run exhausted GPU memory.
-2. Run the three acceptance images as one-shot jobs, one at a time, requesting
+3. Run the three acceptance images as one-shot jobs, one at a time, requesting
    one NVIDIA GPU with the cluster's confirmed NVIDIA runtime class.
    Use a disposable store and retain logs.
 
@@ -82,7 +88,7 @@ live state before scheduling.
    | `voice-test` | Use its default command. Mount two test voice references read-only and set `VOX_VOICE_TEST_REFERENCE_A` and `VOX_VOICE_TEST_REFERENCE_B` to those paths. |
    | `live-grpc-test` | Stage an isolated writable `/assets` volume with the image's `stage` argument. Then run the same digest with `args: ["run"]` and the staged volume mounted at `/assets`. |
 
-3. Start only the staged candidate on the test route. Run
+4. Start only the staged candidate on the test route. Run
    `kubectl -n vox apply -f "$RUST_TEST_DEPLOYMENT_MANIFEST"` with one replica,
    then `kubectl -n vox rollout status deployment/vox-rust --timeout=10m` and verify
    `/readyz`. Through ISIS, run the
@@ -99,10 +105,11 @@ live state before scheduling.
    ends the call. A new session or an unprotected socket fails this check.
    Verify saved voices by playback, exercise interruptions and
    mixed load, and record latency and peak GPU memory.
-4. Present the results and any parity exceptions to Roy. An incomplete
+5. Present the results and any parity exceptions to Roy. An incomplete
    GPU run, broken user flow, or unaccepted behavior difference holds cutover.
-   Restore the Python replicas and original routes if the window closes
-   before approval to proceed.
+   If acceptance fails or the window closes without approval, follow the
+   [full rollback procedure](#4-roll-back), including client restoration,
+   before reopening traffic.
 
 ## 3. Switch and verify
 
@@ -115,7 +122,10 @@ live state before scheduling.
    service, with `kubectl -n vox apply -f "$RUST_ROUTE_MANIFESTS"`.
    Check the route conditions for `Accepted` and `ResolvedRefs`.
    Keep the Python deployment at zero replicas during the GPU cutover.
-3. Repeat the authenticated upload, speech, model and voice list, and RTC
+3. Activate the tested client and backend versions with the stable endpoint,
+   ISIS credential references and socket-token exchange. Restart callers
+   that read credentials at startup.
+4. Repeat the authenticated upload, speech, model and voice list, and RTC
    call on the stable hostname. Monitor response errors, readiness,
    model worker restarts, and CUDA OOM during the agreed watch window.
 
