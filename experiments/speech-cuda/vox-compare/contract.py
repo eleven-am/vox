@@ -14,7 +14,9 @@ from transcript import words
 
 
 RECORDING_MODEL = "parakeet-stt:tdt-0.6b-v3"
-EXPECTED_MODELS = {RECORDING_MODEL: "stt", "kokoro-tts:v1.0": "tts"}
+KOKORO_MODEL = "kokoro-tts:v1.0"
+CHATTERBOX_MODEL = "chatterbox-tts-turbo:0.1.7"
+EXPECTED_MODELS = {RECORDING_MODEL: "stt", KOKORO_MODEL: "tts"}
 MODEL_FIELDS = ("name", "type", "format", "architecture", "size_bytes", "description")
 VOICE_FIELDS = ("id", "name", "language", "gender", "description", "is_cloned")
 SPEECH_TEXT = "This is the Vox compatibility check."
@@ -45,7 +47,7 @@ def request(connection, method, route, payload=None, headers=None, capture_limit
     return response.status, response.headers, bytes(captured)
 
 
-def model_discovery(rows):
+def model_discovery(rows, *, chatterbox=False):
     observed = {}
     text_fields = ("name", "type", "format", "architecture", "description")
     for row in rows:
@@ -58,9 +60,10 @@ def model_discovery(rows):
         if not name or name in observed or type(size) is not int or size < 0:
             raise ValueError("Invalid or duplicated model discovery entry")
         observed[name] = row["type"]
-    required = {name: observed.get(name) for name in EXPECTED_MODELS}
-    if required != EXPECTED_MODELS:
-        mismatches = sorted(name for name, kind in required.items() if kind != EXPECTED_MODELS[name])
+    expected = EXPECTED_MODELS | ({CHATTERBOX_MODEL: "tts"} if chatterbox else {})
+    required = {name: observed.get(name) for name in expected}
+    if required != expected:
+        mismatches = sorted(name for name, kind in required.items() if kind != expected[name])
         raise ValueError(f"Missing model or wrong model type: {mismatches}")
     return required
 
@@ -105,7 +108,25 @@ def wav_observation(audio):
     }
 
 
-def observe_http(host, port, fixture, *, tls=False, api_key=None):
+def http_speech(send, *, model, voice=None, response_format=None):
+    payload = {"input": SPEECH_TEXT, "model": model}
+    if voice is not None:
+        payload["voice"] = voice
+    if response_format is not None:
+        payload["response_format"] = response_format
+    status, headers, audio = send(
+        "POST", "/v1/audio/speech", json.dumps(payload),
+        {"Content-Type": "application/json"}, capture_limit=64 * 1024,
+    )
+    if status != 200:
+        raise ValueError(f"HTTP {model} {response_format or 'default'} speech failed with {status}")
+    return {
+        "content_type": headers.get_content_type(),
+        "attachment": headers.get("Content-Disposition"),
+    }, audio
+
+
+def observe_http(host, port, fixture, *, tls=False, api_key=None, chatterbox=False):
     if api_key and not tls:
         raise ValueError("An API key requires TLS")
     connection_type = http.client.HTTPSConnection if tls else http.client.HTTPConnection
@@ -119,45 +140,31 @@ def observe_http(host, port, fixture, *, tls=False, api_key=None):
         status, _, body = send("GET", "/v1/models")
         if status != 200:
             raise ValueError(f"HTTP model discovery failed with {status}")
-        models = model_discovery(json.loads(body)["models"])
+        models = model_discovery(json.loads(body)["models"], chatterbox=chatterbox)
         status, _, body = send("GET", "/v1/audio/voices?model=kokoro-tts%3Av1.0")
         if status != 200:
             raise ValueError(f"HTTP filtered voice discovery failed with {status}")
         voice = preset_discovery(json.loads(body)["voices"])
-        status, headers, audio = send(
-            "POST",
-            "/v1/audio/speech",
-            json.dumps({"input": SPEECH_TEXT, "model": "kokoro-tts:v1.0", "voice": "af_heart"}),
-            {"Content-Type": "application/json"},
-            capture_limit=64 * 1024,
-        )
-        if status != 200:
-            raise ValueError(f"HTTP speech failed with {status}")
-        speech = {
-            "content_type": headers.get_content_type(),
-            "attachment": headers.get("Content-Disposition"),
-            **wav_observation(audio),
-        }
-        status, headers, mp3 = send(
-            "POST",
-            "/v1/audio/speech",
-            json.dumps({
-                "input": SPEECH_TEXT,
-                "model": "kokoro-tts:v1.0",
-                "voice": "af_heart",
-                "response_format": "mp3",
-            }),
-            {"Content-Type": "application/json"},
-            capture_limit=64 * 1024,
-        )
-        if status != 200 or not (mp3.startswith(b"ID3") or mp3.startswith(b"\xff")):
-            raise ValueError(f"Article MP3 synthesis failed with {status}")
+        wav, audio = http_speech(send, model=KOKORO_MODEL, voice="af_heart")
+        speech = wav | wav_observation(audio)
+        article, mp3 = http_speech(send, model=KOKORO_MODEL, voice="af_heart", response_format="mp3")
+        if article["content_type"] != "audio/mpeg" or not mp3.startswith((b"ID3", b"\xff")):
+            raise ValueError("Article speech did not return MP3")
+        raw, pcm = http_speech(send, model=KOKORO_MODEL, voice="af_heart", response_format="pcm")
+        if raw["content_type"] != "audio/l16" or len(pcm) % 2 or not any(pcm):
+            raise ValueError("Speech did not return non-silent PCM16")
+        extra = {}
+        if chatterbox:
+            headers, audio = http_speech(send, model=CHATTERBOX_MODEL)
+            extra["chatterbox_speech"] = headers | wav_observation(audio)
         return {
             "probes": probes,
             "models": models,
             "filtered_voice": voice,
             "speech": speech,
-            "article_speech": {"content_type": headers.get_content_type()},
+            "article_speech": article,
+            "raw_speech": raw,
+            **extra,
             **({"recording": observe_recordings(connection, fixture, api_key=api_key)} if fixture else {}),
         }
     finally:
@@ -402,7 +409,23 @@ def grpc_recording_observation(response, expected_words):
     }
 
 
-def observe_grpc(address, fixture=None, *, tls=False, api_key=None):
+def grpc_speech(synthesis, wire, model, voice=""):
+    audio = synthesis.Synthesize(wire.SynthesizeRequest(model=model, voice=voice, input=SPEECH_TEXT), timeout=30)
+    rates = set()
+    non_silent = False
+    final = False
+    for chunk in audio:
+        if final or len(chunk.audio) % 4:
+            raise ValueError("Invalid gRPC audio frame or audio after final")
+        rates.add(chunk.sample_rate)
+        non_silent |= any(chunk.audio)
+        final = chunk.is_final
+    if not non_silent or not final or len(rates) != 1 or 0 in rates:
+        raise ValueError("gRPC synthesis did not complete as a non-silent float32 stream")
+    return {"sample_rate": rates.pop(), "final": final}
+
+
+def observe_grpc(address, fixture=None, *, tls=False, api_key=None, chatterbox=False):
     import grpc
 
     from vox.grpc import vox_pb2 as wire
@@ -422,22 +445,9 @@ def observe_grpc(address, fixture=None, *, tls=False, api_key=None):
         health = services.HealthServiceStub(channel).Health(wire.HealthRequest(), timeout=10)
         models = services.ModelServiceStub(channel).List(wire.ListModelsRequest(), timeout=10)
         synthesis = services.SynthesisServiceStub(channel)
-        voices = synthesis.ListVoices(wire.ListVoicesRequest(model="kokoro-tts:v1.0"), timeout=30)
-        audio = synthesis.Synthesize(
-            wire.SynthesizeRequest(model="kokoro-tts:v1.0", voice="af_heart", input=SPEECH_TEXT),
-            timeout=30,
-        )
-        rates = set()
-        samples = 0
-        final = False
-        for chunk in audio:
-            if final or len(chunk.audio) % 4:
-                raise ValueError("Invalid gRPC audio frame or audio after final")
-            rates.add(chunk.sample_rate)
-            samples += len(chunk.audio) // 4
-            final = chunk.is_final
-        if not samples or not final or len(rates) != 1:
-            raise ValueError("gRPC synthesis did not complete as a float32 stream")
+        voices = synthesis.ListVoices(wire.ListVoicesRequest(model=KOKORO_MODEL), timeout=30)
+        speech = grpc_speech(synthesis, wire, KOKORO_MODEL, "af_heart")
+        extra = {"chatterbox_speech": grpc_speech(synthesis, wire, CHATTERBOX_MODEL)} if chatterbox else {}
         model_rows = [{field: getattr(row, field) for field in MODEL_FIELDS} for row in models.models]
         voice_rows = [
             {field: getattr(row, field) for field in (*VOICE_FIELDS, "model")}
@@ -456,9 +466,10 @@ def observe_grpc(address, fixture=None, *, tls=False, api_key=None):
             recording["recording"] = grpc_recording_observation(response, fixture.expected_words)
         return {
             "health": health.status,
-            "models": model_discovery(model_rows),
+            "models": model_discovery(model_rows, chatterbox=chatterbox),
             "filtered_voice": preset_discovery(voice_rows, grpc=True),
-            "speech": {"sample_rate": rates.pop(), "final": final},
+            "speech": speech,
+            **extra,
             **recording,
         }
 
@@ -483,6 +494,7 @@ def main():
     capture.add_argument("--http-port", type=int, default=11435)
     capture.add_argument("--grpc-port", type=int, default=9090)
     capture.add_argument("--tls", action="store_true", help="Use HTTPS and gRPC over TLS")
+    capture.add_argument("--chatterbox", action="store_true", help="Require Chatterbox discovery and default synthesis")
     capture.add_argument("--fixture", type=Path)
     capture.add_argument("--reference", type=Path, help="UTF-8 expected transcript for the public fixture")
     compare = subcommands.add_parser("compare")
@@ -501,9 +513,10 @@ def main():
         if args.fixture:
             filename, audio = load_recording_fixture(args.fixture)
             fixture = RecordingFixture(filename, audio, load_reference(args.reference))
+        options = {"tls": args.tls, "api_key": api_key, "chatterbox": args.chatterbox}
         print(json.dumps({
-            "http": observe_http(args.host, args.http_port, fixture, tls=args.tls, api_key=api_key),
-            "grpc": observe_grpc(f"{args.host}:{args.grpc_port}", fixture, tls=args.tls, api_key=api_key),
+            "http": observe_http(args.host, args.http_port, fixture, **options),
+            "grpc": observe_grpc(f"{args.host}:{args.grpc_port}", fixture, **options),
         }, sort_keys=True))
         return 0
     python, rust = (json.loads(path.read_text()) for path in (args.python, args.rust))

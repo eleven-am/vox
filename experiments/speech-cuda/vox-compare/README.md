@@ -36,8 +36,11 @@ or explicit isolated ports. Save each run's JSON on the operator side, then run
 `contract compare python.json rust.json`. This checks liveness and readiness
 shapes, the required model IDs and types, Ferret-style filtered voice
 discovery (including the omitted model field on both transports),
-Readable-style article MP3, the HTTP WAV default, and gRPC audio framing
-without recording the speech payload. Pass `--fixture` with the same public
+Readable-style article MP3, the HTTP WAV default, raw PCM16, and gRPC audio
+framing. Add `--chatterbox` to both captures when each server has
+`chatterbox-tts-turbo:0.1.7` available with its default voice. The probe then
+checks model discovery and synthesis over HTTP and gRPC. Reports omit the
+speech payload. Pass `--fixture` with the same public
 recording, with `--reference expected.txt` pointing to its independently
 verified UTF-8 transcript, on both runs. The probe sends the same bytes over
 HTTP (text, verbose JSON with word and segment timings, and JSON with speech

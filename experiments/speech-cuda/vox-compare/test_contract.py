@@ -3,6 +3,7 @@ import json
 import struct
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 from unittest.mock import Mock, mock_open, patch
@@ -67,6 +68,53 @@ def verbose_recording():
 
 
 class ContractTest(unittest.TestCase):
+    def test_http_probe_checks_pcm_and_optional_chatterbox_synthesis(self):
+        def encoded(content_type, filename, data):
+            headers = Message()
+            headers["Content-Type"] = content_type
+            headers["Content-Disposition"] = f"attachment; filename={filename}"
+            return 200, headers, data
+
+        model_rows = [
+            dict(name=name, type=kind, format="onnx", architecture=name, size_bytes=1, description="")
+            for name, kind in (
+                ("parakeet-stt:tdt-0.6b-v3", "stt"),
+                ("kokoro-tts:v1.0", "tts"),
+                ("chatterbox-tts-turbo:0.1.7", "tts"),
+            )
+        ]
+        voice_rows = [{
+            "id": "af_heart",
+            "name": "Heart",
+            "language": "en",
+            "gender": None,
+            "description": None,
+            "is_cloned": False,
+        }]
+        pcm = struct.pack("<h", 64)
+        wav = (
+            b"RIFF" + b"\xff" * 4 + b"WAVEfmt "
+            + struct.pack("<IHHIIHH", 16, 1, 1, 24_000, 48_000, 2, 16)
+            + b"data" + b"\xff" * 4 + pcm
+        )
+        with patch("contract.http.client.HTTPConnection"), patch("contract.request") as request:
+            request.side_effect = [(200, {}, b'{"status":"ok"}')] * 4 + [
+                (200, {}, json.dumps({"models": model_rows}).encode()),
+                (200, {}, json.dumps({"voices": voice_rows}).encode()),
+                encoded("audio/wav", "speech.wav", wav),
+                encoded("audio/mpeg", "speech.mp3", b"\xff\xfb"),
+                encoded("audio/L16", "speech.pcm", pcm),
+                encoded("audio/wav", "speech.wav", wav),
+            ]
+            result = observe_http("vox.test", 11435, None, chatterbox=True)
+        self.assertEqual(result["raw_speech"], {
+            "content_type": "audio/l16", "attachment": "attachment; filename=speech.pcm",
+        })
+        self.assertEqual(result["chatterbox_speech"]["sample_rate"], 24_000)
+        self.assertEqual(json.loads(request.call_args_list[-1].args[3]), {
+            "input": "This is the Vox compatibility check.", "model": "chatterbox-tts-turbo:0.1.7",
+        })
+
     def test_https_probe_sends_key_in_header_and_keeps_multipart_headers(self):
         response = Mock(status=200, headers=Mock())
         response.read.return_value = b""
@@ -268,11 +316,15 @@ class ContractTest(unittest.TestCase):
         models.List.return_value = wire.ListModelsResponse(models=[
             wire.ModelInfo(name="parakeet-stt:tdt-0.6b-v3", type="stt"),
             wire.ModelInfo(name="kokoro-tts:v1.0", type="tts"),
+            wire.ModelInfo(name="chatterbox-tts-turbo:0.1.7", type="tts"),
         ])
         synthesis = Mock(spec=services.SynthesisServiceServicer)
         synthesis.ListVoices.return_value = wire.ListVoicesResponse(voices=[wire.VoiceInfo(id="af_heart", name="Heart")])
 
-        def synthesize(_request, _context):
+        synthesis_models = []
+
+        def synthesize(request, _context):
+            synthesis_models.append((request.model, request.voice))
             yield wire.AudioChunk(audio=struct.pack("<f", 0.1), sample_rate=24000, is_final=True)
 
         synthesis.Synthesize = synthesize
@@ -288,7 +340,7 @@ class ContractTest(unittest.TestCase):
             port = server.add_insecure_port("127.0.0.1:0")
             server.start()
             try:
-                result = observe_grpc(f"127.0.0.1:{port}", fixture)
+                result = observe_grpc(f"127.0.0.1:{port}", fixture, chatterbox=True)
             finally:
                 self.assertTrue(server.stop(grace=None).wait(timeout=5))
 
@@ -300,6 +352,8 @@ class ContractTest(unittest.TestCase):
         ))
         self.assertTrue(result["recording"]["matches_reference"])
         self.assertNotIn("public-fixture-audio", json.dumps(result))
+        self.assertEqual(synthesis_models, [("kokoro-tts:v1.0", "af_heart"), ("chatterbox-tts-turbo:0.1.7", "")])
+        self.assertEqual(result["chatterbox_speech"], {"sample_rate": 24000, "final": True})
 
     def test_wire_probe_cannot_accept_a_successful_wrong_http_transcript(self):
         requests = []
