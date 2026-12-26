@@ -1,9 +1,15 @@
 # Kubernetes cutover card for Roy
 
-**Status** Awaiting approval for a separate maintenance window. The
-retirement branch changes source code only. The December 26 cluster record
-showed Python v0.2.137 on `vox-deployment` and an earlier Rust build on
-`vox-rust` in namespace `vox`. Confirm the live state before scheduling.
+**Status** Cutover is on hold for the approved ISIS access work, including
+the ISIS release that issues one-time WebSocket tokens and the client
+updates that use them. The image from `c46a4cf` is for local testing.
+Revalidate the runtime settings and client steps below on the final
+combined commit, then send homelab its tag, digests, commit, and settings.
+Schedule GPU acceptance with Roy before changing the production route.
+
+The December 26 cluster record showed Python v0.2.137 on `vox-deployment`
+and an earlier Rust build on `vox-rust` in namespace `vox`. Confirm the
+live state before scheduling.
 
 ## 1. Stage the candidate and a rollback
 
