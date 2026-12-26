@@ -10,16 +10,17 @@ use super::Environment;
 /// servers and their credentials, and the negotiation trace switch.
 ///
 /// URL lists are comma-separated. TURN credentials are signed with
-/// `VOX_RTC_TURN_SECRET` and live for `VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS`
-/// (default an hour) or until the caller's session ends. Fails for an
-/// unparsable bind address, a TTL that is not a positive integer, TURN URLs
-/// without a secret, or the retired static `VOX_RTC_TURN_USERNAME` and
-/// `VOX_RTC_TURN_CREDENTIAL`.
+/// `VOX_RTC_TURN_SECRET` and live for 24 hours. Fails for an unparsable bind
+/// address, TURN URLs without a secret, or retired TURN settings.
 pub(super) fn settings(environment: &Environment) -> io::Result<Settings> {
     environment
         .reject_retired(
-            &["VOX_RTC_TURN_USERNAME", "VOX_RTC_TURN_CREDENTIAL"],
-            "Vox signs each caller's TURN credential with VOX_RTC_TURN_SECRET",
+            &[
+                "VOX_RTC_TURN_USERNAME",
+                "VOX_RTC_TURN_CREDENTIAL",
+                "VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS",
+            ],
+            "Vox signs each caller's 24-hour TURN credential with VOX_RTC_TURN_SECRET",
         )
         .map_err(io::Error::other)?;
     let udp = environment
@@ -35,17 +36,7 @@ pub(super) fn settings(environment: &Environment) -> io::Result<Settings> {
 }
 
 fn ice(environment: &Environment) -> io::Result<Ice> {
-    let auth = nonempty(environment, "VOX_RTC_TURN_SECRET")
-        .map(|secret| {
-            let ttl = nonempty(environment, "VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS")
-                .unwrap_or_else(|| "3600".into())
-                .parse::<u64>()
-                .ok()
-                .filter(|ttl| *ttl > 0)
-                .ok_or_else(|| io::Error::other("Invalid TURN credential TTL"))?;
-            Ok::<_, io::Error>(TurnAuth { secret, ttl })
-        })
-        .transpose()?;
+    let auth = nonempty(environment, "VOX_RTC_TURN_SECRET").map(|secret| TurnAuth { secret });
     let ice = Ice {
         stun: url_list(environment, "VOX_RTC_STUN_URLS").unwrap_or_default(),
         turn: url_list(environment, "VOX_RTC_TURN_URLS").unwrap_or_default(),
@@ -103,23 +94,27 @@ mod tests {
         assert_eq!(settings.ice.server_turn, Some(Vec::new()));
         assert!(matches!(
             settings.ice.auth,
-            Some(TurnAuth { ref secret, .. }) if secret == "secret"
+            Some(TurnAuth { ref secret }) if secret == "secret"
         ));
         assert!(settings.trace_negotiation);
     }
 
     #[test]
-    fn the_retired_static_turn_credentials_are_refused() {
-        for name in ["VOX_RTC_TURN_USERNAME", "VOX_RTC_TURN_CREDENTIAL"] {
+    fn the_retired_turn_settings_are_refused() {
+        for name in [
+            "VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS",
+            "VOX_RTC_TURN_USERNAME",
+            "VOX_RTC_TURN_CREDENTIAL",
+        ] {
             let error = settings(&Environment::from_pairs([
                 (name, "static"),
                 ("VOX_RTC_TURN_SECRET", "s"),
             ]))
             .err()
-            .unwrap();
+            .unwrap_or_else(|| panic!("{name} must be refused"));
             assert_eq!(
                 error.to_string(),
-                format!("{name} is retired; Vox signs each caller's TURN credential with VOX_RTC_TURN_SECRET")
+                format!("{name} is retired; Vox signs each caller's 24-hour TURN credential with VOX_RTC_TURN_SECRET")
             );
         }
         assert!(settings(&Environment::from_pairs([("VOX_RTC_TURN_USERNAME", " ")])).is_ok());
@@ -142,18 +137,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_secrets_need_a_positive_ttl_and_binds_must_parse() {
-        let shared = settings(&Environment::from_pairs([("VOX_RTC_TURN_SECRET", "s")])).unwrap();
-        assert!(matches!(shared.ice.auth, Some(TurnAuth { ttl: 3600, .. })));
-        for ttl in ["0", "soon"] {
-            let error = settings(&Environment::from_pairs([
-                ("VOX_RTC_TURN_SECRET", "s"),
-                ("VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS", ttl),
-            ]))
-            .err()
-            .unwrap();
-            assert_eq!(error.to_string(), "Invalid TURN credential TTL");
-        }
+    fn the_bind_address_must_parse() {
         let error = settings(&Environment::from_pairs([("VOX_RTC_UDP_BIND", "nowhere")]))
             .err()
             .unwrap();

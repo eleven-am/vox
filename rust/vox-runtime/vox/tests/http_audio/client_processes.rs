@@ -35,12 +35,16 @@ pub(crate) async fn sdk_transcribe(
 import sys
 from openai import OpenAI
 
-client = OpenAI(base_url=sys.argv[1], api_key="isis", default_headers={"x-isis-assertion": sys.argv[2]}, timeout=180, max_retries=0)
+import json
+assertions = iter(json.loads(sys.argv[2]))
+client = OpenAI(base_url=sys.argv[1], api_key="isis", timeout=180, max_retries=0)
+def headers():
+    return {"x-isis-assertion": next(assertions)}
 with open(sys.argv[3], "rb") as audio:
-    result = client.audio.transcriptions.create(file=audio, model="parakeet-stt:tdt-0.6b-v3")
+    result = client.audio.transcriptions.create(file=audio, model="parakeet-stt:tdt-0.6b-v3", extra_headers=headers())
 with open(sys.argv[3], "rb") as audio:
     verbose = client.audio.transcriptions.create(
-        file=audio, model="parakeet-stt:tdt-0.6b-v3", language="en",
+        file=audio, model="parakeet-stt:tdt-0.6b-v3", language="en", extra_headers=headers(),
         response_format="verbose_json", timestamp_granularities=["word", "segment"], temperature=0.3,
     )
 assert verbose.text == result.text and verbose.language == "en"
@@ -57,7 +61,7 @@ else:
 print(result.model_dump_json(exclude_unset=True))
 "#,
             &sdk_url,
-            &isis::assertion(),
+            &isis::assertions([("POST", "/v1/audio/transcriptions"); 2]),
         ])
         .arg(recording)
         .arg(if with_annotation { "annotation" } else { "no-annotation" })

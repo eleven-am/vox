@@ -3,14 +3,14 @@
   "info": {
     "title": "Vox",
     "version": "0.1.0",
-    "description": "Rust Vox HTTP API. Every route except the health probes requires an ISIS identity holding the scope of the operation, unless the server runs open on a loopback address. Voice storage requires ISIS. Bundled models vary by deployment. WebSocket protocols are listed separately in x-websocket-paths."
+    "description": "Rust Vox HTTP API. Health probes are open. Other routes require one of the Vox scopes listed in x-isis-scopes or a socket ticket, unless the server runs open on a loopback address. Any of the four Vox scopes may fetch this document. Voice storage requires ISIS. Bundled models vary by deployment. WebSocket protocols are listed separately in x-websocket-paths."
   },
   "security": [{"isis": []}],
   "x-websocket-paths": {
-    "/v1/socket": "PondSocket signaling and conversation control; open it with the ticket query parameter set to the socket_ticket returned by POST /v1/rtc/sessions or POST /v1/socket/tickets",
-    "/v1/audio/stream": "Realtime PCM16 transcription",
-    "/v1/audio/transcriptions/stream": "Long-form recording upload and transcription",
-    "/v1/audio/speech/stream": "Long-form speech synthesis"
+    "/v1/socket": "PondSocket signaling and conversation control; open it with the ticket query parameter set to the socket_ticket returned by POST /v1/rtc/sessions or POST /v1/socket/tickets using vox:converse",
+    "/v1/audio/stream": "Realtime PCM16 transcription (vox:transcribe)",
+    "/v1/audio/transcriptions/stream": "Long-form recording upload and transcription (vox:transcribe)",
+    "/v1/audio/speech/stream": "Long-form speech synthesis (vox:speak)"
   },
   "paths": {
     "/health": {"get": {"operationId": "health", "security": [], "responses": {"200": {"$ref": "#/components/responses/Health"}}}},
@@ -29,6 +29,7 @@
     }},
     "/v1/audio/transcriptions": {"post": {
       "operationId": "createTranscription",
+      "x-isis-scopes": ["vox:transcribe"],
       "summary": "Transcribe an audio recording",
       "requestBody": {"required": true, "content": {"multipart/form-data": {"schema": {"$ref": "#/components/schemas/RecordingUpload"}}}},
       "responses": {
@@ -42,6 +43,7 @@
     }},
     "/v1/audio/speech": {"post": {
       "operationId": "createSpeech",
+      "x-isis-scopes": ["vox:speak"],
       "summary": "Generate audio from text",
       "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SpeechRequest"}}}},
       "responses": {
@@ -59,6 +61,7 @@
     "/v1/audio/voices": {
       "get": {
         "operationId": "listVoices",
+        "x-isis-scopes": ["vox:speak"],
         "parameters": [{"in": "query", "name": "model", "schema": {"type": "string"}}],
         "responses": {"200": {"description": "Available voices", "content": {"application/json": {"schema": {
           "type": "object", "required": ["voices"], "properties": {"voices": {"type": "array", "items": {"$ref": "#/components/schemas/Voice"}}}
@@ -66,6 +69,7 @@
       },
       "post": {
         "operationId": "createVoice",
+        "x-isis-scopes": ["vox:admin"],
         "description": "Requires configured voice storage.",
         "requestBody": {"required": true, "content": {"multipart/form-data": {"schema": {
           "type": "object", "required": ["name", "audio_sample"],
@@ -84,6 +88,7 @@
       "parameters": [{"$ref": "#/components/parameters/VoiceId"}],
       "delete": {
         "operationId": "deleteVoice",
+        "x-isis-scopes": ["vox:admin"],
         "responses": {"200": {"description": "Deleted voice", "content": {"application/json": {"schema": {
           "type": "object", "required": ["id", "deleted"], "properties": {"id": {"type": "string"}, "deleted": {"const": true}}
         }}}}, "default": {"$ref": "#/components/responses/Error"}}
@@ -93,11 +98,13 @@
       "parameters": [{"$ref": "#/components/parameters/VoiceId"}],
       "get": {
         "operationId": "getVoiceReference",
+        "x-isis-scopes": ["vox:admin"],
         "responses": {"200": {"description": "Private reference WAV", "content": {"audio/wav": {"schema": {"$ref": "#/components/schemas/Binary"}}}}, "default": {"$ref": "#/components/responses/Error"}}
       }
     },
     "/v1/models": {"get": {
       "operationId": "listModels",
+      "x-isis-scopes": ["vox:transcribe", "vox:speak", "vox:converse", "vox:admin"],
       "responses": {"200": {"description": "Configured models", "content": {"application/json": {"schema": {
         "type": "object", "required": ["models"], "properties": {"models": {"type": "array", "items": {"$ref": "#/components/schemas/Model"}}}
       }}}}, "default": {"$ref": "#/components/responses/Error"}}
@@ -106,16 +113,19 @@
       "parameters": [{"$ref": "#/components/parameters/ModelName"}],
       "get": {
         "operationId": "showModel",
+        "x-isis-scopes": ["vox:transcribe", "vox:speak", "vox:converse", "vox:admin"],
         "responses": {"200": {"description": "Model and installed assets", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ModelDetail"}}}}, "default": {"$ref": "#/components/responses/Error"}}
       },
       "delete": {
         "operationId": "deleteModel",
+        "x-isis-scopes": ["vox:admin"],
         "description": "Bundled models cannot be deleted.",
         "responses": {"409": {"$ref": "#/components/responses/Error"}, "default": {"$ref": "#/components/responses/Error"}}
       }
     },
     "/v1/models/pull": {"post": {
       "operationId": "pullModel",
+      "x-isis-scopes": ["vox:admin"],
       "description": "Bundled deployments do not install models at request time.",
       "requestBody": {"required": true, "content": {"application/json": {"schema": {
         "type": "object", "required": ["name"], "properties": {"name": {"type": "string"}, "variant": {"type": "string", "description": "Accepted for compatibility; no model is installed."}}
@@ -124,12 +134,14 @@
     }},
     "/v1/models/loaded": {"get": {
       "operationId": "listLoadedModels",
+      "x-isis-scopes": ["vox:transcribe", "vox:speak", "vox:converse", "vox:admin"],
       "responses": {"200": {"description": "Currently resident workers", "content": {"application/json": {"schema": {
         "type": "object", "required": ["models"], "properties": {"models": {"type": "array", "items": {"$ref": "#/components/schemas/LoadedModel"}}}
       }}}}, "default": {"$ref": "#/components/responses/Error"}}
     }},
     "/v1/models/unload_idle": {"post": {
       "operationId": "unloadIdleModels",
+      "x-isis-scopes": ["vox:admin"],
       "description": "Idle Chatterbox can be unloaded. Parakeet and Kokoro stay warm.",
       "responses": {"200": {"description": "Models unloaded and resulting memory snapshot", "content": {"application/json": {"schema": {
         "type": "object", "required": ["unloaded", "memory"], "properties": {
@@ -139,7 +151,7 @@
     }},
     "/v1/models/{name}/trim": {
       "parameters": [{"$ref": "#/components/parameters/ModelName"}],
-      "post": {"operationId": "trimModel", "description": "A nonresident bundled model is already a no-op. Resident Rust workers do not expose cache trimming. Unknown models return 404.", "responses": {
+      "post": {"operationId": "trimModel", "x-isis-scopes": ["vox:admin"], "description": "A nonresident bundled model is already a no-op. Resident Rust workers do not expose cache trimming. Unknown models return 404.", "responses": {
         "200": {"description": "No resident worker needed trimming", "content": {"application/json": {"schema": {
           "type": "object", "required": ["status"], "properties": {"status": {"const": "success"}}
         }}}},
@@ -148,10 +160,12 @@
     },
     "/v1/system/memory": {"get": {
       "operationId": "getMemory",
+      "x-isis-scopes": ["vox:transcribe", "vox:speak", "vox:converse", "vox:admin"],
       "responses": {"200": {"description": "Process memory and GPU headroom", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Memory"}}}}, "default": {"$ref": "#/components/responses/Error"}}
     }},
     "/v1/system/trim": {"post": {
       "operationId": "trimSystem",
+      "x-isis-scopes": ["vox:admin"],
       "description": "Trims eligible idle models without unloading weights. No bundled Rust worker currently supports this, so trimmed is empty.",
       "requestBody": {"required": true, "content": {"application/json": {"schema": {
         "type": "object", "properties": {"min_idle_seconds": {"type": "integer", "default": 0}}
@@ -168,7 +182,8 @@
     }},
     "/v1/rtc/sessions": {"post": {
       "operationId": "createRtcSession",
-      "description": "Create a session to attach through PondSocket. This request alone does not start media.",
+      "x-isis-scopes": ["vox:converse"],
+      "description": "Create a session to attach through PondSocket. TURN credentials, when configured, last 24 hours from issuance. This request alone does not start media.",
       "requestBody": {"content": {"application/json": {"schema": {
         "type": "object", "properties": {"browser_events": {"type": ["boolean", "null"]}}
       }}}},
@@ -176,6 +191,7 @@
     }},
     "/v1/socket/tickets": {"post": {
       "operationId": "createSocketTicket",
+      "x-isis-scopes": ["vox:converse"],
       "description": "Issue a single-use ticket that opens /v1/socket for this caller, without creating an RTC session. PCM conversations use it to join /conversation/{session_id}.",
       "responses": {
         "200": {"description": "Socket ticket", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SocketTicket"}}}},

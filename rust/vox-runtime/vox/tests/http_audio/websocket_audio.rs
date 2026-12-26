@@ -20,26 +20,28 @@ try:
 except InvalidStatus as error:
     assert error.response.status_code == 401, error.response.status_code
 
-headers = {"x-isis-assertion": sys.argv[2]}
+assertions = iter(json.loads(sys.argv[2]))
+def headers():
+    return {"x-isis-assertion": next(assertions)}
 for model, message in (("kokoro:v2", "Model is not installed"), ("parakeet", "Requested model is not a TTS model")):
-    with connect(url, additional_headers=headers, open_timeout=10) as socket:
+    with connect(url, additional_headers=headers(), open_timeout=10) as socket:
         socket.send(json.dumps({"type":"config", "model":model}))
         assert json.loads(socket.recv(timeout=10)) == {"type":"error", "message":message}
 config = '{"type":"config","voice":"af_heart"}'
 with ExitStack() as active:
     sessions = []
     for _ in range(4):
-        socket = active.enter_context(connect(url, additional_headers=headers, open_timeout=10))
+        socket = active.enter_context(connect(url, additional_headers=headers(), open_timeout=10))
         socket.send(config)
         assert json.loads(socket.recv(timeout=10))["type"] == "ready"
         sessions.append(socket)
-    with connect(url, additional_headers=headers, open_timeout=10) as socket:
+    with connect(url, additional_headers=headers(), open_timeout=10) as socket:
         socket.send(config)
         assert json.loads(socket.recv(timeout=10))["type"] == "error"
     sessions[0].close()
     deadline = time.monotonic() + 5
     while True:
-        with connect(url, additional_headers=headers, open_timeout=10) as socket:
+        with connect(url, additional_headers=headers(), open_timeout=10) as socket:
             socket.send(config)
             event = json.loads(socket.recv(timeout=10))
             if event["type"] == "ready":
@@ -48,7 +50,7 @@ with ExitStack() as active:
         time.sleep(0.05)
 
 for codec in ("pcm16", "opus", "mp3"):
-    with connect(url, additional_headers=headers, open_timeout=10) as socket:
+    with connect(url, additional_headers=headers(), open_timeout=10) as socket:
         socket.send(json.dumps({"type":"config", "voice":"af_heart", "chunk_chars":28, "response_format":codec}))
         ready = json.loads(socket.recv(timeout=10))
         assert ready == {"type":"ready", "model":"kokoro-tts:v1.0", "voice":"af_heart", "chunk_chars":28, "response_format":codec}, ready
@@ -95,7 +97,7 @@ for codec in ("pcm16", "opus", "mp3"):
             assert closed.rcvd is not None and closed.rcvd.code == 1000, closed
             decoded = subprocess.run(["ffmpeg", "-v", "error", "-i", "pipe:0", "-f", "s16le", "pipe:1"], input=audio, capture_output=True, check=True)
             assert len(decoded.stdout) >= event["audio_duration_ms"] * 48
-"#, base_url, &isis::assertion()]).kill_on_drop(true).output().await.unwrap();
+"#, base_url, &isis::assertions([("GET", "/v1/audio/speech/stream"); 128])]).kill_on_drop(true).output().await.unwrap();
     assert!(
         output.status.success(),
         "Speech WebSocket failed: {}",
@@ -123,19 +125,21 @@ try:
 except InvalidStatus as error:
     assert error.response.status_code == 401, error.response.status_code
 
-headers = {'x-isis-assertion': key}
+assertions = iter(json.loads(key))
+def headers():
+    return {'x-isis-assertion': next(assertions)}
 for model, message in (('parakeet:unknown', 'Model is not installed'), ('kokoro', 'Requested model is not an STT model')):
-    with connect(url, additional_headers=headers, open_timeout=10) as socket:
+    with connect(url, additional_headers=headers(), open_timeout=10) as socket:
         socket.send(json.dumps({'type':'config', 'model':model}))
         assert json.loads(socket.recv(timeout=10)) == {'type':'error', 'message':message}
 with ExitStack() as active:
     sessions = []
     for _ in range(2):
-        socket = active.enter_context(connect(url, additional_headers=headers, open_timeout=10))
+        socket = active.enter_context(connect(url, additional_headers=headers(), open_timeout=10))
         socket.send('{"type":"config"}')
         assert json.loads(socket.recv(timeout=10))['type'] == 'ready'
         sessions.append(socket)
-    with connect(url, additional_headers=headers, open_timeout=10) as socket:
+    with connect(url, additional_headers=headers(), open_timeout=10) as socket:
         socket.send('{"type":"config"}')
         assert json.loads(socket.recv(timeout=10)) == {'type':'error', 'message':'Speech capacity is full'}
     for socket in sessions:
@@ -154,7 +158,7 @@ def wav(pcm):
     return data.getvalue()
 
 for codec in ('pcm16', 'wav'):
-    with connect(url, additional_headers=headers, open_timeout=10) as socket:
+    with connect(url, additional_headers=headers(), open_timeout=10) as socket:
         socket.send(json.dumps({'type':'config', 'input_format':codec, 'language':'en', 'chunk_ms':chunk_ms, 'overlap_ms':500, 'word_timestamps':True}))
         ready = json.loads(socket.recv(timeout=10))
         assert ready == {'type':'ready', 'model':'parakeet-stt:tdt-0.6b-v3', 'input_format':codec, 'sample_rate':16000, 'chunk_ms':chunk_ms, 'overlap_ms':500}, ready
@@ -179,7 +183,7 @@ for codec in ('pcm16', 'wav'):
         except ConnectionClosedOK as closed:
             assert closed.rcvd is not None and closed.rcvd.code == 1000, closed
 
-with connect(url, additional_headers=headers, open_timeout=10) as socket:
+with connect(url, additional_headers=headers(), open_timeout=10) as socket:
     socket.send('{"type":"config","input_format":"wav"}')
     assert json.loads(socket.recv(timeout=10))['type'] == 'ready'
     socket.send(b'not a WAV container')
@@ -189,7 +193,7 @@ with connect(url, additional_headers=headers, open_timeout=10) as socket:
     except ConnectionClosedOK as closed:
         assert closed.rcvd is not None and closed.rcvd.code == 1000, closed
 
-with connect(url, additional_headers=headers, open_timeout=10) as socket:
+with connect(url, additional_headers=headers(), open_timeout=10) as socket:
     socket.send('{"type":"config"}')
     assert json.loads(socket.recv(timeout=10))['type'] == 'ready'
     socket.send(b'\x00')
@@ -199,7 +203,7 @@ with connect(url, additional_headers=headers, open_timeout=10) as socket:
         raise AssertionError(f'Unexpected message after incomplete PCM: {socket.recv(timeout=10)}')
     except ConnectionClosedOK as closed:
         assert closed.rcvd is not None and closed.rcvd.code == 1000, closed
-"#, base_url, &isis::assertion(), fixture.to_str().unwrap(), EXPECTED]).kill_on_drop(true).output().await.unwrap();
+"#, base_url, &isis::assertions([("GET", "/v1/audio/transcriptions/stream"); 8]), fixture.to_str().unwrap(), EXPECTED]).kill_on_drop(true).output().await.unwrap();
     assert!(
         output.status.success(),
         "Recording WebSocket failed: {}",
@@ -223,13 +227,15 @@ from websockets.exceptions import ConnectionClosedOK
 
 base, key, fixture, expected, with_context = sys.argv[1:]
 url = base.replace('http://', 'ws://', 1) + '/v1/audio/stream'
-headers = {'x-isis-assertion': key}
+assertions = iter(json.loads(key))
+def headers():
+    return {'x-isis-assertion': next(assertions)}
 for model, message in (('parakeet:unknown', 'Model is not installed'), ('kokoro', 'Requested model is not an STT model')):
-    with connect(url, additional_headers=headers, open_timeout=10) as socket:
+    with connect(url, additional_headers=headers(), open_timeout=10) as socket:
         socket.send(json.dumps({'type':'config', 'model':model}))
         assert json.loads(socket.recv(timeout=10)) == {'type':'error', 'message':message}
 pcm = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', fixture, '-ac', '1', '-ar', '16000', '-f', 's16le', 'pipe:1'])
-with connect(url, additional_headers=headers, open_timeout=10) as socket:
+with connect(url, additional_headers=headers(), open_timeout=10) as socket:
     socket.send('{"type":"config","include_word_timestamps":true,"temperature":0.3,"speech_context":true,"partials":true,"partial_window_ms":750,"partial_stride_ms":500}')
     assert json.loads(socket.recv(timeout=10)) == {'type':'ready'}
     socket.send(b'\x00')
@@ -270,7 +276,7 @@ with connect(url, additional_headers=headers, open_timeout=10) as socket:
         raise AssertionError(f'Unexpected message after done: {socket.recv(timeout=10)}')
     except ConnectionClosedOK as closed:
         assert closed.rcvd is not None and closed.rcvd.code == 1000, closed
-"#, base_url, &isis::assertion(), fixture.to_str().unwrap(), EXPECTED, if with_context { "on" } else { "off" }]).kill_on_drop(true).output().await.unwrap();
+"#, base_url, &isis::assertions([("GET", "/v1/audio/stream"); 4]), fixture.to_str().unwrap(), EXPECTED, if with_context { "on" } else { "off" }]).kill_on_drop(true).output().await.unwrap();
     assert!(
         output.status.success(),
         "Realtime WebSocket failed: {}",

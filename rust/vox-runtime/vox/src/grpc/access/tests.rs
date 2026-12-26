@@ -1,3 +1,5 @@
+mod credentials;
+
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -58,9 +60,9 @@ async fn missing_invalid_and_underscoped_credentials_are_refused_with_grpc_statu
     let invalid = Some("not.a.jwt".to_owned());
     assert_eq!(grpc_status(isis.access.clone(), SPEAK, invalid).await, "16");
     let transcriber = FakeIsis::caller("bob", &["vox:transcribe"], None);
-    let wrong = Some(isis.assertion(&transcriber));
+    let wrong = Some(isis.bound(&transcriber, "POST", SPEAK));
     assert_eq!(grpc_status(isis.access.clone(), SPEAK, wrong).await, "7");
-    let right = Some(isis.assertion(&transcriber));
+    let right = Some(isis.bound(&transcriber, "POST", TRANSCRIBE));
     let response = service(isis.access.clone())
         .oneshot(call(TRANSCRIBE, right))
         .await
@@ -69,10 +71,54 @@ async fn missing_invalid_and_underscoped_credentials_are_refused_with_grpc_statu
 }
 
 #[tokio::test]
+async fn each_scope_grants_its_capability_and_read_access() {
+    let isis = FakeIsis::new().await;
+    let operations = [
+        (TRANSCRIBE, "vox:transcribe"),
+        (SPEAK, "vox:speak"),
+        ("/vox.RtcService/Control", "vox:converse"),
+        ("/vox.SynthesisService/CreateVoice", "vox:admin"),
+    ];
+    let read = "/vox.ModelService/List";
+    for (_, scope) in operations {
+        let caller = FakeIsis::caller("alice", &[scope], None);
+        for (operation, required) in operations {
+            let response = service(isis.access.clone())
+                .oneshot(call(
+                    operation,
+                    Some(isis.bound(&caller, "POST", operation)),
+                ))
+                .await
+                .unwrap();
+            if scope == required {
+                assert_eq!(response.headers()["x-admitted"], "true");
+            } else {
+                assert_eq!(response.headers()["grpc-status"], "7");
+            }
+        }
+        let response = service(isis.access.clone())
+            .oneshot(call(read, Some(isis.bound(&caller, "POST", read))))
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["x-admitted"], "true");
+    }
+    let unrelated = FakeIsis::caller("alice", &["another:read"], None);
+    assert_eq!(
+        grpc_status(
+            isis.access.clone(),
+            read,
+            Some(isis.bound(&unrelated, "POST", read))
+        )
+        .await,
+        "7"
+    );
+}
+
+#[tokio::test]
 async fn unloaded_keys_answer_unavailable_and_health_stays_open() {
     let isis = FakeIsis::new().await;
     let speaker = FakeIsis::caller("alice", &["vox:speak"], None);
-    let assertion = Some(isis.assertion(&speaker));
+    let assertion = Some(isis.bound(&speaker, "POST", SPEAK));
     let unloaded = isis.unloaded();
     assert_eq!(grpc_status(unloaded.clone(), SPEAK, assertion).await, "14");
     let response = service(unloaded)
@@ -80,6 +126,29 @@ async fn unloaded_keys_answer_unavailable_and_health_stays_open() {
         .await
         .unwrap();
     assert_eq!(response.headers()["x-admitted"], "false");
+}
+
+#[tokio::test]
+async fn unavailable_replay_protection_returns_unavailable_with_loaded_keys() {
+    use std::time::SystemTime;
+
+    use isis_sdk::{CappedReplayStore, IssuerOptions};
+
+    use crate::access::Keys;
+
+    let store = CappedReplayStore::new(0, Arc::new(SystemTime::now));
+    let isis = FakeIsis::with_options(IssuerOptions::new().replay_store(Arc::new(store))).await;
+    assert_eq!(isis.access.keys().await, Keys::Loaded);
+    let speaker = FakeIsis::caller("alice", &["vox:speak"], None);
+    let assertion = isis.bound(&speaker, "POST", SPEAK);
+    let response = service(isis.access)
+        .oneshot(call(SPEAK, Some(assertion)))
+        .await
+        .unwrap();
+    let status = Status::from_header_map(response.headers()).unwrap();
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert_eq!(status.message(), "ISIS verification is unavailable");
+    assert!(!response.headers().contains_key("x-admitted"));
 }
 
 #[tokio::test]
@@ -116,94 +185,39 @@ async fn a_refused_call_does_not_poll_its_body() {
 }
 
 #[tokio::test]
-async fn a_stream_ends_unauthenticated_when_the_credential_expires() {
+async fn an_admitted_stream_outlives_the_callers_credential() {
     use http_body::Body as _;
     let isis = FakeIsis::new().await;
-    let expiring = FakeIsis::caller("alice", &["vox:speak"], Some(Duration::from_secs(1)));
-    let inner = tower::service_fn(|_request: Request<Body>| async move {
-        let open = tokio_stream::pending::<Result<Bytes, std::io::Error>>();
-        Ok::<_, Infallible>(Response::new(Body::new(AxumBody::from_stream(open))))
+    let expiring = FakeIsis::caller("alice", &["vox:converse"], Some(Duration::from_secs(2)));
+    let expiry = expiring.credential_expires.unwrap();
+    let inner = tower::service_fn(move |_request: Request<Body>| async move {
+        let stream = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(Bytes::from_static(b"before expiry"));
+            let remaining = expiry.duration_since(std::time::SystemTime::now()).unwrap_or_default();
+            tokio::time::sleep(remaining + Duration::from_millis(100)).await;
+            yield Ok(Bytes::from_static(b"after expiry"));
+        };
+        Ok::<_, Infallible>(Response::new(Body::new(AxumBody::from_stream(stream))))
     });
-    let mut service = AdmitCalls::new(isis.access.clone()).layer(inner);
-    let response = service
-        .call(call(SPEAK, Some(isis.assertion(&expiring))))
+    let response = AdmitCalls::new(isis.access.clone())
+        .layer(inner)
+        .oneshot(call(
+            "/vox.RtcService/Control",
+            Some(isis.bound(&expiring, "POST", "/vox.RtcService/Control")),
+        ))
         .await
         .unwrap();
     let mut body = Box::pin(response.into_body());
-    let frame = tokio::time::timeout(
-        Duration::from_secs(5),
-        std::future::poll_fn(|context| body.as_mut().poll_frame(context)),
-    )
-    .await
-    .expect("the stream should end at the credential expiry")
-    .unwrap()
-    .unwrap();
-    let trailers = frame.into_trailers().unwrap();
-    assert_eq!(trailers["grpc-status"], "16");
-}
-
-#[tokio::test]
-async fn assertions_that_do_not_verify_are_refused_unauthenticated() {
-    let isis = FakeIsis::new().await;
-    let speaker = FakeIsis::caller("alice", &["vox:speak"], None);
-    let late = isis.running_ahead(Duration::from_secs(120)).await;
-    for (name, access, assertion) in [
-        (
-            "signed by another key",
-            isis.access.clone(),
-            FakeIsis::assertion_from_another_key(&speaker),
-        ),
-        (
-            "for another audience",
-            isis.access.clone(),
-            isis.assertion_for_another_audience(&speaker),
-        ),
-        ("expired", late, isis.assertion(&speaker)),
-    ] {
-        assert_eq!(
-            grpc_status(access, SPEAK, Some(assertion)).await,
-            "16",
-            "{name}"
-        );
+    for expected in ["before expiry", "after expiry"] {
+        let frame = tokio::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|context| body.as_mut().poll_frame(context)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(frame.into_data().unwrap(), expected);
     }
-}
-
-#[tokio::test]
-async fn spoofed_isis_headers_without_an_assertion_are_refused_unauthenticated() {
-    let isis = FakeIsis::new().await;
-    let mut request = call(SPEAK, None);
-    for (name, value) in [
-        ("x-isis-subject", "admin"),
-        ("x-isis-scopes", "vox:admin vox:speak"),
-        ("x-isis-user", "admin"),
-    ] {
-        request.headers_mut().insert(name, value.parse().unwrap());
-    }
-    let response = service(isis.access.clone()).oneshot(request).await.unwrap();
-    assert_eq!(response.headers()["grpc-status"], "16");
-    assert!(response.headers().get("x-admitted").is_none());
-}
-
-#[tokio::test]
-async fn peers_outside_the_trusted_proxies_are_refused_permission_denied() {
-    let trusted: isis_sdk::IpPrefix = "10.244.0.0/24".parse().unwrap();
-    let isis = FakeIsis::trusting(vec![trusted]).await;
-    let speaker = FakeIsis::caller("alice", &["vox:speak"], None);
-    for (peer, expected) in [
-        (Some("10.244.0.9:4000"), "0"),
-        (Some("192.168.1.9:4000"), "7"),
-        (None, "7"),
-    ] {
-        let mut request = call(SPEAK, Some(isis.assertion(&speaker)));
-        request.extensions_mut().insert(TcpConnectInfo {
-            local_addr: None,
-            remote_addr: peer.map(|peer| peer.parse().unwrap()),
-        });
-        let response = service(isis.access.clone()).oneshot(request).await.unwrap();
-        let status = response
-            .headers()
-            .get("grpc-status")
-            .map_or("0", |status| status.to_str().unwrap());
-        assert_eq!(status, expected, "{peer:?}");
-    }
+    assert!(std::time::SystemTime::now() >= expiry);
 }

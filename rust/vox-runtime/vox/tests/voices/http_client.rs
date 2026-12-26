@@ -24,6 +24,7 @@ pub(crate) async fn register(base: &str, sample: &Path, name: &str, authorized: 
     let name = format!("name={name}");
     let audio = format!("audio_sample=@{}", sample.display());
     curl(
+        "POST",
         &format!("{base}/audio/voices"),
         authorized,
         &["-F", &name, "-F", &audio],
@@ -38,6 +39,7 @@ pub(crate) async fn speech(base: &str, model: &str, voice: Value) -> Reply {
 pub(crate) async fn speech_at_speed(base: &str, model: &str, voice: Value, speed: f32) -> Reply {
     let body = serde_json::json!({"input": WAV_TEXT, "model": model, "voice": voice, "speed": speed, "response_format": "wav"});
     curl(
+        "POST",
         &format!("{base}/audio/speech"),
         true,
         &[
@@ -55,17 +57,25 @@ pub(crate) struct Reply {
     pub(crate) body: Vec<u8>,
 }
 
-pub(crate) async fn curl(url: &str, with_key: bool, args: &[&str]) -> Reply {
+pub(crate) async fn curl(method: &str, url: &str, with_key: bool, args: &[&str]) -> Reply {
     let mut curl = Command::new("curl");
     if with_key {
-        curl.args(["-H", &isis::header()]);
+        curl.args(["-H", &isis::header(method, url)]);
     }
     let Output {
         status,
         mut stdout,
         stderr,
     } = curl
-        .args(["-sS", "--max-time", "180", "-w", "%{http_code}"])
+        .args([
+            "-sS",
+            "--max-time",
+            "180",
+            "-w",
+            "%{http_code}",
+            "-X",
+            method,
+        ])
         .args(args)
         .arg(url)
         .kill_on_drop(true)

@@ -1,25 +1,24 @@
-//! The gRPC layer that admits every call against the scope table.
+//! The gRPC layer that admits every call against its operation capability.
 
 use std::{
     convert::Infallible,
     future::Future,
     mem,
+    net::IpAddr,
     pin::Pin,
     task::{Context, Poll},
 };
 
-use axum::http::{Request, Response};
+use axum::http::{Extensions, Request, Response};
 use tonic::{body::Body, transport::server::TcpConnectInfo, Status};
 use tower::{Layer, Service};
 
-use super::closing::Closing;
-use crate::access::{grpc_rule, Access, Deadline, Owner, Principal, Refusal, RefusalKind, Rule};
+use crate::access::{grpc_rule, Access, Owner, Principal, Refusal, RefusalKind, Rule};
 
 /// The layer that refuses a call before its service reads the request body
-/// unless the caller holds the scope the table gives its method. An admitted
-/// call carries a [`Principal`] in its extensions, and its response stream
-/// ends `UNAUTHENTICATED` when the caller's credential expires. A method the
-/// table does not list answers `UNIMPLEMENTED` and reaches no service.
+/// unless the caller holds a scope that grants its capability. An admitted
+/// call carries a [`Principal`] in its extensions. An unknown method answers
+/// `UNIMPLEMENTED` and reaches no service.
 #[derive(Clone)]
 pub(super) struct AdmitCalls {
     access: Access,
@@ -66,42 +65,38 @@ where
         self.inner.poll_ready(context)
     }
 
-    fn call(&mut self, mut request: Request<Body>) -> Self::Future {
+    fn call(&mut self, request: Request<Body>) -> Self::Future {
         let ready = self.inner.clone();
         let mut inner = mem::replace(&mut self.inner, ready);
         let access = self.access.clone();
         Box::pin(async move {
-            match admit(&access, &mut request).await {
-                Ok(deadline) => {
-                    let response = inner.call(request).await?;
-                    Ok(response.map(|body| Body::new(Closing::until(body, deadline))))
-                }
+            match admit(&access, request).await {
+                Ok(request) => inner.call(request).await,
                 Err(status) => Ok(status.into_http()),
             }
         })
     }
 }
 
-async fn admit(access: &Access, request: &mut Request<Body>) -> Result<Deadline, Status> {
+async fn admit(access: &Access, request: Request<Body>) -> Result<Request<Body>, Status> {
     let rule = grpc_rule(request.uri().path())
         .ok_or_else(|| Status::unimplemented("Unknown gRPC method"))?;
-    let scope = match rule {
-        Rule::Open => return Ok(Deadline::unbounded()),
-        Rule::Scope(scope) => scope,
+    let capability = match rule {
+        Rule::Open => return Ok(request),
+        Rule::Requires(capability) => capability,
         Rule::Ticket => return Err(Status::internal("Method has no gRPC access rule")),
     };
-    let peer = request
-        .extensions()
+    access
+        .admit(request, peer, capability)
+        .await
+        .map_err(refused)
+}
+
+fn peer(extensions: &Extensions) -> Option<IpAddr> {
+    extensions
         .get::<TcpConnectInfo>()
         .and_then(TcpConnectInfo::remote_addr)
-        .map(|address| address.ip());
-    let principal = access
-        .admit(request.headers(), peer, scope)
-        .await
-        .map_err(refused)?;
-    let deadline = principal.deadline;
-    request.extensions_mut().insert(principal);
-    Ok(deadline)
+        .map(|address| address.ip())
 }
 
 fn refused(refusal: Refusal) -> Status {
@@ -113,7 +108,7 @@ fn refused(refusal: Refusal) -> Status {
     }
 }
 
-/// The caller and deadline the admission layer attached to `request`. Fails
+/// The caller the admission layer attached to `request`. Fails
 /// with `INTERNAL` for a call that was not admitted through the layer.
 pub(crate) fn owner_of<T>(request: &tonic::Request<T>) -> Result<Owner, Status> {
     request

@@ -17,6 +17,7 @@ pub(crate) async fn verify_persisted_voices(
     first_wav: &Path,
 ) {
     let listing = curl(
+        "GET",
         &format!("{}/audio/voices?model={CHATTERBOX_MODEL}", server.http),
         true,
         &[],
@@ -44,14 +45,20 @@ pub(crate) async fn verify_persisted_voices(
             .any(|entry| entry["id"] == id.as_str() && entry.get("wav").is_none()));
     }
 
-    let imported_reference = curl(&reference_url(&server.http, legacy.id), true, &[]).await;
+    let imported_reference = curl("GET", &reference_url(&server.http, legacy.id), true, &[]).await;
     assert_wav(&imported_reference);
     assert_eq!(imported_reference.body, legacy.reference);
     let download = reference_url(&server.http, &voices.first);
-    assert_eq!(curl(&download, false, &[]).await.code, 401);
-    let saved = curl(&download, true, &[]).await;
+    assert_eq!(curl("GET", &download, false, &[]).await.code, 401);
+    let saved = curl("GET", &download, true, &[]).await;
     assert_wav(&saved);
     assert_eq!(saved.body, tokio::fs::read(first_wav).await.unwrap());
-    let encoded_reference = curl(&reference_url(&server.http, &voices.second), true, &[]).await;
+    let encoded_reference = curl(
+        "GET",
+        &reference_url(&server.http, &voices.second),
+        true,
+        &[],
+    )
+    .await;
     assert_wav(&encoded_reference);
 }

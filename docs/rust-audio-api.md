@@ -57,43 +57,64 @@ unknown `--preload` model or turn detector is logged as a warning and skipped.
 and `--idle-trim-ttl` are accepted for compatibility; all three bundled models
 stay resident. `--models` (env `VOX_MODELS`, default `/opt/vox/models`) names a
 directory with `parakeet/`, `kokoro/`, `chatterbox/` and `smart-turn.onnx`.
-Every surface except health requires an ISIS identity. Set
-`VOX_ISIS_AUDIENCE` to the origin Vox is registered under in ISIS;
-`VOX_ISIS_ISSUER` (default `https://isis.maix.ovh`) and
-`VOX_ISIS_TRUSTED_PROXIES` (comma-separated CIDRs the signed assertion may
-arrive from) refine it, and both need the audience. ISIS forwards
-the caller as the signed `x-isis-assertion` header; raw `x-isis-*` headers
-are never trusted. HTTP and gRPC check the same scope table: `vox:transcribe`
-(transcription and recording streams), `vox:speak` (speech, voice listing),
-`vox:voices.write` (create, delete and download voices), `vox:conversation`
-(live conversations, RTC sessions, socket tickets), `vox:models.read` (model listing, system
-memory, OpenAPI) and `vox:admin` (pull, delete, unload, trim). While ISIS's
-signing keys are not loaded, gated calls answer 503 (gRPC `UNAVAILABLE`) and
-`/health` stays `ok` with `detail: "isis keys not loaded"`. A stream ends when
-its credential expires, or after one hour if it has no expiry (HTTP sockets
-close with code 4401, gRPC with `UNAUTHENTICATED`). Without
-`VOX_ISIS_AUDIENCE` nobody is authenticated, so the listeners must be loopback
-and voice storage is off. Terminate TLS on a trusted proxy.
+Register one protected ISIS resource at the Vox public origin root. Set
+`VOX_ISIS_AUDIENCE` to that exact origin and `VOX_ISIS_ISSUER` to the HTTPS
+issuer URL (default `https://isis.maix.ovh`). Put the public health endpoints
+on a separate gateway route that bypasses ISIS authorization. Until ISIS
+one-time socket tokens are available, also bypass ISIS for the exact
+`GET /v1/socket` WebSocket upgrade route. Vox checks its single-use ticket
+during the upgrade. Keep `POST /v1/rtc/sessions` and `POST /v1/socket/tickets`
+behind ISIS so only authorized callers can mint tickets.
 
-With ISIS on, a listener that is not on loopback must also set
-`VOX_ISIS_TRUSTED_PROXIES`, the networks the proxy connects from; Vox refuses
-an assertion from any other peer. Use the pod network of the cluster ISIS runs
-in (for example `10.244.0.0/16` on a flannel cluster) or the proxy's own
-address. A session caller's `Origin` is checked against `VOX_CORS_ORIGINS`
-when that is set; `VOX_CORS_ORIGINS=*` is refused under ISIS. Credentialed calls in the examples below go to the
-ISIS-fronted origin (`https://vox.example`); a loopback server started
-without ISIS takes the same calls with no credential.
+ISIS forwards a signed `x-isis-assertion` for service OAuth credentials
+and personal keys. Interactive sessions receive HTTP 403 (gRPC
+`PERMISSION_DENIED`). Each assertion needs a replay ID and must match the
+request method and public URL. Serve both HTTP and gRPC at the same scheme,
+host, and port configured as `VOX_ISIS_AUDIENCE`. Preserve the original
+method and path, including the gRPC service and method path. HTTP `HEAD`
+uses the corresponding `GET` route's capability and requires an assertion
+bound to `HEAD`.
+
+The SDK uses a 30-second clock leeway. Run one Vox replica because the
+replay store is local to the process and shared by HTTP and gRPC.
+
+| ISIS scope | Operations |
+| --- | --- |
+| `vox:transcribe` | Recording and streaming transcription, gRPC annotation |
+| `vox:speak` | Speech synthesis and voice listing |
+| `vox:converse` | Live conversations, RTC sessions and socket ticket issuance |
+| `vox:admin` | Voice creation, deletion and reference download, model mutations and system trim |
+| Any of the four | Model listing, details and loaded status, system memory, OpenAPI and gRPC reflection |
+
+`VOX_ISIS_TRUSTED_PROXIES` must list the Envoy Gateway peer networks
+as comma-separated CIDRs when a listener binds off loopback. Use the
+gateway pod or service addresses Vox actually sees. Terminate TLS at the
+gateway.
+
+Vox fetches signing keys from `/.well-known/jwks.json` at the configured
+issuer. When signing keys or replay protection are unavailable, gated calls
+answer 503 (gRPC `UNAVAILABLE`). `/health` stays public and reports
+`detail: "isis keys not loaded"` when the keys are unavailable.
+
+Vox checks the credential when a stream opens. Connected streams can outlive
+its expiry, and each new connection needs a valid credential. Without
+`VOX_ISIS_AUDIENCE`, the listeners must bind to loopback and voice storage is
+off. `VOX_CORS_ORIGINS` controls browser cross-origin access independently
+of ISIS admission. The credentialed examples go through the ISIS-fronted
+origin (`https://vox.example`).
 
 Browsers cannot send headers on a WebSocket, so `POST /v1/rtc/sessions`
 returns a single-use `socket_ticket` (valid `socket_ticket_ttl_seconds`, 60)
 bound to the caller; open `/v1/socket?ticket=…`. A PCM conversation, which
 needs no RTC session, takes its ticket from `POST /v1/socket/tickets`
-(`vox:conversation`) instead, so it never holds one of the 64 RTC sessions
+(`vox:converse`) instead, so it never holds one of the 64 RTC sessions
 waiting to be attached. A caller holds at most 64 unspent tickets.
 Sessions can be attached
 only by the caller that created them. TURN credentials follow coturn's
-REST scheme: the username is `<expiry>:<subject>`, and the expiry is never
-later than the caller's credential. TURN URLs require `VOX_RTC_TURN_SECRET`.
+REST scheme: the username is `<expiry>:<subject>`, and the credential lasts
+24 hours from issuance. TURN URLs require `VOX_RTC_TURN_SECRET`. Remove
+`VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS` from Rust deployments because Vox
+refuses this retired variable at startup.
 
 With ISIS enabled, stored Chatterbox voices live in
 `$VOX_HOME/voices` (default `~/.vox/voices`), as in Python Vox;
@@ -173,10 +194,10 @@ process exits.
 
 ## Discover the API
 
-Fetch `/openapi.json` with a `vox:models.read` identity for the [HTTP contract](../rust/vox-runtime/vox/src/http/openapi.json).
+Fetch `/openapi.json` with any Vox scope for the [HTTP contract](../rust/vox-runtime/vox/src/http/openapi.json).
 The document lists WebSocket entry points separately; use the
 [conversation protocol](conversation-events.md) for signaling and event payloads.
-gRPC v1alpha reflection needs `vox:models.read`; discovering an RPC
+gRPC v1alpha reflection accepts any Vox scope; discovering an RPC
 does not authorize calling it.
 
 The assembled HTTP server applies `VOX_CORS_ORIGINS` to both audio and RTC
@@ -451,7 +472,7 @@ does not guarantee identical audio between Python and Rust engines.
 
 The HTTP speech voice object follows OpenAI's shape. Voice registration is
 a Vox extension. The registry is shared by clients
-holding the voice scopes of this instance; it does not provide tenant
+holding `vox:admin` on this instance; it does not provide tenant
 isolation. Do not mount the SQLite database on a shared multi-writer volume.
 
 ## Browser conversation

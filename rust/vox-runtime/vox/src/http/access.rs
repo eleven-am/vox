@@ -1,10 +1,10 @@
-//! The HTTP layer that admits every request against the scope table.
+//! The HTTP layer that admits every request against its operation capability.
 
 use std::net::{IpAddr, SocketAddr};
 
 use axum::{
     extract::{ConnectInfo, MatchedPath, Request, State},
-    http::StatusCode,
+    http::{Extensions, StatusCode},
     middleware::{self, Next},
     response::Response,
     Router,
@@ -14,7 +14,7 @@ use super::ApiError;
 use crate::access::{http_rule, Access, Refusal, RefusalKind, Rule};
 
 /// Puts every route of `router` behind `access`: before a route reads its
-/// body, the caller must hold the scope the table gives it, and the admitted
+/// body, the caller must hold a scope that grants its capability, and the admitted
 /// [`Principal`](crate::access::Principal) is added to the request. Routes
 /// the table marks open or ticketed are not checked here; a route the table
 /// does not list answers `500` rather than run unchecked.
@@ -27,7 +27,7 @@ where
 
 async fn admit(
     State(access): State<Access>,
-    mut request: Request,
+    request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
     let rule = route_rule(&request).ok_or_else(|| {
@@ -37,12 +37,12 @@ async fn admit(
         )
     })?;
     match rule {
-        Rule::Scope(scope) => {
-            let principal = access
-                .admit(request.headers(), peer(&request), scope)
+        Rule::Requires(capability) => {
+            let request = access
+                .admit(request, peer, capability)
                 .await
                 .map_err(refused)?;
-            request.extensions_mut().insert(principal);
+            return Ok(next.run(request).await);
         }
         Rule::Open | Rule::Ticket => {}
     }
@@ -54,9 +54,8 @@ fn route_rule(request: &Request) -> Option<Rule> {
     http_rule(request.method(), route.as_str())
 }
 
-fn peer(request: &Request) -> Option<IpAddr> {
-    request
-        .extensions()
+fn peer(extensions: &Extensions) -> Option<IpAddr> {
+    extensions
         .get::<ConnectInfo<SocketAddr>>()
         .map(|connection| connection.0.ip())
 }

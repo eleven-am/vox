@@ -6,12 +6,28 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use isis_sdk::{testing::FakeIssuer, Caller, Credential, IpPrefix, IssuerOptions, SubjectKind};
+use isis_sdk::{
+    testing::{FakeIssuer, TYPE_ASSERTION},
+    Caller, Credential, IpPrefix, IssuerOptions, SubjectKind,
+};
+use serde_json::{json, Map, Value};
 
 use super::{Access, Admission};
 
+mod assertion_claims;
+
+use assertion_claims::bound_claims;
+
 /// The audience the fake gate accepts.
 pub(crate) const AUDIENCE: &str = "https://vox.test";
+
+/// Lifetime of assertions minted by `FakeIssuer::assertion_bound_to`.
+const SDK_ASSERTION_LIFETIME: Duration = Duration::from_secs(60);
+
+enum Defect {
+    Missing,
+    Empty,
+}
 
 /// A fake ISIS issuer with an access that verifies its assertions.
 pub(crate) struct FakeIsis {
@@ -20,38 +36,35 @@ pub(crate) struct FakeIsis {
 }
 
 impl FakeIsis {
-    /// A fake ISIS whose gate accepts any peer and any origin.
+    /// A fake ISIS whose gate accepts any peer.
     pub(crate) async fn new() -> Self {
-        Self::configured(Vec::new(), Vec::new()).await
+        Self::with_options(IssuerOptions::new()).await
+    }
+
+    /// A fake ISIS with custom SDK options and a gate that accepts any peer.
+    pub(crate) async fn with_options(options: IssuerOptions) -> Self {
+        Self::configured(Vec::new(), options).await
     }
 
     /// A fake ISIS whose gate accepts only peers inside `proxies`.
     pub(crate) async fn trusting(proxies: Vec<IpPrefix>) -> Self {
-        Self::configured(proxies, Vec::new()).await
+        Self::configured(proxies, IssuerOptions::new()).await
     }
 
-    /// A fake ISIS whose gate accepts signed-in sessions only from `origins`.
-    pub(crate) async fn allowing_origins(origins: &[&str]) -> Self {
-        let origins = origins.iter().map(|origin| (*origin).to_owned()).collect();
-        Self::configured(Vec::new(), origins).await
-    }
-
-    async fn configured(proxies: Vec<IpPrefix>, origins: Vec<String>) -> Self {
+    async fn configured(proxies: Vec<IpPrefix>, options: IssuerOptions) -> Self {
         let issuer = FakeIssuer::new().unwrap();
-        let admission = Self::admission(proxies, origins);
         let access = Access::with_issuer(
-            issuer.issuer(IssuerOptions::new()).await.unwrap(),
-            &admission,
+            issuer.issuer(options).await.unwrap(),
+            &Self::admission(proxies),
         )
         .unwrap();
         Self { issuer, access }
     }
 
-    fn admission(proxies: Vec<IpPrefix>, origins: Vec<String>) -> Admission {
+    fn admission(proxies: Vec<IpPrefix>) -> Admission {
         Admission {
             audience: AUDIENCE.to_owned(),
             trusted_proxies: proxies,
-            session_origins: origins,
         }
     }
 
@@ -64,45 +77,116 @@ impl FakeIsis {
             IssuerOptions::new().http_client(Arc::new(self.issuer.clone())),
         )
         .unwrap();
-        Access::with_issuer(issuer, &Self::admission(Vec::new(), Vec::new())).unwrap()
+        Self::access_for(issuer)
     }
 
-    /// An access to this issuer whose clock runs `ahead` of the signer's.
-    pub(crate) async fn running_ahead(&self, ahead: Duration) -> Access {
+    /// An access whose clock is past the fixture assertion's lifetime and leeway.
+    pub(crate) async fn after_assertion_expiry(&self) -> Access {
+        let clock = Arc::new(|| SystemTime::now() + SDK_ASSERTION_LIFETIME * 2);
         let issuer = self
             .issuer
-            .issuer(IssuerOptions::new().clock(Arc::new(move || SystemTime::now() + ahead)))
+            .issuer(IssuerOptions::new().clock(clock))
             .await
             .unwrap();
-        Access::with_issuer(issuer, &Self::admission(Vec::new(), Vec::new())).unwrap()
+        Self::access_for(issuer)
+    }
+
+    /// An access for this fixture's audience using a configured issuer.
+    pub(crate) fn access_for(issuer: isis_sdk::Issuer) -> Access {
+        Access::with_issuer(issuer, &Self::admission(Vec::new())).unwrap()
     }
 
     /// A caller `subject` holding `scopes`, whose credential expires after
     /// `expires` when given.
     pub(crate) fn caller(subject: &str, scopes: &[&str], expires: Option<Duration>) -> Caller {
-        Self::caller_with(Credential::UserKey, subject, scopes, expires)
+        Self::caller_with(
+            SubjectKind::User,
+            Credential::UserKey,
+            subject,
+            scopes,
+            expires,
+        )
     }
 
     /// A signed-in browser session of `subject` holding `scopes`.
     pub(crate) fn session(subject: &str, scopes: &[&str]) -> Caller {
-        Self::caller_with(Credential::Session, subject, scopes, None)
+        Self::caller_with(
+            SubjectKind::User,
+            Credential::Session,
+            subject,
+            scopes,
+            None,
+        )
+    }
+
+    /// An OAuth service caller `subject` holding `scopes`.
+    pub(crate) fn service_caller(subject: &str, scopes: &[&str]) -> Caller {
+        Self::caller_with(
+            SubjectKind::Service,
+            Credential::Oauth,
+            subject,
+            scopes,
+            None,
+        )
     }
 
     fn caller_with(
+        kind: SubjectKind,
         credential: Credential,
         subject: &str,
         scopes: &[&str],
         expires: Option<Duration>,
     ) -> Caller {
-        let mut caller = Caller::new(subject, SubjectKind::User, credential);
+        let mut caller = Caller::new(subject, kind, credential);
         caller.scopes = scopes.iter().map(|scope| (*scope).to_owned()).collect();
         caller.credential_expires = expires.map(|after| SystemTime::now() + after);
         caller
     }
 
-    /// The signed assertion ISIS would forward for `caller`.
-    pub(crate) fn assertion(&self, caller: &Caller) -> String {
-        self.issuer.assertion_for(AUDIENCE, caller).unwrap()
+    /// An assertion for `caller` bound to this method and path.
+    pub(crate) fn bound(&self, caller: &Caller, method: &str, path: &str) -> String {
+        self.issuer
+            .assertion_bound_to(AUDIENCE, caller, method, &format!("{AUDIENCE}{path}"))
+            .unwrap()
+    }
+
+    /// An intact service assertion and fresh assertions with defects in the same bindings.
+    pub(crate) fn binding_assertions(
+        &self,
+        method: &str,
+        path: &str,
+    ) -> (
+        String,
+        impl Iterator<Item = (&'static [&'static str], String)> + '_,
+    ) {
+        let cases = [
+            (&["jti"][..], Defect::Missing),
+            (&["jti"][..], Defect::Empty),
+            (&["htm"][..], Defect::Missing),
+            (&["htu"][..], Defect::Missing),
+            (&["htm", "htu"][..], Defect::Missing),
+        ];
+        let caller = Self::service_caller("readable", &["vox:speak"]);
+        let method = method.to_owned();
+        let url = format!("{AUDIENCE}{path}");
+        let claims = move || {
+            bound_claims(
+                &self.issuer,
+                AUDIENCE,
+                &caller,
+                &method,
+                &url,
+                SDK_ASSERTION_LIFETIME,
+            )
+        };
+        let control = self.issuer.sign(TYPE_ASSERTION, claims()).unwrap();
+        let defective = cases.into_iter().map(move |(fields, defect)| {
+            let mut claims = claims();
+            apply_defect(&mut claims, fields, defect);
+            let assertion = self.issuer.sign(TYPE_ASSERTION, claims).unwrap();
+            (fields, assertion)
+        });
+        (control, defective)
     }
 
     /// An assertion for `caller` addressed to a different audience.
@@ -118,5 +202,18 @@ impl FakeIsis {
             .unwrap()
             .assertion_for(AUDIENCE, caller)
             .unwrap()
+    }
+}
+
+fn apply_defect(claims: &mut Map<String, Value>, fields: &[&str], defect: Defect) {
+    for &field in fields {
+        match defect {
+            Defect::Missing => {
+                claims.remove(field);
+            }
+            Defect::Empty => {
+                claims.insert(field.into(), json!(""));
+            }
+        }
     }
 }

@@ -31,10 +31,8 @@ impl LiveCall {
             })
             .await
             .unwrap();
-        let mut request = tonic::Request::new(ReceiverStream::new(rx));
-        request
-            .metadata_mut()
-            .insert("x-isis-assertion", isis::assertion().parse().unwrap());
+        let request =
+            isis::grpc_request("/vox.ConversationService/Converse", ReceiverStream::new(rx));
         let replies = client.converse(request).await.unwrap().into_inner();
         let mut call = Self { commands, replies };
         assert!(matches!(call.next().await, Server::SessionCreated(_)));

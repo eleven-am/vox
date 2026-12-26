@@ -1,40 +1,27 @@
-//! How an audio WebSocket ends: normally, after reporting a failure, or
-//! because the caller's credential expired.
+//! Closing an audio WebSocket after its stream finishes.
 
 use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket};
 use serde::Serialize;
 use tokio::time::timeout;
 
 use super::realtime::{send_json, send_message, IO_TIMEOUT};
-use crate::access::{Deadline, Expired};
 
-const CREDENTIAL_EXPIRED: u16 = 4401;
-
-/// Runs `stream` over `ws` for no longer than `deadline`, then ends `ws`. A
-/// stream that failed is reported to the client as the event `report`
-/// builds from the error, then closed normally; one that outlived the
-/// deadline is closed with code 4401 and the reason `credential expired`,
-/// and the client reconnects with a fresh credential.
-pub(super) async fn run_until<E, V: Serialize>(
+/// Runs `stream` and reports a failure event before closing the socket.
+pub(super) async fn run_and_close<E, V: Serialize>(
     ws: &mut WebSocket,
-    deadline: Deadline,
     stream: impl AsyncFnOnce(&mut WebSocket) -> Result<(), E>,
     report: impl FnOnce(&E) -> V,
 ) {
-    match deadline.limit(stream(&mut *ws)).await {
-        Ok(Ok(())) => close(ws, close_code::NORMAL, "").await,
-        Ok(Err(error)) => {
-            let _ = send_json(ws, report(&error)).await;
-            close(ws, close_code::NORMAL, "").await;
-        }
-        Err(Expired) => close(ws, CREDENTIAL_EXPIRED, "credential expired").await,
+    if let Err(error) = stream(ws).await {
+        let _ = send_json(ws, report(&error)).await;
     }
+    close(ws).await;
 }
 
-async fn close(ws: &mut WebSocket, code: u16, reason: &'static str) {
+async fn close(ws: &mut WebSocket) {
     let frame = Message::Close(Some(CloseFrame {
-        code,
-        reason: reason.into(),
+        code: close_code::NORMAL,
+        reason: "".into(),
     }));
     if send_message(ws, frame).await.is_ok() {
         let _ = timeout(IO_TIMEOUT, async {
@@ -50,8 +37,6 @@ async fn close(ws: &mut WebSocket, code: u16, reason: &'static str) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use axum::{extract::WebSocketUpgrade, response::Response, routing::get, Router};
     use tokio::net::TcpListener;
     use tokio_stream::StreamExt;
@@ -87,10 +72,7 @@ mod tests {
                 async move {
                     Response::from(upgrade.on_upgrade(move |mut ws| async move {
                         let stream = async |_: &mut WebSocket| run();
-                        run_until(&mut ws, Deadline::unbounded(), stream, |error: &String| {
-                            error.clone()
-                        })
-                        .await;
+                        run_and_close(&mut ws, stream, |error: &String| error.clone()).await;
                     }))
                 }
             }),
@@ -115,25 +97,5 @@ mod tests {
             client.next().await.unwrap().unwrap(),
             Wire::Close(Some(frame)) if u16::from(frame.code) == 1000
         ));
-    }
-
-    #[tokio::test]
-    async fn a_stream_that_outlives_its_deadline_closes_with_4401() {
-        let handler = Router::new().route(
-            "/stream",
-            get(|upgrade: WebSocketUpgrade| async move {
-                Response::from(upgrade.on_upgrade(|mut ws| async move {
-                    let deadline = Deadline::of(
-                        Some(std::time::SystemTime::now() + Duration::from_millis(150)),
-                        std::time::SystemTime::now(),
-                        Duration::from_secs(3600),
-                    );
-                    let stream = async |_: &mut WebSocket| std::future::pending().await;
-                    run_until(&mut ws, deadline, stream, |error: &String| error.clone()).await;
-                }))
-            }),
-        );
-        let url = serve(handler).await;
-        assert_eq!(closing(&url).await, (4401, "credential expired".to_owned()));
     }
 }

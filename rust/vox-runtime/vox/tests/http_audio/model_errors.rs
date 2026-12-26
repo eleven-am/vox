@@ -1,6 +1,5 @@
 //! Unsupported model names are rejected the same way over gRPC and HTTP.
 
-use crate::grpc_audio::authenticated;
 use crate::isis;
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -26,7 +25,10 @@ pub(crate) async fn verify_conversation_model_errors(address: &str) {
             })),
         };
         let result = client
-            .converse(authenticated(tokio_stream::iter([frame])))
+            .converse(isis::grpc_request(
+                "/vox.ConversationService/Converse",
+                tokio_stream::iter([frame]),
+            ))
             .await;
         let error = match result {
             Ok(response) => response.into_inner().message().await.unwrap_err(),
@@ -41,7 +43,10 @@ pub(crate) async fn verify_conversation_model_errors(address: &str) {
         .await
         .unwrap();
     let session = rtc
-        .create_session(authenticated(wire::RtcCreateSessionRequest::default()))
+        .create_session(isis::grpc_request(
+            "/vox.RtcService/CreateSession",
+            wire::RtcCreateSessionRequest::default(),
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -61,9 +66,10 @@ pub(crate) async fn verify_conversation_model_errors(address: &str) {
             .unwrap();
     }
     let mut events = rtc
-        .control(authenticated(tokio_stream::wrappers::ReceiverStream::new(
-            receiver,
-        )))
+        .control(isis::grpc_request(
+            "/vox.RtcService/Control",
+            tokio_stream::wrappers::ReceiverStream::new(receiver),
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -97,11 +103,12 @@ import json
 import subprocess
 import sys
 
-address, key, fixture = sys.argv[1:]
+address, keys, fixture = sys.argv[1:]
+assertions = iter(json.loads(keys))
 
 def assert_error(path, expected, *args):
     result = subprocess.check_output([
-        'curl', '-sS', '--max-time', '10', '-H', f'x-isis-assertion: {key}',
+        'curl', '-sS', '--max-time', '10', '-H', f'x-isis-assertion: {next(assertions)}',
         '-w', '\n%{http_code}', *args, f'{address}/v1/audio/{path}',
     ])
     body, status = result.rsplit(b'\n', 1)
@@ -121,7 +128,11 @@ for model, status in (('kokoro:v2', 404), ('chatterbox', 404), ('parakeet', 400)
             "-c",
             script,
             address,
-            &isis::assertion(),
+            &isis::assertions(
+                [("POST", "/v1/audio/transcriptions"); 2]
+                    .into_iter()
+                    .chain([("POST", "/v1/audio/speech"), ("GET", "/v1/audio/voices")].repeat(3)),
+            ),
             fixture.to_str().unwrap(),
         ])
         .kill_on_drop(true)

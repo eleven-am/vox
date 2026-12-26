@@ -4,8 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-/// Who may call Vox: ISIS identities, scopes, stream deadlines and socket
-/// tickets.
+/// Who may call Vox: ISIS identities, operation capabilities and socket tickets.
 pub mod access;
 mod annotation;
 mod conversation;

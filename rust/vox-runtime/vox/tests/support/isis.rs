@@ -7,10 +7,22 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use isis_sdk::{testing::FakeIssuer, Caller, Credential, IssuerOptions, SubjectKind};
-use vox::access::{Access, Admission, Scope};
+use isis_sdk::{
+    testing::{FakeIssuer, TYPE_ASSERTION},
+    Caller, Credential, IssuerOptions, SubjectKind,
+};
+use vox::access::{Access, Admission};
+
+#[path = "../../src/access/testing/assertion_claims.rs"]
+mod assertion_claims;
+
+use assertion_claims::bound_claims;
 
 const AUDIENCE: &str = "https://vox.test";
+
+/// Covers subprocesses that open later requests after waiting for GPU audio.
+#[allow(dead_code, reason = "only HTTP audio acceptance batches assertions")]
+const SUBPROCESS_ASSERTION_TTL: Duration = Duration::from_secs(5 * 60);
 
 struct Isis {
     issuer: FakeIssuer,
@@ -33,7 +45,6 @@ pub(crate) async fn install() {
     let admission = Admission {
         audience: AUDIENCE.to_owned(),
         trusted_proxies: Vec::new(),
-        session_origins: Vec::new(),
     };
     let access = Access::with_issuer(
         issuer.issuer(IssuerOptions::new()).await.unwrap(),
@@ -51,24 +62,64 @@ pub(crate) fn access() -> Access {
 /// A caller holding every Vox scope, whose credential lasts an hour.
 fn acceptance_caller() -> Caller {
     let mut caller = Caller::new("acceptance", SubjectKind::User, Credential::UserKey);
-    caller.scopes = Scope::ALL
-        .iter()
-        .map(|scope| scope.name().to_owned())
+    caller.scopes = ["vox:transcribe", "vox:speak", "vox:converse", "vox:admin"]
+        .into_iter()
+        .map(str::to_owned)
         .collect();
     caller.credential_expires = Some(SystemTime::now() + Duration::from_secs(3600));
     caller
 }
 
-/// A fresh assertion for the acceptance caller, valid for the minute ISIS
-/// gives one.
-pub(crate) fn assertion() -> String {
+fn public_url(target: &str) -> String {
+    let uri: axum::http::Uri = target.parse().unwrap();
+    format!("{AUDIENCE}{}", uri.path())
+}
+
+/// A fresh assertion for one request to the acceptance server.
+fn assertion(method: &str, target: &str) -> String {
     installed()
         .issuer
-        .assertion_for(AUDIENCE, &acceptance_caller())
+        .assertion_bound_to(AUDIENCE, &acceptance_caller(), method, &public_url(target))
         .unwrap()
 }
 
-/// The `x-isis-assertion` header line carrying a fresh assertion, for curl.
-pub(crate) fn header() -> String {
-    format!("x-isis-assertion: {}", assertion())
+/// Fresh assertions for a subprocess making several requests in order.
+#[allow(
+    dead_code,
+    reason = "the voice acceptance binary makes individual requests"
+)]
+pub(crate) fn assertions(
+    requests: impl IntoIterator<Item = (&'static str, &'static str)>,
+) -> String {
+    let issuer = &installed().issuer;
+    let caller = acceptance_caller();
+    let assertions: Vec<_> = requests
+        .into_iter()
+        .map(|(method, target)| {
+            let claims = bound_claims(
+                issuer,
+                AUDIENCE,
+                &caller,
+                method,
+                &public_url(target),
+                SUBPROCESS_ASSERTION_TTL,
+            );
+            issuer.sign(TYPE_ASSERTION, claims).unwrap()
+        })
+        .collect();
+    serde_json::to_string(&assertions).unwrap()
+}
+
+/// The header to forward for this HTTP request.
+pub(crate) fn header(method: &str, target: &str) -> String {
+    format!("x-isis-assertion: {}", assertion(method, target))
+}
+
+/// A gRPC message with an assertion bound to the method that will receive it.
+pub(crate) fn grpc_request<T>(path: &str, value: T) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(value);
+    request
+        .metadata_mut()
+        .insert("x-isis-assertion", assertion("POST", path).parse().unwrap());
+    request
 }

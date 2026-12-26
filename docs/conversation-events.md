@@ -72,7 +72,7 @@ developer control stream without imposing an application schema.
 
 Application backends create a session with their ISIS credential. The ISIS
 proxy in front of Vox forwards the caller as the signed `x-isis-assertion`
-header, and the caller needs the `vox:conversation` scope:
+header, and the caller needs the `vox:converse` scope:
 
 ```http
 POST /v1/rtc/sessions
@@ -221,8 +221,10 @@ ICE servers are configured with environment variables:
 VOX_RTC_STUN_URLS=stun:turn.horus:3478
 VOX_RTC_TURN_URLS=turn:turn.horus:3478?transport=udp,turns:turn.horus:5349
 VOX_RTC_TURN_SECRET=<coturn static-auth-secret>
-VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS=3600
 ```
+
+Rust Vox issues TURN credentials valid for 24 hours and refuses the retired
+`VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS` setting at startup.
 
 For local-only use, leave these unset and Vox returns `ice_servers: []`.
 
@@ -248,7 +250,7 @@ Connect to the Vox PondSocket gateway and join:
 ```
 
 A PCM conversation gets its ticket from `POST /v1/socket/tickets` (scope
-`vox:conversation`), which creates no RTC session:
+`vox:converse`), which creates no RTC session:
 
 ```json
 {"socket_ticket": "vxt_...", "socket_ticket_ttl_seconds": 60}

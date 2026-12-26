@@ -7,7 +7,7 @@ use vox_tts::CHATTERBOX_MODEL;
 
 /// Asserts the three bundled models are listed and Kokoro's presets are listable.
 pub(crate) async fn verify_model_and_preset_listing(server: &ServerInstance) {
-    let models = curl(&format!("{}/models", server.http), true, &[]).await;
+    let models = curl("GET", &format!("{}/models", server.http), true, &[]).await;
     assert_eq!(models.code, 200);
     let models: Value = serde_json::from_slice(&models.body).unwrap();
     let names = models["models"]
@@ -25,6 +25,7 @@ pub(crate) async fn verify_model_and_preset_listing(server: &ServerInstance) {
         ]
     );
     let presets = curl(
+        "GET",
         &format!("{}/audio/voices?model=kokoro-tts:v1.0", server.http),
         true,
         &[],

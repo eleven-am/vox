@@ -1,6 +1,6 @@
 //! Realtime speech recognition over the streaming RPC, with and without speech context.
 
-use crate::grpc_audio::authenticated;
+use crate::isis;
 use crate::live_call::assert_complete_context;
 use crate::transcript_text::normalize;
 use crate::EXPECTED;
@@ -30,7 +30,10 @@ pub(crate) async fn verify_realtime_stt(
             })),
         };
         let mut output = client
-            .stream_transcribe(authenticated(tokio_stream::iter([frame])))
+            .stream_transcribe(isis::grpc_request(
+                "/vox.StreamingService/StreamTranscribe",
+                tokio_stream::iter([frame]),
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -70,9 +73,10 @@ async fn verify_realtime_input(
         .await
         .unwrap();
     let mut output = client
-        .stream_transcribe(authenticated(tokio_stream::wrappers::ReceiverStream::new(
-            receiver,
-        )))
+        .stream_transcribe(isis::grpc_request(
+            "/vox.StreamingService/StreamTranscribe",
+            tokio_stream::wrappers::ReceiverStream::new(receiver),
+        ))
         .await
         .unwrap()
         .into_inner();

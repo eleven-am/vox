@@ -42,12 +42,11 @@ pub(super) fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{access::Deadline, rtc::ice::Ice};
+    use crate::rtc::ice::Ice;
 
     fn owner(subject: &str) -> Owner {
         Owner {
             subject: subject.into(),
-            deadline: Deadline::unbounded(),
         }
     }
 

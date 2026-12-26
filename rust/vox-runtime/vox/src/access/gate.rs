@@ -1,20 +1,21 @@
-//! Building the ISIS gate and reporting whether its keys are loaded.
+//! Configuring and building the ISIS gate.
 
-use std::{fmt, sync::Arc, time::Duration};
+use std::{fmt, sync::Arc};
 
-use isis_sdk::{Error, IpPrefix, Issuer, IssuerMetadata, IssuerOptions};
+use axum::http::Uri;
+use isis_sdk::{
+    canonical_origin, tower::GateLayer, Error, IpPrefix, Issuer, IssuerMetadata, IssuerOptions,
+};
 
 use super::{ticket::Tickets, Access, Mode};
 
 /// The ISIS issuer used when `VOX_ISIS_ISSUER` is not set.
 pub const DEFAULT_ISSUER: &str = "https://isis.maix.ovh";
 
-const KEYS_PROBE: Duration = Duration::from_millis(250);
-
 /// How Vox reaches ISIS.
 #[derive(Clone, Debug)]
 pub struct Settings {
-    /// The issuer URL; its keys are at `/.well-known/jwks.json`.
+    /// The HTTPS issuer whose keys are at `/.well-known/jwks.json`.
     pub issuer: String,
     /// Which callers the issuer's identities are accepted from.
     pub admission: Admission,
@@ -29,22 +30,18 @@ pub struct Admission {
     /// The networks the proxy in front of Vox connects from; empty accepts
     /// any peer.
     pub trusted_proxies: Vec<IpPrefix>,
-    /// The browser origins a signed-in session may send; empty checks none.
-    pub session_origins: Vec<String>,
 }
 
 /// Which setting [`Access::connect`] refused.
 #[derive(Debug)]
 pub enum SettingsError {
-    /// The issuer is not an absolute `http` or `https` URL, or ISIS refused it.
+    /// The issuer is not an absolute HTTPS URL, or the SDK refused it.
     Issuer(String),
     /// The audience is not an absolute `http` or `https` origin, or ISIS
     /// refused it.
     Audience(String),
     /// The trusted proxy networks are invalid.
     TrustedProxies(Error),
-    /// The session origins are invalid.
-    SessionOrigins(Error),
 }
 
 impl fmt::Display for SettingsError {
@@ -55,53 +52,38 @@ impl fmt::Display for SettingsError {
             Self::TrustedProxies(error) => {
                 write!(formatter, "Invalid VOX_ISIS_TRUSTED_PROXIES: {error}")
             }
-            Self::SessionOrigins(error) => {
-                write!(
-                    formatter,
-                    "Invalid VOX_CORS_ORIGINS for ISIS sessions: {error}"
-                )
-            }
         }
     }
 }
 
 impl std::error::Error for SettingsError {}
 
-fn require_http_url(value: &str) -> Result<(), String> {
-    let rest = value
-        .strip_prefix("https://")
-        .or_else(|| value.strip_prefix("http://"));
-    match rest {
-        Some(rest) if !rest.is_empty() && !rest.contains(char::is_whitespace) => Ok(()),
-        _ => Err(format!("{value:?} is not an absolute http or https URL")),
+/// Validates the issuer URL and removes its trailing slash.
+fn issuer_url(value: &str) -> Result<&str, SettingsError> {
+    let valid = value.parse::<Uri>().is_ok_and(|uri| {
+        uri.scheme_str() == Some("https")
+            && uri.host().is_some_and(|host| !host.is_empty())
+            && uri
+                .authority()
+                .is_some_and(|authority| !authority.as_str().contains('@'))
+            && uri.query().is_none()
+            && !value.contains('#')
+    });
+    if !valid {
+        return Err(SettingsError::Issuer(
+            "expected an absolute HTTPS issuer URL without credentials, query, or fragment".into(),
+        ));
     }
+    Ok(value.trim_end_matches('/'))
 }
 
-/// What Vox expects of the issuer at `location`: its name and keys, which do
-/// not depend on a trailing slash in the configured URL.
-fn issuer_metadata(location: &str) -> IssuerMetadata {
-    let issuer = location.trim_end_matches('/');
-    IssuerMetadata {
+fn issuer_metadata(location: &str) -> Result<IssuerMetadata, SettingsError> {
+    let issuer = issuer_url(location)?;
+    Ok(IssuerMetadata {
         jwks_uri: format!("{issuer}/.well-known/jwks.json"),
         issuer: issuer.to_owned(),
         ..IssuerMetadata::default()
-    }
-}
-
-/// Whether ISIS's signing keys are loaded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Keys {
-    /// Credentials can be checked, or no credential is required.
-    Loaded,
-    /// Gated calls answer 503 until the keys load.
-    NotLoaded,
-}
-
-impl Keys {
-    /// What a health body says about the keys; `None` when they are loaded.
-    pub fn detail(self) -> Option<&'static str> {
-        (self == Self::NotLoaded).then_some("isis keys not loaded")
-    }
+    })
 }
 
 impl Access {
@@ -114,32 +96,40 @@ impl Access {
     /// Access that requires an ISIS identity, built without contacting ISIS:
     /// the keys load on first use. Fails naming the setting that is invalid.
     pub fn connect(settings: &Settings) -> Result<Self, SettingsError> {
-        require_http_url(&settings.issuer).map_err(SettingsError::Issuer)?;
-        require_http_url(&settings.admission.audience).map_err(SettingsError::Audience)?;
-        let issuer = Issuer::new(issuer_metadata(&settings.issuer), IssuerOptions::new())
+        let issuer = Issuer::new(issuer_metadata(&settings.issuer)?, IssuerOptions::new())
             .map_err(|error| SettingsError::Issuer(error.to_string()))?;
         Self::with_issuer(issuer, &settings.admission)
     }
 
     /// Access that requires an identity from `issuer` addressed to
     /// `admission.audience`, from peers inside `admission.trusted_proxies`
-    /// and, for sessions, from browsers on `admission.session_origins`, when
-    /// any are given.
+    /// when any are given.
     pub fn with_issuer(issuer: Issuer, admission: &Admission) -> Result<Self, SettingsError> {
+        let audience = &admission.audience;
+        let is_http_origin = audience.parse::<Uri>().is_ok_and(|uri| {
+            matches!(uri.scheme_str(), Some("http" | "https"))
+                && uri.host().is_some_and(|host| !host.is_empty())
+        });
+        if !is_http_origin
+            || audience.contains(['@', '?', '#'])
+            || canonical_origin(audience) != *audience
+        {
+            return Err(SettingsError::Audience(
+                "expected the public origin exactly as registered".into(),
+            ));
+        }
         let mut gate = issuer
-            .gate(&admission.audience)
+            .gate(audience)
             .map_err(|error| SettingsError::Audience(error.to_string()))?;
         if !admission.trusted_proxies.is_empty() {
             gate = gate
                 .with_trusted_proxies(admission.trusted_proxies.clone())
                 .map_err(SettingsError::TrustedProxies)?;
         }
-        if !admission.session_origins.is_empty() {
-            gate = gate
-                .with_session_origins(admission.session_origins.clone())
-                .map_err(SettingsError::SessionOrigins)?;
-        }
-        Ok(Self::new(Mode::Isis { issuer, gate }))
+        Ok(Self::new(Mode::Isis {
+            issuer,
+            gate: GateLayer::new(gate),
+        }))
     }
 
     fn new(mode: Mode) -> Self {
@@ -153,34 +143,6 @@ impl Access {
     pub(super) fn is_enforced(&self) -> bool {
         matches!(&*self.mode, Mode::Isis { .. })
     }
-
-    /// Whether ISIS's keys are loaded, trying to load them when they are not.
-    /// A server that requires no identity always reports them loaded.
-    pub async fn keys(&self) -> Keys {
-        let Mode::Isis { issuer, .. } = &*self.mode else {
-            return Keys::Loaded;
-        };
-        match tokio::time::timeout(KEYS_PROBE, issuer.ready()).await {
-            Ok(Ok(())) => Keys::Loaded,
-            _ => Keys::NotLoaded,
-        }
-    }
-
-    /// Logs whether ISIS's keys can be fetched, once, without waiting for
-    /// them: gated calls answer 503 until they load.
-    pub async fn announce(&self) {
-        let Mode::Isis { issuer, .. } = &*self.mode else {
-            tracing::info!("Serving without authentication on a loopback address");
-            return;
-        };
-        match issuer.ready().await {
-            Ok(()) => tracing::info!("ISIS keys loaded from {}", issuer.url()),
-            Err(error) => tracing::warn!(
-                "ISIS keys not loaded from {}: {error}; gated calls answer 503 until they load",
-                issuer.url()
-            ),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -188,19 +150,8 @@ mod tests {
     use super::*;
     use crate::access::{
         testing::{FakeIsis, AUDIENCE},
-        Scope,
+        Capability, Principal,
     };
-
-    #[tokio::test]
-    async fn keys_are_loaded_until_the_issuer_cannot_be_reached() {
-        let isis = FakeIsis::new().await;
-        assert_eq!(isis.access.keys().await, Keys::Loaded);
-        assert_eq!(Access::open().keys().await, Keys::Loaded);
-        let unloaded = isis.unloaded();
-        assert_eq!(unloaded.keys().await, Keys::NotLoaded);
-        assert_eq!(Keys::NotLoaded.detail(), Some("isis keys not loaded"));
-        assert_eq!(Keys::Loaded.detail(), None);
-    }
 
     fn settings(issuer: &str, audience: &str) -> Settings {
         Settings {
@@ -208,15 +159,14 @@ mod tests {
             admission: Admission {
                 audience: audience.into(),
                 trusted_proxies: Vec::new(),
-                session_origins: Vec::new(),
             },
         }
     }
 
     #[test]
     fn a_trailing_slash_on_the_issuer_does_not_change_where_it_is_reached() {
-        let plain = issuer_metadata("https://isis.example");
-        let slashed = issuer_metadata("https://isis.example/");
+        let plain = issuer_metadata("https://isis.example").unwrap();
+        let slashed = issuer_metadata("https://isis.example/").unwrap();
         assert_eq!(plain.issuer, slashed.issuer);
         assert_eq!(plain.jwks_uri, "https://isis.example/.well-known/jwks.json");
         assert_eq!(plain.jwks_uri, slashed.jwks_uri);
@@ -225,36 +175,68 @@ mod tests {
     #[tokio::test]
     async fn an_assertion_is_accepted_from_an_issuer_configured_with_a_trailing_slash() {
         let isis = FakeIsis::new().await;
-        let mut metadata = issuer_metadata(&format!("{}/", isis.issuer.url()));
+        let mut metadata = issuer_metadata(&format!("{}/", isis.issuer.url())).unwrap();
         metadata.jwks_uri = isis.issuer.metadata().jwks_uri;
         let issuer = Issuer::new(
             metadata,
             IssuerOptions::new().http_client(Arc::new(isis.issuer.clone())),
         )
         .unwrap();
-        let admission = Admission {
-            audience: AUDIENCE.into(),
-            trusted_proxies: Vec::new(),
-            session_origins: Vec::new(),
-        };
-        let access = Access::with_issuer(issuer, &admission).unwrap();
-        let caller = FakeIsis::caller("alice", &[Scope::Speak.name()], None);
-        let mut headers = axum::http::HeaderMap::new();
-        headers.insert("x-isis-assertion", isis.assertion(&caller).parse().unwrap());
-        let principal = access.admit(&headers, None, Scope::Speak).await.unwrap();
-        assert_eq!(principal.caller.subject, "alice");
+        let access = FakeIsis::access_for(issuer);
+        let caller = FakeIsis::caller("alice", &["vox:speak"], None);
+        let path = "/v1/audio/voices";
+        let request = axum::http::Request::get(path)
+            .header("x-isis-assertion", isis.bound(&caller, "GET", path))
+            .body(())
+            .unwrap();
+        let admitted = access
+            .admit(request, |_| None, Capability::Speak)
+            .await
+            .unwrap();
+        assert_eq!(
+            admitted
+                .extensions()
+                .get::<Principal>()
+                .unwrap()
+                .caller
+                .subject,
+            "alice"
+        );
+    }
+
+    #[test]
+    fn the_issuer_must_be_an_absolute_https_url_without_credentials_or_query() {
+        for issuer in [
+            "http://isis.example",
+            "https:///issuer",
+            "https://isis.example?tenant=test",
+            "https://isis.example#issuer",
+            "https://name@isis.example",
+        ] {
+            let error = Access::connect(&settings(issuer, AUDIENCE)).err().unwrap();
+            assert_eq!(
+                error.to_string(),
+                "Invalid VOX_ISIS_ISSUER: expected an absolute HTTPS issuer URL without credentials, query, or fragment"
+            );
+        }
     }
 
     #[test]
     fn a_refused_setting_is_named() {
-        let mut origins = settings("https://isis.example", AUDIENCE);
-        origins.admission.session_origins = vec!["*".into()];
         let named = |settings: &Settings| match Access::connect(settings) {
             Err(error) => error.to_string(),
             Ok(_) => String::new(),
         };
         assert!(named(&settings("https://isis.example", "nonsense"))
             .starts_with("Invalid VOX_ISIS_AUDIENCE: "));
-        assert!(named(&origins).starts_with("Invalid VOX_CORS_ORIGINS for ISIS sessions: "));
+        for audience in [
+            "https://vox.example/v1",
+            "https://vox.example/",
+            "https://vox.example?query",
+            "https://user@vox.example",
+        ] {
+            assert!(named(&settings("https://isis.example", audience))
+                .starts_with("Invalid VOX_ISIS_AUDIENCE: "));
+        }
     }
 }

@@ -1,11 +1,15 @@
 //! Verifying callers and checking their scopes.
 
-use std::{fmt, net::IpAddr, time::SystemTime};
+use std::{convert::Infallible, fmt};
 
-use axum::http::{HeaderMap, StatusCode};
-use isis_sdk::{Caller, Credential, SubjectKind};
+use axum::http::{Request, Response, StatusCode};
+use isis_sdk::{
+    tower::{GateLayer, PeerExtractor},
+    Caller, Credential, SubjectKind,
+};
+use tower::{service_fn, Layer, ServiceExt};
 
-use super::{deadline::STREAM_CAP, Access, Deadline, Mode, Scope};
+use super::{Access, Capability, Mode};
 
 /// The subject of every caller of a server running without ISIS.
 const OPEN_SUBJECT: &str = "anonymous";
@@ -15,14 +19,14 @@ const OPEN_SUBJECT: &str = "anonymous";
 pub enum Refusal {
     /// The credential is missing, expired or invalid.
     Unauthenticated,
-    /// The connection did not come from a trusted proxy, or a signed-in
-    /// browser session sent an `Origin` that is not one of
-    /// `VOX_CORS_ORIGINS` (checked only when that variable is set).
+    /// The connection did not come from a trusted proxy.
     UntrustedSource,
-    /// The caller lacks this scope.
-    MissingScope(Scope),
-    /// ISIS's signing keys are not loaded, so no credential can be checked.
-    KeysUnavailable,
+    /// An interactive ISIS session is not permitted to call Vox.
+    InteractiveSession,
+    /// The caller lacks a scope that grants this capability.
+    MissingCapability(Capability),
+    /// ISIS signing keys or replay protection are unavailable.
+    Unavailable,
 }
 
 impl fmt::Display for Refusal {
@@ -32,8 +36,13 @@ impl fmt::Display for Refusal {
             Self::UntrustedSource => {
                 formatter.write_str("request did not come from a trusted proxy")
             }
-            Self::MissingScope(scope) => write!(formatter, "scope {} is required", scope.name()),
-            Self::KeysUnavailable => formatter.write_str("ISIS signing keys are not loaded"),
+            Self::InteractiveSession => {
+                formatter.write_str("interactive ISIS sessions are not accepted")
+            }
+            Self::MissingCapability(capability) => {
+                write!(formatter, "{} is required", capability.requirement())
+            }
+            Self::Unavailable => formatter.write_str("ISIS verification is unavailable"),
         }
     }
 }
@@ -55,94 +64,116 @@ impl Refusal {
     pub fn kind(self) -> RefusalKind {
         match self {
             Self::Unauthenticated => RefusalKind::Unauthenticated,
-            Self::UntrustedSource | Self::MissingScope(_) => RefusalKind::Forbidden,
-            Self::KeysUnavailable => RefusalKind::Unavailable,
+            Self::UntrustedSource | Self::InteractiveSession | Self::MissingCapability(_) => {
+                RefusalKind::Forbidden
+            }
+            Self::Unavailable => RefusalKind::Unavailable,
         }
     }
 }
 
-/// Whom something belongs to and until when: the subject of the caller that
-/// created it and the deadline of that caller's credential.
+/// The subject of the caller that owns a resource.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Owner {
     /// The caller's ISIS subject.
     pub subject: String,
-    /// When the work done for the caller must end.
-    pub deadline: Deadline,
 }
 
-/// A caller admitted to a route or method: who they are and when their
-/// streams must end. The access layers add it to the request extensions.
+/// A verified caller admitted to an operation. The access layers attach it
+/// to the request extensions.
 #[derive(Clone, Debug)]
 pub struct Principal {
     /// The verified ISIS caller, or an anonymous one on an open server.
     pub caller: Caller,
-    /// When this caller's streams must end.
-    pub deadline: Deadline,
 }
 
 impl Principal {
-    /// The caller's subject and deadline, as what they create belongs to.
+    /// The caller's subject as the owner of what they create.
     pub fn owner(&self) -> Owner {
         Owner {
             subject: self.caller.subject.clone(),
-            deadline: self.deadline,
         }
+    }
+}
+
+/// Adapts the gate response to carry the verified request or a refusal status.
+struct AdmissionResponse<B>(Option<Request<B>>);
+
+impl<B> From<String> for AdmissionResponse<B> {
+    fn from(_: String) -> Self {
+        Self(None)
+    }
+}
+
+async fn verify<B: Send + 'static>(
+    gate: &GateLayer,
+    request: Request<B>,
+    peer_of: PeerExtractor,
+) -> Result<(Request<B>, Caller), Refusal> {
+    let service = gate
+        .clone()
+        .with_peer_extractor(peer_of)
+        .layer(service_fn(|request| async {
+            Ok::<_, Infallible>(Response::new(AdmissionResponse(Some(request))))
+        }));
+    let response = service
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|never| match never {});
+    let (parts, AdmissionResponse(verified)) = response.into_parts();
+    let mut request = verified.ok_or_else(|| {
+        tracing::info!(status = %parts.status, "ISIS gate refused request");
+        refusal_for(parts.status)
+    })?;
+    let caller = request
+        .extensions_mut()
+        .remove::<Caller>()
+        .ok_or(Refusal::Unauthenticated)?;
+    Ok((request, caller))
+}
+
+fn refusal_for(status: StatusCode) -> Refusal {
+    match status {
+        StatusCode::SERVICE_UNAVAILABLE => Refusal::Unavailable,
+        StatusCode::FORBIDDEN => Refusal::UntrustedSource,
+        _ => Refusal::Unauthenticated,
     }
 }
 
 impl Access {
-    /// The caller `headers` carries, verified against ISIS's keys, with
-    /// `peer` checked against the trusted proxies. An open server answers
-    /// with an anonymous caller. Fails with [`Refusal::Unauthenticated`] for
-    /// a missing or invalid assertion, [`Refusal::UntrustedSource`] for an
-    /// untrusted peer, and [`Refusal::KeysUnavailable`] while the keys are
-    /// not loaded.
-    async fn verify(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> Result<Caller, Refusal> {
-        let Mode::Isis { gate, .. } = &*self.mode else {
-            return Ok(Caller::new(
-                OPEN_SUBJECT,
-                SubjectKind::User,
-                Credential::Session,
-            ));
-        };
-        gate.verify_from_peer(headers, peer).await.map_err(|error| {
-            let refusal = match gate.refusal(&error).status {
-                StatusCode::SERVICE_UNAVAILABLE => Refusal::KeysUnavailable,
-                StatusCode::FORBIDDEN => Refusal::UntrustedSource,
-                _ => Refusal::Unauthenticated,
-            };
-            tracing::debug!(%error, "ISIS credential refused");
-            refusal
-        })
-    }
-
-    /// Checks that `caller` holds `scope`. An open server grants every scope.
-    /// Fails with [`Refusal::MissingScope`] otherwise.
-    fn require(&self, caller: &Caller, scope: Scope) -> Result<(), Refusal> {
-        match &*self.mode {
-            Mode::Open => Ok(()),
-            Mode::Isis { .. } if caller.has_scope(scope.name()) => Ok(()),
-            Mode::Isis { .. } => Err(Refusal::MissingScope(scope)),
-        }
-    }
-
-    /// Verifies the caller and requires `scope`, giving the caller the
-    /// deadline their streams run under.
-    pub async fn admit(
+    /// Verifies and attaches the caller, then checks the operation's capability.
+    ///
+    /// Fails with [`Refusal::Unauthenticated`] for a missing or invalid
+    /// assertion, [`Refusal::UntrustedSource`] for an untrusted peer,
+    /// [`Refusal::InteractiveSession`] for an interactive session,
+    /// [`Refusal::Unavailable`] if verification is unavailable, or
+    /// [`Refusal::MissingCapability`] if the caller lacks the operation's capability.
+    pub async fn admit<B: Send + 'static>(
         &self,
-        headers: &HeaderMap,
-        peer: Option<IpAddr>,
-        scope: Scope,
-    ) -> Result<Principal, Refusal> {
-        let caller = self.verify(headers, peer).await?;
-        self.require(&caller, scope)?;
-        let deadline = match &*self.mode {
-            Mode::Open => Deadline::unbounded(),
-            Mode::Isis { .. } => {
-                Deadline::of(caller.credential_expires, SystemTime::now(), STREAM_CAP)
-            }
+        request: Request<B>,
+        peer_of: PeerExtractor,
+        capability: Capability,
+    ) -> Result<Request<B>, Refusal> {
+        let (mut request, caller) = match &*self.mode {
+            Mode::Open => (
+                request,
+                Caller::new(OPEN_SUBJECT, SubjectKind::User, Credential::Session),
+            ),
+            Mode::Isis { gate, .. } => verify(gate, request, peer_of).await?,
         };
-        Ok(Principal { caller, deadline })
+        let enforced = self.is_enforced();
+        if enforced && !matches!(caller.credential, Credential::UserKey | Credential::Oauth) {
+            tracing::info!("ISIS gate caller used an interactive session");
+            return Err(Refusal::InteractiveSession);
+        }
+        if enforced && !capability.granted_by(&caller) {
+            tracing::info!(
+                ?capability,
+                "ISIS gate caller lacks the operation capability"
+            );
+            return Err(Refusal::MissingCapability(capability));
+        }
+        request.extensions_mut().insert(Principal { caller });
+        Ok(request)
     }
 }

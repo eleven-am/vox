@@ -72,7 +72,7 @@ impl Server {
         environment.reject_retired(&["VOX_API_KEY"], api_key_replacement(environment))?;
         let cors_origins = environment.unicode("VOX_CORS_ORIGINS").unwrap_or_default();
         vox::http::check_cors_origins(&cors_origins)?;
-        let access = access(environment, &cors_origins, flags.http.ip().is_loopback())?;
+        let access = access(environment, flags.http.ip().is_loopback())?;
         let annotation = annotation(environment)?;
         let voice_directory = voice_directory(environment, &access)?;
         let speech_context = flags.bundle.speech_context_if_present()?;
@@ -94,16 +94,11 @@ impl Server {
 
 /// ISIS access from `VOX_ISIS_AUDIENCE`, the public origin Vox is registered
 /// under, with `VOX_ISIS_ISSUER` (default [`DEFAULT_ISSUER`]), the
-/// comma-separated `VOX_ISIS_TRUSTED_PROXIES` networks, and the browser
-/// origins of `cors_origins` as the origins a signed-in session may send.
+/// comma-separated `VOX_ISIS_TRUSTED_PROXIES` networks.
 /// Without an audience no identity is required, and the other two settings
 /// are an error. A listener that is not on loopback must name its trusted
 /// proxies.
-fn access(
-    environment: &Environment,
-    cors_origins: &str,
-    loopback: bool,
-) -> Result<Access, Box<dyn Error>> {
+fn access(environment: &Environment, loopback: bool) -> Result<Access, Box<dyn Error>> {
     let audience = nonblank(environment, "VOX_ISIS_AUDIENCE")?;
     let issuer = nonblank(environment, "VOX_ISIS_ISSUER")?;
     let proxies = nonblank(environment, "VOX_ISIS_TRUSTED_PROXIES")?;
@@ -132,12 +127,6 @@ fn access(
         admission: Admission {
             audience,
             trusted_proxies,
-            session_origins: cors_origins
-                .split(',')
-                .map(str::trim)
-                .filter(|origin| !origin.is_empty())
-                .map(str::to_owned)
-                .collect(),
         },
     };
     Ok(Access::connect(&settings)?)

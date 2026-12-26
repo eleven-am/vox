@@ -1,6 +1,6 @@
 //! A live conversation call that speaks to Vox and checks its replies.
 
-use crate::grpc_audio::authenticated;
+use crate::isis;
 use crate::transcript_text::normalize;
 use crate::EXPECTED;
 use std::time::Duration;
@@ -36,7 +36,10 @@ impl LiveCall {
             })
             .await
             .unwrap();
-        let request = authenticated(tokio_stream::wrappers::ReceiverStream::new(receiver));
+        let request = isis::grpc_request(
+            "/vox.ConversationService/Converse",
+            tokio_stream::wrappers::ReceiverStream::new(receiver),
+        );
         let mut reply = client.converse(request).await.unwrap().into_inner();
         let event = reply.message().await.unwrap().unwrap();
         assert!(

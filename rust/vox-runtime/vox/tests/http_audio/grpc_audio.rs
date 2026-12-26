@@ -25,10 +25,13 @@ pub(crate) async fn verify_audio_rpcs(
         tonic::Code::Unauthenticated
     );
     assert_eq!(
-        stt.transcribe(authenticated(too_large()))
-            .await
-            .unwrap_err()
-            .code(),
+        stt.transcribe(isis::grpc_request(
+            "/vox.TranscriptionService/Transcribe",
+            too_large()
+        ))
+        .await
+        .unwrap_err()
+        .code(),
         tonic::Code::InvalidArgument
     );
     for _ in 0..2 {
@@ -37,10 +40,13 @@ pub(crate) async fn verify_audio_rpcs(
             ..Default::default()
         };
         assert_eq!(
-            stt.transcribe(authenticated(transport_reject))
-                .await
-                .unwrap_err()
-                .code(),
+            stt.transcribe(isis::grpc_request(
+                "/vox.TranscriptionService/Transcribe",
+                transport_reject
+            ))
+            .await
+            .unwrap_err()
+            .code(),
             tonic::Code::OutOfRange
         );
     }
@@ -50,25 +56,31 @@ pub(crate) async fn verify_audio_rpcs(
         ("kokoro", tonic::Code::InvalidArgument),
     ] {
         let error = stt
-            .transcribe(authenticated(wire::TranscribeRequest {
-                audio: audio.clone(),
-                model: model.into(),
-                ..Default::default()
-            }))
+            .transcribe(isis::grpc_request(
+                "/vox.TranscriptionService/Transcribe",
+                wire::TranscribeRequest {
+                    audio: audio.clone(),
+                    model: model.into(),
+                    ..Default::default()
+                },
+            ))
             .await
             .unwrap_err();
         assert_eq!(error.code(), expected, "{model}: {error}");
     }
     let transcript = stt
-        .transcribe(authenticated(wire::TranscribeRequest {
-            audio,
-            language: "en".into(),
-            model: "parakeet".into(),
-            format_hint: "wav".into(),
-            temperature: 0.3,
-            word_timestamps: true,
-            speech_context: with_context,
-        }))
+        .transcribe(isis::grpc_request(
+            "/vox.TranscriptionService/Transcribe",
+            wire::TranscribeRequest {
+                audio,
+                language: "en".into(),
+                model: "parakeet".into(),
+                format_hint: "wav".into(),
+                temperature: 0.3,
+                word_timestamps: true,
+                speech_context: with_context,
+            },
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -109,10 +121,13 @@ pub(crate) async fn verify_audio_rpcs(
         assert!(transcript.speech_context.is_none());
     }
     let annotation = stt
-        .annotate(authenticated(wire::AnnotateRequest {
-            text: "Paris is in France. Email me at contact@example.com.".into(),
-            language: "en".into(),
-        }))
+        .annotate(isis::grpc_request(
+            "/vox.TranscriptionService/Annotate",
+            wire::AnnotateRequest {
+                text: "Paris is in France. Email me at contact@example.com.".into(),
+                language: "en".into(),
+            },
+        ))
         .await;
     if with_annotation {
         let annotation = annotation.unwrap().into_inner();
@@ -137,11 +152,14 @@ pub(crate) async fn verify_audio_rpcs(
         ("parakeet", tonic::Code::InvalidArgument),
     ] {
         let result = tts
-            .synthesize(authenticated(wire::SynthesizeRequest {
-                input: "Hello.".into(),
-                model: model.into(),
-                ..Default::default()
-            }))
+            .synthesize(isis::grpc_request(
+                "/vox.SynthesisService/Synthesize",
+                wire::SynthesizeRequest {
+                    input: "Hello.".into(),
+                    model: model.into(),
+                    ..Default::default()
+                },
+            ))
             .await;
         let error = match result {
             Err(error) => error,
@@ -149,18 +167,24 @@ pub(crate) async fn verify_audio_rpcs(
         };
         assert_eq!(error.code(), expected, "{model}: {error}");
         let error = tts
-            .list_voices(authenticated(wire::ListVoicesRequest {
-                model: model.into(),
-            }))
+            .list_voices(isis::grpc_request(
+                "/vox.SynthesisService/ListVoices",
+                wire::ListVoicesRequest {
+                    model: model.into(),
+                },
+            ))
             .await
             .unwrap_err();
         assert_eq!(error.code(), expected, "{model}: {error}");
     }
     for (filter, expected_model) in [("kokoro-tts:v1.0", ""), ("", "kokoro-tts:v1.0")] {
         let response = tts
-            .list_voices(authenticated(wire::ListVoicesRequest {
-                model: filter.into(),
-            }))
+            .list_voices(isis::grpc_request(
+                "/vox.SynthesisService/ListVoices",
+                wire::ListVoicesRequest {
+                    model: filter.into(),
+                },
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -173,10 +197,13 @@ pub(crate) async fn verify_audio_rpcs(
         assert!(!preset.is_cloned);
     }
     let mut audio = tts
-        .synthesize(authenticated(wire::SynthesizeRequest {
-            input: "This is a streamed synthesis check.".into(),
-            ..Default::default()
-        }))
+        .synthesize(isis::grpc_request(
+            "/vox.SynthesisService/Synthesize",
+            wire::SynthesizeRequest {
+                input: "This is a streamed synthesis check.".into(),
+                ..Default::default()
+            },
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -190,12 +217,4 @@ pub(crate) async fn verify_audio_rpcs(
         completed = chunk.is_final;
     }
     assert!(completed && samples > 0);
-}
-
-pub(crate) fn authenticated<T>(value: T) -> tonic::Request<T> {
-    let mut request = tonic::Request::new(value);
-    request
-        .metadata_mut()
-        .insert("x-isis-assertion", isis::assertion().parse().unwrap());
-    request
 }

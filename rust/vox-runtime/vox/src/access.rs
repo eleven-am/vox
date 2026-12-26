@@ -1,15 +1,12 @@
-//! Who may call Vox: ISIS identities verified once, scopes decided in one
-//! table, and the deadlines and tickets that follow from a caller's
-//! credential.
+//! ISIS identities, operation capabilities, and single-use socket tickets.
 //!
-//! Every transport asks [`Access`] to admit a request against the [`Rule`]
-//! the scope table gives its route or method. Only the signed
-//! `x-isis-assertion` header is trusted; a server on a loopback address may
-//! run without ISIS, which admits everyone as an anonymous caller.
+//! Every transport asks [`Access`] to verify the signed `x-isis-assertion`
+//! and require its operation's capability. A loopback server without ISIS
+//! admits everyone as an anonymous caller.
 
 mod caller;
-mod deadline;
 mod gate;
+mod keys;
 mod scope;
 #[cfg(test)]
 pub(crate) mod testing;
@@ -18,13 +15,13 @@ mod voices;
 
 use std::sync::Arc;
 
-use isis_sdk::{Gate, Issuer};
+use isis_sdk::{tower::GateLayer, Issuer};
 
 pub use caller::{Owner, Principal, Refusal, RefusalKind};
-pub use deadline::{Deadline, Expired};
-pub use gate::{Admission, Keys, Settings, SettingsError, DEFAULT_ISSUER};
+pub use gate::{Admission, Settings, SettingsError, DEFAULT_ISSUER};
+pub use keys::Keys;
+pub use scope::Capability;
 pub(crate) use scope::Rule;
-pub use scope::Scope;
 pub use ticket::{Ticket, Tickets, TicketsFull};
 
 #[cfg(test)]
@@ -41,6 +38,16 @@ pub struct Access {
 }
 
 impl Access {
+    /// Announces the server's admission mode and checks key availability for ISIS.
+    pub async fn announce(&self) {
+        match &*self.mode {
+            Mode::Open => {
+                tracing::info!("Serving without authentication on a loopback address");
+            }
+            Mode::Isis { issuer, .. } => keys::announce(issuer).await,
+        }
+    }
+
     /// The socket tickets this access issued and has not yet seen redeemed.
     pub fn tickets(&self) -> &Tickets {
         &self.tickets
@@ -49,5 +56,5 @@ impl Access {
 
 enum Mode {
     Open,
-    Isis { issuer: Issuer, gate: Gate },
+    Isis { issuer: Issuer, gate: GateLayer },
 }

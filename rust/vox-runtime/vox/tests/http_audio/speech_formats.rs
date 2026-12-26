@@ -7,7 +7,7 @@ use crate::isis;
 pub(crate) async fn verify_speech_formats(speech_url: &str) {
     let mp3 = curl([
         "-H",
-        &isis::header(),
+        &isis::header("POST", speech_url),
         "-H",
         "Content-Type: application/json",
         "-d",
@@ -18,7 +18,7 @@ pub(crate) async fn verify_speech_formats(speech_url: &str) {
     assert!(mp3.starts_with(b"ID3") || mp3.starts_with(&[0xff]));
     let pcm = curl([
         "-H",
-        &isis::header(),
+        &isis::header("POST", speech_url),
         "-H",
         "Content-Type: application/json",
         "-d",
