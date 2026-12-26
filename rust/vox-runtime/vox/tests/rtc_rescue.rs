@@ -15,11 +15,13 @@ mod rtc_rescue_browser;
 mod rtc_rescue_network;
 #[path = "support/rtc_rescue_server.rs"]
 mod rtc_rescue_server;
+#[path = "support/rtc_rescue_signals.rs"]
+mod rtc_rescue_signals;
 #[path = "support/rtc_rescue_wire.rs"]
 mod rtc_rescue_wire;
 
 use rtc_rescue_browser::Browser;
-use rtc_rescue_server::Server;
+use rtc_rescue_server::{Server, Socket};
 use serde_json::Value;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -29,6 +31,8 @@ use tokio_tungstenite::tungstenite::Message;
 const CREATOR: &str = "alice";
 const CALL_LIMIT: usize = 16;
 const CLOSE_DEADLINE: Duration = Duration::from_secs(20);
+const SETUP_CLOSE_DEADLINE: Duration = Duration::from_secs(36);
+const IMMEDIATE_RESCUE_DEADLINE: Duration = Duration::from_secs(3);
 
 async fn live_call(server: &Server) -> (String, Browser) {
     let id = server.create(CREATOR).await;
@@ -106,7 +110,9 @@ async fn losing_the_old_control_path_during_replacement_still_allows_rescue() {
     let (id, mut browser) = live_call(&server).await;
     let replacement = browser.stage_replacement(2).await;
     browser.close_control().await;
-    let rescue = server.rescue(&id, CREATOR).await;
+    let rescue = server
+        .rescue_within(&id, CREATOR, IMMEDIATE_RESCUE_DEADLINE)
+        .await;
     browser.reopen_control().await;
     browser.negotiate_socket(rescue, &id, 3).await;
     browser
@@ -130,28 +136,55 @@ async fn rescue_timeout_closes_the_session_and_releases_the_call_slot() {
 
     browser.close_control().await;
     let mut rescue = server.rescue(&id, CREATOR).await;
-    timeout(CLOSE_DEADLINE, async {
-        let mut closed = false;
-        while let Some(frame) = rescue.next().await {
+    let terminal = read_terminal(&mut rescue, CLOSE_DEADLINE).await;
+    assert_eq!(terminal.len(), 1);
+    assert_eq!(terminal[0]["event"], "rtc.session.closed");
+    assert_eq!(terminal[0]["payload"]["reason"], "rescue_timeout");
+    assert!(server.join(&waiting, CREATOR).await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "the Rust release workflow supplies pinned model fixtures, eSpeak NG and localhost sockets"]
+async fn setup_timeout_delivers_the_error_and_closed_before_the_close_frame() {
+    let server = Server::start().await;
+    let id = server.create(CREATOR).await;
+    let browser = Browser::new().await;
+    browser.set_network_paused(true);
+    let mut socket = server.join(&id, CREATOR).await.unwrap();
+    browser.send_socket_offer(&mut socket, &id, 1).await;
+    let terminal = read_terminal(&mut socket, SETUP_CLOSE_DEADLINE).await;
+    let names = terminal
+        .iter()
+        .map(|message| message["event"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["rtc.signaling_error", "rtc.session.closed"]);
+    assert_eq!(
+        terminal[0]["payload"]["message"],
+        "RTC connection timed out"
+    );
+    assert_eq!(terminal[1]["payload"]["reason"], "session_failed");
+}
+
+async fn read_terminal(socket: &mut Socket, budget: Duration) -> Vec<Value> {
+    timeout(budget, async {
+        let mut terminal = Vec::new();
+        while let Some(frame) = socket.next().await {
             match frame.unwrap() {
                 Message::Text(text) => {
                     let event: Value = serde_json::from_str(&text).unwrap();
-                    if event["event"] == "rtc.session.closed" {
-                        assert_eq!(event["payload"]["reason"], "rescue_timeout");
-                        closed = true;
+                    if matches!(
+                        event["event"].as_str(),
+                        Some("rtc.signaling_error" | "rtc.session.closed")
+                    ) {
+                        terminal.push(event);
                     }
                 }
-                Message::Close(_) => {
-                    assert!(closed, "socket closed without reporting rescue_timeout");
-                    return;
-                }
+                Message::Close(_) => return terminal,
                 _ => (),
             }
         }
-        panic!("the expired rescue socket did not send a close frame");
+        panic!("the expired RTC socket did not send a close frame");
     })
     .await
-    .expect("the admitted rescue session did not time out");
-
-    assert!(server.join(&waiting, CREATOR).await.is_ok());
+    .expect("the RTC socket outlived its deadline")
 }

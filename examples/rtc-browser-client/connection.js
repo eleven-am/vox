@@ -10,7 +10,7 @@ import { applyOutputDevice, attachAssistantAudio, restoreAssistantAudio, setAssi
 import { controlChannel, session } from "./session.js";
 import { CONTROL_LABEL, deliverHangup, Phase, RESCUE_RESTART_TIMEOUT_MS, runRescue } from "./rtc-lifecycle.mjs";
 import { createBackendSession, createLocalSession, rescueSocketToken } from "./session-auth.mjs";
-import { candidateType, closeControlChannel, countSdpCandidates, flushCandidates, openControlChannel, rejectPendingAnswer, sendControlMessage, sendOrQueueCandidate, sendSocketCommand, sessionSettings, waitForAnswer, waitForDataControl } from "./signalling.js";
+import { candidateType, closeControlChannel, countSdpCandidates, flushCandidates, openControlChannel, rejectNegotiation, rejectPendingAnswer, sendControlMessage, sendOrQueueCandidate, sendSocketCommand, sessionSettings, waitForAnswer, waitForDataControl } from "./signalling.js";
 import { stopRtcStats } from "./stats.js";
 
 const SETUP_TIMEOUT_MS = 20_000;
@@ -75,13 +75,11 @@ function createPeer() {
     sendOrQueueCandidate(candidate);
   };
   peer.onconnectionstatechange = () => {
-    if (session.pc !== peer) return;
-    setStatus(peerStateEl, peer.connectionState);
+    if (session.pc === peer) setStatus(peerStateEl, peer.connectionState);
     if (peer.connectionState === "failed") reportPath(peer, "failed");
   };
   peer.oniceconnectionstatechange = () => {
-    if (session.pc !== peer) return;
-    setStatus(iceStateEl, peer.iceConnectionState);
+    if (session.pc === peer) setStatus(iceStateEl, peer.iceConnectionState);
     reportPath(peer, peer.iceConnectionState);
   };
   peer.onnegotiationneeded = () => {
@@ -117,17 +115,25 @@ async function renegotiate(peer) {
 
 async function replaceInBand(peer) {
   const prior = { peer, channel: session.dataChannel };
-  const phase = session.lifecycle.enter(Phase.restarting(prior));
+  const abort = new AbortController();
+  const phase = session.lifecycle.enter(Phase.restarting(prior, abort));
   const expires = performance.now() + RESCUE_RESTART_TIMEOUT_MS;
   const remaining = () => Math.max(1, Math.ceil(expires - performance.now()));
   const playReplacement = createPeer();
-  try {
+  const interruption = new Promise((_, reject) => {
+    abort.signal.addEventListener("abort", () => reject(abort.signal.reason), { once: true });
+  });
+  const negotiation = async () => {
     await negotiate(true, remaining());
-    await waitForDataControl(remaining());
+    if (session.lifecycle.phase === phase) await waitForDataControl(remaining());
+  };
+  try {
+    await Promise.race([negotiation(), interruption]);
     playReplacement();
     peer.close();
   } catch (error) {
     if (session.lifecycle.phase === phase) {
+      rejectNegotiation(error);
       session.pc.close();
       session.pc = peer;
       session.dataChannel = prior.channel;
@@ -175,8 +181,16 @@ async function negotiate(restart, timeoutMs, proposedOffer) {
 }
 
 function reportPath(peer, state) {
+  const prior = session.lifecycle.prior;
+  if (prior) {
+    const oldPathLost = prior.peer === peer && (state === "disconnected" || state === "failed" || state === "closed");
+    const replacementFailed = session.pc === peer && (state === "failed" || state === "closed");
+    if (oldPathLost || replacementFailed) {
+      session.lifecycle.interruptReplacement(new Error("RTC path lost during replacement"));
+    }
+    return;
+  }
   if (session.pc !== peer) return;
-  if (session.lifecycle.phase.kind === "restarting") return;
   const id = session.sessionId;
   return session.lifecycle.pathChanged(state, (current) => reconnect(peer, id, current), (error) => {
     log("rtc.rescue_failed", { message: error.message, cause: error.cause?.message });

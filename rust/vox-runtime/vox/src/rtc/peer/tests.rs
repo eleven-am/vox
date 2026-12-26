@@ -15,7 +15,7 @@ use webrtc::{
     peer_connection::{MediaEngine, PeerConnection, PeerConnectionBuilder, RTCSessionDescription},
 };
 
-use super::{opus, Handler, Network, Peer, PeerEvent};
+use super::{opus, Handler, Network, Peer, PeerEvent, PeerSetup};
 use crate::grpc::wire;
 
 #[tokio::test]
@@ -63,7 +63,9 @@ async fn negotiate_audio_and_data_channel(independent_ice: bool) {
         let (server, answer) = Peer::answer(wire::RtcSessionDescription {
             r#type: "offer".into(),
             sdp: description.marshal(),
-        }, Some(1), Vec::new(), Network { udp, trace_negotiation: false }, server_events).await.expect("initial BUNDLE offer must receive an answer");
+        }, PeerSetup {
+            generation: Some(1), ice: Vec::new(), network: Network { udp, trace_negotiation: false }, events: server_events,
+        }).await.expect("initial BUNDLE offer must receive an answer");
         assert_eq!(server.payload_type, 109);
         assert!(answer.sdp.lines().any(|line| line == "a=setup:passive"));
         client.set_remote_description(RTCSessionDescription::answer(answer.sdp).unwrap()).await.unwrap();

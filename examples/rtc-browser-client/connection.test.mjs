@@ -10,6 +10,7 @@ import { rescueSocketToken } from "./session-auth.mjs";
 const SESSION_ID = "rtc_fixture";
 const SOCKET_URL = "ws://localhost:11435/v1/socket";
 const CHANNEL_NAME = `/rtc/${SESSION_ID}`;
+const WEBSOCKET_CLOSED = 3;
 const nodes = new Map();
 const element = () => ({ value: "", textContent: "", style: {}, dataset: {}, children: [], append() {}, prepend() {} });
 globalThis.document = {
@@ -39,7 +40,11 @@ class FakeChannel {
   receive(event, payload = {}) {
     this.onmessage({ data: JSON.stringify({ control: true, event, payload }) });
   }
-  close() { this.readyState = "closed"; }
+  close() {
+    if (this.readyState === "closed") return;
+    this.readyState = "closed";
+    this.onclose?.();
+  }
 }
 
 class FakePeer {
@@ -97,7 +102,7 @@ class FakeSocket {
   }
   close() {
     if (this.readyState !== FakeSocket.OPEN) return;
-    this.readyState = 3;
+    this.readyState = WEBSOCKET_CLOSED;
     this.onclose({ code: 1000 });
   }
 }
@@ -162,49 +167,47 @@ test("closing a connecting control socket rejects the pending join immediately",
   await assert.rejects(result, /RTC control connection closed/);
 });
 
+function rescueThroughSocket(t, { refusals = [], response, sleep } = {}) {
+  const sockets = stubSockets(t, refusals);
+  let requests = 0;
+  const tokens = t.mock.method(globalThis, "fetch", async () => {
+    requests += 1;
+    return response ?? Response.json({ socket_token: `token-${requests}` });
+  });
+  session.sessionId = SESSION_ID;
+  t.after(closeControlChannel);
+  const rescue = runRescue({
+    current: () => true,
+    join: async (_, timeout) => openControlChannel(SOCKET_URL, await rescueSocketToken("/rtc", SESSION_ID, timeout), timeout),
+    restart: async () => {},
+    cleanup: closeControlChannel,
+    sleep
+  });
+  return { rescue, sockets, tokens };
+}
+
 for (const code of [401, 403, 404, undefined]) {
   test(`a PondSocket decline (${code ?? "no code"}) stops fresh token requests`, async (t) => {
-    const sockets = stubSockets(t, [{ code, message: "join refused" }]);
-    const tokens = t.mock.method(globalThis, "fetch", async () => Response.json({ socket_token: "fresh" }));
-    session.sessionId = SESSION_ID;
-    await assert.rejects(runRescue({
-      current: () => true,
-      join: async (_, timeout) => openControlChannel(SOCKET_URL, await rescueSocketToken("/rtc", SESSION_ID, timeout), timeout),
-      restart: assert.fail,
-      cleanup: closeControlChannel
-    }), ControlRefusal);
+    const { rescue, sockets, tokens } = rescueThroughSocket(t, { refusals: [{ code, message: "join refused" }] });
+    await assert.rejects(rescue, ControlRefusal);
     assert.equal(tokens.mock.callCount(), 1);
-    assert.equal(sockets[0].readyState, 3);
+    assert.equal(sockets[0].readyState, WEBSOCKET_CLOSED);
   });
 }
 
 test("a backend denial stops rescue before opening a socket", async (t) => {
-  const sockets = stubSockets(t);
-  const tokens = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 403 }));
-  session.sessionId = SESSION_ID;
-  await assert.rejects(runRescue({
-    current: () => true,
-    join: async (_, timeout) => openControlChannel(SOCKET_URL, await rescueSocketToken("/rtc", SESSION_ID, timeout), timeout),
-    restart: assert.fail,
-    cleanup: closeControlChannel
-  }), ControlRefusal);
+  const { rescue, sockets, tokens } = rescueThroughSocket(t, { response: new Response(null, { status: 403 }) });
+  await assert.rejects(rescue, ControlRefusal);
   assert.equal(tokens.mock.callCount(), 1);
   assert.equal(sockets.length, 0);
 });
 
 test("a PondSocket conflict retries with a fresh token", async (t) => {
-  const sockets = stubSockets(t, [{ code: 409, message: "not ready" }]);
-  let requests = 0;
-  t.mock.method(globalThis, "fetch", async () => Response.json({ socket_token: `token-${++requests}` }));
-  session.sessionId = SESSION_ID;
-  t.after(closeControlChannel);
-  await runRescue({
-    current: () => true,
-    join: async (_, timeout) => openControlChannel(SOCKET_URL, await rescueSocketToken("/rtc", SESSION_ID, timeout), timeout),
-    restart: async () => {},
-    cleanup: closeControlChannel,
-    sleep: async (ms) => assert.equal(ms, RESCUE_BACKOFF_MS)
+  const { rescue, sockets } = rescueThroughSocket(t, {
+    refusals: [{ code: 409, message: "not ready" }],
+    sleep: async (ms) => assert.equal(ms, RESCUE_BACKOFF_MS),
   });
+  await rescue;
   assert.deepEqual(sockets.map(({ protocols }) => protocols[1]), ["isis.socket.token-1", "isis.socket.token-2"]);
 });
 
@@ -262,4 +265,20 @@ test("playback switches to the replacement stream at handoff", async (t) => {
   peers[1].channel.receive("rtc.control.ready");
   await negotiating;
   assert.equal(session.remoteStream, newStream);
+});
+
+
+test("a closed old control channel during replacement starts rescue on that peer", async (t) => {
+  const { peer, peers, sockets } = await startCall(t);
+  peer.nextUsername = "replacement";
+  const negotiating = peer.onnegotiationneeded();
+  await new Promise(setImmediate);
+  assert.equal(peers.length, 2);
+  peer.channel.close();
+  await negotiating;
+  await new Promise(setImmediate);
+  assert.equal(peers[1].closed, true);
+  assert.equal(session.pc, peer);
+  assert.equal(sockets.length, 2);
+  assert.equal(peer.iceConnectionState, "connected");
 });

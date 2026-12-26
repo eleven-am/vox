@@ -33,7 +33,7 @@ export const Phase = Object.freeze({
   active: () => ({ kind: "active" }),
   degraded: (resume, timer) => ({ kind: "degraded", resume, timer }),
   negotiating: () => ({ kind: "negotiating" }),
-  restarting: (prior) => ({ kind: "restarting", prior }),
+  restarting: (prior, abort) => ({ kind: "restarting", prior, abort }),
   rescuing: () => ({ kind: "rescuing" }),
   closing: () => ({ kind: "closing" })
 });
@@ -87,6 +87,11 @@ export class CallLifecycle {
   /** The old peer and data channel kept live during replacement. */
   get prior() {
     return this.phase.kind === "restarting" ? this.phase.prior : null;
+  }
+
+  /** Interrupts an in-band replacement whose old or new connection failed. */
+  interruptReplacement(error) {
+    if (this.phase.kind === "restarting") this.phase.abort.abort(error);
   }
 
   /** Whether this operation still owns the call during a transient disconnect. */

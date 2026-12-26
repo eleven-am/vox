@@ -19,6 +19,11 @@ use crate::{
 
 const BROWSER_OUTPUT_POLL: Duration = Duration::from_millis(20);
 
+enum FramePermission {
+    Control,
+    Application,
+}
+
 impl Session {
     pub(super) async fn drive(
         &mut self,
@@ -32,7 +37,7 @@ impl Session {
         loop {
             let input = self.conversation.input();
             let deadline = self.connect_deadline(input.is_some());
-            let route = self.socket_route();
+            let route = self.route.clone();
             let accepts_commands = route.is_some() || self.pending.is_none();
             let exit = tokio::select! {
                 reason = wait_for_route_end(route) => self.route_end(reason).await,
@@ -119,11 +124,13 @@ impl Session {
             PreviousEvent::Browser(BrowserChannelEvent::Closed) => {
                 if let Some(previous) = &mut self.previous {
                     previous.browser.detach();
-                    previous.connection.lose_path();
                 }
-                self.recover_path();
+                self.lose_previous_path("Old RTC control channel closed")
+                    .await;
             }
-            PreviousEvent::Browser(event) => return self.in_band_frame(event, true).await,
+            PreviousEvent::Browser(event) => {
+                return self.in_band_frame(event, FramePermission::Control).await
+            }
             PreviousEvent::Connection(event) => self.previous_connection_event(*event).await,
         }
         Ok(None)
@@ -137,8 +144,8 @@ impl Session {
                         .connection
                         .peer_event(event, &mut previous.browser, &self.playout)
                         .await;
-                    if matches!(update, PeerUpdate::PathLost { .. } | PeerUpdate::Ended(_)) {
-                        self.recover_path();
+                    if let Some(reason) = update.path_loss() {
+                        self.rollback_replacement(reason).await;
                     }
                 }
             }
@@ -146,10 +153,7 @@ impl Session {
                 self.pending = Some(audio);
             }
             ConnectionEvent::MediaStopped(Err(_)) => {
-                if let Some(previous) = &mut self.previous {
-                    previous.connection.lose_path();
-                }
-                self.recover_path();
+                self.lose_previous_path("Old RTC media stopped").await;
             }
             _ => (),
         }
@@ -169,7 +173,14 @@ impl Session {
                     return Ok(Some("data_channel_closed".into()));
                 }
             }
-            frame => return self.in_band_frame(frame, self.browser.controls_rtc()).await,
+            frame => {
+                let permission = if self.browser.controls_rtc() {
+                    FramePermission::Control
+                } else {
+                    FramePermission::Application
+                };
+                return self.in_band_frame(frame, permission).await;
+            }
         }
         Ok(None)
     }
@@ -177,12 +188,14 @@ impl Session {
     async fn in_band_frame(
         &mut self,
         event: BrowserChannelEvent,
-        controls_rtc: bool,
+        permission: FramePermission,
     ) -> Result<Option<String>, Error> {
         let error = match event {
             BrowserChannelEvent::Message(BrowserMessage::Control(frame)) => {
                 match protocol::browser_command(&frame.event, frame.payload, true) {
-                    Ok(command) if controls_rtc => return self.data_command(command).await,
+                    Ok(command) if matches!(permission, FramePermission::Control) => {
+                        return self.data_command(command).await
+                    }
                     Ok(_) => Some(Error::Invalid(
                         "RTC commands require the control channel".into(),
                     )),
@@ -193,7 +206,7 @@ impl Session {
                 self.publish(ControlEvent::FromBrowser(event)).await?;
                 None
             }
-            BrowserChannelEvent::Invalid if controls_rtc => {
+            BrowserChannelEvent::Invalid if matches!(permission, FramePermission::Control) => {
                 Some(Error::Invalid("Invalid RTC data channel message".into()))
             }
             _ => None,

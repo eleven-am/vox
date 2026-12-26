@@ -146,8 +146,9 @@ the replacement's offer, answer, and ICE candidates. The pinned ICE stack
 clears the selected candidate pair while applying a same-peer restart, so
 it cannot deliver the answer over that peer's data channel. Vox keeps the
 original media running until the replacement connects and receives
-`rtc.control.ready`. If the replacement fails, Vox reuses the original path
-when it can still carry control, or starts the rescue window if it has also failed.
+`rtc.control.ready`. If the replacement fails while the original path is
+working, Vox returns control to that path. If the original path fails during
+replacement, Vox abandons the replacement and opens the rescue window immediately.
 
 If ICE or the data channel fails, Vox keeps the call open for a 15-second
 rescue window. A brief browser ICE disconnect gets one second to recover

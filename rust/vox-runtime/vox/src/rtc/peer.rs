@@ -71,6 +71,18 @@ impl Network {
     }
 }
 
+/// The server resources for answering one peer's initial offer.
+pub(super) struct PeerSetup {
+    /// Negotiation generation correlated with this peer's callbacks.
+    pub(super) generation: Option<u64>,
+    /// STUN and TURN servers for the authenticated call.
+    pub(super) ice: Vec<wire::RtcIceServer>,
+    /// Where the peer listens and how negotiation errors are logged.
+    pub(super) network: Network,
+    /// Where the peer delivers ICE, media, and data channel callbacks.
+    pub(super) events: mpsc::Sender<PeerEvent>,
+}
+
 /// An answered peer connection and the assistant audio track it sends.
 pub(super) struct Peer {
     connection: Arc<dyn PeerConnection>,
@@ -83,18 +95,14 @@ pub(super) struct Peer {
 }
 
 impl Peer {
-    /// Answers the browser's `offer` for negotiation `generation`, reporting
-    /// the peer's events to `events`. Fails with [`Error::Invalid`] for an
-    /// unusable offer and [`Error::Unavailable`] when the peer cannot be set up.
+    /// Answers an initial offer and starts reporting callbacks for that negotiation.
     pub(super) async fn answer(
         offer: wire::RtcSessionDescription,
-        generation: Option<u64>,
-        ice: Vec<wire::RtcIceServer>,
-        network: Network,
-        events: mpsc::Sender<PeerEvent>,
+        setup: PeerSetup,
     ) -> Result<(Self, wire::RtcSessionDescription), Error> {
         let (offer, bundle_transport) = parse_offer(offer)?;
-        let mut peer = Self::build(generation, ice, network, events, bundle_transport).await?;
+        let network = setup.network;
+        let mut peer = Self::build(setup, bundle_transport).await?;
         let accepted = timed_negotiation(peer.accept(offer, network)).await;
         match accepted {
             Ok((answer, payload_type)) => {
@@ -109,36 +117,16 @@ impl Peer {
     }
 
     async fn build(
-        generation: Option<u64>,
-        ice: Vec<wire::RtcIceServer>,
-        network: Network,
-        events: mpsc::Sender<PeerEvent>,
+        setup: PeerSetup,
         bundle_transport: Option<BundleTransport>,
     ) -> Result<Self, Error> {
-        let mut engine = MediaEngine::default();
-        engine
-            .register_codec(
-                RTCRtpCodecParameters {
-                    rtp_codec: opus(),
-                    payload_type: OPUS_PAYLOAD_TYPE,
-                },
-                RtpCodecKind::Audio,
-            )
-            .map_err(|error| network.failure("register_opus", error))?;
-        let interceptors = register_default_interceptors(Registry::new(), &mut engine)
-            .map_err(|error| network.failure("register_interceptors", error))?;
-        let config = RTCConfigurationBuilder::new()
-            .with_bundle_policy(RTCBundlePolicy::MaxBundle)
-            .with_ice_servers(
-                ice.into_iter()
-                    .map(|server| RTCIceServer {
-                        urls: server.urls,
-                        username: server.username,
-                        credential: server.credential,
-                    })
-                    .collect(),
-            )
-            .build();
+        let PeerSetup {
+            generation,
+            ice,
+            network,
+            events,
+        } = setup;
+        let (engine, interceptors) = opus_engine(network)?;
         let handler = Handler::new(events, generation);
         let event_generation = handler.negotiation_generation();
         let transport = SettingEngineBuilder::new()
@@ -146,7 +134,20 @@ impl Peer {
             .build();
         let connection: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::new()
-                .with_configuration(config)
+                .with_configuration(
+                    RTCConfigurationBuilder::new()
+                        .with_bundle_policy(RTCBundlePolicy::MaxBundle)
+                        .with_ice_servers(
+                            ice.into_iter()
+                                .map(|server| RTCIceServer {
+                                    urls: server.urls,
+                                    username: server.username,
+                                    credential: server.credential,
+                                })
+                                .collect(),
+                        )
+                        .build(),
+                )
                 .with_setting_engine(transport)
                 .with_media_engine(engine)
                 .with_interceptor_registry(interceptors)
@@ -158,23 +159,9 @@ impl Peer {
                 .map_err(|error| network.failure("build_peer", error))?,
         );
         let ssrc = Uuid::new_v4().as_u128() as u32;
-        let output = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
-            "vox".into(),
-            "assistant".into(),
-            "assistant".into(),
-            RtpCodecKind::Audio,
-            vec![RTCRtpEncodingParameters {
-                rtp_coding_parameters: RTCRtpCodingParameters {
-                    ssrc: Some(ssrc),
-                    ..Default::default()
-                },
-                codec: opus(),
-                ..Default::default()
-            }],
-        )));
         Ok(Self {
             connection,
-            output,
+            output: assistant_track(ssrc),
             ssrc,
             payload_type: OPUS_PAYLOAD_TYPE,
             generation,
@@ -216,6 +203,39 @@ impl Peer {
     pub(super) async fn close(&self) {
         let _ = self.connection.close().await;
     }
+}
+
+fn opus_engine(network: Network) -> Result<(MediaEngine, Registry), Error> {
+    let mut engine = MediaEngine::default();
+    engine
+        .register_codec(
+            RTCRtpCodecParameters {
+                rtp_codec: opus(),
+                payload_type: OPUS_PAYLOAD_TYPE,
+            },
+            RtpCodecKind::Audio,
+        )
+        .map_err(|error| network.failure("register_opus", error))?;
+    let interceptors = register_default_interceptors(Registry::new(), &mut engine)
+        .map_err(|error| network.failure("register_interceptors", error))?;
+    Ok((engine, interceptors))
+}
+
+fn assistant_track(ssrc: u32) -> Arc<TrackLocalStaticRTP> {
+    Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
+        "vox".into(),
+        "assistant".into(),
+        "assistant".into(),
+        RtpCodecKind::Audio,
+        vec![RTCRtpEncodingParameters {
+            rtp_coding_parameters: RTCRtpCodingParameters {
+                ssrc: Some(ssrc),
+                ..Default::default()
+            },
+            codec: opus(),
+            ..Default::default()
+        }],
+    )))
 }
 
 fn opus() -> RTCRtpCodec {

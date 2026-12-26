@@ -34,7 +34,7 @@ use vox::{
 use super::{isis::Isis, rtc_rescue_wire::socket_frame};
 use vox_runtime::cuda::model_assets::{manifest_assets, KOKORO_MANIFEST, PARAKEET_MANIFEST};
 
-const RESCUE_JOIN_DEADLINE: Duration = Duration::from_secs(22);
+const RESCUE_JOIN_DEADLINE: Duration = Duration::from_secs(12);
 const JOIN_RETRY_DELAY: Duration = Duration::from_millis(100);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const SESSION_PATH: &str = "/v1/rtc/sessions";
@@ -129,7 +129,11 @@ impl Server {
     }
 
     pub(super) async fn rescue(&self, id: &str, subject: &str) -> Socket {
-        timeout(RESCUE_JOIN_DEADLINE, async {
+        self.rescue_within(id, subject, RESCUE_JOIN_DEADLINE).await
+    }
+
+    pub(super) async fn rescue_within(&self, id: &str, subject: &str, budget: Duration) -> Socket {
+        timeout(budget, async {
             loop {
                 match self.join(id, subject).await {
                     Ok(socket) => break socket,

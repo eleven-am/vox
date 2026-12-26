@@ -70,8 +70,8 @@ impl ChannelSocket {
         )
     }
 
-    /// Queues a terminal event on the socket writer before its close frame.
-    pub(super) async fn finish(&self, id: &str, event: ControlEvent) {
+    /// Queues each RTC event directly on the same writer as the close frame.
+    pub(super) async fn send_rtc(&self, id: &str, event: ControlEvent) -> bool {
         let (name, payload) = protocol::outgoing(event, id);
         let mut frame = Event::new(
             "BROADCAST",
@@ -81,8 +81,10 @@ impl ChannelSocket {
             payload,
         );
         frame.recipients.push(self.user().to_owned());
-        let _ = timeout(SEND_TIMEOUT, self.transport.send_event(frame)).await;
-        self.close().await;
+        matches!(
+            timeout(SEND_TIMEOUT, self.transport.send_event(frame)).await,
+            Ok(Ok(()))
+        )
     }
 
     pub(super) async fn close(&self) {

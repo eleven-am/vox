@@ -53,7 +53,7 @@ impl Session {
         }
     }
 
-    pub(super) async fn report_data_error(&self, error: Error, generation: Option<u64>) {
+    pub(super) async fn report_data_error(&mut self, error: Error, generation: Option<u64>) {
         self.publish_data_or_recover(ControlEvent::error(error, true, generation))
             .await;
     }

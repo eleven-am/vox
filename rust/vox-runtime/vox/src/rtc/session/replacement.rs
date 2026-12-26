@@ -7,6 +7,7 @@ use crate::{conversation::Error, grpc::wire, rtc::ControlEvent};
 use super::{
     browser::{Browser, BrowserChannelEvent},
     negotiation::{Connection, ConnectionEvent},
+    route::PriorPath,
     Session,
 };
 
@@ -69,6 +70,14 @@ impl Session {
         Ok(answer)
     }
 
+    /// Abandons the replacement and immediately opens socket rescue for a lost old path.
+    pub(super) async fn lose_previous_path(&mut self, reason: &'static str) {
+        if let Some(prior) = &mut self.previous {
+            prior.connection.lose_path();
+        }
+        self.rollback_replacement(reason).await;
+    }
+
     /// Restores the old peer and enters socket rescue if its path cannot carry control.
     pub(super) async fn rollback_replacement(&mut self, reason: &'static str) {
         let Some(prior) = self.previous.take() else {
@@ -76,18 +85,31 @@ impl Session {
         };
         let mut abandoned = std::mem::replace(&mut self.connection, prior.connection);
         self.browser = prior.browser;
-        self.restore_prior_path();
+        let prior = if self.connection.is_connected() && self.browser.controls_rtc() {
+            PriorPath::Usable
+        } else {
+            PriorPath::Lost
+        };
+        if let Some(route) = &self.route {
+            route.restore_after_replacement(prior);
+        }
         let generation = abandoned.generation();
         abandoned.close().await;
-        let event = ControlEvent::error(Error::Unavailable(reason.into()), true, generation);
-        self.publish_data_or_recover(event).await;
+        if matches!(prior, PriorPath::Usable) {
+            let event = ControlEvent::error(Error::Unavailable(reason.into()), true, generation);
+            if self.publish_data(event).await.is_err() {
+                self.recover_path();
+            }
+        }
     }
 
+    /// Retires the old peer and clears its playout before the replacement starts media.
     pub(super) async fn stop_previous_media(&mut self) {
         self.close_previous().await;
         self.playout.sender_aborted();
     }
 
+    /// Closes a retained old peer at handoff or session end.
     pub(super) async fn close_previous(&mut self) {
         if let Some(mut prior) = self.previous.take() {
             prior.connection.close().await;

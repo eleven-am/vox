@@ -175,10 +175,8 @@ impl ActiveCall {
             let Some(socket) = self.control.socket() else {
                 continue;
             };
-            if matches!(event, ControlEvent::SocketReady | ControlEvent::Closed(_)) {
-                self.control.detach(socket.user());
-                socket.finish(id, event).await;
-            } else if !socket.broadcast(id, event).await {
+            let terminal = matches!(event, ControlEvent::SocketReady | ControlEvent::Closed(_));
+            if !socket.send_rtc(id, event).await || terminal {
                 self.control.detach(socket.user());
                 socket.close().await;
             }

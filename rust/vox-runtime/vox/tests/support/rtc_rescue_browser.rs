@@ -4,6 +4,7 @@ use super::{
     rtc_rescue_audio::{self, AudioProgress},
     rtc_rescue_network::{Network, Side},
     rtc_rescue_server::Socket,
+    rtc_rescue_signals::{data_signals, Signaling},
     rtc_rescue_wire::{control_frame, socket_frame},
 };
 use futures_util::SinkExt;
@@ -27,7 +28,7 @@ use tokio::{
 use tokio_stream::StreamExt;
 use tokio_tungstenite::tungstenite::Message;
 use webrtc::{
-    data_channel::{DataChannel, DataChannelEvent},
+    data_channel::DataChannel,
     media_stream::{track_local::static_rtp::TrackLocalStaticRTP, track_remote::TrackRemote},
     peer_connection::{
         MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
@@ -158,38 +159,48 @@ impl Browser {
         offer
     }
 
-    pub(super) async fn negotiate_socket(&mut self, mut socket: Socket, id: &str, generation: u64) {
+    pub(super) async fn send_socket_offer(&self, socket: &mut Socket, id: &str, generation: u64) {
         let restart = generation > 1;
         let offer = self.offer(restart).await;
         send(
-            &mut socket,
+            socket,
             id,
             "rtc.offer",
-            json!({"sdp": self.network.rewrite_sdp(Side::Browser, &offer.sdp), "restart": restart, "generation": generation}),
+            json!({
+                "sdp": self.network.rewrite_sdp(Side::Browser, &offer.sdp),
+                "restart": restart, "generation": generation,
+            }),
         )
         .await;
+    }
+
+    pub(super) async fn negotiate_socket(&mut self, mut socket: Socket, id: &str, generation: u64) {
+        self.send_socket_offer(&mut socket, id, generation).await;
         timeout(NEGOTIATION_DEADLINE, async {
-            loop {
-                tokio::select! {
-                    Some(mut candidate) = self.local_candidates.recv() => {
-                        self.network.rewrite(Side::Browser, &mut candidate);
-                        send(&mut socket, id, "rtc.ice_candidate", json!({"candidate":candidate, "generation":generation})).await;
-                    }
-                    frame = socket.next() => match frame {
-                        Some(Ok(Message::Close(_))) => break,
-                        Some(Ok(Message::Text(text))) => { self.signal(&serde_json::from_str(&text).unwrap()).await; }
-                        None => panic!("setup socket ended without a close frame"),
-                        _ => (),
-                    }
+            self.exchange_socket(&mut socket, id, generation).await;
+            self.signaling()
+                .wait_for(data_signals(self.data.as_ref()), "rtc.control.ready")
+                .await;
+        })
+        .await
+        .expect("RTC socket did not hand off to the data channel");
+    }
+
+    async fn exchange_socket(&mut self, socket: &mut Socket, id: &str, generation: u64) {
+        loop {
+            tokio::select! {
+                Some(mut candidate) = self.local_candidates.recv() => {
+                    self.network.rewrite(Side::Browser, &mut candidate);
+                    send(socket, id, "rtc.ice_candidate", json!({"candidate":candidate, "generation":generation})).await;
+                }
+                frame = socket.next() => match frame {
+                    Some(Ok(Message::Close(_))) => return,
+                    Some(Ok(Message::Text(text))) => self.signaling().apply(&serde_json::from_str(&text).unwrap()).await,
+                    None => panic!("setup socket ended without a close frame"),
+                    _ => (),
                 }
             }
-            while let Some(event) = self.data.poll().await {
-                if let DataChannelEvent::OnMessage(message) = event {
-                    if self.signal(&serde_json::from_slice(&message.data).unwrap()).await { return; }
-                }
-            }
-            panic!("the data channel closed before Vox handed off control");
-        }).await.expect("RTC socket did not hand off to the data channel");
+        }
     }
 
     pub(super) async fn stage_replacement(&self, generation: u64) -> Self {
@@ -206,76 +217,53 @@ impl Browser {
             ))
             .await
             .unwrap();
-        timeout(NEGOTIATION_DEADLINE, async {
-            while let Some(event) = self.data.poll().await {
-                if let DataChannelEvent::OnMessage(message) = event {
-                    let frame: Value = serde_json::from_slice(&message.data).unwrap();
-                    let answered = frame["event"] == "rtc.answer";
-                    replacement.signal(&frame).await;
-                    if answered {
-                        return;
-                    }
-                }
-            }
-            panic!("the old peer closed before receiving the replacement answer");
-        })
-        .await
-        .expect("Vox did not answer the replacement offer");
+        let signaling = replacement.signaling();
+        let answer = signaling.wait_for(data_signals(self.data.as_ref()), "rtc.answer");
+        timeout(NEGOTIATION_DEADLINE, answer)
+            .await
+            .expect("Vox did not answer the replacement offer");
         replacement
     }
 
     pub(super) async fn finish_replacement(&self, replacement: &mut Self, generation: u64) {
         replacement.set_network_paused(false);
-        timeout(NEGOTIATION_DEADLINE, async {
+        let signaling = Signaling {
+            peer: replacement.peer.as_ref(),
+            network: &replacement.network,
+        };
+        let packets =
+            data_signals(self.data.as_ref()).merge(data_signals(replacement.data.as_ref()));
+        let mut packets = std::pin::pin!(packets);
+        let candidates = &mut replacement.local_candidates;
+        let signals = async_stream::stream! {
             loop {
                 tokio::select! {
-                    Some(mut candidate) = replacement.local_candidates.recv() => {
-                        replacement.network.rewrite(Side::Browser, &mut candidate);
+                    Some(mut candidate) = candidates.recv() => {
+                        signaling.network.rewrite(Side::Browser, &mut candidate);
                         self.data.send_text(&control_frame("rtc.ice_candidate", json!({
                             "candidate": candidate, "generation": generation,
                         }))).await.unwrap();
                     }
-                    Some(event) = self.data.poll() => {
-                        if let DataChannelEvent::OnMessage(message) = event {
-                            replacement.signal(&serde_json::from_slice(&message.data).unwrap()).await;
-                        }
-                    }
-                    Some(event) = replacement.data.poll() => {
-                        if let DataChannelEvent::OnMessage(message) = event {
-                            if replacement.signal(&serde_json::from_slice(&message.data).unwrap()).await { return; }
-                        }
+                    frame = packets.next() => match frame {
+                        Some(frame) => yield frame,
+                        None => break,
                     }
                 }
             }
-        }).await.expect("the replacement did not become ready while the old data channel was live");
+        };
+        timeout(
+            NEGOTIATION_DEADLINE,
+            signaling.wait_for(signals, "rtc.control.ready"),
+        )
+        .await
+        .expect("the replacement did not become ready while the old data channel was live");
     }
 
-    async fn signal(&self, message: &Value) -> bool {
-        let payload = &message["payload"];
-        match message["event"].as_str() {
-            Some("rtc.answer") => self
-                .peer
-                .set_remote_description(
-                    RTCSessionDescription::answer(
-                        self.network
-                            .rewrite_sdp(Side::Server, payload["answer"]["sdp"].as_str().unwrap()),
-                    )
-                    .unwrap(),
-                )
-                .await
-                .unwrap(),
-            Some("rtc.ice_candidate") if payload["candidate"].is_object() => {
-                let mut candidate = serde_json::from_value(payload["candidate"].clone()).unwrap();
-                self.network.rewrite(Side::Server, &mut candidate);
-                self.peer.add_ice_candidate(candidate).await.unwrap();
-            }
-            Some("rtc.control.ready") => return true,
-            Some("error" | "rtc.signaling_error" | "rtc.session.closed") => {
-                panic!("negotiation failed: {message}")
-            }
-            _ => (),
+    fn signaling(&self) -> Signaling<'_> {
+        Signaling {
+            peer: self.peer.as_ref(),
+            network: &self.network,
         }
-        false
     }
 
     pub(super) async fn verify_audio(&self, step: &str) {

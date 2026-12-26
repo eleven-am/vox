@@ -131,19 +131,6 @@ impl Session {
         }
     }
 
-    fn restore_prior_path(&self) {
-        if let Some(route) = &self.route {
-            route.keep_data_channel();
-        }
-        if !self.connection.is_connected() || !self.browser.controls_rtc() {
-            self.recover_path();
-        }
-    }
-
-    fn socket_route(&self) -> Option<SocketControl> {
-        self.route.clone()
-    }
-
     async fn handoff(&mut self) -> Result<(), Error> {
         if !self.connection.is_connected() || !self.browser.controls_rtc() {
             return Ok(());
@@ -188,7 +175,7 @@ impl Session {
         }
     }
 
-    async fn publish_conversation(&self, event: Event) -> Result<(), Error> {
+    async fn publish_conversation(&mut self, event: Event) -> Result<(), Error> {
         if self.browser_events && !self.uses_data_channel() {
             if let Some(event) = protocol::native_event(&event, &self.id) {
                 self.browser.mirror(&json!(event).to_string()).await;
@@ -197,7 +184,7 @@ impl Session {
         self.publish(ControlEvent::Conversation(event)).await
     }
 
-    async fn publish(&self, event: ControlEvent) -> Result<(), Error> {
+    async fn publish(&mut self, event: ControlEvent) -> Result<(), Error> {
         if self.uses_data_channel() {
             self.publish_data_or_recover(event).await;
             Ok(())
@@ -219,14 +206,20 @@ impl Session {
         send(&self.output, event).await
     }
 
-    async fn publish_data_or_recover(&self, event: ControlEvent) {
-        if self.publish_data(event).await.is_err() {
+    async fn publish_data_or_recover(&mut self, event: ControlEvent) {
+        if self.publish_data(event).await.is_ok() {
+            return;
+        }
+        if self.previous.is_some() {
+            self.lose_previous_path("Old RTC control channel could not send")
+                .await;
+        } else {
             self.recover_path();
         }
     }
 
     async fn teardown_data(&mut self, result: Result<String, Error>) {
-        let (error, closed) = self.terminal_events(result);
+        let TerminalEvents { error, closed } = self.terminal_events(result);
         if let Some(error) = error {
             let _ = self.publish_data(error).await;
         }
@@ -235,7 +228,7 @@ impl Session {
     }
 
     async fn teardown_socket(&mut self, result: Result<String, Error>) {
-        let (error, closed) = self.terminal_events(result);
+        let TerminalEvents { error, closed } = self.terminal_events(result);
         if let Some(error) = error {
             let _ = self.publish_socket(error).await;
         }
@@ -243,20 +236,20 @@ impl Session {
         let _ = self.publish_socket(closed).await;
     }
 
-    fn terminal_events(
-        &self,
-        result: Result<String, Error>,
-    ) -> (Option<ControlEvent>, ControlEvent) {
+    fn terminal_events(&self, result: Result<String, Error>) -> TerminalEvents {
         match result {
-            Ok(reason) => (None, ControlEvent::Closed(reason)),
-            Err(error) => (
-                Some(ControlEvent::error(
+            Ok(reason) => TerminalEvents {
+                error: None,
+                closed: ControlEvent::Closed(reason),
+            },
+            Err(error) => TerminalEvents {
+                error: Some(ControlEvent::error(
                     error,
                     false,
                     self.connection.generation(),
                 )),
-                ControlEvent::Closed("session_failed".into()),
-            ),
+                closed: ControlEvent::Closed("session_failed".into()),
+            },
         }
     }
 
@@ -265,6 +258,11 @@ impl Session {
             .as_ref()
             .map_or(SocketPhase::Setup, SocketControl::phase)
     }
+}
+
+struct TerminalEvents {
+    error: Option<ControlEvent>,
+    closed: ControlEvent,
 }
 
 async fn send<T>(output: &mpsc::Sender<T>, event: T) -> Result<(), Error> {

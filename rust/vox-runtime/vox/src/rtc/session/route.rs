@@ -11,7 +11,7 @@ use crate::rtc::pond::ChannelSocket;
 
 mod phase;
 
-pub(super) use phase::{Handoff, RouteEnd};
+pub(super) use phase::{Handoff, PriorPath, RouteEnd};
 pub(in crate::rtc) use phase::{RestartStage, SocketPhase};
 
 const RESCUE_GRACE: Duration = Duration::from_secs(15);
@@ -181,12 +181,21 @@ impl SocketControl {
         });
     }
 
-    pub(super) fn keep_data_channel(&self) {
+    /// Restores control on the old peer, or opens socket rescue immediately if it failed.
+    pub(super) fn restore_after_replacement(&self, prior: PriorPath) {
         self.0.send_if_modified(|state| {
-            if !matches!(state.phase, SocketPhase::InBandRestart { .. }) {
+            if !matches!(
+                state.phase,
+                SocketPhase::InBandRestart { .. } | SocketPhase::DataChannel
+            ) {
                 return false;
             }
-            state.phase = SocketPhase::DataChannel;
+            state.phase = match prior {
+                PriorPath::Usable => SocketPhase::DataChannel,
+                PriorPath::Lost => SocketPhase::Rescue {
+                    deadline: Instant::now() + RESCUE_GRACE,
+                },
+            };
             true
         });
     }

@@ -99,6 +99,13 @@ impl SocketPhase {
     }
 }
 
+/// Whether the old peer can still carry control after abandoning a replacement.
+#[derive(Clone, Copy)]
+pub(in crate::rtc::session) enum PriorPath {
+    Usable,
+    Lost,
+}
+
 /// Why the route timer or setup connection woke the session.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::rtc::session) enum RouteEnd {

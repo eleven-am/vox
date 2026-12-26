@@ -14,7 +14,15 @@ use super::{
 };
 use crate::rtc::{Call, ControlEvent, Rtc};
 
-const ALREADY_ATTACHED: (u16, &str) = (409, "Control channel already attached");
+struct JoinRefusal {
+    status: u16,
+    message: &'static str,
+}
+
+const ALREADY_ATTACHED: JoinRefusal = JoinRefusal {
+    status: 409,
+    message: "Control channel already attached",
+};
 
 /// The join, command, and leave handlers for the PCM conversation channel.
 #[derive(Clone)]
@@ -44,7 +52,9 @@ impl JoinHandler for PcmChannel {
             channel: ctx.channel.name.clone(),
         };
         if self.calls.contains(&key).await {
-            return ctx.decline(ALREADY_ATTACHED.0, ALREADY_ATTACHED.1).await;
+            return ctx
+                .decline(ALREADY_ATTACHED.status, ALREADY_ATTACHED.message)
+                .await;
         }
         let attachment = match self.rtc.registry.attach_pcm(&owner) {
             Ok(attachment) => attachment,
@@ -63,7 +73,9 @@ impl JoinHandler for PcmChannel {
             delivery: delivery.clone(),
         };
         if self.calls.attach(key.clone(), attached).await.is_err() {
-            return ctx.decline(ALREADY_ATTACHED.0, ALREADY_ATTACHED.1).await;
+            return ctx
+                .decline(ALREADY_ATTACHED.status, ALREADY_ATTACHED.message)
+                .await;
         }
         if let Err(error) = channels::accept(ctx, &id, &owner, ChannelKind::Conversation).await {
             self.calls.remove(&key, &user, &delivery).await;

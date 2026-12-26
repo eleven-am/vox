@@ -21,7 +21,7 @@ use crate::{
     rtc::{
         echo::EchoCancellerSession,
         media::{self, Playout},
-        peer::{Peer, PeerEvent},
+        peer::{Peer, PeerEvent, PeerSetup},
         ControlEvent, Rtc,
     },
 };
@@ -177,8 +177,13 @@ impl Connection {
             None if !restarting => {
                 let (callback, callbacks) = mpsc::channel(128);
                 let ice = rtc.registry.server_ice(owner)?;
-                let (peer, answer) =
-                    Peer::answer(description, generation, ice, rtc.network, callback).await?;
+                let setup = PeerSetup {
+                    generation,
+                    ice,
+                    network: rtc.network,
+                    events: callback,
+                };
+                let (peer, answer) = Peer::answer(description, setup).await?;
                 self.peer = Some(peer);
                 self.callbacks = callbacks;
                 self.connect_until = Instant::now() + CONNECT_TIMEOUT;

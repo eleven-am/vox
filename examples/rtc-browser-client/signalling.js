@@ -8,7 +8,11 @@ import { openDataControl, session } from "./session.js";
 import { openRtcSocket } from "./session-auth.mjs";
 import { controlRefusal } from "./rtc-lifecycle.mjs";
 
-const SocketPhase = Object.freeze({ WAITING: "waiting", JOINING: "joining", JOINED: "joined" });
+const SocketPhase = Object.freeze({
+  waiting: () => ({ kind: "waiting" }),
+  joining: () => ({ kind: "joining" }),
+  joined: () => ({ kind: "joined" })
+});
 const SILERO_VAD = "silero";
 
 function nextRequestId() {
@@ -41,7 +45,7 @@ function controlMessageToWire(message) {
 
 function sendControlSocketEnvelope(action, event, payload = {}) {
   const control = session.socketControl;
-  if (control?.kind !== SocketPhase.JOINED || control.socket.readyState !== WebSocket.OPEN) return false;
+  if (control?.phase.kind !== "joined" || control.socket.readyState !== WebSocket.OPEN) return false;
   control.socket.send(JSON.stringify({ action, channelName: control.channel, requestId: nextRequestId(), event, payload }));
   return true;
 }
@@ -63,12 +67,12 @@ export function sendSocketCommand(event, payload = {}) {
 
 /** Whether the call currently has a usable control transport. */
 export function hasControl() {
-  return Boolean(openDataControl()) || session.socketControl?.kind === SocketPhase.JOINED;
+  return Boolean(openDataControl()) || session.socketControl?.phase.kind === "joined";
 }
 
 function sendControlJoin(control) {
-  if (control.kind !== SocketPhase.WAITING || control.socket.readyState !== WebSocket.OPEN) return;
-  control.kind = SocketPhase.JOINING;
+  if (control.phase.kind !== "waiting" || control.socket.readyState !== WebSocket.OPEN) return;
+  control.phase = SocketPhase.joining();
   control.socket.send(JSON.stringify({
     action: "JOIN_CHANNEL", channelName: control.channel, requestId: nextRequestId(), event: "join", payload: {}
   }));
@@ -140,6 +144,12 @@ function finishDataControl(error) {
   const waiter = session.dataControlWaiter;
   session.dataControlWaiter = null;
   waiter?.finish(error);
+}
+
+/** Fails both waiters when a negotiation is interrupted. */
+export function rejectNegotiation(error) {
+  rejectPendingAnswer(error);
+  finishDataControl(error);
 }
 
 /** Reads the setup options to send in the initial session update. */
@@ -227,7 +237,7 @@ export function openControlChannel(socketUrl, socketToken, timeoutMs) {
       finish(new Error("RTC setup or rescue timed out"));
       socket.close();
     }, timeoutMs);
-    const control = { kind: SocketPhase.WAITING, socket, channel: `/rtc/${session.sessionId}`, finish };
+    const control = { phase: SocketPhase.waiting(), socket, channel: `/rtc/${session.sessionId}`, finish };
     session.socketControl = control;
     socket.onmessage = (event) => {
       if (session.socketControl !== control) return;
@@ -239,8 +249,8 @@ export function openControlChannel(socketUrl, socketToken, timeoutMs) {
           return;
         }
         if (payload.channelName !== control.channel) return;
-        if (payload.event === "ACKNOWLEDGE" && control.kind === SocketPhase.JOINING) {
-          control.kind = SocketPhase.JOINED;
+        if (payload.event === "ACKNOWLEDGE" && control.phase.kind === "joining") {
+          control.phase = SocketPhase.joined();
           flushCandidates();
           finish();
           return;
@@ -275,7 +285,6 @@ export function closeControlChannel() {
   control?.finish(error);
   control?.socket.close();
   session.pendingCandidates = [];
-  rejectPendingAnswer(error);
-  finishDataControl(error);
+  rejectNegotiation(error);
   session.controlMessageChain = Promise.resolve();
 }

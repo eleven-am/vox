@@ -19,6 +19,17 @@ pub(in crate::rtc::session) enum PeerUpdate {
     Ended(&'static str),
 }
 
+impl PeerUpdate {
+    /// Whether the peer can no longer carry control during a replacement.
+    pub(in crate::rtc::session) fn path_loss(&self) -> Option<&'static str> {
+        match self {
+            Self::PathLost { failure, .. } => Some(failure.unwrap_or("Old RTC ICE path lost")),
+            Self::Ended(reason) => Some(reason),
+            _ => None,
+        }
+    }
+}
+
 impl Connection {
     /// Applies current-generation peer callbacks and reports transport changes.
     pub(in crate::rtc::session) async fn peer_event(
@@ -104,5 +115,34 @@ impl Connection {
             }
             _ => PeerUpdate::Report(report),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rtc::{
+        pond::ChannelSocket,
+        session::route::{PriorPath, SocketControl, SocketPhase},
+    };
+    use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn old_peer_ice_loss_allows_a_rescue_join_during_replacement() {
+        let mut old = Connection {
+            path: Path::Connected,
+            ..Connection::new()
+        };
+        let route = SocketControl::new(ChannelSocket::for_test("setup"));
+        route.handoff();
+        route.detach("setup");
+        route.in_band_restart();
+        assert!(matches!(route.phase(), SocketPhase::InBandRestart { .. }));
+
+        let loss = old.ice_state(RTCIceConnectionState::Disconnected, Some(1));
+        assert!(loss.path_loss().is_some());
+        assert!(!old.is_connected());
+        route.restore_after_replacement(PriorPath::Lost);
+        assert!(route.reserve(ChannelSocket::for_test("rescue"), Instant::now()));
     }
 }

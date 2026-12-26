@@ -31,7 +31,10 @@ export function bindDataChannel(channel, onLoss) {
     startRtcStats();
   };
   channel.onclose = () => {
-    if (session.dataChannel !== channel) return;
+    if (session.dataChannel !== channel) {
+      if (controlChannel() === channel) onLoss();
+      return;
+    }
     setStatus(dataChannelStateEl, "closed");
     sendDataEventBtn.disabled = true;
     stopRtcStats();
@@ -41,7 +44,7 @@ export function bindDataChannel(channel, onLoss) {
     onLoss();
   };
   channel.onerror = () => {
-    if (session.dataChannel !== channel) return;
+    if (session.dataChannel !== channel && controlChannel() !== channel) return;
     log("datachannel.error", { label: channel.label });
     timeline("datachannel.error", { state: "error" });
     onLoss();
