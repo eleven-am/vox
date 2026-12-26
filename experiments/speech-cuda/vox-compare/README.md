@@ -64,9 +64,9 @@ python -B contract.py capture --tls --host "$vox_host" --http-port 443 --grpc-po
 
 The probe presents the key as a bearer credential to the proxy on both
 transports. It uses normal certificate validation and omits the key from the
-report. The key needs `vox:models.read`, `vox:speak`, and `vox:transcribe`
-for a capture with the recording fixture. A keyless loopback capture can
-still use the default ports.
+report. A capture with the recording fixture needs `vox:speak` and
+`vox:transcribe`, which also grant model discovery. A keyless loopback
+capture can still use the default ports.
 
 ## Unchanged SDKs: connection and voiced turn
 

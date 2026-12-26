@@ -1,11 +1,12 @@
 # Kubernetes cutover card for Roy
 
-**Status** Cutover is on hold for the approved ISIS access work, including
-the ISIS release that issues one-time WebSocket tokens and the client
-updates that use them. The image from `c46a4cf` is for local testing.
-Revalidate the runtime settings and client steps below on the final
-combined commit, then send homelab its tag, digests, commit, and settings.
-Schedule GPU acceptance with Roy before changing the production route.
+**Status** Cutover is on hold for the ISIS release that issues one-time
+WebSocket tokens and the Vox and client updates that use them. The
+retirement branch includes the four scopes, admission-only stream
+checks, and 24-hour TURN credentials. Its image is for local testing.
+Revalidate the runtime settings and client steps below on the final commit,
+then send homelab its tag, digests, commit, and settings. Schedule GPU
+acceptance with Roy before changing the production route.
 
 The December 26 cluster record showed Python v0.2.137 on `vox-deployment`
 and an earlier Rust build on `vox-rust` in namespace `vox`. Confirm the
@@ -40,8 +41,9 @@ live state before scheduling.
    identified pod CIDR was `10.244.0.0/24`. Clear the retired
    `VOX_API_KEY` setting and replace wildcard CORS with the actual browser
    origins. Preserve TURN via secret references. Have the ISIS operator
-   prepare HTTP and gRPC forwarding, the required Vox scopes, and the
-   WebSocket path for single-use tickets.
+   prepare HTTP and gRPC forwarding, configure `vox:transcribe`, `vox:speak`,
+   `vox:converse`, and `vox:admin` for the appropriate callers, and enable
+   one-time WebSocket tokens.
 4. Stage a separate persistent Rust voice store. If an import is needed,
    point `vox import-python-voices` at a private read-only snapshot and
    the Rust destination. Verify the expected voice IDs. Keep the Python
