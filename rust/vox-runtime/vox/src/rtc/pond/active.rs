@@ -1,5 +1,8 @@
 //! RTC calls live independently of the setup or rescue socket attached to them.
 
+#[cfg(test)]
+mod tests;
+
 use std::{collections::HashMap, sync::Arc};
 
 use pondsocket::{
@@ -11,10 +14,10 @@ use tokio::{
     time::Instant,
 };
 
-use super::channels::{self, ChannelKind, ChannelSocket, Delivery};
+use super::channels::{self, ChannelKind, ChannelSocket, TERMINAL_RTC_EVENTS};
 use crate::{
     access::Owner,
-    rtc::{Call, ControlCommand, ControlEvent, Rtc, SocketControl, SocketPhase},
+    rtc::{protocol, Call, ControlCommand, ControlEvent, Rtc, SocketControl, SocketPhase},
 };
 
 /// The registry of live calls on the RTC channel.
@@ -175,12 +178,14 @@ impl ActiveCall {
             let Some(socket) = self.control.socket() else {
                 continue;
             };
-            let delivery = match event {
-                ControlEvent::SocketReady | ControlEvent::Closed(_) => Delivery::Final,
-                _ => Delivery::Normal,
+            let (name, payload) = protocol::outgoing(event, id);
+            let terminal = TERMINAL_RTC_EVENTS.contains(&name);
+            let sent = if terminal {
+                socket.deliver_final(id, name, payload).await
+            } else {
+                socket.deliver_normal(name, payload).await
             };
-            let sent = socket.deliver(id, event, delivery).await;
-            if !sent || delivery == Delivery::Final {
+            if terminal || !sent {
                 self.control.detach(socket.user());
             }
             if !sent {

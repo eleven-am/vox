@@ -13,14 +13,11 @@ use super::{calls::SUBJECT_ASSIGN, http_status, socket_owner, SEND_TIMEOUT};
 use crate::{
     access::Owner,
     conversation::Error,
-    rtc::{error_outcome, protocol, ControlCommand, ControlEvent},
+    rtc::{error_outcome, protocol, ControlCommand},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Delivery {
-    Normal,
-    Final,
-}
+pub(super) const TERMINAL_RTC_EVENTS: [&str; 2] =
+    [protocol::CONTROL_READY, protocol::SESSION_CLOSED];
 
 /// Sends the terminal RTC broadcast and closes the socket on the recipient worker.
 pub(super) struct FinishRtcSocket;
@@ -58,6 +55,11 @@ impl ChannelSocket {
     }
 
     #[cfg(test)]
+    pub(super) fn with_transport(channel: Arc<Channel>, transport: Arc<dyn Transport>) -> Self {
+        Self { channel, transport }
+    }
+
+    #[cfg(test)]
     pub(in crate::rtc) fn for_test(user: &str) -> Self {
         let channel = Channel::new(pondsocket::channel::ChannelConfig {
             name: "/rtc/test".into(),
@@ -78,33 +80,33 @@ impl ChannelSocket {
         self.transport.id()
     }
 
-    /// Broadcasts an event or waits for the recipient worker to finish the socket.
-    pub(super) async fn deliver(&self, id: &str, event: ControlEvent, delivery: Delivery) -> bool {
-        let (name, payload) = protocol::outgoing(event, id);
+    /// Broadcasts a normal event without waiting for the socket writer.
+    pub(super) async fn deliver_normal(&self, name: &str, payload: Value) -> bool {
         let user = self.user().to_owned();
-        let recipients = std::slice::from_ref(&user);
-        match delivery {
-            Delivery::Normal => matches!(
-                timeout(
-                    SEND_TIMEOUT,
-                    self.channel.broadcast_to(name, payload, recipients)
-                )
-                .await,
-                Ok(Ok(()))
-            ),
-            Delivery::Final => {
-                let request_id = Uuid::new_v4().to_string();
-                if let Err(error) = self
-                    .channel
-                    .send_system(name, payload, &request_id, recipients)
-                    .await
-                {
-                    tracing::warn!(session_id = %id, event = name, %error, "RTC terminal event delivery unconfirmed before socket close");
-                    return false;
-                }
-                true
-            }
+        matches!(
+            timeout(
+                SEND_TIMEOUT,
+                self.channel
+                    .broadcast_to(name, payload, std::slice::from_ref(&user))
+            )
+            .await,
+            Ok(Ok(()))
+        )
+    }
+
+    /// Waits for the recipient worker to send a terminal event and close the socket.
+    pub(super) async fn deliver_final(&self, id: &str, name: &str, payload: Value) -> bool {
+        let user = self.user().to_owned();
+        let request_id = Uuid::new_v4().to_string();
+        if let Err(error) = self
+            .channel
+            .send_system(name, payload, &request_id, std::slice::from_ref(&user))
+            .await
+        {
+            tracing::warn!(session_id = %id, event = name, %error, "RTC terminal event delivery unconfirmed before socket close");
+            return false;
         }
+        true
     }
 
     pub(super) async fn close(&self) {
@@ -184,6 +186,7 @@ fn command_error(error: &Error) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rtc::ControlEvent;
 
     use pondsocket::{
         channel::{ChannelConfig, OutgoingRegistration},
@@ -231,10 +234,7 @@ mod tests {
         channel.start().await.unwrap();
         let transport = Arc::new(MemoryTransport::new("browser", Default::default()));
         channel.add_user(transport.clone()).await.unwrap();
-        let socket = ChannelSocket {
-            channel: channel.clone(),
-            transport: transport.clone(),
-        };
+        let socket = ChannelSocket::with_transport(channel.clone(), transport.clone());
         let reply = tokio::spawn(async move {
             channel
                 .send_system("error", json!({}), "request", &["browser".into()])
@@ -242,11 +242,8 @@ mod tests {
                 .unwrap();
         });
         earlier.entered.notified().await;
-        let terminal = socket.deliver(
-            "test",
-            ControlEvent::Closed("finished".into()),
-            Delivery::Final,
-        );
+        let (name, payload) = protocol::outgoing(ControlEvent::Closed("finished".into()), "test");
+        let terminal = socket.deliver_final("test", name, payload);
         tokio::pin!(terminal);
         assert!(futures_util::poll!(&mut terminal).is_pending());
         advance(SEND_TIMEOUT).await;

@@ -12,7 +12,7 @@ use super::{
     calls::{Attached, CallKey, Calls},
     channels::{self, ChannelKind, ChannelSocket},
 };
-use crate::rtc::{Call, ControlEvent, Rtc};
+use crate::rtc::{protocol, Call, ControlEvent, Rtc};
 
 struct JoinRefusal {
     status: u16,
@@ -90,7 +90,8 @@ impl JoinHandler for PcmChannel {
                 {
                     break;
                 }
-                if !socket.deliver(&id, event, channels::Delivery::Normal).await {
+                let (name, payload) = protocol::outgoing(event, &id);
+                if !socket.deliver_normal(name, payload).await {
                     break;
                 }
             }
