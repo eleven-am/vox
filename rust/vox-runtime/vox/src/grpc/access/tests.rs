@@ -69,6 +69,43 @@ async fn missing_invalid_and_underscoped_credentials_are_refused_with_grpc_statu
 }
 
 #[tokio::test]
+async fn each_scope_grants_its_capability_and_read_access() {
+    let isis = FakeIsis::new().await;
+    let operations = [
+        (TRANSCRIBE, "vox:transcribe"),
+        (SPEAK, "vox:speak"),
+        ("/vox.RtcService/Control", "vox:converse"),
+        ("/vox.SynthesisService/CreateVoice", "vox:admin"),
+    ];
+    let read = "/vox.ModelService/List";
+    for (_, scope) in operations {
+        let caller = FakeIsis::caller("alice", &[scope], None);
+        let assertion = isis.assertion(&caller);
+        for (operation, required) in operations {
+            let response = service(isis.access.clone())
+                .oneshot(call(operation, Some(assertion.clone())))
+                .await
+                .unwrap();
+            if scope == required {
+                assert_eq!(response.headers()["x-admitted"], "true");
+            } else {
+                assert_eq!(response.headers()["grpc-status"], "7");
+            }
+        }
+        let response = service(isis.access.clone())
+            .oneshot(call(read, Some(assertion)))
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["x-admitted"], "true");
+    }
+    let unrelated = FakeIsis::caller("alice", &["another:read"], None);
+    assert_eq!(
+        grpc_status(isis.access.clone(), read, Some(isis.assertion(&unrelated))).await,
+        "7"
+    );
+}
+
+#[tokio::test]
 async fn unloaded_keys_answer_unavailable_and_health_stays_open() {
     let isis = FakeIsis::new().await;
     let speaker = FakeIsis::caller("alice", &["vox:speak"], None);
@@ -116,30 +153,41 @@ async fn a_refused_call_does_not_poll_its_body() {
 }
 
 #[tokio::test]
-async fn a_stream_ends_unauthenticated_when_the_credential_expires() {
+async fn an_admitted_stream_outlives_the_callers_credential() {
     use http_body::Body as _;
     let isis = FakeIsis::new().await;
-    let expiring = FakeIsis::caller("alice", &["vox:speak"], Some(Duration::from_secs(1)));
-    let inner = tower::service_fn(|_request: Request<Body>| async move {
-        let open = tokio_stream::pending::<Result<Bytes, std::io::Error>>();
-        Ok::<_, Infallible>(Response::new(Body::new(AxumBody::from_stream(open))))
+    let expiring = FakeIsis::caller("alice", &["vox:converse"], Some(Duration::from_secs(2)));
+    let expiry = expiring.credential_expires.unwrap();
+    let inner = tower::service_fn(move |_request: Request<Body>| async move {
+        let stream = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(Bytes::from_static(b"before expiry"));
+            let remaining = expiry.duration_since(std::time::SystemTime::now()).unwrap_or_default();
+            tokio::time::sleep(remaining + Duration::from_millis(100)).await;
+            yield Ok(Bytes::from_static(b"after expiry"));
+        };
+        Ok::<_, Infallible>(Response::new(Body::new(AxumBody::from_stream(stream))))
     });
-    let mut service = AdmitCalls::new(isis.access.clone()).layer(inner);
-    let response = service
-        .call(call(SPEAK, Some(isis.assertion(&expiring))))
+    let response = AdmitCalls::new(isis.access.clone())
+        .layer(inner)
+        .oneshot(call(
+            "/vox.RtcService/Control",
+            Some(isis.assertion(&expiring)),
+        ))
         .await
         .unwrap();
     let mut body = Box::pin(response.into_body());
-    let frame = tokio::time::timeout(
-        Duration::from_secs(5),
-        std::future::poll_fn(|context| body.as_mut().poll_frame(context)),
-    )
-    .await
-    .expect("the stream should end at the credential expiry")
-    .unwrap()
-    .unwrap();
-    let trailers = frame.into_trailers().unwrap();
-    assert_eq!(trailers["grpc-status"], "16");
+    for expected in ["before expiry", "after expiry"] {
+        let frame = tokio::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|context| body.as_mut().poll_frame(context)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(frame.into_data().unwrap(), expected);
+    }
+    assert!(std::time::SystemTime::now() >= expiry);
 }
 
 #[tokio::test]

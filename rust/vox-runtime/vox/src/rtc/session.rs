@@ -25,8 +25,8 @@ use crate::{
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Runs one attached session until the client closes it, its peer or
-/// conversation ends, its owner's credential expires, or it fails, then reports `rtc.session.closed`.
+/// Runs one attached session until its transport, peer or conversation ends,
+/// then reports `rtc.session.closed`.
 pub(super) async fn run(
     rtc: Arc<Rtc>,
     id: String,
@@ -108,7 +108,6 @@ impl Session {
             let input = self.conversation.input();
             tokio::select! {
                 _ = self.output.closed() => return Ok("transport_closed".into()),
-                () = self.owner.deadline.passed() => return Ok("credential_expired".into()),
                 _ = tokio::time::sleep_until(self.connection.connect_deadline()),
                     if (self.media && self.connection.awaiting_connection())
                         || (!self.media && input.is_none()) => {

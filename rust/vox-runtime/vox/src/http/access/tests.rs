@@ -39,14 +39,15 @@ async fn send(
     path: &str,
     headers: &[(&str, String)],
 ) -> (StatusCode, serde_json::Value) {
+    let accepted = || async { StatusCode::NO_CONTENT };
     let router = Router::new()
-        .route(
-            "/v1/audio/speech",
-            post(|| async { StatusCode::NO_CONTENT }),
-        )
-        .route("/v1/audio/voices", get(|| async { StatusCode::NO_CONTENT }))
-        .route("/v1/socket", get(|| async { StatusCode::NO_CONTENT }))
-        .route("/health", get(|| async { StatusCode::NO_CONTENT }));
+        .route("/v1/audio/transcriptions", post(accepted))
+        .route("/v1/audio/speech", post(accepted))
+        .route("/v1/audio/voices", get(accepted).post(accepted))
+        .route("/v1/socket", get(accepted))
+        .route("/v1/socket/tickets", post(accepted))
+        .route("/v1/models", get(accepted))
+        .route("/health", get(accepted));
     let mut service = guard(router, access.clone()).into_service::<Body>();
     let mut request = HttpRequest::builder().method(method).uri(path);
     for (name, value) in headers {
@@ -98,6 +99,44 @@ async fn the_scope_table_decides_what_each_caller_may_do() {
         body,
         serde_json::json!({"detail":"scope vox:speak is required"})
     );
+}
+
+#[tokio::test]
+async fn each_scope_grants_its_capability_and_read_access() {
+    let isis = FakeIsis::new().await;
+    let operations = [
+        (Method::POST, "/v1/audio/transcriptions", "vox:transcribe"),
+        (Method::GET, "/v1/audio/voices", "vox:speak"),
+        (Method::POST, "/v1/socket/tickets", "vox:converse"),
+        (Method::POST, "/v1/audio/voices", "vox:admin"),
+    ];
+    for (_, _, scope) in &operations {
+        let caller = FakeIsis::caller("alice", &[*scope], None);
+        let assertion = [("x-isis-assertion", isis.assertion(&caller))];
+        for (method, path, required) in &operations {
+            let (status, _) = send(&isis.access, method.clone(), path, &assertion).await;
+            let expected = if scope == required {
+                StatusCode::NO_CONTENT
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            assert_eq!(status, expected, "{scope} {method} {path}");
+        }
+        let (status, _) = send(&isis.access, Method::GET, "/v1/models", &assertion).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{scope}");
+    }
+    let caller = FakeIsis::caller(
+        "alice",
+        &["vox:voices.write", "vox:models.read", "vox:conversation"],
+        None,
+    );
+    let assertion = [("x-isis-assertion", isis.assertion(&caller))];
+    for (method, path, _) in operations {
+        let (status, _) = send(&isis.access, method.clone(), path, &assertion).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+    }
+    let (status, _) = send(&isis.access, Method::GET, "/v1/models", &assertion).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

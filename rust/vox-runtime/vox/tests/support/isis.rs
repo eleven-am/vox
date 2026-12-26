@@ -8,7 +8,7 @@ use std::{
 };
 
 use isis_sdk::{testing::FakeIssuer, Caller, Credential, IssuerOptions, SubjectKind};
-use vox::access::{Access, Admission, Scope};
+use vox::access::{Access, Admission, Capability};
 
 const AUDIENCE: &str = "https://vox.test";
 
@@ -51,10 +51,7 @@ pub(crate) fn access() -> Access {
 /// A caller holding every Vox scope, whose credential lasts an hour.
 fn acceptance_caller() -> Caller {
     let mut caller = Caller::new("acceptance", SubjectKind::User, Credential::UserKey);
-    caller.scopes = Scope::ALL
-        .iter()
-        .map(|scope| scope.name().to_owned())
-        .collect();
+    caller.scopes = Capability::Read.scope_names().map(str::to_owned).collect();
     caller.credential_expires = Some(SystemTime::now() + Duration::from_secs(3600));
     caller
 }

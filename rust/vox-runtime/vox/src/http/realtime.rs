@@ -5,31 +5,26 @@ use std::{sync::Arc, time::Duration};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Extension, State,
+        State,
     },
     response::Response,
 };
 use tokio::{sync::mpsc, time::timeout};
 
-use super::{stream_end::run_until, App};
-use crate::{access::Principal, speech, streaming, Vox};
+use super::{stream_end::run_and_close, App};
+use crate::{speech, streaming, Vox};
 
 const MAX_FRAME: usize = 512 * 1024;
 pub(super) const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Upgrades `/v1/audio/stream` to a WebSocket that transcribes live audio,
 /// sending an `error` event before closing when the session fails.
-pub(super) async fn upgrade(
-    State(app): State<App>,
-    Extension(principal): Extension<Principal>,
-    ws: WebSocketUpgrade,
-) -> Response {
+pub(super) async fn upgrade(State(app): State<App>, ws: WebSocketUpgrade) -> Response {
     ws.max_message_size(MAX_FRAME)
         .max_frame_size(MAX_FRAME)
         .on_upgrade(move |mut ws| async move {
-            run_until(
+            run_and_close(
                 &mut ws,
-                principal.deadline,
                 async |ws| run(ws, app.vox).await,
                 |error| streaming::Event::Error {
                     message: error.message(),

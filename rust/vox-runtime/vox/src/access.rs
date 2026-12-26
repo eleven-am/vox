@@ -1,14 +1,10 @@
-//! Who may call Vox: ISIS identities verified once, scopes decided in one
-//! table, and the deadlines and tickets that follow from a caller's
-//! credential.
+//! ISIS identities, operation capabilities, and single-use socket tickets.
 //!
-//! Every transport asks [`Access`] to admit a request against the [`Rule`]
-//! the scope table gives its route or method. Only the signed
-//! `x-isis-assertion` header is trusted; a server on a loopback address may
-//! run without ISIS, which admits everyone as an anonymous caller.
+//! Every transport asks [`Access`] to verify the signed `x-isis-assertion`
+//! and require its operation's capability. A loopback server without ISIS
+//! admits everyone as an anonymous caller.
 
 mod caller;
-mod deadline;
 mod gate;
 mod scope;
 #[cfg(test)]
@@ -21,10 +17,9 @@ use std::sync::Arc;
 use isis_sdk::{Gate, Issuer};
 
 pub use caller::{Owner, Principal, Refusal, RefusalKind};
-pub use deadline::{Deadline, Expired};
 pub use gate::{Admission, Keys, Settings, SettingsError, DEFAULT_ISSUER};
+pub use scope::Capability;
 pub(crate) use scope::Rule;
-pub use scope::Scope;
 pub use ticket::{Ticket, Tickets, TicketsFull};
 
 #[cfg(test)]

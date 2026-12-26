@@ -30,7 +30,7 @@ async fn post_ticket(isis: &FakeIsis, credential: Option<String>) -> (StatusCode
 #[tokio::test]
 async fn socket_tickets_are_issued_beyond_the_rtc_session_limit() {
     let isis = FakeIsis::new().await;
-    let caller = FakeIsis::caller("alice", &["vox:conversation"], None);
+    let caller = FakeIsis::caller("alice", &["vox:converse"], None);
     for _ in 0..=MAX_PENDING {
         let (status, body) = post_ticket(&isis, Some(isis.assertion(&caller))).await;
         assert_eq!(status, StatusCode::OK);
@@ -49,5 +49,5 @@ async fn a_socket_ticket_needs_the_conversation_scope() {
     let speaker = FakeIsis::caller("bob", &["vox:speak"], None);
     let (status, body) = post_ticket(&isis, Some(isis.assertion(&speaker))).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body, json!({"detail":"scope vox:conversation is required"}));
+    assert_eq!(body, json!({"detail":"scope vox:converse is required"}));
 }

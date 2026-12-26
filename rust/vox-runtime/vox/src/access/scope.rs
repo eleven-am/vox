@@ -1,46 +1,35 @@
-//! The scopes Vox asks of callers, and the one table saying which scope each
-//! HTTP route and gRPC method needs. The HTTP and gRPC layers both read it.
+//! Capabilities granted by ISIS scopes and required by Vox operations.
 
 use axum::http::Method;
 
-/// What a caller may be granted on the Vox resource.
+/// What a caller may do on the Vox resource.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Scope {
-    /// Transcribe audio: recordings, live and recording streams.
+pub enum Capability {
+    /// Transcribe and annotate audio.
     Transcribe,
     /// Synthesize speech and list voices.
     Speak,
-    /// Register, delete and download saved voices.
-    VoicesWrite,
     /// Run conversations and RTC sessions.
-    Conversation,
-    /// Read the model catalog, memory use and the API document.
-    ModelsRead,
-    /// Pull, delete, unload and trim models.
+    Converse,
+    /// Read models, system memory and API metadata.
+    Read,
+    /// Manage saved voices, models and system memory.
     Admin,
 }
 
-impl Scope {
-    /// Every scope Vox asks of callers.
-    pub const ALL: [Scope; 6] = [
-        Self::Transcribe,
-        Self::Speak,
-        Self::VoicesWrite,
-        Self::Conversation,
-        Self::ModelsRead,
-        Self::Admin,
-    ];
+const SCOPES: [(&str, Capability); 4] = [
+    ("vox:transcribe", Capability::Transcribe),
+    ("vox:speak", Capability::Speak),
+    ("vox:converse", Capability::Converse),
+    ("vox:admin", Capability::Admin),
+];
 
-    /// The scope as ISIS grants it, such as `vox:transcribe`.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Transcribe => "vox:transcribe",
-            Self::Speak => "vox:speak",
-            Self::VoicesWrite => "vox:voices.write",
-            Self::Conversation => "vox:conversation",
-            Self::ModelsRead => "vox:models.read",
-            Self::Admin => "vox:admin",
-        }
+impl Capability {
+    /// The ISIS scopes that grant this capability. Any Vox scope grants read access.
+    pub fn scope_names(self) -> impl Iterator<Item = &'static str> {
+        SCOPES.into_iter().filter_map(move |(name, capability)| {
+            (self == capability || self == Self::Read).then_some(name)
+        })
     }
 }
 
@@ -52,12 +41,12 @@ pub enum Rule {
     /// The caller proves itself with a socket ticket the route redeems,
     /// because a browser socket cannot carry an ISIS credential.
     Ticket,
-    /// The caller needs this scope.
-    Scope(Scope),
+    /// The caller needs this capability.
+    Requires(Capability),
 }
 
-const fn needs(scope: Scope) -> Rule {
-    Rule::Scope(scope)
+const fn needs(capability: Capability) -> Rule {
+    Rule::Requires(capability)
 }
 
 pub(crate) const HTTP_ROUTES: &[(&str, &str, Rule)] = &[
@@ -65,76 +54,80 @@ pub(crate) const HTTP_ROUTES: &[(&str, &str, Rule)] = &[
     ("GET", "/healthz", Rule::Open),
     ("GET", "/v1/health", Rule::Open),
     ("GET", "/readyz", Rule::Open),
-    ("GET", "/openapi.json", needs(Scope::ModelsRead)),
-    ("GET", "/v1/models", needs(Scope::ModelsRead)),
-    ("GET", "/v1/models/loaded", needs(Scope::ModelsRead)),
-    ("GET", "/v1/models/{*name}", needs(Scope::ModelsRead)),
-    ("GET", "/v1/system/memory", needs(Scope::ModelsRead)),
-    ("POST", "/v1/models/pull", needs(Scope::Admin)),
-    ("POST", "/v1/models/unload_idle", needs(Scope::Admin)),
-    ("POST", "/v1/models/{*name}", needs(Scope::Admin)),
-    ("DELETE", "/v1/models/{*name}", needs(Scope::Admin)),
-    ("POST", "/v1/system/trim", needs(Scope::Admin)),
-    ("POST", "/v1/audio/transcriptions", needs(Scope::Transcribe)),
-    ("GET", "/v1/audio/stream", needs(Scope::Transcribe)),
+    ("GET", "/openapi.json", needs(Capability::Read)),
+    ("GET", "/v1/models", needs(Capability::Read)),
+    ("GET", "/v1/models/loaded", needs(Capability::Read)),
+    ("GET", "/v1/models/{*name}", needs(Capability::Read)),
+    ("GET", "/v1/system/memory", needs(Capability::Read)),
+    ("POST", "/v1/models/pull", needs(Capability::Admin)),
+    ("POST", "/v1/models/unload_idle", needs(Capability::Admin)),
+    ("POST", "/v1/models/{*name}", needs(Capability::Admin)),
+    ("DELETE", "/v1/models/{*name}", needs(Capability::Admin)),
+    ("POST", "/v1/system/trim", needs(Capability::Admin)),
+    (
+        "POST",
+        "/v1/audio/transcriptions",
+        needs(Capability::Transcribe),
+    ),
+    ("GET", "/v1/audio/stream", needs(Capability::Transcribe)),
     (
         "GET",
         "/v1/audio/transcriptions/stream",
-        needs(Scope::Transcribe),
+        needs(Capability::Transcribe),
     ),
-    ("POST", "/v1/audio/speech", needs(Scope::Speak)),
-    ("GET", "/v1/audio/speech/stream", needs(Scope::Speak)),
-    ("GET", "/v1/audio/voices", needs(Scope::Speak)),
-    ("POST", "/v1/audio/voices", needs(Scope::VoicesWrite)),
-    ("DELETE", "/v1/audio/voices/{id}", needs(Scope::VoicesWrite)),
+    ("POST", "/v1/audio/speech", needs(Capability::Speak)),
+    ("GET", "/v1/audio/speech/stream", needs(Capability::Speak)),
+    ("GET", "/v1/audio/voices", needs(Capability::Speak)),
+    ("POST", "/v1/audio/voices", needs(Capability::Admin)),
+    ("DELETE", "/v1/audio/voices/{id}", needs(Capability::Admin)),
     (
         "GET",
         "/v1/audio/voices/{id}/reference",
-        needs(Scope::VoicesWrite),
+        needs(Capability::Admin),
     ),
-    ("POST", "/v1/rtc/sessions", needs(Scope::Conversation)),
+    ("POST", "/v1/rtc/sessions", needs(Capability::Converse)),
     ("GET", "/v1/socket", Rule::Ticket),
-    ("POST", "/v1/socket/tickets", needs(Scope::Conversation)),
+    ("POST", "/v1/socket/tickets", needs(Capability::Converse)),
 ];
 
 pub(crate) const GRPC_METHODS: &[(&str, Rule)] = &[
     ("/vox.HealthService/Health", Rule::Open),
-    ("/vox.HealthService/ListLoaded", needs(Scope::ModelsRead)),
-    ("/vox.ModelService/List", needs(Scope::ModelsRead)),
-    ("/vox.ModelService/Show", needs(Scope::ModelsRead)),
-    ("/vox.ModelService/Pull", needs(Scope::Admin)),
-    ("/vox.ModelService/Delete", needs(Scope::Admin)),
+    ("/vox.HealthService/ListLoaded", needs(Capability::Read)),
+    ("/vox.ModelService/List", needs(Capability::Read)),
+    ("/vox.ModelService/Show", needs(Capability::Read)),
+    ("/vox.ModelService/Pull", needs(Capability::Admin)),
+    ("/vox.ModelService/Delete", needs(Capability::Admin)),
     (
         "/vox.TranscriptionService/Transcribe",
-        needs(Scope::Transcribe),
+        needs(Capability::Transcribe),
     ),
     (
         "/vox.TranscriptionService/Annotate",
-        needs(Scope::Transcribe),
+        needs(Capability::Transcribe),
     ),
     (
         "/vox.StreamingService/StreamTranscribe",
-        needs(Scope::Transcribe),
+        needs(Capability::Transcribe),
     ),
-    ("/vox.SynthesisService/Synthesize", needs(Scope::Speak)),
-    ("/vox.SynthesisService/ListVoices", needs(Scope::Speak)),
+    ("/vox.SynthesisService/Synthesize", needs(Capability::Speak)),
+    ("/vox.SynthesisService/ListVoices", needs(Capability::Speak)),
     (
         "/vox.SynthesisService/CreateVoice",
-        needs(Scope::VoicesWrite),
+        needs(Capability::Admin),
     ),
     (
         "/vox.SynthesisService/DeleteVoice",
-        needs(Scope::VoicesWrite),
+        needs(Capability::Admin),
     ),
     (
         "/vox.ConversationService/Converse",
-        needs(Scope::Conversation),
+        needs(Capability::Converse),
     ),
-    ("/vox.RtcService/CreateSession", needs(Scope::Conversation)),
-    ("/vox.RtcService/Control", needs(Scope::Conversation)),
+    ("/vox.RtcService/CreateSession", needs(Capability::Converse)),
+    ("/vox.RtcService/Control", needs(Capability::Converse)),
     (
         "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo",
-        needs(Scope::ModelsRead),
+        needs(Capability::Read),
     ),
 ];
 
@@ -173,23 +166,6 @@ mod tests {
 
     use super::*;
 
-    const fn position(scope: Scope) -> usize {
-        match scope {
-            Scope::Transcribe => 0,
-            Scope::Speak => 1,
-            Scope::VoicesWrite => 2,
-            Scope::Conversation => 3,
-            Scope::ModelsRead => 4,
-            Scope::Admin => 5,
-        }
-    }
-
-    #[test]
-    fn all_lists_every_scope_once() {
-        let positions: Vec<usize> = Scope::ALL.iter().map(|scope| position(*scope)).collect();
-        assert_eq!(positions, (0..Scope::ALL.len()).collect::<Vec<_>>());
-    }
-
     #[test]
     fn every_grpc_method_has_a_rule_and_no_rule_is_stale() {
         let descriptors = FileDescriptorSet::decode(crate::grpc::DESCRIPTORS).unwrap();
@@ -223,27 +199,19 @@ mod tests {
     }
 
     #[test]
-    fn scopes_are_named_as_isis_grants_them() {
-        let names: BTreeSet<_> = [
-            Scope::Transcribe,
-            Scope::Speak,
-            Scope::VoicesWrite,
-            Scope::Conversation,
-            Scope::ModelsRead,
-            Scope::Admin,
-        ]
-        .map(Scope::name)
-        .into();
+    fn each_operation_capability_has_one_scope_and_all_four_grant_read() {
+        let expected = [
+            (Capability::Transcribe, "vox:transcribe"),
+            (Capability::Speak, "vox:speak"),
+            (Capability::Converse, "vox:converse"),
+            (Capability::Admin, "vox:admin"),
+        ];
+        for (capability, scope) in expected {
+            assert_eq!(capability.scope_names().collect::<Vec<_>>(), [scope]);
+        }
         assert_eq!(
-            names,
-            BTreeSet::from([
-                "vox:admin",
-                "vox:conversation",
-                "vox:models.read",
-                "vox:speak",
-                "vox:transcribe",
-                "vox:voices.write",
-            ])
+            Capability::Read.scope_names().collect::<BTreeSet<_>>(),
+            expected.map(|(_, scope)| scope).into(),
         );
     }
 
@@ -251,16 +219,16 @@ mod tests {
     fn rules_resolve_by_method_and_pattern() {
         assert_eq!(
             http_rule(&Method::DELETE, "/v1/models/{*name}"),
-            Some(Rule::Scope(Scope::Admin))
+            Some(Rule::Requires(Capability::Admin))
         );
         assert_eq!(
             http_rule(&Method::GET, "/v1/models/{*name}"),
-            Some(Rule::Scope(Scope::ModelsRead))
+            Some(Rule::Requires(Capability::Read))
         );
         assert_eq!(http_rule(&Method::PUT, "/v1/models/{*name}"), None);
         assert_eq!(
             http_rule(&Method::HEAD, "/v1/models"),
-            Some(Rule::Scope(Scope::ModelsRead))
+            Some(Rule::Requires(Capability::Read))
         );
         assert_eq!(grpc_rule("/vox.HealthService/Health"), Some(Rule::Open));
         assert_eq!(grpc_rule("/vox.Nothing/At"), None);

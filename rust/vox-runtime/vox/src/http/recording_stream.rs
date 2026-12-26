@@ -10,7 +10,7 @@ use axum::{
     body::Bytes,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Extension, State,
+        State,
     },
     response::Response,
 };
@@ -18,9 +18,8 @@ use tokio::{sync::mpsc, time::timeout};
 use vox_stt::{RecordingOptions, RecordingStream};
 
 use self::protocol::{Command, Config, Done, Event};
-use super::{realtime::send_json, stream_end::run_until, App};
+use super::{realtime::send_json, stream_end::run_and_close, App};
 use crate::{
-    access::Principal,
     speech::{sample_milliseconds, timestamps::Segment, Error, TranscriptParts, PARAKEET_MODEL},
     Vox,
 };
@@ -30,17 +29,12 @@ const IDLE_LIMIT: Duration = Duration::from_secs(30);
 
 /// Upgrades to the recording stream WebSocket. A failure is reported as an
 /// `error` event before the socket closes.
-pub(super) async fn upgrade(
-    State(app): State<App>,
-    Extension(principal): Extension<Principal>,
-    ws: WebSocketUpgrade,
-) -> Response {
+pub(super) async fn upgrade(State(app): State<App>, ws: WebSocketUpgrade) -> Response {
     ws.max_message_size(vox_stt::MAX_RECORDING_STREAM_FRAME_BYTES)
         .max_frame_size(vox_stt::MAX_RECORDING_STREAM_FRAME_BYTES)
         .on_upgrade(move |mut ws| async move {
-            run_until(
+            run_and_close(
                 &mut ws,
-                principal.deadline,
                 async |ws| run(ws, &app).await,
                 |error| Event::Error {
                     message: error.message(),

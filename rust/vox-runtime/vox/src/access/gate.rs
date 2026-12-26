@@ -188,7 +188,7 @@ mod tests {
     use super::*;
     use crate::access::{
         testing::{FakeIsis, AUDIENCE},
-        Scope,
+        Capability,
     };
 
     #[tokio::test]
@@ -238,10 +238,13 @@ mod tests {
             session_origins: Vec::new(),
         };
         let access = Access::with_issuer(issuer, &admission).unwrap();
-        let caller = FakeIsis::caller("alice", &[Scope::Speak.name()], None);
+        let caller = FakeIsis::caller("alice", &["vox:speak"], None);
         let mut headers = axum::http::HeaderMap::new();
         headers.insert("x-isis-assertion", isis.assertion(&caller).parse().unwrap());
-        let principal = access.admit(&headers, None, Scope::Speak).await.unwrap();
+        let principal = access
+            .admit(&headers, None, Capability::Speak)
+            .await
+            .unwrap();
         assert_eq!(principal.caller.subject, "alice");
     }
 

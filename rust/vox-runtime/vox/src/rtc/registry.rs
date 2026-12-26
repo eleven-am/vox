@@ -165,12 +165,10 @@ fn unix_time() -> Result<u64, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::access::Deadline;
 
     fn owner(subject: &str) -> Owner {
         Owner {
             subject: subject.into(),
-            deadline: Deadline::unbounded(),
         }
     }
 

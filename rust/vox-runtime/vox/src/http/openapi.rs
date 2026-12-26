@@ -42,6 +42,34 @@ mod tests {
     }
 
     #[test]
+    fn documented_isis_scopes_match_http_admission() {
+        use crate::access::{http_rule, Rule};
+
+        let document: Value = serde_json::from_str(DOCUMENT).unwrap();
+        for (path, entry) in document["paths"].as_object().unwrap() {
+            for (method, operation) in entry.as_object().unwrap() {
+                if method == "parameters" {
+                    continue;
+                }
+                let method = method.to_uppercase().parse().unwrap();
+                let pattern = match path.as_str() {
+                    "/v1/models/{name}" | "/v1/models/{name}/trim" => "/v1/models/{*name}",
+                    path => path,
+                };
+                match http_rule(&method, pattern).unwrap() {
+                    Rule::Open => assert_eq!(operation["security"], serde_json::json!([])),
+                    Rule::Requires(capability) => assert_eq!(
+                        operation["x-isis-scopes"],
+                        serde_json::json!(capability.scope_names().collect::<Vec<_>>()),
+                        "{method} {path}",
+                    ),
+                    Rule::Ticket => panic!("socket upgrades are documented separately"),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn document_describes_the_http_contract_and_separates_socket_protocols() {
         let document: Value = serde_json::from_str(DOCUMENT).unwrap();
         let paths = document["paths"].as_object().unwrap();

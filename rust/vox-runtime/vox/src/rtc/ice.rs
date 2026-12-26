@@ -7,6 +7,8 @@ use sha1::Sha1;
 
 use crate::{access::Owner, conversation::Error, grpc::wire};
 
+const TURN_CREDENTIAL_TTL_SECONDS: u64 = 24 * 60 * 60;
+
 /// The STUN and TURN servers given to browsers and used by the server peer.
 #[derive(Default)]
 pub struct Ice {
@@ -28,20 +30,12 @@ pub struct Ice {
 pub struct TurnAuth {
     /// The shared signing secret.
     pub secret: String,
-    /// Seconds each issued credential stays valid; positive.
-    pub ttl: u64,
 }
 
 impl TurnAuth {
-    /// The username and credential of `owner` issued at `now`, valid until
-    /// `ttl` seconds later or the end of the owner's deadline, whichever
-    /// comes first.
+    /// The username and credential for `owner`, valid for 24 hours from `now`.
     fn credential(&self, now: u64, owner: &Owner) -> Result<(String, String), Error> {
-        let issued_until = now.saturating_add(self.ttl);
-        let expiry = owner
-            .deadline
-            .unix_seconds()
-            .map_or(issued_until, |deadline| deadline.min(issued_until));
+        let expiry = now.saturating_add(TURN_CREDENTIAL_TTL_SECONDS);
         let username = format!("{expiry}:{}", owner.subject);
         let mut mac = Hmac::<Sha1>::new_from_slice(self.secret.as_bytes())
             .map_err(|_| Error::Internal("invalid TURN credential configuration".into()))?;
@@ -125,7 +119,6 @@ impl Ice {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::access::Deadline;
 
     const SECRET: &str = "shared-secret";
 
@@ -134,16 +127,14 @@ mod tests {
             turn: vec!["turn:relay".into()],
             auth: Some(TurnAuth {
                 secret: SECRET.into(),
-                ttl: 3600,
             }),
             ..Ice::default()
         }
     }
 
-    fn owner(subject: &str, deadline_seconds: Option<u64>) -> Owner {
+    fn owner(subject: &str) -> Owner {
         Owner {
             subject: subject.into(),
-            deadline: Deadline::from_unix_millis(deadline_seconds.map(|seconds| seconds * 1000)),
         }
     }
 
@@ -152,25 +143,14 @@ mod tests {
     }
 
     #[test]
-    fn the_username_carries_the_expiry_and_the_subject() {
-        let username = turn_username(&ice(), 1000, &owner("user_7", None));
-        assert_eq!(username, "4600:user_7");
-    }
-
-    #[test]
-    fn the_credential_ends_with_the_session_deadline_when_that_comes_first() {
-        let username = turn_username(&ice(), 1000, &owner("user_7", Some(1500)));
-        assert_eq!(username, "1500:user_7");
-        let username = turn_username(&ice(), 1000, &owner("user_7", Some(9000)));
-        assert_eq!(username, "4600:user_7");
+    fn the_username_carries_the_24_hour_expiry_and_the_subject() {
+        let username = turn_username(&ice(), 1000, &owner("user_7"));
+        assert_eq!(username, "87400:user_7");
     }
 
     #[test]
     fn the_credential_is_the_shared_secret_signature_of_the_username() {
-        let server = ice()
-            .browser(1000, &owner("user_7", None))
-            .unwrap()
-            .remove(0);
+        let server = ice().browser(1000, &owner("user_7")).unwrap().remove(0);
         let mut mac = Hmac::<Sha1>::new_from_slice(SECRET.as_bytes()).unwrap();
         mac.update(server.username.as_bytes());
         assert_eq!(
@@ -181,11 +161,8 @@ mod tests {
 
     #[test]
     fn each_caller_gets_its_own_login() {
-        let first = ice()
-            .browser(1000, &owner("alice", None))
-            .unwrap()
-            .remove(0);
-        let second = ice().browser(1000, &owner("bob", None)).unwrap().remove(0);
+        let first = ice().browser(1000, &owner("alice")).unwrap().remove(0);
+        let second = ice().browser(1000, &owner("bob")).unwrap().remove(0);
         assert_ne!(first.username, second.username);
         assert_ne!(first.credential, second.credential);
     }
@@ -197,6 +174,6 @@ mod tests {
             ..Ice::default()
         };
         assert!(ice.check().is_err());
-        assert!(ice.browser(0, &owner("alice", None)).is_err());
+        assert!(ice.browser(0, &owner("alice")).is_err());
     }
 }

@@ -1,11 +1,11 @@
 //! Verifying callers and checking their scopes.
 
-use std::{fmt, net::IpAddr, time::SystemTime};
+use std::{fmt, net::IpAddr};
 
 use axum::http::{HeaderMap, StatusCode};
 use isis_sdk::{Caller, Credential, SubjectKind};
 
-use super::{deadline::STREAM_CAP, Access, Deadline, Mode, Scope};
+use super::{Access, Capability, Mode};
 
 /// The subject of every caller of a server running without ISIS.
 const OPEN_SUBJECT: &str = "anonymous";
@@ -19,8 +19,8 @@ pub enum Refusal {
     /// browser session sent an `Origin` that is not one of
     /// `VOX_CORS_ORIGINS` (checked only when that variable is set).
     UntrustedSource,
-    /// The caller lacks this scope.
-    MissingScope(Scope),
+    /// The caller lacks a scope that grants this capability.
+    MissingCapability(Capability),
     /// ISIS's signing keys are not loaded, so no credential can be checked.
     KeysUnavailable,
 }
@@ -32,7 +32,17 @@ impl fmt::Display for Refusal {
             Self::UntrustedSource => {
                 formatter.write_str("request did not come from a trusted proxy")
             }
-            Self::MissingScope(scope) => write!(formatter, "scope {} is required", scope.name()),
+            Self::MissingCapability(Capability::Read) => {
+                formatter.write_str("a Vox scope is required")
+            }
+            Self::MissingCapability(capability) => {
+                let mut scopes = capability.scope_names();
+                write!(
+                    formatter,
+                    "scope {} is required",
+                    scopes.next().unwrap_or_default()
+                )
+            }
             Self::KeysUnavailable => formatter.write_str("ISIS signing keys are not loaded"),
         }
     }
@@ -55,38 +65,32 @@ impl Refusal {
     pub fn kind(self) -> RefusalKind {
         match self {
             Self::Unauthenticated => RefusalKind::Unauthenticated,
-            Self::UntrustedSource | Self::MissingScope(_) => RefusalKind::Forbidden,
+            Self::UntrustedSource | Self::MissingCapability(_) => RefusalKind::Forbidden,
             Self::KeysUnavailable => RefusalKind::Unavailable,
         }
     }
 }
 
-/// Whom something belongs to and until when: the subject of the caller that
-/// created it and the deadline of that caller's credential.
+/// The subject of the caller that owns a resource.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Owner {
     /// The caller's ISIS subject.
     pub subject: String,
-    /// When the work done for the caller must end.
-    pub deadline: Deadline,
 }
 
-/// A caller admitted to a route or method: who they are and when their
-/// streams must end. The access layers add it to the request extensions.
+/// A verified caller admitted to an operation. The access layers attach it
+/// to the request extensions.
 #[derive(Clone, Debug)]
 pub struct Principal {
     /// The verified ISIS caller, or an anonymous one on an open server.
     pub caller: Caller,
-    /// When this caller's streams must end.
-    pub deadline: Deadline,
 }
 
 impl Principal {
-    /// The caller's subject and deadline, as what they create belongs to.
+    /// The caller's subject as the owner of what they create.
     pub fn owner(&self) -> Owner {
         Owner {
             subject: self.caller.subject.clone(),
-            deadline: self.deadline,
         }
     }
 }
@@ -117,32 +121,21 @@ impl Access {
         })
     }
 
-    /// Checks that `caller` holds `scope`. An open server grants every scope.
-    /// Fails with [`Refusal::MissingScope`] otherwise.
-    fn require(&self, caller: &Caller, scope: Scope) -> Result<(), Refusal> {
-        match &*self.mode {
-            Mode::Open => Ok(()),
-            Mode::Isis { .. } if caller.has_scope(scope.name()) => Ok(()),
-            Mode::Isis { .. } => Err(Refusal::MissingScope(scope)),
-        }
-    }
-
-    /// Verifies the caller and requires `scope`, giving the caller the
-    /// deadline their streams run under.
+    /// Verifies the caller and checks the capability when the operation begins.
     pub async fn admit(
         &self,
         headers: &HeaderMap,
         peer: Option<IpAddr>,
-        scope: Scope,
+        capability: Capability,
     ) -> Result<Principal, Refusal> {
         let caller = self.verify(headers, peer).await?;
-        self.require(&caller, scope)?;
-        let deadline = match &*self.mode {
-            Mode::Open => Deadline::unbounded(),
-            Mode::Isis { .. } => {
-                Deadline::of(caller.credential_expires, SystemTime::now(), STREAM_CAP)
-            }
-        };
-        Ok(Principal { caller, deadline })
+        if matches!(&*self.mode, Mode::Isis { .. })
+            && !capability
+                .scope_names()
+                .any(|scope| caller.has_scope(scope))
+        {
+            return Err(Refusal::MissingCapability(capability));
+        }
+        Ok(Principal { caller })
     }
 }

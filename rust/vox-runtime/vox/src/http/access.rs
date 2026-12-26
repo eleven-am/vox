@@ -1,4 +1,4 @@
-//! The HTTP layer that admits every request against the scope table.
+//! The HTTP layer that admits every request against its operation capability.
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -14,7 +14,7 @@ use super::ApiError;
 use crate::access::{http_rule, Access, Refusal, RefusalKind, Rule};
 
 /// Puts every route of `router` behind `access`: before a route reads its
-/// body, the caller must hold the scope the table gives it, and the admitted
+/// body, the caller must hold a scope that grants its capability, and the admitted
 /// [`Principal`](crate::access::Principal) is added to the request. Routes
 /// the table marks open or ticketed are not checked here; a route the table
 /// does not list answers `500` rather than run unchecked.
@@ -37,9 +37,9 @@ async fn admit(
         )
     })?;
     match rule {
-        Rule::Scope(scope) => {
+        Rule::Requires(capability) => {
             let principal = access
-                .admit(request.headers(), peer(&request), scope)
+                .admit(request.headers(), peer(&request), capability)
                 .await
                 .map_err(refused)?;
             request.extensions_mut().insert(principal);

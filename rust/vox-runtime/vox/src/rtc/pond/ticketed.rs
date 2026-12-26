@@ -60,7 +60,6 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::access::Deadline;
 
     fn socket_route(access: Access) -> Router {
         Router::new()
@@ -74,7 +73,6 @@ mod tests {
     fn owner(subject: &str) -> Owner {
         Owner {
             subject: subject.into(),
-            deadline: Deadline::unbounded(),
         }
     }
 
