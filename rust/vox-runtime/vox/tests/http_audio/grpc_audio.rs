@@ -11,7 +11,6 @@ pub(crate) async fn verify_audio_rpcs(
     address: &str,
     fixture: &std::path::Path,
     with_context: bool,
-    with_annotation: bool,
 ) {
     let mut stt = TranscriptionServiceClient::connect(address.to_owned())
         .await
@@ -106,15 +105,7 @@ pub(crate) async fn verify_audio_rpcs(
         .windows(2)
         .all(|pair| pair[0].end_ms <= pair[1].start_ms));
     assert!(words.iter().any(|word| word.end_ms > word.start_ms));
-    if with_annotation {
-        assert!(transcript
-            .topics
-            .iter()
-            .any(|topic| topic.contains("country")));
-    } else {
-        assert!(transcript.topics.is_empty());
-        assert!(transcript.entities.is_empty());
-    }
+    assert!(transcript.topics.is_empty() && transcript.entities.is_empty());
     if with_context {
         assert_complete_context(transcript.speech_context);
     } else {
@@ -128,20 +119,10 @@ pub(crate) async fn verify_audio_rpcs(
                 language: "en".into(),
             },
         ))
-        .await;
-    if with_annotation {
-        let annotation = annotation.unwrap().into_inner();
-        assert!(annotation
-            .entities
-            .iter()
-            .any(|entity| entity.r#type == "LOCATION" && entity.text == "Paris"));
-        assert!(annotation
-            .entities
-            .iter()
-            .any(|entity| entity.r#type == "EMAIL" && entity.text == "contact@example.com"));
-    } else {
-        assert_eq!(annotation.unwrap_err().code(), tonic::Code::Unavailable);
-    }
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(annotation.entities.is_empty() && annotation.topics.is_empty());
 
     let mut tts = SynthesisServiceClient::connect(address.to_owned())
         .await

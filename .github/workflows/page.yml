@@ -22,10 +22,10 @@ jobs:
           python-version: '3.13'
       - name: Verify the private microphone client
         env:
-          PYTHONPATH: src
+          PYTHONPATH: proto/python
         run: |
-          python -m pip install --only-binary=:all: 'grpcio>=1.80.0' 'protobuf>=6.31.1,<7' 'httpx>=0.28,<1'
-          python -B -m unittest discover -s examples -p test_rust_mic_echo.py -v
+          python -m pip install --only-binary=:all: 'grpcio==1.80.0' 'protobuf==6.33.6' 'httpx==0.28.1'
+          python -B -m unittest discover -s examples -p 'test_rust_mic_*.py' -v
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -38,7 +38,10 @@ jobs:
           done
           node --test examples/rtc-browser-client/*.test.mjs
       - name: Verify the isolated comparison job manifests and entrypoints
+        env:
+          PYTHONPATH: proto/python
         run: |
           python -B -m unittest discover -s experiments/speech-cuda/vox-compare -p test_job.py -v
+          python -B -m unittest discover -s experiments/speech-cuda/vox-compare -p test_contract.py -v
           bash -n experiments/speech-cuda/vox-compare/run.sh
           bash -n experiments/speech-cuda/vox-compare/serve.sh

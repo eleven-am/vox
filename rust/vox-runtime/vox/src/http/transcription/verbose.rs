@@ -3,10 +3,7 @@
 use serde::Serialize;
 
 use super::response::TimestampGranularities;
-use crate::{
-    annotation::{Annotation, Entity},
-    speech::{sample_milliseconds, DetailedTranscript, PARAKEET_MODEL},
-};
+use crate::speech::{sample_milliseconds, DetailedTranscript, PARAKEET_MODEL};
 
 /// OpenAI's `verbose_json` transcription body.
 #[derive(Serialize)]
@@ -22,20 +19,17 @@ pub(super) struct VerboseTranscript<'a> {
     words: Option<Vec<VerboseWord<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     speech_context: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    entities: Vec<Entity>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    topics: Vec<String>,
+    entities: [(); 0],
+    topics: [(); 0],
 }
 
 impl<'a> VerboseTranscript<'a> {
     /// The verbose body for `transcript`, with the requested timings, the
-    /// speech context and the annotation.
+    /// speech context and empty entity and topic arrays.
     pub(super) fn from_recording(
         transcript: &'a DetailedTranscript,
         timestamps: TimestampGranularities,
         speech_context: Option<serde_json::Value>,
-        annotation: Annotation,
     ) -> Self {
         let segments = timestamps.segments.then(|| {
             transcript
@@ -77,8 +71,8 @@ impl<'a> VerboseTranscript<'a> {
             speech_context,
             segments,
             words,
-            entities: annotation.entities,
-            topics: annotation.topics,
+            entities: [],
+            topics: [],
         }
     }
 }
@@ -139,11 +133,12 @@ mod tests {
                 words: true,
             },
             None,
-            Annotation::default(),
         ))
         .unwrap();
         assert_eq!(payload["language"], serde_json::Value::Null);
         assert_eq!(payload["processing_ms"], 41);
+        assert_eq!(payload["entities"], serde_json::json!([]));
+        assert_eq!(payload["topics"], serde_json::json!([]));
         assert_eq!(payload["duration"], 2.5);
         assert_eq!(payload["segments"][0]["seek"], 1000);
         assert_eq!(payload["segments"][0]["start"], 1.0);

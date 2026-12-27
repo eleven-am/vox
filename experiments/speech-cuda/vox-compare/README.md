@@ -21,9 +21,9 @@ python -B job.py wire-python "$comparison_image" "$run_id" --python-runtime-id "
 python -B job.py wire-rust "$comparison_image" "$run_id" --compatibility-image "$compatibility_image"
 ```
 
-Use the digest of the Rust `compatibility` target, not the plain `bundled`
-target. The `publish_compatibility_vox` workflow input, when explicitly run,
-builds and checks that target and publishes only its isolated tag. Render both
+Use the digest of the Rust `bundled` image. The `compatibility` target
+is an alias for the same image, and the `--compatibility-image` option
+accepts either digest. Render both
 manifests before starting either job. Run them one at a time with the replay
 GPU headroom above. Both wire jobs use the staged, checksum-pinned public
 Parakeet WAV and require the expected transcript independently of server
@@ -32,24 +32,45 @@ an application or production storage; the staged input claim is read-only.
 
 With each isolated server started and its Parakeet and Kokoro models staged,
 the manual equivalent is `contract capture` in the comparison client, using loopback in the same pod
-or explicit isolated ports. Save each run's JSON on the operator side, then run
+or explicit isolated ports. Use `--server python` for the pinned baseline.
+The default `--server rust` requires empty `entities` and `topics` arrays in
+verbose HTTP and empty repeated fields in gRPC when probing a recording.
+The baseline can omit or populate annotations. Neither report includes
+annotation contents. Save each run's JSON on the operator side, then run
 `contract compare python.json rust.json`. This checks liveness and readiness
 shapes, the required model IDs and types, Ferret-style filtered voice
 discovery (including the omitted model field on both transports),
-Readable-style article MP3, the HTTP WAV default, and gRPC audio framing
-without recording the speech payload. Pass `--fixture` with the same public
+Readable-style article MP3, the HTTP WAV default, raw PCM16, and gRPC audio
+framing. Add `--chatterbox` to both captures when each server has
+`chatterbox-tts-turbo:0.1.7` available with its default voice. The probe then
+checks model discovery and synthesis over HTTP and gRPC. Reports omit the
+speech payload. Pass `--fixture` with the same public
 recording, with `--reference expected.txt` pointing to its independently
 verified UTF-8 transcript, on both runs. The probe sends the same bytes over
-HTTP (JSON with speech context off and on) and unary gRPC (with speech
-context and word timings). All transcripts must match the reference after
-case/punctuation normalization. The gRPC segments and words must also match
-the reference and have ordered, in-range word timings. The context requests
+HTTP (text, verbose JSON with word and segment timings, and JSON with speech
+context off and on) and unary gRPC (with speech context and word timings).
+All transcripts must match the reference after case and punctuation
+normalization. Verbose HTTP and gRPC segments and words must also match the
+reference and have ordered word timings within each server's segments. The context requests
 must return all three v2 tracks in a complete response. Use a short public
 fixture within the analyzer and recording limits. Reports include input and
-reference hashes, not audio, text, emotions, or sound labels. The probe expects the
-isolated server's private, keyless listener; use the compatibility image
-with configured context analyzers for the Rust arm. This probe does not
-replace checks in the unmodified applications.
+reference hashes. Use the bundled image with configured context
+analyzers for the Rust arm. This probe does not replace checks in the
+unmodified applications.
+
+To check an isolated ISIS-fronted route, provide its service key through
+`VOX_CONTRACT_API_KEY` and use the route's TLS ports:
+
+```sh
+python -B contract.py capture --tls --host "$vox_host" --http-port 443 --grpc-port 443 \
+  --fixture "$public_recording" --reference "$transcript_reference"
+```
+
+The probe presents the key as a bearer credential to the proxy on both
+transports. It uses normal certificate validation and omits the key from the
+report. A capture with the recording fixture needs `vox:speak` and
+`vox:transcribe`, which also grant model discovery. A keyless loopback
+capture can still use the default ports.
 
 ## Unchanged SDKs: connection and voiced turn
 

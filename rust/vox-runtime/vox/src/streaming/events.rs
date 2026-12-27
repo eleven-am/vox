@@ -2,10 +2,7 @@
 
 use serde::Serialize;
 
-use crate::{
-    annotation::Entity,
-    speech::timestamps::{Segment, Word},
-};
+use crate::speech::timestamps::{Segment, Word};
 
 /// One event of a live stream, tagged by `type`.
 #[derive(Serialize)]
@@ -49,12 +46,12 @@ pub(crate) struct Transcript {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     /// The timed segments of the transcript.
     pub segments: Vec<StreamSegment>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    /// Entities found in a final transcript.
-    pub entities: Vec<Entity>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    /// Topics of a final transcript.
-    pub topics: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Reserved entity field, empty on final transcripts.
+    pub entities: Option<[(); 0]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Reserved topic field, empty on final transcripts.
+    pub topics: Option<[(); 0]>,
     #[serde(
         serialize_with = "serialize_context",
         skip_serializing_if = "Option::is_none"

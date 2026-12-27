@@ -4,11 +4,6 @@
 **/old/
 **/old/**
 rust/**/target/
-!src/
-!src/vox/
-!src/vox/streaming/
-!src/vox/streaming/assets/
-!src/vox/streaming/assets/silero_vad.onnx
 !proto/
 !proto/vox.proto
 !experiments/

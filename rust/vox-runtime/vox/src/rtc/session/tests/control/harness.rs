@@ -133,17 +133,21 @@ pub(super) struct Running {
     task: JoinHandle<Result<String, Error>>,
 }
 
+fn fixture_rtc(sender: mpsc::Sender<Input>) -> Rtc {
+    Rtc {
+        engine: Arc::new(Stalled(sender)),
+        registry: Registry::new(Ice::default()),
+        network: Network {
+            udp: "127.0.0.1:0".parse().unwrap(),
+            trace_negotiation: false,
+        },
+    }
+}
+
 impl Running {
     pub(super) fn start(mut session: Session) -> Self {
         let (sender, inputs) = mpsc::channel(1);
-        let rtc = Rtc {
-            engine: Arc::new(Stalled(sender)),
-            registry: Registry::new(Ice::default()),
-            network: Network {
-                udp: "127.0.0.1:0".parse().unwrap(),
-                trace_negotiation: false,
-            },
-        };
+        let rtc = fixture_rtc(sender);
         let (commands, mut receiver) = mpsc::channel(32);
         let (output, events) = mpsc::channel(32);
         session.output = output;
@@ -231,4 +235,41 @@ pub(super) async fn start_socket(session: Session) -> (Running, Input) {
         .unwrap();
     let input = call.inputs.recv().await.unwrap();
     (call, input)
+}
+
+#[tokio::test(start_paused = true)]
+async fn socket_slot_is_available_before_publishing_closed() {
+    let (sender, _inputs) = mpsc::channel(1);
+    let (commands, receiver) = mpsc::channel(1);
+    let (output, mut events) = mpsc::channel(1);
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let attachment = Attachment {
+        permit: slots.clone().try_acquire_owned().unwrap(),
+        browser_events: true,
+        media: true,
+        owner: Owner {
+            subject: "owner".into(),
+        },
+    };
+    commands
+        .try_send(ControlCommand::Close("hangup".into()))
+        .unwrap();
+    let launch = Launch {
+        rtc: Arc::new(fixture_rtc(sender)),
+        id: "slot".into(),
+        attachment,
+        commands: receiver,
+        output,
+        route: Some(SocketControl::new(ChannelSocket::for_test("setup"))),
+    };
+    let task = run(launch);
+    tokio::pin!(task);
+    tokio::select! {
+        biased;
+        () = &mut task => panic!("closed should be waiting for room behind attached"),
+        event = events.recv() => assert!(matches!(event, Some(ControlEvent::Attached))),
+    }
+    assert_eq!(slots.available_permits(), 1);
+    task.await;
+    assert!(matches!(events.recv().await, Some(ControlEvent::Closed(_))));
 }

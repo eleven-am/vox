@@ -3,12 +3,14 @@ import json
 import struct
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 from unittest.mock import Mock, mock_open, patch
 
 from contract import (
     RecordingFixture,
+    Server,
     context_observation,
     differences,
     grpc_recording_observation,
@@ -17,10 +19,13 @@ from contract import (
     main,
     model_discovery,
     observe_grpc,
+    observe_http,
     observe_recordings,
     preset_discovery,
     readable_recording_payload,
     recording_observation,
+    request,
+    verbose_recording_observation,
     wav_observation,
 )
 
@@ -48,7 +53,110 @@ def aligned_grpc_recording(wire):
     return response
 
 
+def verbose_recording():
+    return {
+        "model": "parakeet-stt:tdt-0.6b-v3",
+        "language": "en",
+        "duration": 0.7,
+        "entities": [],
+        "topics": [],
+        "processing_ms": 5,
+        "text": "D’accord, café.",
+        "segments": [{"text": "D’accord, café.", "start": 0.01, "end": 0.69}],
+        "words": [
+            {"word": "D’accord", "start": 0.02, "end": 0.2},
+            {"word": "café", "start": 0.3, "end": 0.52},
+        ],
+    }
+
+
 class ContractTest(unittest.TestCase):
+    def test_http_probe_checks_pcm_and_optional_chatterbox_synthesis(self):
+        def encoded(content_type, filename, data):
+            headers = Message()
+            headers["Content-Type"] = content_type
+            headers["Content-Disposition"] = f"attachment; filename={filename}"
+            return 200, headers, data
+
+        model_rows = [
+            dict(name=name, type=kind, format="onnx", architecture=name, size_bytes=1, description="")
+            for name, kind in (
+                ("parakeet-stt:tdt-0.6b-v3", "stt"),
+                ("kokoro-tts:v1.0", "tts"),
+                ("chatterbox-tts-turbo:0.1.7", "tts"),
+            )
+        ]
+        voice_rows = [{
+            "id": "af_heart",
+            "name": "Heart",
+            "language": "en",
+            "gender": None,
+            "description": None,
+            "is_cloned": False,
+        }]
+        pcm = struct.pack("<h", 64)
+        wav = (
+            b"RIFF" + b"\xff" * 4 + b"WAVEfmt "
+            + struct.pack("<IHHIIHH", 16, 1, 1, 24_000, 48_000, 2, 16)
+            + b"data" + b"\xff" * 4 + pcm
+        )
+        with patch("contract.http.client.HTTPConnection"), patch("contract.request") as request:
+            request.side_effect = [(200, {}, b'{"status":"ok"}')] * 4 + [
+                (200, {}, json.dumps({"models": model_rows}).encode()),
+                (200, {}, json.dumps({"voices": voice_rows}).encode()),
+                encoded("audio/wav", "speech.wav", wav),
+                encoded("audio/mpeg", "speech.mp3", b"\xff\xfb"),
+                encoded("audio/L16", "speech.pcm", pcm),
+                encoded("audio/wav", "speech.wav", wav),
+            ]
+            result = observe_http("vox.test", 11435, None, chatterbox=True)
+        self.assertEqual(result["raw_speech"], {
+            "content_type": "audio/l16", "attachment": "attachment; filename=speech.pcm",
+        })
+        self.assertEqual(result["chatterbox_speech"]["sample_rate"], 24_000)
+        self.assertEqual(json.loads(request.call_args_list[-1].args[3]), {
+            "input": "This is the Vox compatibility check.", "model": "chatterbox-tts-turbo:0.1.7",
+        })
+
+    def test_https_probe_sends_key_in_header_and_keeps_multipart_headers(self):
+        response = Mock(status=200, headers=Mock())
+        response.read.return_value = b""
+        connection = Mock()
+        connection.getresponse.return_value = response
+        headers = {"Content-Type": "multipart/form-data; boundary=fixture"}
+
+        request(connection, "POST", "/v1/audio/transcriptions", b"fixture", headers, api_key="synthetic-key")
+
+        connection.request.assert_called_once_with(
+            "POST", "/v1/audio/transcriptions", body=b"fixture",
+            headers={**headers, "Authorization": "Bearer synthetic-key"},
+        )
+        self.assertNotIn("Authorization", headers)
+
+    def test_api_key_requires_tls_before_opening_connections(self):
+        with patch.dict("os.environ", {"VOX_CONTRACT_API_KEY": "synthetic-key"}), patch(
+            "sys.argv", ["contract", "capture"]
+        ), patch("sys.stderr"), patch("contract.observe_http") as observe:
+            with self.assertRaises(SystemExit) as result:
+                main()
+            self.assertEqual(result.exception.code, 2)
+            observe.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "requires TLS"):
+            observe_http("vox.test", 11435, None, api_key="synthetic-key")
+        with self.assertRaisesRegex(ValueError, "requires TLS"):
+            observe_grpc("vox.test:9090", api_key="synthetic-key")
+
+    def test_grpc_probe_uses_bearer_credentials_on_the_tls_channel(self):
+        with patch("grpc.ssl_channel_credentials") as tls, patch("grpc.access_token_call_credentials") as token, patch(
+            "grpc.composite_channel_credentials"
+        ) as combine, patch("grpc.secure_channel", side_effect=ConnectionError) as channel:
+            with self.assertRaises(ConnectionError):
+                observe_grpc("vox.test:443", tls=True, api_key="synthetic-key")
+            tls.assert_called_once_with()
+            token.assert_called_once_with("synthetic-key")
+            combine.assert_called_once_with(tls.return_value, token.return_value)
+            channel.assert_called_once_with("vox.test:443", combine.return_value)
+
     def test_streamed_wav_preserves_its_observable_format(self):
         prefix = (
             b"RIFF" + b"\xff" * 4 + b"WAVEfmt "
@@ -125,23 +233,80 @@ class ContractTest(unittest.TestCase):
         self.assertIn(b'name="temperature"\r\n\r\n0', payload)
         self.assertTrue(payload.endswith(b"\r\n--fixture-boundary--\r\n"))
 
-    def test_recording_checks_both_modes_against_one_reference_without_logging_payloads(self):
+    def test_recording_checks_all_formats_against_one_reference_without_logging_payloads(self):
         fixture = RecordingFixture("public.wav", b"audio-content", ["d'accord", "café"])
         headers = Mock()
-        headers.get_content_type.return_value = "application/json"
+        headers.get_content_type.side_effect = ["application/json", "application/json", "text/plain", "application/json"]
         with patch("contract.request") as request:
             request.side_effect = [
                 (200, headers, json.dumps({"text": "D’accord, café."}).encode()),
                 (200, headers, json.dumps({"text": "D'accord café", "speech_context": complete_context()}).encode()),
+                (200, headers, "D’accord, café.".encode()),
+                (200, headers, json.dumps(verbose_recording()).encode()),
             ]
             result = observe_recordings(None, fixture)
         self.assertIn(b'name="speech_context"\r\n\r\nfalse', request.call_args_list[0].args[3])
         self.assertIn(b'name="speech_context"\r\n\r\ntrue', request.call_args_list[1].args[3])
+        self.assertIn(b'name="response_format"\r\n\r\ntext', request.call_args_list[2].args[3])
+        self.assertIn(b'name="response_format"\r\n\r\nverbose_json', request.call_args_list[3].args[3])
+        self.assertIn(b'name="timestamp_granularities[]"\r\n\r\nsegment,word', request.call_args_list[3].args[3])
         self.assertTrue(result["plain"]["matches_reference"])
         self.assertEqual(result["with_context"]["context"]["status"], "complete")
+        self.assertTrue(result["text"]["matches_reference"])
+        self.assertTrue(result["verbose"]["word_timings"])
         report = json.dumps(result, ensure_ascii=False)
         for value in ("café", "neutral", "audio-content"):
             self.assertNotIn(value, report)
+
+    def test_verbose_recording_requires_aligned_word_timings_and_omits_unsolicited_context(self):
+        response = verbose_recording()
+        reference = ["d'accord", "café"]
+        response["words"][1]["end"] = 0.7
+        with self.assertRaisesRegex(ValueError, "exceeds its segment"):
+            verbose_recording_observation(response, reference)
+        response["words"][1]["end"] = 0.52
+        response["speech_context"] = None
+        with self.assertRaisesRegex(ValueError, "Unexpected verbose recording JSON fields"):
+            verbose_recording_observation(response, reference)
+
+    def test_rust_verbose_requires_both_empty_annotation_arrays(self):
+        for field in ("entities", "topics"):
+            for value in (None, ["legacy"]):
+                response = verbose_recording()
+                if value is None:
+                    del response[field]
+                else:
+                    response[field] = value
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "annotation"):
+                    verbose_recording_observation(response, ["d'accord", "café"])
+
+    def test_rust_grpc_requires_empty_annotations(self):
+        from vox.grpc import vox_pb2 as wire
+
+        for field in ("entities", "topics"):
+            response = aligned_grpc_recording(wire)
+            if field == "entities":
+                response.entities.add()
+            else:
+                response.topics.append("legacy")
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "annotation"):
+                grpc_recording_observation(response, ["hello", "world"])
+
+    def test_python_legacy_annotations_are_not_in_the_http_report(self):
+        response = verbose_recording()
+        reference = ["d'accord", "café"]
+        expected = verbose_recording_observation(response, reference)
+        del response["topics"]
+        response["entities"] = [{"text": "legacy"}]
+        self.assertEqual(verbose_recording_observation(response, reference, server=Server.PYTHON), expected)
+
+    def test_python_legacy_annotations_are_not_in_the_grpc_report(self):
+        from vox.grpc import vox_pb2 as wire
+
+        response = aligned_grpc_recording(wire)
+        expected = grpc_recording_observation(response, ["hello", "world"])
+        response.topics.append("legacy")
+        self.assertEqual(grpc_recording_observation(response, ["hello", "world"], server=Server.PYTHON), expected)
 
     def test_nonempty_wrong_transcripts_do_not_pass(self):
         with self.assertRaisesRegex(ValueError, "normalized reference"):
@@ -193,11 +358,15 @@ class ContractTest(unittest.TestCase):
         models.List.return_value = wire.ListModelsResponse(models=[
             wire.ModelInfo(name="parakeet-stt:tdt-0.6b-v3", type="stt"),
             wire.ModelInfo(name="kokoro-tts:v1.0", type="tts"),
+            wire.ModelInfo(name="chatterbox-tts-turbo:0.1.7", type="tts"),
         ])
         synthesis = Mock(spec=services.SynthesisServiceServicer)
         synthesis.ListVoices.return_value = wire.ListVoicesResponse(voices=[wire.VoiceInfo(id="af_heart", name="Heart")])
 
-        def synthesize(_request, _context):
+        synthesis_models = []
+
+        def synthesize(request, _context):
+            synthesis_models.append((request.model, request.voice))
             yield wire.AudioChunk(audio=struct.pack("<f", 0.1), sample_rate=24000, is_final=True)
 
         synthesis.Synthesize = synthesize
@@ -213,7 +382,7 @@ class ContractTest(unittest.TestCase):
             port = server.add_insecure_port("127.0.0.1:0")
             server.start()
             try:
-                result = observe_grpc(f"127.0.0.1:{port}", fixture)
+                result = observe_grpc(f"127.0.0.1:{port}", fixture, chatterbox=True)
             finally:
                 self.assertTrue(server.stop(grace=None).wait(timeout=5))
 
@@ -225,6 +394,8 @@ class ContractTest(unittest.TestCase):
         ))
         self.assertTrue(result["recording"]["matches_reference"])
         self.assertNotIn("public-fixture-audio", json.dumps(result))
+        self.assertEqual(synthesis_models, [("kokoro-tts:v1.0", "af_heart"), ("chatterbox-tts-turbo:0.1.7", "")])
+        self.assertEqual(result["chatterbox_speech"], {"sample_rate": 24000, "final": True})
 
     def test_wire_probe_cannot_accept_a_successful_wrong_http_transcript(self):
         requests = []

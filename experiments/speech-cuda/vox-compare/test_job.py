@@ -61,8 +61,9 @@ class CompareJobTest(unittest.TestCase):
         self.assertEqual(python_server["image"], PYTHON_IMAGE)
         self.assertEqual(rust_server["image"], candidate)
         self.assertEqual(rust_server["command"][-1], "compatibility")
-        self.assertEqual(python_client, rust_client)
-        self.assertEqual(rust_client["args"], ["wire-contract"])
+        self.assertEqual(python_client["args"], ["wire-contract", "python"])
+        self.assertEqual(rust_client["args"], ["wire-contract", "rust"])
+        self.assertEqual(python_client | {"args": rust_client["args"]}, rust_client)
         for job, pod in ((baseline, baseline_pod), (rust, rust_pod)):
             self.assertTrue(job["metadata"]["name"].startswith("vox-compare-wire-"))
             self.assertEqual(pod["runtimeClassName"], "nvidia")
@@ -83,7 +84,7 @@ class CompareJobTest(unittest.TestCase):
             self.assertIn(fail, rejected.stderr)
             accepted = subprocess.run(command + [option, argument], capture_output=True, text=True, check=True)
             pod = json.loads(accepted.stdout)["spec"]["template"]["spec"]
-            self.assertEqual(pod["containers"][1]["args"], ["wire-contract"])
+            self.assertEqual(pod["containers"][1]["args"], ["wire-contract", command[3].removeprefix("wire-")])
 
     def test_bundled_server_uses_its_own_image_and_ephemeral_synthetic_voice(self):
         client = self.build[:-64] + "b" * 64

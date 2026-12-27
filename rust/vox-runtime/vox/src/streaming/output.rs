@@ -1,5 +1,5 @@
 //! The events of a live stream: speech boundaries, partials, and final
-//! transcripts enriched with annotation and speech context.
+//! transcripts enriched with speech context.
 
 use std::{future::Future, pin::Pin, sync::Arc, time::Instant};
 
@@ -131,8 +131,8 @@ impl Output {
                         model: speech::PARAKEET_MODEL,
                         words: segment.words.clone(),
                         segments: vec![StreamSegment::new(segment, Some(&self.language))],
-                        entities: Vec::new(),
-                        topics: Vec::new(),
+                        entities: None,
+                        topics: None,
                         speech_context: None,
                     })
                 }
@@ -160,7 +160,6 @@ impl Output {
     }
 
     fn start_final(&mut self, end_sample: u64) {
-        let deadline = tokio::time::Instant::now() + speech::LIVE_METADATA_BUDGET;
         let turn = self.turn.take();
         self.partial = PartialText::default();
         let Some(first) = turn.parts.segments.first() else {
@@ -195,42 +194,25 @@ impl Output {
                 .into_iter()
                 .map(|timing| StreamSegment::new(timing, Some(&self.language)))
                 .collect(),
-            entities: Vec::new(),
-            topics: Vec::new(),
+            entities: Some([]),
+            topics: Some([]),
             speech_context: None,
         };
-        let vox = self.vox.clone();
-        let language = self.language.clone();
         self.finalizing = Some(Box::pin(enrich_final(
-            vox,
-            language,
             transcript,
             turn.context,
             self.capture_context,
-            deadline,
         )));
     }
 }
 
 async fn enrich_final(
-    vox: Arc<Vox>,
-    language: String,
     mut transcript: Transcript,
     pending: Option<speech_context::Pending>,
     capture_context: bool,
-    deadline: tokio::time::Instant,
 ) -> Transcript {
-    let metadata = vox
-        .live_metadata(
-            &transcript.text,
-            &language,
-            pending,
-            capture_context,
-            deadline,
-        )
-        .await;
-    transcript.entities = metadata.annotation.entities;
-    transcript.topics = metadata.annotation.topics;
-    transcript.speech_context = metadata.context;
+    transcript.speech_context = speech::LiveMetadata::resolve(pending, capture_context)
+        .await
+        .context;
     transcript
 }

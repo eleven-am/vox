@@ -27,22 +27,11 @@ pub struct Server {
     /// The directory of the speech-context models, when the models directory
     /// has them.
     pub speech_context: Option<PathBuf>,
-    /// The annotation analyzer bridge, when configured.
-    pub annotation: Option<Bridge>,
     /// RTC network settings.
     pub rtc: vox::rtc::Settings,
     /// Logs conversation interruption evidence
     /// (`VOX_LIVE_GRPC_TRACE_EVIDENCE=1`).
     pub trace_interruptions: bool,
-}
-
-/// The Python annotation analyzer: the interpreter and the bridge script it
-/// runs.
-pub struct Bridge {
-    /// The Python interpreter.
-    pub python: PathBuf,
-    /// The bridge script.
-    pub script: PathBuf,
 }
 
 /// Chatterbox's worker settings and its default reference voice.
@@ -60,7 +49,7 @@ impl Server {
     /// A missing `$VOX_HOME` is created when voice storage uses it. Fails for
     /// invalid flags or values (including the upload limit, CORS origins,
     /// ISIS settings and TURN credentials, which their owners check), for
-    /// annotation settings given by halves, and for a non-loopback listen
+    /// a non-loopback listen
     /// address or voice directory without ISIS.
     pub fn read(args: ServeArgs, environment: &Environment) -> Result<Self, Box<dyn Error>> {
         let listed_preload = environment.text("VOX_PRELOAD")?.unwrap_or_default();
@@ -73,7 +62,6 @@ impl Server {
         let cors_origins = environment.unicode("VOX_CORS_ORIGINS").unwrap_or_default();
         vox::http::check_cors_origins(&cors_origins)?;
         let access = access(environment, flags.http.ip().is_loopback())?;
-        let annotation = annotation(environment)?;
         let voice_directory = voice_directory(environment, &access)?;
         let speech_context = flags.bundle.speech_context_if_present()?;
         let chatterbox = chatterbox(environment, &flags, voice_directory.is_some())?;
@@ -84,7 +72,6 @@ impl Server {
             voice_directory,
             chatterbox,
             speech_context,
-            annotation,
             rtc: rtc::settings(environment)?,
             trace_interruptions: environment.flag("VOX_LIVE_GRPC_TRACE_EVIDENCE"),
             flags,
@@ -161,22 +148,6 @@ fn nonblank(environment: &Environment, name: &str) -> Result<Option<String>, Box
         .text(name)?
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty()))
-}
-
-fn annotation(environment: &Environment) -> Result<Option<Bridge>, Box<dyn Error>> {
-    match (
-        environment.os("VOX_ANNOTATION_PYTHON"),
-        environment.os("VOX_ANNOTATION_BRIDGE"),
-    ) {
-        (Some(python), Some(script)) => Ok(Some(Bridge {
-            python: python.into(),
-            script: script.into(),
-        })),
-        (None, None) => Ok(None),
-        _ => Err(
-            "VOX_ANNOTATION_PYTHON and VOX_ANNOTATION_BRIDGE must be configured together".into(),
-        ),
-    }
 }
 
 /// Saved-voice directory, as in Python Vox: `VOX_VOICE_DIRECTORY`, otherwise

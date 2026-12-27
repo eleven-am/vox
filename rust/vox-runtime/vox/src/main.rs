@@ -78,10 +78,6 @@ async fn serve(settings: Server) -> Result<(), Box<dyn Error>> {
     if let Some(directory) = settings.speech_context {
         vox.configure_speech_context(&directory).await?;
     }
-    if let Some(bridge) = settings.annotation {
-        vox.configure_annotation(bridge.python, bridge.script)
-            .await?;
-    }
     if settings.trace_interruptions {
         vox.trace_interruptions();
     }

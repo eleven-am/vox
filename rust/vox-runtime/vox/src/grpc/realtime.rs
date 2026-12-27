@@ -155,8 +155,8 @@ async fn send(
                     .into_iter()
                     .map(|segment| segment.timing.into_wire())
                     .collect(),
-                entities: transcript.entities.into_iter().map(Into::into).collect(),
-                topics: transcript.topics,
+                entities: Vec::new(),
+                topics: Vec::new(),
                 speech_context: transcript.speech_context,
                 eou_probability: None,
             })

@@ -7,12 +7,7 @@ use crate::EXPECTED;
 use vox::grpc::wire;
 use vox::grpc::wire::streaming_service_client::StreamingServiceClient;
 
-pub(crate) async fn verify_realtime_stt(
-    address: &str,
-    pcm: &[u8],
-    with_context: bool,
-    with_annotation: bool,
-) {
+pub(crate) async fn verify_realtime_stt(address: &str, pcm: &[u8], with_context: bool) {
     use wire::stream_input::Msg as Input;
     use wire::stream_output::Msg as Output;
 
@@ -42,17 +37,11 @@ pub(crate) async fn verify_realtime_stt(
         );
         assert!(output.message().await.unwrap().is_none());
     }
-    verify_realtime_input(address, pcm, with_context, with_annotation, false).await;
-    verify_realtime_input(address, pcm, false, with_annotation, true).await;
+    verify_realtime_input(address, pcm, with_context, false).await;
+    verify_realtime_input(address, pcm, false, true).await;
 }
 
-async fn verify_realtime_input(
-    address: &str,
-    pcm: &[u8],
-    with_context: bool,
-    with_annotation: bool,
-    mixed: bool,
-) {
+async fn verify_realtime_input(address: &str, pcm: &[u8], with_context: bool, mixed: bool) {
     use wire::stream_input::Msg as Input;
     use wire::stream_output::Msg as Output;
 
@@ -116,15 +105,7 @@ async fn verify_realtime_input(
             match event.msg.unwrap() {
                 Output::Transcript(result) => {
                     assert!(!result.is_partial);
-                    if with_annotation {
-                        assert!(
-                            result.topics.iter().any(|topic| topic.contains("country")),
-                            "missing streaming topics: {:?}",
-                            result.topics
-                        );
-                    } else {
-                        assert!(result.entities.is_empty() && result.topics.is_empty());
-                    }
+                    assert!(result.entities.is_empty() && result.topics.is_empty());
                     assert!(result.end_ms > result.start_ms);
                     assert!(!result.words.is_empty() && !result.segments.is_empty());
                     assert_eq!(result.segments[0].start_ms, 0);

@@ -12,9 +12,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import grpc
-
-from vox.grpc import vox_pb2 as wire
-from vox.grpc.vox_pb2_grpc import ConversationServiceStub
+from vox.grpc import vox_pb2 as wire, vox_pb2_grpc as services
 
 if TYPE_CHECKING:
     from rust_mic_agent import Draft, HistoryTurn
@@ -471,7 +469,7 @@ async def converse(port, long_reply, prefill_ms, *, agent_key=None, previews=Fal
 
     audio = Audio(asyncio.get_running_loop(), partial(print, flush=True), prefill_ms=prefill_ms)
     async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
-        call = ConversationServiceStub(channel).Converse()
+        call = services.ConversationServiceStub(channel).Converse()
         try:
             start = wire.ConverseClientMessage(
                 session_update=wire.ConversationSessionUpdate(sample_rate=RATE, turn_previews=previews)

@@ -38,7 +38,6 @@ use crate::websocket_audio::{
     verify_narration_socket, verify_realtime_socket, verify_recording_socket,
 };
 use axum::http::StatusCode;
-use std::env;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -77,19 +76,9 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
     )
     .unwrap();
     let with_context = assets.join("speech-context").is_dir();
-    let with_annotation = env::var_os("VOX_ANNOTATION_BRIDGE").is_some();
     if with_context {
         engine
             .configure_speech_context(&assets.join("speech-context"))
-            .await
-            .unwrap();
-    }
-    if with_annotation {
-        engine
-            .configure_annotation(
-                required_env("VOX_ANNOTATION_PYTHON").into(),
-                required_env("VOX_ANNOTATION_BRIDGE").into(),
-            )
             .await
             .unwrap();
     }
@@ -176,7 +165,7 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
     .unwrap();
     timeout(
         Duration::from_secs(90),
-        verify_audio_rpcs(&grpc_url, &fixture, with_context, with_annotation),
+        verify_audio_rpcs(&grpc_url, &fixture, with_context),
     )
     .await
     .unwrap();
@@ -208,28 +197,11 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
     assert!(live_pcm.status.success() && live_pcm.stdout.len() > 640);
     timeout(
         Duration::from_secs(90),
-        verify_realtime_stt(&grpc_url, &live_pcm.stdout, with_context, with_annotation),
+        verify_realtime_stt(&grpc_url, &live_pcm.stdout, with_context),
     )
     .await
     .unwrap();
     verify_realtime_socket(&base_url, &fixture, with_context).await;
-
-    if with_annotation {
-        wait_for_audio_capacity(&engine).await;
-        let mut annotated_call = timeout(
-            Duration::from_secs(5),
-            LiveCall::open(grpc_url.clone(), false),
-        )
-        .await
-        .expect("annotated live gRPC session did not open");
-        timeout(
-            Duration::from_secs(30),
-            annotated_call.final_transcript(&live_pcm.stdout, true),
-        )
-        .await
-        .expect("annotated live final did not arrive");
-        drop(annotated_call);
-    }
 
     wait_for_audio_capacity(&engine).await;
     let mut live_call = timeout(
@@ -240,7 +212,7 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
     .expect("live gRPC session did not open for mixed-load acceptance");
     assert_eq!(engine.stt.load().live_sessions, 1);
     let speech_url = format!("{base_url}/v1/audio/speech");
-    let transcribe = sdk_transcribe(&base_url, &long_audio, with_annotation);
+    let transcribe = sdk_transcribe(&base_url, &long_audio);
     let credential = isis::header("POST", &speech_url);
     let synthesize = curl([
         "-H",

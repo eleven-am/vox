@@ -1,6 +1,9 @@
 # Acoustic gate clause ablation (R2b)
 
-Protocol: for each clause in the acoustic gate, run `scripts/benchmark_interruptions.py`
+This report covers the retired Python runtime. Its regression script is available
+at `1a1d78a:scripts/benchmark_interruptions.py`.
+
+For each clause in the acoustic gate, the experiment ran that script
 with only that clause disabled (threshold set to its pass-everything value) and compare
 per-category false-positive and recall counts against the full gate. A clause is deleted
 unless removing it worsens some category's false-positive rate; a surviving clause names

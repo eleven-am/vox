@@ -11,8 +11,7 @@ pub(crate) fn settings() -> (vox_stt::Config, vox_tts::KokoroConfig, PathBuf) {
     let silero = env::var_os("VOX_LIVE_GRPC_SILERO")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../src/vox/streaming/assets/silero_vad.onnx")
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/silero_vad.onnx")
         });
     (
         vox_stt::Config {

@@ -1,5 +1,5 @@
 //! The gRPC `TranscriptionService`: inline recordings transcribed with
-//! Parakeet, and text annotation, both behind [`TranscriptionAdmission`].
+//! Parakeet, behind [`TranscriptionAdmission`].
 
 use std::{io::Write, sync::Arc};
 
@@ -37,7 +37,7 @@ fn inline_recording_limit(upload_bytes: usize) -> usize {
     upload_bytes.min(MAX_INLINE_RECORDING_BYTES)
 }
 
-/// Transcribes admitted recordings of at most `bytes` and annotates text.
+/// Transcribes admitted recordings of at most `bytes`.
 pub(in crate::grpc) struct Transcription {
     vox: Arc<Vox>,
     bytes: usize,
@@ -94,7 +94,6 @@ impl TranscriptionService for Transcription {
             )
             .await
             .map_err(speech_status)?;
-        let annotation = self.vox.annotate_recording(&result).await;
         Ok(Response::new(wire::TranscribeResponse {
             model: speech::PARAKEET_MODEL.into(),
             text: result.text,
@@ -106,8 +105,8 @@ impl TranscriptionService for Transcription {
                 .into_iter()
                 .map(|segment| speech::timestamps::Segment::from_samples(segment, 0).into_wire())
                 .collect(),
-            entities: annotation.entities.into_iter().map(Into::into).collect(),
-            topics: annotation.topics,
+            entities: Vec::new(),
+            topics: Vec::new(),
             speech_context: result.speech_context.map(|context| context.into_wire()),
         }))
     }
@@ -117,15 +116,9 @@ impl TranscriptionService for Transcription {
         mut request: Request<wire::AnnotateRequest>,
     ) -> Result<Response<wire::AnnotateResponse>, Status> {
         let _slot = admitted(&mut request)?;
-        let request = request.into_inner();
-        let annotation = self
-            .vox
-            .annotate_text(&request.text, &request.language)
-            .await
-            .map_err(speech_status)?;
         Ok(Response::new(wire::AnnotateResponse {
-            topics: annotation.topics,
-            entities: annotation.entities.into_iter().map(Into::into).collect(),
+            topics: Vec::new(),
+            entities: Vec::new(),
         }))
     }
 }

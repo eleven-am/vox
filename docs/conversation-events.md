@@ -482,8 +482,8 @@ scores use the 650 millisecond fallback. Every result remains bounded by
 `max_endpointing_delay_ms`, and observed continuation pauses can increase the
 allowance when `dynamic_endpointing` is enabled.
 
-The policy and its recorded-speech comparison with `v0.2.94` are documented in
-[`endpointing-benchmark.md`](endpointing-benchmark.md).
+The previous Python endpointing benchmark is available at
+`1a1d78a:docs/endpointing-benchmark.md` in Git.
 
 `vad_backend` defaults to `silero`, which runs the Silero VAD model on
 onnxruntime — no PyTorch dependency and no runtime model download (the model
@@ -832,17 +832,10 @@ Acoustic analysis is bounded to the most recent 1200 ms. The detector still
 uses the complete VAD and transcript durations, but long utterances do not make
 the synchronous speech-likeness check progressively more expensive.
 
-Run the deterministic regression corpus with:
-
-```console
-uv run python scripts/benchmark_interruptions.py
-```
-
-The command exits non-zero if detector false-positive reduction, recall,
-evidence timing, category coverage, or configured STT cadence violates its
-acceptance thresholds. It does not simulate RTC or browser buffers and must not
-be reported as physical time-to-quietness; the candidate playout regressions
-cover those ownership and queue-preservation contracts directly.
+The historical Python regression corpus is available at
+`1a1d78a:scripts/benchmark_interruptions.py`. Use the Rust
+[turn replay checks](../experiments/speech-cuda/turn-replay/README.md)
+for the current recognizer and turn detector.
 
 ### 2. Rejected candidate / false positive
 
@@ -937,7 +930,8 @@ Payload includes:
 - `start_ms`
 - `end_ms`
 - optional `eou_probability`
-- optional `entities`, `topics`, `words`
+- `entities` and `topics`, both empty after text annotation retirement
+- optional `words`
 
 Client behavior:
 

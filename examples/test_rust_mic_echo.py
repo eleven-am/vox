@@ -4,13 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import grpc
-from rust_mic_echo import RATE, SILENCE, Audio, Echo, EchoQueue, Playback, echo_messages, run_conversation, wire
-
-from vox.grpc.vox_pb2_grpc import (
-    ConversationServiceServicer,
-    ConversationServiceStub,
-    add_ConversationServiceServicer_to_server,
-)
+from rust_mic_echo import RATE, SILENCE, Audio, Echo, EchoQueue, Playback, echo_messages, run_conversation, services, wire
 
 
 class PlaybackTest(unittest.TestCase):
@@ -172,7 +166,7 @@ class AudioTest(unittest.TestCase):
         self.assertEqual(audio.frames.get_nowait(), SILENCE)
 
 
-class EchoFixture(ConversationServiceServicer):
+class EchoFixture(services.ConversationServiceServicer):
     def __init__(
         self, reject_first=False, clear_first=False, finish_first=False, rejection_code=None, reject_delta=False,
         effective_output=None,
@@ -348,13 +342,13 @@ class ReplayClientTest(unittest.IsolatedAsyncioTestCase):
         import asyncio
 
         server = grpc.aio.server()
-        add_ConversationServiceServicer_to_server(fixture, server)
+        services.add_ConversationServiceServicer_to_server(fixture, server)
         port = server.add_insecure_port("127.0.0.1:0")
         await server.start()
         captions = []
         try:
             async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
-                call = ConversationServiceStub(channel).Converse(timeout=3)
+                call = services.ConversationServiceStub(channel).Converse(timeout=3)
                 update = wire.ConversationSessionUpdate(sample_rate=RATE)
                 await call.write(wire.ConverseClientMessage(session_update=update))
                 self.assertEqual((await call.read()).WhichOneof("msg"), "session_created")

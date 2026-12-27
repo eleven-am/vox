@@ -24,22 +24,12 @@ pub(super) fn conversation_event(event: Event) -> (&'static str, Value) {
             json!({"delta":e.delta,"start_ms":e.start_ms,"end_ms":e.end_ms}),
         ),
         Event::TranscriptDone(e) => {
-            let mut payload = json!({"transcript":e.transcript,"language":e.language,"start_ms":e.start_ms,"end_ms":e.end_ms,"eou_probability":e.eou_probability,"preview_id":e.preview_id});
+            let mut payload = json!({"transcript":e.transcript,"language":e.language,"entities":[],"topics":[],"start_ms":e.start_ms,"end_ms":e.end_ms,"eou_probability":e.eou_probability,"preview_id":e.preview_id});
             if let Some(context) = e.speech_context {
                 payload["speech_context"] = crate::grpc::struct_json(context);
             }
             if !e.words.is_empty() {
                 payload["words"] = Value::Array(e.words.into_iter().map(word_timestamp).collect());
-            }
-            if !e.entities.is_empty() {
-                payload["entities"] = json!(e
-                    .entities
-                    .into_iter()
-                    .map(crate::annotation::Entity::from)
-                    .collect::<Vec<_>>());
-            }
-            if !e.topics.is_empty() {
-                payload["topics"] = json!(e.topics);
             }
             (
                 "conversation.item.input_audio_transcription.completed",

@@ -2,16 +2,22 @@ import argparse
 import hashlib
 import http.client
 import json
+import os
 import struct
 import uuid
 from dataclasses import dataclass
+from enum import Enum
+from functools import partial
+from math import isfinite
 from pathlib import Path
 
 from transcript import words
 
 
 RECORDING_MODEL = "parakeet-stt:tdt-0.6b-v3"
-EXPECTED_MODELS = {RECORDING_MODEL: "stt", "kokoro-tts:v1.0": "tts"}
+KOKORO_MODEL = "kokoro-tts:v1.0"
+CHATTERBOX_MODEL = "chatterbox-tts-turbo:0.1.7"
+EXPECTED_MODELS = {RECORDING_MODEL: "stt", KOKORO_MODEL: "tts"}
 MODEL_FIELDS = ("name", "type", "format", "architecture", "size_bytes", "description")
 VOICE_FIELDS = ("id", "name", "language", "gender", "description", "is_cloned")
 SPEECH_TEXT = "This is the Vox compatibility check."
@@ -21,15 +27,28 @@ HTTP_CAPTURE_TIMEOUT = 90
 GRPC_RECORDING_TIMEOUT = 90
 
 
+class Server(Enum):
+    RUST = "rust"
+    PYTHON = "python"
+
+    def check_annotations(self, entities, topics):
+        if self is Server.RUST and (entities != [] or topics != []):
+            raise ValueError("Rust must return empty entities and topics annotation arrays")
+
+
 @dataclass(frozen=True)
 class RecordingFixture:
     filename: str
     audio: bytes
     expected_words: list[str]
+    server: Server = Server.RUST
 
 
-def request(connection, method, route, payload=None, headers=None, capture_limit=1024 * 1024):
-    connection.request(method, route, body=payload, headers=headers or {})
+def request(connection, method, route, payload=None, headers=None, capture_limit=1024 * 1024, *, api_key=None):
+    headers = dict(headers or {})
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    connection.request(method, route, body=payload, headers=headers)
     response = connection.getresponse()
     captured = bytearray()
     while block := response.read(64 * 1024):
@@ -39,7 +58,7 @@ def request(connection, method, route, payload=None, headers=None, capture_limit
     return response.status, response.headers, bytes(captured)
 
 
-def model_discovery(rows):
+def model_discovery(rows, *, chatterbox=False):
     observed = {}
     text_fields = ("name", "type", "format", "architecture", "description")
     for row in rows:
@@ -52,9 +71,10 @@ def model_discovery(rows):
         if not name or name in observed or type(size) is not int or size < 0:
             raise ValueError("Invalid or duplicated model discovery entry")
         observed[name] = row["type"]
-    required = {name: observed.get(name) for name in EXPECTED_MODELS}
-    if required != EXPECTED_MODELS:
-        mismatches = sorted(name for name, kind in required.items() if kind != EXPECTED_MODELS[name])
+    expected = EXPECTED_MODELS | ({CHATTERBOX_MODEL: "tts"} if chatterbox else {})
+    required = {name: observed.get(name) for name in expected}
+    if required != expected:
+        mismatches = sorted(name for name, kind in required.items() if kind != expected[name])
         raise ValueError(f"Missing model or wrong model type: {mismatches}")
     return required
 
@@ -99,60 +119,64 @@ def wav_observation(audio):
     }
 
 
-def observe_http(host, port, fixture):
-    connection = http.client.HTTPConnection(host, port, timeout=HTTP_CAPTURE_TIMEOUT)
+def http_speech(send, *, model, voice=None, response_format=None):
+    payload = {"input": SPEECH_TEXT, "model": model}
+    if voice is not None:
+        payload["voice"] = voice
+    if response_format is not None:
+        payload["response_format"] = response_format
+    status, headers, audio = send(
+        "POST", "/v1/audio/speech", json.dumps(payload),
+        {"Content-Type": "application/json"}, capture_limit=64 * 1024,
+    )
+    if status != 200:
+        raise ValueError(f"HTTP {model} {response_format or 'default'} speech failed with {status}")
+    return {
+        "content_type": headers.get_content_type(),
+        "attachment": headers.get("Content-Disposition"),
+    }, audio
+
+
+def observe_http(host, port, fixture, *, tls=False, api_key=None, chatterbox=False):
+    if api_key and not tls:
+        raise ValueError("An API key requires TLS")
+    connection_type = http.client.HTTPSConnection if tls else http.client.HTTPConnection
+    connection = connection_type(host, port, timeout=HTTP_CAPTURE_TIMEOUT)
+    send = partial(request, connection, api_key=api_key)
     try:
         probes = {}
         for route in ("/health", "/healthz", "/v1/health", "/readyz"):
-            status, _, body = request(connection, "GET", route)
+            status, _, body = send("GET", route)
             probes[route] = {"status": status, "body": json.loads(body)}
-        status, _, body = request(connection, "GET", "/v1/models")
+        status, _, body = send("GET", "/v1/models")
         if status != 200:
             raise ValueError(f"HTTP model discovery failed with {status}")
-        models = model_discovery(json.loads(body)["models"])
-        status, _, body = request(
-            connection, "GET", "/v1/audio/voices?model=kokoro-tts%3Av1.0"
-        )
+        models = model_discovery(json.loads(body)["models"], chatterbox=chatterbox)
+        status, _, body = send("GET", "/v1/audio/voices?model=kokoro-tts%3Av1.0")
         if status != 200:
             raise ValueError(f"HTTP filtered voice discovery failed with {status}")
         voice = preset_discovery(json.loads(body)["voices"])
-        status, headers, audio = request(
-            connection,
-            "POST",
-            "/v1/audio/speech",
-            json.dumps({"input": SPEECH_TEXT, "model": "kokoro-tts:v1.0", "voice": "af_heart"}),
-            {"Content-Type": "application/json"},
-            capture_limit=64 * 1024,
-        )
-        if status != 200:
-            raise ValueError(f"HTTP speech failed with {status}")
-        speech = {
-            "content_type": headers.get_content_type(),
-            "attachment": headers.get("Content-Disposition"),
-            **wav_observation(audio),
-        }
-        status, headers, mp3 = request(
-            connection,
-            "POST",
-            "/v1/audio/speech",
-            json.dumps({
-                "input": SPEECH_TEXT,
-                "model": "kokoro-tts:v1.0",
-                "voice": "af_heart",
-                "response_format": "mp3",
-            }),
-            {"Content-Type": "application/json"},
-            capture_limit=64 * 1024,
-        )
-        if status != 200 or not (mp3.startswith(b"ID3") or mp3.startswith(b"\xff")):
-            raise ValueError(f"Article MP3 synthesis failed with {status}")
+        wav, audio = http_speech(send, model=KOKORO_MODEL, voice="af_heart")
+        speech = wav | wav_observation(audio)
+        article, mp3 = http_speech(send, model=KOKORO_MODEL, voice="af_heart", response_format="mp3")
+        if article["content_type"] != "audio/mpeg" or not mp3.startswith((b"ID3", b"\xff")):
+            raise ValueError("Article speech did not return MP3")
+        raw, pcm = http_speech(send, model=KOKORO_MODEL, voice="af_heart", response_format="pcm")
+        if raw["content_type"] != "audio/l16" or len(pcm) % 2 or not any(pcm):
+            raise ValueError("Speech did not return non-silent PCM16")
+        extra = {}
+        if chatterbox:
+            headers, audio = http_speech(send, model=CHATTERBOX_MODEL)
+            extra["chatterbox_speech"] = headers | wav_observation(audio)
         return {
             "probes": probes,
             "models": models,
             "filtered_voice": voice,
             "speech": speech,
-            "article_speech": {"content_type": headers.get_content_type()},
-            **({"recording": observe_recordings(connection, fixture)} if fixture else {}),
+            "article_speech": article,
+            "raw_speech": raw,
+            **extra,
+            **({"recording": observe_recordings(connection, fixture, api_key=api_key)} if fixture else {}),
         }
     finally:
         connection.close()
@@ -180,7 +204,7 @@ def load_reference(path):
     return reference
 
 
-def readable_recording_payload(filename, audio, boundary, speech_context):
+def readable_recording_payload(filename, audio, boundary, speech_context, *, response_format="json"):
     prefix = (
         f"--{boundary}\r\n"
         f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
@@ -189,10 +213,12 @@ def readable_recording_payload(filename, audio, boundary, speech_context):
     fields = {
         "model": RECORDING_MODEL,
         "language": "en",
-        "response_format": "json",
+        "response_format": response_format,
         "temperature": "0",
         "speech_context": "true" if speech_context else "false",
     }
+    if response_format == "verbose_json":
+        fields["timestamp_granularities[]"] = "segment,word"
     suffix = "".join(
         f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}'
         for name, value in fields.items()
@@ -200,27 +226,39 @@ def readable_recording_payload(filename, audio, boundary, speech_context):
     return prefix + audio + (suffix + f"\r\n--{boundary}--\r\n").encode()
 
 
-def observe_recordings(connection, fixture):
+def observe_recordings(connection, fixture, *, api_key=None):
     return {
         "audio_sha256": hashlib.sha256(fixture.audio).hexdigest(),
         "reference_sha256": hashlib.sha256(" ".join(fixture.expected_words).encode()).hexdigest(),
-        "plain": observe_recording(connection, fixture, speech_context=False),
-        "with_context": observe_recording(connection, fixture, speech_context=True),
+        "plain": observe_recording(connection, fixture, speech_context=False, api_key=api_key),
+        "with_context": observe_recording(connection, fixture, speech_context=True, api_key=api_key),
+        "text": observe_recording(connection, fixture, response_format="text", api_key=api_key),
+        "verbose": observe_recording(connection, fixture, response_format="verbose_json", api_key=api_key),
     }
 
 
-def observe_recording(connection, fixture, *, speech_context):
+def observe_recording(connection, fixture, *, speech_context=False, response_format="json", api_key=None):
     boundary = uuid.uuid4().hex
     status, headers, raw = request(
         connection,
         "POST",
         "/v1/audio/transcriptions",
-        readable_recording_payload(fixture.filename, fixture.audio, boundary, speech_context),
+        readable_recording_payload(
+            fixture.filename, fixture.audio, boundary, speech_context, response_format=response_format,
+        ),
         {"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        api_key=api_key,
     )
-    if status != 200 or headers.get_content_type() != "application/json":
-        raise ValueError(f"Readable-style transcription did not return JSON with HTTP 200 (status={status})")
+    content_type = "text/plain" if response_format == "text" else "application/json"
+    if status != 200 or headers.get_content_type() != content_type:
+        raise ValueError(f"HTTP {response_format} transcription did not return {content_type} with status 200")
+    if response_format == "text":
+        if words(raw.decode("utf-8")) != fixture.expected_words:
+            raise ValueError("Text transcription did not match the normalized reference")
+        return {"content_type": content_type, "matches_reference": True}
     recording = json.loads(raw)
+    if response_format == "verbose_json":
+        return verbose_recording_observation(recording, fixture.expected_words, server=fixture.server)
     return recording_observation(recording, fixture.expected_words, speech_context=speech_context)
 
 
@@ -235,6 +273,67 @@ def recording_observation(recording, expected_words, *, speech_context):
     if speech_context:
         observation["context"] = context_observation(recording["speech_context"])
     return observation
+
+
+def verbose_recording_observation(recording, expected_words, *, server=Server.RUST):
+    required = {"model", "text", "language", "duration", "processing_ms", "segments", "words"}
+    optional = {"entities", "topics"}
+    if not isinstance(recording, dict) or not required <= recording.keys() <= required | optional:
+        raise ValueError("Unexpected verbose recording JSON fields")
+    if recording["model"] != RECORDING_MODEL or recording["language"] != "en":
+        raise ValueError("Unexpected verbose recording model or language")
+    text = recording["text"]
+    if not isinstance(text, str) or not expected_words or words(text) != expected_words:
+        raise ValueError("Verbose transcription did not match the normalized reference")
+    duration = recording["duration"]
+    processing = recording["processing_ms"]
+    if (
+        type(duration) not in (int, float)
+        or not isfinite(duration)
+        or duration <= 0
+        or type(processing) is not int
+        or processing < 0
+    ):
+        raise ValueError("Invalid verbose recording duration or processing time")
+
+    segments = timed_transcript(recording["segments"], "text", duration, expected_words)
+    word_times = timed_transcript(recording["words"], "word", duration, expected_words)
+    if not any(start < end for start, end in word_times):
+        raise ValueError("Verbose recording has no positive word timing interval")
+    if not all(
+        any(lower <= start <= end <= upper for lower, upper in segments)
+        for start, end in word_times
+    ):
+        raise ValueError("Verbose word timing exceeds its segment")
+    if any(not isinstance(recording.get(field, []), list) for field in optional):
+        raise ValueError("Invalid retired annotation fields")
+    server.check_annotations(recording.get("entities"), recording.get("topics"))
+    return {"keys": sorted(required), "matches_reference": True, "word_timings": True}
+
+
+def timed_transcript(entries, text_field, duration, expected_words):
+    if not isinstance(entries, list) or not entries:
+        raise ValueError(f"Missing timed transcription entries: {text_field}")
+    times = []
+    texts = []
+    previous_end = 0
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid timed transcription entry: {text_field}")
+        text, start, end = (entry.get(field) for field in (text_field, "start", "end"))
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError(f"Missing timed transcription text: {text_field}")
+        if (
+            any(type(value) not in (int, float) for value in (start, end))
+            or not previous_end <= start <= end <= duration
+        ):
+            raise ValueError(f"Invalid transcription timing: {text_field}")
+        times.append((start, end))
+        texts.append(text)
+        previous_end = end
+    if words(" ".join(texts)) != expected_words:
+        raise ValueError(f"Timed transcription did not match the normalized reference: {text_field}")
+    return times
 
 
 def integer_value(value, *, protobuf):
@@ -273,9 +372,10 @@ def context_observation(context, *, protobuf=False, duration_ms=None):
     return {"schema_version": 2, "status": "complete", "tracks": ["emotions", "sounds", "vocal"]}
 
 
-def grpc_recording_observation(response, expected_words):
+def grpc_recording_observation(response, expected_words, *, server=Server.RUST):
     from google.protobuf.json_format import MessageToDict
 
+    server.check_annotations(list(response.entities), list(response.topics))
     if response.model != RECORDING_MODEL or response.language != "en":
         raise ValueError("Unexpected gRPC recording model or language")
     if not expected_words or words(response.text) != expected_words:
@@ -324,32 +424,45 @@ def grpc_recording_observation(response, expected_words):
     }
 
 
-def observe_grpc(address, fixture=None):
+def grpc_speech(synthesis, wire, model, voice=""):
+    audio = synthesis.Synthesize(wire.SynthesizeRequest(model=model, voice=voice, input=SPEECH_TEXT), timeout=30)
+    rates = set()
+    non_silent = False
+    final = False
+    for chunk in audio:
+        if final or len(chunk.audio) % 4:
+            raise ValueError("Invalid gRPC audio frame or audio after final")
+        rates.add(chunk.sample_rate)
+        non_silent |= any(chunk.audio)
+        final = chunk.is_final
+    if not non_silent or not final or len(rates) != 1 or 0 in rates:
+        raise ValueError("gRPC synthesis did not complete as a non-silent float32 stream")
+    return {"sample_rate": rates.pop(), "final": final}
+
+
+def observe_grpc(address, fixture=None, *, tls=False, api_key=None, chatterbox=False):
     import grpc
 
     from vox.grpc import vox_pb2 as wire
     from vox.grpc import vox_pb2_grpc as services
 
-    with grpc.insecure_channel(address) as channel:
+    if api_key and not tls:
+        raise ValueError("An API key requires TLS")
+    if tls:
+        credentials = grpc.ssl_channel_credentials()
+        if api_key:
+            credentials = grpc.composite_channel_credentials(credentials, grpc.access_token_call_credentials(api_key))
+        connection = grpc.secure_channel(address, credentials)
+    else:
+        connection = grpc.insecure_channel(address)
+
+    with connection as channel:
         health = services.HealthServiceStub(channel).Health(wire.HealthRequest(), timeout=10)
         models = services.ModelServiceStub(channel).List(wire.ListModelsRequest(), timeout=10)
         synthesis = services.SynthesisServiceStub(channel)
-        voices = synthesis.ListVoices(wire.ListVoicesRequest(model="kokoro-tts:v1.0"), timeout=30)
-        audio = synthesis.Synthesize(
-            wire.SynthesizeRequest(model="kokoro-tts:v1.0", voice="af_heart", input=SPEECH_TEXT),
-            timeout=30,
-        )
-        rates = set()
-        samples = 0
-        final = False
-        for chunk in audio:
-            if final or len(chunk.audio) % 4:
-                raise ValueError("Invalid gRPC audio frame or audio after final")
-            rates.add(chunk.sample_rate)
-            samples += len(chunk.audio) // 4
-            final = chunk.is_final
-        if not samples or not final or len(rates) != 1:
-            raise ValueError("gRPC synthesis did not complete as a float32 stream")
+        voices = synthesis.ListVoices(wire.ListVoicesRequest(model=KOKORO_MODEL), timeout=30)
+        speech = grpc_speech(synthesis, wire, KOKORO_MODEL, "af_heart")
+        extra = {"chatterbox_speech": grpc_speech(synthesis, wire, CHATTERBOX_MODEL)} if chatterbox else {}
         model_rows = [{field: getattr(row, field) for field in MODEL_FIELDS} for row in models.models]
         voice_rows = [
             {field: getattr(row, field) for field in (*VOICE_FIELDS, "model")}
@@ -365,12 +478,13 @@ def observe_grpc(address, fixture=None):
                 ),
                 timeout=GRPC_RECORDING_TIMEOUT,
             )
-            recording["recording"] = grpc_recording_observation(response, fixture.expected_words)
+            recording["recording"] = grpc_recording_observation(response, fixture.expected_words, server=fixture.server)
         return {
             "health": health.status,
-            "models": model_discovery(model_rows),
+            "models": model_discovery(model_rows, chatterbox=chatterbox),
             "filtered_voice": preset_discovery(voice_rows, grpc=True),
-            "speech": {"sample_rate": rates.pop(), "final": final},
+            "speech": speech,
+            **extra,
             **recording,
         }
 
@@ -391,9 +505,12 @@ def main():
     parser = argparse.ArgumentParser()
     subcommands = parser.add_subparsers(dest="action", required=True)
     capture = subcommands.add_parser("capture")
+    capture.add_argument("--server", choices=[server.value for server in Server], default=Server.RUST.value)
     capture.add_argument("--host", default="127.0.0.1")
     capture.add_argument("--http-port", type=int, default=11435)
     capture.add_argument("--grpc-port", type=int, default=9090)
+    capture.add_argument("--tls", action="store_true", help="Use HTTPS and gRPC over TLS")
+    capture.add_argument("--chatterbox", action="store_true", help="Require Chatterbox discovery and default synthesis")
     capture.add_argument("--fixture", type=Path)
     capture.add_argument("--reference", type=Path, help="UTF-8 expected transcript for the public fixture")
     compare = subcommands.add_parser("compare")
@@ -403,13 +520,19 @@ def main():
     if args.action == "capture":
         if bool(args.fixture) != bool(args.reference):
             parser.error("--fixture and --reference must be used together")
+        api_key = os.environ.get("VOX_CONTRACT_API_KEY")
+        if api_key and not args.tls:
+            parser.error("VOX_CONTRACT_API_KEY requires --tls")
+        if api_key and any(not 33 <= ord(character) <= 126 for character in api_key):
+            parser.error("VOX_CONTRACT_API_KEY must contain only visible ASCII without spaces")
         fixture = None
         if args.fixture:
             filename, audio = load_recording_fixture(args.fixture)
-            fixture = RecordingFixture(filename, audio, load_reference(args.reference))
+            fixture = RecordingFixture(filename, audio, load_reference(args.reference), Server(args.server))
+        options = {"tls": args.tls, "api_key": api_key, "chatterbox": args.chatterbox}
         print(json.dumps({
-            "http": observe_http(args.host, args.http_port, fixture),
-            "grpc": observe_grpc(f"{args.host}:{args.grpc_port}", fixture),
+            "http": observe_http(args.host, args.http_port, fixture, **options),
+            "grpc": observe_grpc(f"{args.host}:{args.grpc_port}", fixture, **options),
         }, sort_keys=True))
         return 0
     python, rust = (json.loads(path.read_text()) for path in (args.python, args.rust))
