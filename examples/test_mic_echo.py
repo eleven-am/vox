@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import grpc
-from rust_mic_echo import RATE, SILENCE, Audio, Echo, EchoQueue, Playback, echo_messages, run_conversation, services, wire
+from mic_echo import RATE, SILENCE, Audio, Echo, EchoQueue, Playback, echo_messages, run_conversation, services, wire
 
 
 class PlaybackTest(unittest.TestCase):
@@ -292,7 +292,7 @@ class ReplayClientTest(unittest.IsolatedAsyncioTestCase):
             yield "The reply."
 
         model = SimpleNamespace(stream=stream, close=AsyncMock())
-        with patch("rust_mic_agent.LiteLLM", return_value=model):
+        with patch("mic_agent.LiteLLM", return_value=model):
             captions = await self.run_echo_fixture(fixture, agent_key="synthetic-key")
         self.assertEqual(observed, [("Correct.",), ("Correct.", "Tuesday.")])
         self.assertEqual(fixture.echo[-2].response_delta.delta, "The reply.")

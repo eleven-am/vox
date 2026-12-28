@@ -220,7 +220,7 @@ async fn http_audio_and_live_grpc_share_one_running_vox() {
         "-H",
         "Content-Type: application/json",
         "-d",
-        r#"{"input":"A short example for Rust Vox.","voice":"af_heart"}"#,
+        r#"{"input":"A short example for Vox.","voice":"af_heart"}"#,
         &speech_url,
     ]);
     let live_turn = timeout(

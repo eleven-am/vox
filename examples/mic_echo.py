@@ -15,7 +15,7 @@ import grpc
 from vox.grpc import vox_pb2 as wire, vox_pb2_grpc as services
 
 if TYPE_CHECKING:
-    from rust_mic_agent import Draft, HistoryTurn
+    from mic_agent import Draft, HistoryTurn
 
 RATE = 48_000
 FRAME = RATE // 50
@@ -465,7 +465,7 @@ async def send_vox(call, audio, stream, pending_echo, long_reply):
 
 
 async def converse(port, long_reply, prefill_ms, *, agent_key=None, previews=False, tts="kokoro"):
-    from rust_mic_echo_macos import VoiceAudio
+    from mic_echo_macos import VoiceAudio
 
     audio = Audio(asyncio.get_running_loop(), partial(print, flush=True), prefill_ms=prefill_ms)
     async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
@@ -491,7 +491,7 @@ async def run_conversation(call, audio, stream, long_reply, *, agent_key=None, p
     pending_echo = EchoQueue(tts=tts)
     agent = None
     if agent_key is not None:
-        from rust_mic_agent import Agent, LiteLLM
+        from mic_agent import Agent, LiteLLM
 
         agent = Agent(LiteLLM(agent_key), pending_echo, audio.report, previews=previews)
     tasks = (
@@ -510,7 +510,7 @@ async def run_conversation(call, audio, stream, long_reply, *, agent_key=None, p
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Private Rust Vox gRPC microphone and echo check")
+    parser = argparse.ArgumentParser(description="Private Vox gRPC microphone and echo check")
     parser.add_argument("--port", type=int, default=50051, help="loopback tunnel port")
     parser.add_argument("--long-reply", action="store_true", help="append a passage for practicing barge-in")
     parser.add_argument("--prefill-ms", type=int, default=DEFAULT_PREFILL_MS, help="playback prefill for tunnel jitter")

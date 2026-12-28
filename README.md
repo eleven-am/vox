@@ -2,7 +2,7 @@
 
 Vox is a self-hosted speech runtime for Linux with NVIDIA CUDA. It serves
 Parakeet transcription, Kokoro speech synthesis, and Chatterbox Turbo voice
-cloning from one Rust server. It provides OpenAI-compatible audio endpoints,
+cloning from one Vox server. It provides OpenAI-compatible audio endpoints,
 gRPC, and realtime conversations over WebRTC or WebSocket.
 
 ## Build and run
@@ -17,16 +17,15 @@ The bundled image includes the pinned models, Silero VAD, Smart Turn,
 and speech-context models. For deployment, configure
 `VOX_ISIS_AUDIENCE` and `VOX_ISIS_TRUSTED_PROXIES` for your ISIS proxy.
 HTTP listens on 11435 and gRPC on 9090. Persist `VOX_HOME` if you store
-custom voices. See the [server and API guide](docs/rust-audio-api.md)
+custom voices. See the [server and API guide](docs/audio-api.md)
 for the Compose example, model mounts, and credential scopes.
 
 ## Clients and migration
 
 - [Conversation events and SDK protocol](docs/conversation-events.md)
 - [Browser test client](examples/rtc-browser-client/index.html)
-- [gRPC microphone check](examples/rust-mic-echo.md)
-- [Python compatibility and saved-voice migration](docs/rust-python-compatibility.md)
-- [Kubernetes cutover card](docs/rust-cutover.md)
+- [gRPC microphone check](examples/mic-echo.md)
+- [Python compatibility and saved-voice migration](docs/python-compatibility.md)
 
 Python clients and test utilities use the shared [protobuf schema](proto/vox.proto).
 The generated Python bindings live under `proto/python`. When the schema
@@ -42,7 +41,7 @@ python -c 'from pathlib import Path; p = Path("proto/python/vox/grpc/vox_pb2_grp
 ## Verification
 
 The [CI workflow](.github/workflows/ci.yml) reports the required `ci-ok`
-check for Rust and client changes. See the [GPU acceptance tests](docs/rust-audio-api.md)
+check for Vox and client changes. See the [GPU acceptance tests](docs/audio-api.md)
 and [paired comparison harness](experiments/speech-cuda/vox-compare/README.md)
 for isolated speech, saved-voice, and RTC checks.
 

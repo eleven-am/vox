@@ -1,4 +1,4 @@
-name: Rust Vox turn replay build
+name: Vox turn replay build
 
 on:
   push:

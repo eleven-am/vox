@@ -108,7 +108,7 @@ ISIS Bearer credential on the upgrade. For a browser, the backend issues a one-t
 using the same service identity that created the session. The browser
 offers `vox.v1` and `isis.socket.<socket_token>` as WebSocket subprotocols.
 The gateway forwards the verified service assertion and Vox selects
-`vox.v1`. See [the browser setup](rust-audio-api.md#browser-conversation).
+`vox.v1`. See [the browser setup](audio-api.md#browser-conversation).
 
 ```text
 /v1/socket channel /rtc/{session_id}
@@ -278,7 +278,7 @@ VOX_RTC_TURN_URLS=turn:turn.horus:3478?transport=udp,turns:turn.horus:5349
 VOX_RTC_TURN_SECRET=<coturn static-auth-secret>
 ```
 
-Rust Vox issues TURN credentials valid for 24 hours and refuses the retired
+Vox issues TURN credentials valid for 24 hours and refuses the retired
 `VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS` setting at startup.
 
 For local-only use, leave these unset and Vox returns `ice_servers: []`.
@@ -320,7 +320,7 @@ ConversationService.Converse(stream ConverseClientMessage) returns (stream Conve
 The gRPC fields mirror the conversation event names. For example,
 `response.audio.delta` maps to gRPC `audio_delta`.
 
-#### Rust: opt-in preparation before the final transcript
+#### Vox: opt-in preparation before the final transcript
 
 An agent can request `session_update.turn_previews` and must verify
 `session_created.turn_previews` before using this feature. Python Vox rejects
@@ -332,7 +332,7 @@ receive draft transcripts.
 
 `turn_preview` carries a transcript snapshot and a session-scoped `preview_id`.
 It is a separate event from caption deltas and is not a completed user turn.
-Rust Vox can emit it when the existing decode finishes during a pause and
+Vox can emit it when the existing decode finishes during a pause and
 processed audio still leaves the turn open. A decode ready to commit goes
 straight to final instead. This does not change the turn-release policy.
 It does not preview an unfinished assistant interruption
@@ -347,14 +347,14 @@ Only `transcript_done` authorizes acting on the turn. Reuse a draft only if its
 ID and exact text match that final; otherwise cancel it and prepare from the
 final text. The final's preview ID is absent when there is no eligible draft.
 
-Rust Vox accepts every Python turn profile and alias, the `livekit`, `livekit-eou`
+Vox accepts every Python turn profile and alias, the `livekit`, `livekit-eou`
 and `eou` detector names, and the numeric turn policy on every transport. It always
 ends turns with Smart Turn and does not apply the numeric policy fields; only
 `allow_interrupt_while_speaking` and `partial_interrupts` take effect.
 `session.created` reports the canonical profile, `smart-turn` as the detector and
 only the policy values in effect, so it is authoritative. The `ten` detector and
 unknown profiles are rejected. The old browser Parakeet and Kokoro ONNX model IDs
-also map to the bundled Rust engines. This is a wire migration, not a claim of
+also map to the bundled Vox engines. This is a wire migration, not a claim of
 identical endpoint decisions.
 
 A `session.update` that names an unknown model, voice, profile or detector is
@@ -509,7 +509,7 @@ accepts these explicit compatibility fields:
 - `vad` for `vad_backend`
 - `eou_model` for `turn_detector`
 
-A nonempty canonical string wins over its compatibility alias. On Rust,
+A nonempty canonical string wins over its compatibility alias. On Vox,
 `null` and empty strings fall through, and malformed canonical model or
 selector types are rejected. For models, a nested compatibility value is
 preferred to the flat dotted spelling. A `turn_policy` object wins over a
@@ -628,10 +628,10 @@ on `session.created` and final transcripts is the configured conversation
 language (default `en`), not a language detected from the audio or overridden
 for an individual reply.
 
-Rust accepts Python's Chatterbox Turbo `params`: `max_new_tokens` (integer,
+Vox accepts Python's Chatterbox Turbo `params`: `max_new_tokens` (integer,
 1–4096, default 1024) and `repetition_penalty` (number, 0.01–10, default 1.2).
 Any other key, or any key for Kokoro, is rejected; the effective output echoes
-the values that were set. When a Rust reply selects a different
+the values that were set. When a Vox reply selects a different
 TTS model, omitted voice and language use that model's defaults rather than the
 session's voice and language. The effective output reports the selected TTS
 language; for Chatterbox Turbo it is `en`.
@@ -703,7 +703,7 @@ generation reports `reason: "superseded"`.
 clear path. Persist its conservative spoken prefix before the replacement
 attempt in history. The replacement may begin streaming before that resolver
 finishes. Python permits at most two concurrent background spoken-prefix
-resolutions per session. Rust permits one decode across the shared recognizer
+resolutions per session. Vox permits one decode across the shared recognizer
 and falls back to the completed-span prefix when the decoder is busy.
 
 SDKs expose this through `supersedeResponseAndWait`,
@@ -758,7 +758,7 @@ When `response.spoken_text.resolved` / `response_spoken_text` arrives, persist
 `spoken_text` as the canonical assistant history for the cancelled response.
 It is emitted after cancellation bookkeeping and before Vox releases the
 interrupting user's final transcript. It never delays `response.audio.clear`.
-Rust does not wait for partial-span recognition at the final-transcript
+Vox does not wait for partial-span recognition at the final-transcript
 boundary: if it is not already ready, it emits the completed-span prefix
 and does not revise it later.
 
@@ -936,7 +936,7 @@ Payload includes:
 Client behavior:
 
 - Display or store the final user transcript.
-- Use `eou_probability` as metadata only. The Rust live conversation path reports the score but does not shorten its pause guard based on the score.
+- Use `eou_probability` as metadata only. The Vox live conversation path reports the score but does not shorten its pause guard based on the score.
 - An empty `language` means the recognizer did not report a language; it does not mean English.
 
 ### `turn.eou.predicted`
@@ -1131,7 +1131,7 @@ Payload:
 
 Completed synthesis spans are accepted only after all their PCM was observed at
 RTC playout. Vox transcribes only the partially played final span and
-matches that result against the known generated source. Rust conservatively
+matches that result against the known generated source. Vox conservatively
 omits the last matching word and stops at the first mismatch. Raw ASR text is never
 inserted into `spoken_text`. If matching is uncertain or resolution fails, Vox
 omits the uncertain partial span and returns only earlier proven spans.
@@ -1194,7 +1194,7 @@ Error codes:
 | `response_already_active` | yes | `response.start` while another generation is running. Cancel or finish the active response first. |
 | `response_failed` | yes | TTS synthesis failed for the active response. That response is over; the session remains usable. |
 | `command_invalid` | yes | One malformed or inapplicable command payload. Fix the payload and continue. |
-| `command_failed` | yes | Rust Vox RTC control only: the server could not carry out a valid control command. Retry it or renegotiate; the session remains usable. |
+| `command_failed` | yes | Vox RTC control only: the server could not carry out a valid control command. Retry it or renegotiate; the session remains usable. |
 | `session_failed` | no | Unrecoverable session error. Close and recreate the conversation session. |
 
 `response_failed` is a Vox extension beyond the initial stabilization contract

@@ -1,7 +1,7 @@
 # Chatterbox Turbo CUDA worker
 
 This crate builds `vox-chatterbox-cuda-worker`, the Chatterbox process that the
-Rust Vox server starts on demand, plus the standalone `chatterbox` and
+Vox server starts on demand, plus the standalone `chatterbox` and
 `baseline` benchmark binaries. The `chatterbox-build` stage of
 [rust/Dockerfile](../Dockerfile) builds the worker for the `bundled`,
 `compatibility` and `voice-test` images. The [Dockerfile](Dockerfile) in this
@@ -41,7 +41,7 @@ includes the required weights but no voice references.
 `bash /usr/local/share/vox-chatterbox/fetch.sh /models/chatterbox` fetches
 and verifies just the required files (roughly 2.2 GB). Stage the existing
 Kokoro model folder under `/models` with the same model fetcher
-used by the Rust Vox bundle.
+used by the Vox bundle.
 
 Use an isolated GPU allocation with one visible NVIDIA GPU; don't run beside
 changing GPU workloads if comparing memory. Use the same mono

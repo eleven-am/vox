@@ -1,6 +1,6 @@
-# Private Rust Vox microphone check
+# Private Vox microphone check
 
-This client requires an isolated GPU test Pod with the Rust Vox test image and its public model assets staged in `/assets`. The replay runner's `stage` command prepares those same paths. Inside the isolated Pod, start Vox bound to loopback:
+This client requires an isolated GPU test Pod with the Vox test image and its public model assets staged in `/assets`. The replay runner's `stage` command prepares those same paths. Inside the isolated Pod, start Vox bound to loopback:
 
 ```sh
 /usr/local/bin/vox serve --models /assets --grpc-port 50051
@@ -9,7 +9,7 @@ This client requires an isolated GPU test Pod with the Rust Vox test image and i
 Forward the test Pod's gRPC port to loopback on your machine, for example:
 
 ```sh
-kubectl -n default port-forward --address 127.0.0.1 pod/<isolated-rust-vox-pod> 50051:50051
+kubectl -n default port-forward --address 127.0.0.1 pod/<isolated-vox-pod> 50051:50051
 ```
 
 The client uses bindings generated from the shared `proto/vox.proto` schema. Run it from the repository root with prebuilt Python packages:
@@ -17,7 +17,7 @@ The client uses bindings generated from the shared `proto/vox.proto` schema. Run
 ```sh
 PYTHONPATH=proto/python uv run --no-project --python 3.13 --no-build \
   --with 'grpcio==1.80.0' --with 'protobuf==6.33.6' \
-  --with 'pyobjc-framework-AVFoundation==13.1' python -B examples/rust_mic_echo.py
+  --with 'pyobjc-framework-AVFoundation==13.1' python -B examples/mic_echo.py
 ```
 
 Choose a different loopback `--port` if needed. Add `--prefill-ms 120` for a tunnel that delivers audio in bursts. The client connects without credentials, so use a loopback server started without `VOX_ISIS_AUDIENCE`. The client sends live mic frames to that server only and does not save audio or transcripts. The current final text appears in the terminal and is sent back to Vox to synthesize. Press Ctrl-C to disconnect.
@@ -41,7 +41,7 @@ paid model. Pass the key only to the client process:
 OPENAI_API_KEY="$(security find-generic-password -s litellm-roy-personal -w)" \
 PYTHONPATH=proto/python uv run --no-project --python 3.13 --no-build \
   --with 'grpcio==1.80.0' --with 'protobuf==6.33.6' --with 'httpx==0.28.1' \
-  --with 'pyobjc-framework-AVFoundation==13.1' python -B examples/rust_mic_echo.py \
+  --with 'pyobjc-framework-AVFoundation==13.1' python -B examples/mic_echo.py \
   --port 50052 --agent --prefill-ms 120
 ```
 

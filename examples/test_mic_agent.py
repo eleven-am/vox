@@ -4,8 +4,8 @@ import unittest
 from types import SimpleNamespace
 
 import httpx
-from rust_mic_agent import BASE_URL, HISTORY_TURNS, MODEL, Agent, LiteLLM
-from rust_mic_echo import RATE, SILENCE, Audio, EchoQueue, Playback, wire
+from mic_agent import BASE_URL, HISTORY_TURNS, MODEL, Agent, LiteLLM
+from mic_echo import RATE, SILENCE, Audio, EchoQueue, Playback, wire
 
 
 class ControlledModel:
