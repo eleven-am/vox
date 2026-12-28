@@ -3,7 +3,7 @@
   "info": {
     "title": "Vox",
     "version": "0.1.0",
-    "description": "Rust Vox HTTP API. Health probes are open. Other routes require one of the Vox scopes listed in x-isis-scopes, unless the server runs open on a loopback address. Any of the four Vox scopes may fetch this document. Voice storage requires ISIS. Bundled models vary by deployment. WebSocket protocols are listed separately in x-websocket-paths."
+    "description": "Vox HTTP API. Health probes are open. Other routes require one of the Vox scopes listed in x-isis-scopes, unless the server runs open on a loopback address. Any of the four Vox scopes may fetch this document. Voice storage requires ISIS. Bundled models vary by deployment. WebSocket protocols are listed separately in x-websocket-paths."
   },
   "security": [{"isis": []}],
   "x-websocket-paths": {

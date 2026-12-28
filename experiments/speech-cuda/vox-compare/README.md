@@ -1,4 +1,4 @@
-# Isolated Python and Rust Vox comparison
+# Isolated comparison of the retired Python Vox and Vox
 
 The client uses the same gRPC protocol, paced mono 16 kHz PCM and 118 fixtures for both servers. Python uses the pinned, unmodified v0.2.137 image with the browser profile and its default LiveKit detector. Current Rust uses the only supported profile, its existing Smart Turn policy and turn previews. Both request Parakeet v3, Kokoro and `af_heart`; the underlying model adapters need not be identical. This is a whole-system comparison, not a controlled comparison of programming languages.
 

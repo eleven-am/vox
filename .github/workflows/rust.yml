@@ -1,11 +1,11 @@
-name: Rust Vox
+name: Vox server
 
 on:
   workflow_call:
   workflow_dispatch:
     inputs:
       publish_live_grpc_v2:
-        description: Publish the isolated Rust Vox v2 live gRPC test image
+        description: Publish the isolated Vox v2 live gRPC test image
         type: boolean
         default: false
       publish_vox_comparison:
@@ -13,15 +13,15 @@ on:
         type: boolean
         default: false
       publish_bundled_vox:
-        description: Publish the commit-tagged isolated Rust Vox image with pinned models
+        description: Publish the commit-tagged isolated Vox image with pinned models
         type: boolean
         default: false
       publish_compatibility_vox:
-        description: Publish only the commit-tagged isolated Rust Vox image with speech context
+        description: Publish only the commit-tagged isolated Vox image with speech context
         type: boolean
         default: false
       measure_bundled_vox:
-        description: Build and measure the bundled Rust Vox image without publishing it
+        description: Build and measure the bundled Vox image without publishing it
         type: boolean
         default: false
       publish_voice_test:
@@ -57,11 +57,11 @@ jobs:
         run: |
           selected=$(jq -er '[(. // {})[] | select(. == true)] | length' <<< "$REQUESTED_INPUTS")
           if (( selected > 1 )); then
-            echo 'Select at most one isolated Rust Vox operation' >&2
+            echo 'Select at most one isolated Vox operation' >&2
             exit 1
           fi
           if (( selected == 1 )) && [[ "$GITHUB_REF" != 'refs/heads/codex/rust-turn-replay' ]]; then
-            echo 'Run isolated Rust Vox operations from codex/rust-turn-replay' >&2
+            echo 'Run isolated Vox operations from codex/rust-turn-replay' >&2
             exit 1
           fi
 
@@ -130,26 +130,26 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Test and build the combined Rust Vox image for Linux
-        run: docker build --platform linux/amd64 --tag vox-rust:ci --file rust/Dockerfile .
+      - name: Test and build the combined Vox image for Linux
+        run: docker build --platform linux/amd64 --tag vox:ci --file rust/Dockerfile .
       - name: Run CPU-only RTC loopback acceptance
         run: docker build --platform linux/amd64 --target rtc-loopback-test --output type=cacheonly --file rust/Dockerfile .
       - name: Verify the speech encoding tools in the serving image
         run: |
           for spec in "libmp3lame mp3" "flac flac" "libopus ogg"; do
             read -r codec container <<< "$spec"
-            docker run --rm --entrypoint ffmpeg vox-rust:ci -hide_banner -loglevel error -f lavfi -i anullsrc=r=24000:cl=mono -t 0.1 -c:a "$codec" -f "$container" pipe:1 >/dev/null
+            docker run --rm --entrypoint ffmpeg vox:ci -hide_banner -loglevel error -f lavfi -i anullsrc=r=24000:cl=mono -t 0.1 -c:a "$codec" -f "$container" pipe:1 >/dev/null
           done
-          docker run --rm --entrypoint prlimit vox-rust:ci --version
+          docker run --rm --entrypoint prlimit vox:ci --version
       - name: Check that the isolated voice acceptance test is built
         run: |
-          docker build --platform linux/amd64 --target voice-test-binary --tag vox-rust-voice-test:ci --file rust/Dockerfile .
-          docker run --rm --entrypoint vox-voice-test vox-rust-voice-test:ci --ignored --list |
+          docker build --platform linux/amd64 --target voice-test-binary --tag vox-voice-test:ci --file rust/Dockerfile .
+          docker run --rm --entrypoint vox-voice-test vox-voice-test:ci --ignored --list |
             grep -Fx 'chatterbox_voices_persist_and_resolve_across_http_and_live_grpc: test'
       - name: Check that the isolated API compatibility test is built
         run: |
-          docker build --platform linux/amd64 --target compatibility-test-binary --tag vox-rust-compatibility:ci --file rust/Dockerfile .
-          docker run --rm --entrypoint vox-http-audio-test vox-rust-compatibility:ci --ignored --list |
+          docker build --platform linux/amd64 --target compatibility-test-binary --tag vox-compatibility:ci --file rust/Dockerfile .
+          docker run --rm --entrypoint vox-http-audio-test vox-compatibility:ci --ignored --list |
             grep -Fx 'http_audio_and_live_grpc_share_one_running_vox: test'
       - name: Build and verify the isolated Chatterbox worker without CUDA
         run: |
@@ -166,7 +166,7 @@ jobs:
             local binary="$1"; shift
             local output="${RUNNER_TEMP}/${binary##*/}-no-cuda.log"
             if docker run --rm --runtime=runc --env NVIDIA_VISIBLE_DEVICES=void \
-              --entrypoint "$binary" vox-rust:ci "$@" >"$output" 2>&1; then
+              --entrypoint "$binary" vox:ci "$@" >"$output" 2>&1; then
               echo "$binary unexpectedly started without a GPU" >&2
               exit 1
             fi
@@ -184,7 +184,7 @@ jobs:
       contents: read
       packages: write
     env:
-      LIVE_IMAGE: ghcr.io/eleven-am/speech-cuda-probes:rust-vox-live-grpc-v2
+      LIVE_IMAGE: ghcr.io/eleven-am/speech-cuda-probes:vox-live-grpc-v2
       COMPARISON_IMAGE: ghcr.io/eleven-am/speech-cuda-probes:vox-compare-${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
@@ -225,7 +225,7 @@ jobs:
       contents: read
       packages: write
     env:
-      IMAGE: ghcr.io/eleven-am/speech-cuda-probes:rust-vox-voice-test-${{ github.sha }}
+      IMAGE: ghcr.io/eleven-am/speech-cuda-probes:vox-voice-test-${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -252,7 +252,7 @@ jobs:
       contents: read
       packages: write
     env:
-      IMAGE: ghcr.io/eleven-am/speech-cuda-probes:rust-rtc-sdk-check-${{ github.sha }}
+      IMAGE: ghcr.io/eleven-am/speech-cuda-probes:vox-rtc-sdk-check-${{ github.sha }}
       BUNDLE: ghcr.io/eleven-am/speech-cuda-probes@sha256:4fc2bf8539ec9cb0eb8c5d419c6f451beca9b261d9c38f4f6ac929ac8b396fff
     steps:
       - uses: actions/checkout@v4
@@ -309,7 +309,7 @@ jobs:
       contents: read
       packages: write
     env:
-      IMAGE: ghcr.io/eleven-am/speech-cuda-probes:rust-vox-bundled-${{ github.sha }}
+      IMAGE: ghcr.io/eleven-am/speech-cuda-probes:vox-bundled-${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -388,7 +388,7 @@ jobs:
       contents: read
       packages: write
     env:
-      IMAGE: ghcr.io/eleven-am/speech-cuda-probes:rust-vox-compatibility-${{ github.sha }}
+      IMAGE: ghcr.io/eleven-am/speech-cuda-probes:vox-compatibility-${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:

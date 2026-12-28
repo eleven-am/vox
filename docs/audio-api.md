@@ -1,6 +1,6 @@
-# Rust Vox HTTP audio
+# Vox HTTP audio
 
-The Rust server exposes the OpenAI Audio request shapes using local Vox models.
+The Vox server exposes the OpenAI Audio request shapes using local Vox models.
 HTTP and the existing live conversation gRPC service share one runtime and
 one CUDA scheduler. Recording transcription and HTTP narration use background
 admission; they do not get the live conversation slots. No cloud API is called.
@@ -9,7 +9,7 @@ admission; they do not get the live conversation slots. No cloud API is called.
 
 The [Cargo workspace](../rust/Cargo.toml)
 builds one `vox` server with the STT and TTS crates and their worker binaries.
-Build on Linux with the [Rust Vox workflow](../.github/workflows/rust.yml)
+Build on Linux with the [Vox workflow](../.github/workflows/rust.yml)
 and [Dockerfile](../rust/Dockerfile). Every push to `main` and every pull request
 that touches the server checks formatting and clippy; a pull request then builds
 the `release` target once for amd64, which runs the tests and checks the model
@@ -40,8 +40,8 @@ VOX_ISIS_AUDIENCE=https://vox.example VOX_ISIS_TRUSTED_PROXIES=10.244.0.0/16 doc
 
 The [Chatterbox worker](../rust/vox-chatterbox/README.md) builds in its own
 Cargo workspace. The [standalone CUDA probes](../experiments/speech-cuda/README.md)
-are not alternative serving builds. The [compatibility inventory](rust-python-compatibility.md)
-tracks the remaining cutover work.
+are not alternative serving builds. The [compatibility inventory](python-compatibility.md)
+tracks the remaining compatibility work.
 
 ## Start the server
 
@@ -133,7 +133,7 @@ can be attached only by the caller that created them.
 TURN credentials follow coturn's
 REST scheme: the username is `<expiry>:<subject>`, and the credential lasts
 24 hours from issuance. TURN URLs require `VOX_RTC_TURN_SECRET`. Remove
-`VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS` from Rust deployments because Vox
+`VOX_RTC_TURN_CREDENTIAL_TTL_SECONDS` from deployments because Vox
 refuses this retired variable at startup.
 
 With ISIS enabled, stored Chatterbox voices live in
@@ -176,7 +176,7 @@ per-layer sizes without publishing the image.
 Use `/readyz` to check the default speech engines. It returns 503 with
 `unhealthy_models` when a default engine is unavailable. Neither probe runs
 inference. Optional Chatterbox does not affect readiness. See the
-[Python compatibility inventory](rust-python-compatibility.md) for what has
+[Python compatibility inventory](python-compatibility.md) for what has
 and has not been verified against the Python server.
 
 ## Logs, request IDs and shutdown
@@ -329,7 +329,7 @@ track whose model fails is reported unavailable while the other track is kept.
 Without the directory, requested context is reported as failed.
 
 The sound reducer's frame and peak score thresholds (0.15 and 0.25) were tuned
-for CED-small on ESC-50, scoring every clip with the shipped Rust pipeline
+for CED-small on ESC-50, scoring every clip with the shipped pipeline
 (0.96 s frames, 0.48 s hop, the reducer's top-three rule, run joining and
 ancestor suppression) and sweeping both thresholds offline. Fold 1 (400 clips)
 chose the values; fold 2 (400 clips) held them out. Of each fold's clips, 312
@@ -409,7 +409,7 @@ the narration and releases its response slot.
 The route buffers at most 1 MiB of text and uses the same bounded background
 synthesis queue as HTTP narration. `chunk_chars=0` keeps one progress unit;
 the engine still splits long text internally to fit its inference limits.
-For other caps, Rust prefers sentence, clause, and word boundaries without
+For other caps, Vox prefers sentence, clause, and word boundaries without
 splitting graphemes. Exact chunk boundaries can differ from Python.
 
 ## Generate speech
@@ -467,16 +467,16 @@ call) cannot acquire it. Deletion does not erase past audio or backups.
 
 Pass `"model":"chatterbox-tts-turbo:0.1.7","voice":{"id":"voice_…"}` to HTTP speech.
 The same ID can be passed as a string to live gRPC in `voice` or to HTTP for
-Vox clients that use string IDs. Existing Rust SQLite databases are upgraded
+Vox clients that use string IDs. Existing voice SQLite databases are upgraded
 in place; saved IDs and reference WAVs stay the same. Omitting the model in
 HTTP selects Kokoro.
 
-To migrate Python saved voices before switching endpoints, use a **private,
+To migrate saved voices from the retired Python Vox, use a **private,
 read-only snapshot** of the Python store's `voices/` directory and a separate
-Rust voice directory. The import needs no GPU and does not change the snapshot:
+destination voice directory. The import needs no GPU and does not change the snapshot:
 
 ```sh
-vox import-python-voices /snapshot/voices /rust-voices
+vox import-python-voices /snapshot/voices /voices
 ```
 
 The importer preserves the short IDs, original WAV downloads, and metadata.
@@ -485,8 +485,8 @@ each supported reference. It accepts WAVs of 1–30 seconds at 8–48 kHz, with
 up to eight channels. A bad input or conflicting ID rolls back the batch;
 rerunning an identical snapshot does not duplicate rows. Run it before
 starting the destination server, point `VOX_VOICE_DIRECTORY` at the destination,
-and verify representative voices before cutover. The same saved reference
-does not guarantee identical audio between Python and Rust engines.
+and verify representative voices afterwards. The same saved reference
+does not guarantee identical audio between the retired Python engines and Vox.
 
 The HTTP speech voice object follows OpenAI's shape. Voice registration is
 a Vox extension. The registry is shared by clients
@@ -495,7 +495,7 @@ isolation. Do not mount the SQLite database on a shared multi-writer volume.
 
 ## Browser conversation
 
-The Rust server accepts the existing RTC bootstrap at `POST /v1/rtc/sessions`
+The Vox server accepts the existing RTC bootstrap at `POST /v1/rtc/sessions`
 and the PondSocket control route `/v1/socket`, channel `/rtc/{session_id}`.
 Backend applications can instead use `RtcService.CreateSession` and
 `RtcService.Control`. Assistant audio and microphone audio use WebRTC Opus;
@@ -527,7 +527,7 @@ the same Parakeet result that supplies the committed text. This does not
 run another decode or attach word timings to a preview. The default is off.
 
 For an isolated speaker check, use `examples/rtc-browser-client/` with
-**Smart Turn (Rust)**. Serve that folder over HTTP(S), for example with
+**Smart Turn (Vox)**. Serve that folder over HTTP(S), for example with
 `python3 -m http.server 8000`. For an open loopback Vox, set the Vox HTTP
 base and allow the page’s origin in `VOX_CORS_ORIGINS`. For protected Vox,
 serve the example from the application and set its **Application backend
@@ -545,7 +545,7 @@ pair previews on/off on the same recorded inputs. Compare last word to first
 audible reply, not the timestamp of an early draft or the first RTP silence
 packet. Report cutoffs and wrong final transcripts separately.
 
-On cancellation, Rust WebRTC reports a conservative assistant prefix through
+On cancellation, Vox WebRTC reports a conservative assistant prefix through
 `response.spoken_text.resolved`. It counts PCM accepted by the paced RTC
 sender before clear, not audio queued for synthesis or confirmed playback at
 the listener's speakers. It can reuse the loaded Parakeet for one bounded
@@ -585,7 +585,7 @@ for fmt in ("mp3", "wav", "pcm"):
     with client.audio.speech.with_streaming_response.create(
         model="kokoro-tts:v1.0",
         voice="af_heart",
-        input="This is an isolated Rust Vox test.",
+        input="This is an isolated Vox test.",
         response_format=fmt,
     ) as response:
         response.stream_to_file(f"speech.{fmt}")

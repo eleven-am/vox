@@ -46,7 +46,7 @@ jobs:
               - '.github/workflows/rust.yml'
             page:
               - 'examples/rtc-browser-client/**'
-              - 'examples/*rust_mic_*.py'
+              - 'examples/*mic_*.py'
               - 'proto/python/**'
               - 'experiments/speech-cuda/vox-compare/**'
               - 'proto/vox.proto'

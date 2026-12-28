@@ -3,7 +3,7 @@
 These are model experiments, not the Vox server. The first Kokoro-only probe
 stays on `codex/kokoro-cuda-probe`; production Kokoro is owned by
 [`vox-tts`](../../rust/vox-tts/README.md). For the integrated server, including
-the bundled and speech-context targets, see the [Rust Vox build guide](../../docs/rust-audio-api.md#build-and-image-selection).
+the bundled and speech-context targets, see the [Vox build guide](../../docs/audio-api.md#build-and-image-selection).
 
 The probe image runs either model alone in Rust with Sherpa-ONNX 2.0.3 and ONNX Runtime 1.28.2. It contains no model weights, Python, PyTorch, or Vox dependencies. GitHub CI builds it; only a `speech-cuda-probes-vX.Y.Z` tag publishes the standalone GHCR package.
 
@@ -16,7 +16,7 @@ The probe reports model load, first inference, and the median of ten warm runs b
 
 ## Integrated Vox tests
 
-The [Rust Vox workflow](../../.github/workflows/rust.yml) builds `live-grpc-test`
+The [Vox workflow](../../.github/workflows/rust.yml) builds `live-grpc-test`
 once per replay run. The [Python/Rust replay client](vox-compare/README.md) layers
 onto that tested image; it does not rebuild the server separately. Both are built
 only on a manual run that selects them. A manual run with no inputs runs the core
