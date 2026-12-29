@@ -237,12 +237,17 @@ fn long_dash_runs_become_a_single_safe_arrow() {
 }
 
 #[test]
-fn line_budget_counts_escaped_scalars() {
-    let prefix = "A".repeat(37);
-    let utterance = segment(vec![word(&prefix, 0, 100), word("&", 100, 200)]);
+fn line_budget_counts_displayed_scalars_before_entity_escaping() {
+    let prefix = "é".repeat(38);
+    let utterance = segment(vec![
+        word(&prefix, 0, 100),
+        word("&<>", 100, 200),
+        word("Next", 200, 300),
+    ]);
     assert_eq!(
         render(&[utterance]).unwrap(),
-        format!("WEBVTT\n\n00:00:00.000 --> 00:00:00.200\n{prefix}\n&amp;\n\n")
+        format!("WEBVTT\n\n00:00:00.000 --> 00:00:00.300\n{prefix} &amp;&lt;&gt;\nNext\n\n"),
+        "38 accents, a space and three displayed punctuation marks fill line one"
     );
 }
 

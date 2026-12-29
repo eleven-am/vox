@@ -33,16 +33,15 @@ pub(crate) struct Recognition {
 }
 
 impl Recognition {
-    /// Drops the token durations unless every token ends inside the window.
+    /// Clips each token to the window and discards durations only when their count is wrong.
     fn validate_token_durations(&mut self, samples: usize) {
-        if self.durations.len() != self.offsets.len()
-            || self
-                .offsets
-                .iter()
-                .zip(&self.durations)
-                .any(|(start, duration)| u64::from(*start) + u64::from(*duration) > samples as u64)
-        {
+        if self.durations.len() != self.offsets.len() {
             self.durations.clear();
+            return;
+        }
+        let end = u32::try_from(samples).unwrap_or(u32::MAX);
+        for (&start, duration) in self.offsets.iter().zip(&mut self.durations) {
+            *duration = (*duration).min(end.saturating_sub(start));
         }
     }
 }

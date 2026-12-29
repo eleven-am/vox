@@ -56,7 +56,7 @@ pub(super) fn render_transcript(segments: &[TranscriptSegment]) -> Result<String
     Ok(output)
 }
 
-/// Normalizes whitespace and timing arrows before measuring escaped cue text.
+/// Normalizes whitespace and timing arrows before measuring displayed cue text.
 fn cue_text(input: &str) -> String {
     let mut text = String::new();
     for token in input.split_whitespace() {
@@ -64,19 +64,26 @@ fn cue_text(input: &str) -> String {
             text.push(' ');
         }
         for ch in token.chars() {
-            match ch {
-                '&' => text.push_str("&amp;"),
-                '<' => text.push_str("&lt;"),
-                '>' if text.ends_with("--") => {
-                    text.truncate(text.trim_end_matches('-').len());
-                    text.push_str("->");
-                }
-                '>' => text.push_str("&gt;"),
-                _ => text.push(ch),
+            if ch == '>' && text.ends_with("--") {
+                text.truncate(text.trim_end_matches('-').len());
+                text.push('-');
             }
+            text.push(ch);
         }
     }
     text
+}
+
+/// Escapes WebVTT markup at output so each entity occupies one displayed scalar.
+fn write_cue_text(output: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '&' => output.push_str("&amp;"),
+            '<' => output.push_str("&lt;"),
+            '>' if !output.ends_with('-') => output.push_str("&gt;"),
+            _ => output.push(ch),
+        }
+    }
 }
 
 struct Cue {
@@ -133,14 +140,10 @@ impl Cue {
                 "WebVTT requires a positive cue duration",
             ));
         }
-        writeln!(
-            output,
-            "{} --> {}\n{}\n",
-            timestamp(start),
-            timestamp(end),
-            self.text
-        )
-        .expect("writing to a String cannot fail");
+        writeln!(output, "{} --> {}", timestamp(start), timestamp(end))
+            .expect("writing to a String cannot fail");
+        write_cue_text(output, &self.text);
+        output.push_str("\n\n");
         Ok(())
     }
 }

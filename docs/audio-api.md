@@ -345,7 +345,8 @@ Cues have no identifiers and always use `HH:MM:SS.mmm` timestamps. The header
 is the entire response for an empty transcript. Vox collapses blank lines in
 cue text and turns any run of two or more hyphens before `>` into a single
 `->` arrow. Other `>` characters, `<` and `&` are escaped as `&gt;`, `&lt;`
-and `&amp;` before Vox counts characters for line wrapping.
+and `&amp;` after line wrapping. Each escaped character counts as one displayed
+Unicode scalar value toward the 42-character line limit.
 
 Vox uses both segment and word timings for WebVTT regardless of
 `timestamp_granularities[]`. Vox wraps whole words across recognition window boundaries into

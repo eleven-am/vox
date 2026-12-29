@@ -7,15 +7,35 @@ use crate::{
 };
 
 #[test]
-fn invalid_optional_token_duration_preserves_the_transcript() {
+fn an_overrunning_token_is_clipped_without_losing_other_durations() {
+    let mut result = Recognition {
+        text: "hello world".into(),
+        tokens: vec!["hello".into(), " world".into()],
+        offsets: vec![0, 320],
+        durations: vec![240, 640],
+    };
+    result.validate_token_durations(800);
+    assert_eq!(
+        result.durations,
+        [240, 480],
+        "offsets [0, 320], durations [240, 640], window 800"
+    );
+}
+
+#[test]
+fn a_mismatched_duration_count_preserves_the_transcript_without_word_ends() {
     let mut result = Recognition {
         text: "hello".into(),
         tokens: vec!["hello".into()],
         offsets: vec![320],
-        durations: vec![640],
+        durations: vec![240, 240],
     };
     result.validate_token_durations(800);
-    assert!(result.durations.is_empty());
+    assert_eq!(
+        result.durations,
+        Vec::<u32>::new(),
+        "two durations for one token"
+    );
     assert!(valid_result(&result, 800));
     assert_eq!(result.text, "hello");
 }
