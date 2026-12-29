@@ -4,9 +4,11 @@
 
 use serde::Serialize;
 
+pub(crate) mod encoder;
 mod error;
 mod generation;
 mod metadata;
+pub(crate) mod pcm;
 mod recognition;
 /// Segment and word timings.
 pub(crate) mod timestamps;

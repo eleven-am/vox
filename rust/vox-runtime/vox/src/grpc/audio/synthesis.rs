@@ -1,9 +1,12 @@
 //! The gRPC `SynthesisService`: streamed speech synthesis and the saved
 //! voices it can speak with.
 
+mod encoded;
+
+use encoded::encoded_stream;
 use std::{pin::Pin, sync::Arc};
 
-use tokio_stream::Stream;
+use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status};
 use vox_tts::Event;
 
@@ -16,7 +19,8 @@ use crate::{
             synthesis_service_server::{SynthesisService, SynthesisServiceServer},
         },
     },
-    speech, voices, Vox,
+    speech::{self, encoder::Codec, pcm},
+    voices, Vox,
 };
 
 const VOICE_ENVELOPE_BYTES: usize = 64 * 1024;
@@ -57,50 +61,13 @@ impl Synthesis {
 
 #[tonic::async_trait]
 impl SynthesisService for Synthesis {
-    type SynthesizeStream = Pin<Box<dyn Stream<Item = Result<wire::AudioChunk, Status>> + Send>>;
+    type SynthesizeStream = AudioStream;
 
     async fn synthesize(
         &self,
         request: Request<wire::SynthesizeRequest>,
     ) -> Result<Response<Self::SynthesizeStream>, Status> {
-        let request = request.into_inner();
-        let generation = crate::synthesis::generation_params(struct_json_map(
-            request.params.unwrap_or_default(),
-        ))
-        .map_err(|error| speech_status(speech::Error::from(error)))?;
-        let mut synthesis = self
-            .vox
-            .generate_speech(speech::SpeechRequest {
-                input: request.input,
-                model: request.model,
-                voice: request.voice,
-                speed: speech::synthesis_speed(request.speed),
-                language: request.language,
-                generation,
-            })
-            .await
-            .map_err(speech_status)?;
-        let stream = async_stream::try_stream! {
-            let mut last = None;
-            loop {
-                match synthesis.next_event().await.map_err(speech::Error::from).map_err(speech_status)? {
-                    Some(Event::Audio(audio)) => {
-                        if let Some(previous) = last.replace(raw_chunk(audio)) {
-                            yield previous;
-                        }
-                    }
-                    Some(Event::SpanStarted { .. } | Event::SpanSized { .. }) => {}
-                    Some(Event::Completed { .. }) => {
-                        let mut final_chunk = last.take().ok_or_else(|| Status::internal("No synthesized audio"))?;
-                        final_chunk.is_final = true;
-                        yield final_chunk;
-                        break;
-                    }
-                    None => Err(Status::internal("Synthesis ended without completion"))?,
-                }
-            }
-        };
-        Ok(Response::new(Box::pin(stream)))
+        synthesize(request, |input| self.vox.generate_speech(input)).await
     }
 
     async fn list_voices(
@@ -149,6 +116,84 @@ impl SynthesisService for Synthesis {
     }
 }
 
+type AudioStream = Pin<Box<dyn Stream<Item = Result<wire::AudioChunk, Status>> + Send>>;
+
+async fn synthesize<F>(
+    request: Request<wire::SynthesizeRequest>,
+    generate: impl FnOnce(speech::SpeechRequest) -> F,
+) -> Result<Response<AudioStream>, Status>
+where
+    F: std::future::Future<Output = Result<vox_tts::Synthesis, speech::Error>>,
+{
+    let request = request.into_inner();
+    let format = wire::SpeechFormat::try_from(request.format)
+        .map_err(|_| Status::invalid_argument("Unknown speech format"))?;
+    let generation =
+        crate::synthesis::generation_params(struct_json_map(request.params.unwrap_or_default()))
+            .map_err(|error| speech_status(speech::Error::from(error)))?;
+    let synthesis = generate(speech::SpeechRequest {
+        input: request.input,
+        model: request.model,
+        voice: request.voice,
+        speed: speech::synthesis_speed(request.speed),
+        language: request.language,
+        generation,
+    })
+    .await
+    .map_err(speech_status)?;
+    let codec = match format {
+        wire::SpeechFormat::Pcm => return Ok(Response::new(finalize(raw_chunks(synthesis)))),
+        wire::SpeechFormat::Mp3 => Codec::Mp3,
+        wire::SpeechFormat::Opus => Codec::OggOpus,
+    };
+    let pcm = pcm::packets(synthesis);
+    let packets = codec.encode(pcm).map_err(speech_status)?;
+    let chunks = packets.map(move |packet| {
+        packet.map_err(speech_status).map(|bytes| wire::AudioChunk {
+            audio: bytes.to_vec(),
+            sample_rate: codec.sample_rate() as i32,
+            is_final: false,
+            format: format as i32,
+        })
+    });
+    Ok(Response::new(encoded_stream(chunks)))
+}
+
+/// Hold back one chunk to mark only the last successful chunk `is_final`.
+/// An upstream error ends the stream without a final chunk. An empty stream
+/// fails with `INTERNAL`.
+fn finalize(
+    chunks: impl Stream<Item = Result<wire::AudioChunk, Status>> + Send + 'static,
+) -> AudioStream {
+    Box::pin(async_stream::try_stream! {
+        tokio::pin!(chunks);
+        let mut last = None;
+        while let Some(chunk) = chunks.next().await {
+            if let Some(previous) = last.replace(chunk?) {
+                yield previous;
+            }
+        }
+        let mut final_chunk = last.ok_or_else(|| Status::internal("No synthesized audio"))?;
+        final_chunk.is_final = true;
+        yield final_chunk;
+    })
+}
+
+fn raw_chunks(
+    mut synthesis: vox_tts::Synthesis,
+) -> impl Stream<Item = Result<wire::AudioChunk, Status>> {
+    async_stream::try_stream! {
+        loop {
+            match synthesis.next_event().await.map_err(speech::Error::from).map_err(speech_status)? {
+                Some(Event::Audio(audio)) => yield raw_chunk(audio),
+                Some(Event::SpanStarted { .. } | Event::SpanSized { .. }) => {}
+                Some(Event::Completed { .. }) => break,
+                None => Err(Status::internal("Synthesis ended without completion"))?,
+            }
+        }
+    }
+}
+
 fn raw_chunk(audio: vox_tts::Pcm) -> wire::AudioChunk {
     wire::AudioChunk {
         audio: audio
@@ -158,6 +203,7 @@ fn raw_chunk(audio: vox_tts::Pcm) -> wire::AudioChunk {
             .collect(),
         sample_rate: audio.sample_rate as i32,
         is_final: false,
+        format: wire::SpeechFormat::Pcm as i32,
     }
 }
 
@@ -188,6 +234,9 @@ fn voice_info(voice: voices::Metadata, include_model: bool) -> wire::VoiceInfo {
         is_cloned: voice.is_cloned,
     }
 }
+
+#[cfg(test)]
+mod stream_tests;
 
 #[cfg(test)]
 mod tests {

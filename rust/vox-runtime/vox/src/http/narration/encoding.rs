@@ -10,7 +10,7 @@ use super::{
     protocol::{emit, Frame},
     OUTPUT_RATE, OUTPUT_TIMEOUT,
 };
-use crate::{http::output, speech::Error};
+use crate::speech::{encoder::Codec, pcm::pcm16_bytes, Error};
 
 const OPUS_FRAME_SAMPLES: usize = OUTPUT_RATE as usize / 50;
 
@@ -32,9 +32,9 @@ impl Audio {
         frames: &mpsc::Sender<Frame>,
     ) -> Result<(), Error> {
         match self {
-            Self::Pcm => emit(frames, Frame::Audio(output::pcm16_bytes(pcm))).await,
+            Self::Pcm => emit(frames, Frame::Audio(pcm16_bytes(pcm))).await,
             Self::Mp3(packets) => packets
-                .send(output::pcm16_bytes(pcm))
+                .send(pcm16_bytes(pcm))
                 .await
                 .map_err(|_| Error::Unavailable),
             Self::Opus(opus) => {
@@ -99,7 +99,8 @@ pub(super) async fn stream_mp3(
     frames: &mpsc::Sender<Frame>,
     pcm: mpsc::Receiver<Bytes>,
 ) -> Result<(), Error> {
-    let packets = output::encode_mp3(ReceiverStream::new(pcm).map(Ok::<_, io::Error>))
+    let packets = Codec::Mp3
+        .encode(ReceiverStream::new(pcm).map(Ok::<_, io::Error>))
         .map_err(|_| Error::Unavailable)?;
     tokio::pin!(packets);
     while let Some(packet) = timeout(OUTPUT_TIMEOUT, packets.next())

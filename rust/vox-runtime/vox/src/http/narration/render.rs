@@ -10,7 +10,10 @@ use super::{
     protocol::{emit, Event, Format, Frame},
     OUTPUT_RATE, OUTPUT_TIMEOUT,
 };
-use crate::{http::output, speech::Error, synthesis::NarrationVoice};
+use crate::{
+    speech::{pcm::pcm16_samples, Error},
+    synthesis::NarrationVoice,
+};
 
 /// The text to narrate with its voice, encoding and chunk length.
 pub(super) struct Narration<'a> {
@@ -101,7 +104,7 @@ impl Narration<'_> {
                             .await?;
                         }
                         let samples = pcm.samples.len() as u64;
-                        let pcm = output::pcm16_samples(pcm.samples)?;
+                        let pcm = pcm16_samples(pcm.samples)?;
                         audio.write(pcm, frames).await?;
                         chunk_samples += samples;
                         total_samples += samples;
