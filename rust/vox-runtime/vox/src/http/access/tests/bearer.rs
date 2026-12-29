@@ -40,6 +40,13 @@ async fn bearer_grants_only_its_scopes_outside_the_proxy_network() {
         let (status, _) = send(&isis.access, method, path, &[(AUTH, isis.bearer(&[]))]).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{scope}");
     }
+    let token = isis
+        .issuer
+        .sign(TYPE_ACCESS_TOKEN, oauth_claims(&isis))
+        .unwrap();
+    let headers = [(AUTH, format!("Bearer {token}"))];
+    let (status, _) = send(&isis.access, Method::POST, "/v1/rtc/sessions", &headers).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -109,6 +116,18 @@ async fn assertion_alone_identifies_the_caller_even_with_another_bearer() {
 
 #[tokio::test]
 async fn bearer_cannot_rescue_a_refused_assertion() {
+    let isis = FakeIsis::trusting(vec!["10.244.0.0/24".parse().unwrap()]).await;
+    let caller = FakeIsis::service_caller("gateway", &["vox:speak"]);
+    let headers = [
+        (ASSERTION, isis.bound(&caller, "POST", SPEECH)),
+        (AUTH, isis.bearer(&["vox:speak"])),
+    ];
+    let (status, _) = send(&isis.access, Method::POST, SPEECH, &headers).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn bearer_cannot_override_invalid_or_underscoped_assertions_from_a_trusted_peer() {
     let isis = FakeIsis::new().await;
     let caller = FakeIsis::service_caller("gateway", &["vox:transcribe"]);
     for (assertion, expected) in [
@@ -160,7 +179,7 @@ async fn issuer_access_tokens_without_a_credential_claim_work_outside_the_gatewa
         SPEECH,
         post(|Extension(p): Extension<Principal>| async move { p.caller.subject }),
     );
-    let peer: SocketAddr = "192.0.2.1:1234".parse().unwrap();
+    let peer: SocketAddr = super::DIRECT_PEER.parse().unwrap();
     let request = Request::post(SPEECH)
         .extension(ConnectInfo(peer))
         .header(AUTH, format!("Bearer {token}"))
@@ -175,9 +194,6 @@ async fn issuer_access_tokens_without_a_credential_claim_work_outside_the_gatewa
         to_bytes(response.into_body(), 64).await.unwrap(),
         "svc_voice"
     );
-    let headers = [(AUTH, format!("Bearer {token}"))];
-    let (status, _) = send(&isis.access, Method::POST, "/v1/rtc/sessions", &headers).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
