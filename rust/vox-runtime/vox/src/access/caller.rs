@@ -19,7 +19,7 @@ const OPEN_SUBJECT: &str = "anonymous";
 pub enum Refusal {
     /// The credential is missing, expired or invalid.
     Unauthenticated,
-    /// The connection did not come from a trusted proxy.
+    /// An assertion arrived from a peer outside the trusted proxies.
     UntrustedSource,
     /// An interactive ISIS session is not permitted to call Vox.
     InteractiveSession,
@@ -105,8 +105,11 @@ impl<B> From<String> for AdmissionResponse<B> {
     }
 }
 
+/// Must match the private assertion header of the ISIS SDK gate profile.
 const ASSERTION: &str = "x-isis-assertion";
 
+/// Require exactly one Bearer header before SDK verification. The resource
+/// role also accepts DPoP and otherwise reads only the first header.
 async fn verify_bearer<B>(
     resource: &Resource,
     request: Request<B>,
@@ -119,6 +122,7 @@ async fn verify_bearer<B>(
         .and_then(|line| line.trim().split_once(' '))
         .map(|(scheme, _)| scheme);
     if values.next().is_some() || !scheme.is_some_and(|s| s.eq_ignore_ascii_case("Bearer")) {
+        tracing::info!("Missing or ambiguous ISIS Bearer credential");
         return Err(Refusal::Unauthenticated);
     }
     let caller = resource.verify(&parts).await.map_err(|error| {

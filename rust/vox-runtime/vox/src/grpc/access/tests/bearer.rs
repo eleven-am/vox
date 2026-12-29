@@ -4,6 +4,10 @@ use super::*;
 
 async fn outcome(access: &Access, bearer: &str, assertion: Option<String>) -> String {
     let mut request = call(SPEAK, assertion);
+    request.extensions_mut().insert(TcpConnectInfo {
+        local_addr: None,
+        remote_addr: Some("192.0.2.1:1234".parse().unwrap()),
+    });
     request
         .headers_mut()
         .insert("authorization", bearer.parse().unwrap());
@@ -26,6 +30,8 @@ async fn bearer_metadata_maps_admission_and_refusals() {
         outcome(&isis.access, &isis.bearer(&["vox:admin"]), None).await,
         "7"
     );
+    let session = isis.session_bearer(&["vox:speak"]);
+    assert_eq!(outcome(&isis.access, &session, None).await, "7");
     assert_eq!(outcome(&isis.access, "Bearer invalid", None).await, "16");
     assert_eq!(outcome(&isis.unloaded(), &token, None).await, "14");
 }

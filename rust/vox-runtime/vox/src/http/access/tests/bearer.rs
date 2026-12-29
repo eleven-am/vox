@@ -1,15 +1,16 @@
 //! Direct service credentials and the gateway's precedence over them.
 
 use std::{
+    net::SocketAddr,
     sync::Arc,
     time::{Duration, SystemTime},
 };
 
 use axum::{
     body::{to_bytes, Body},
-    extract::Extension,
+    extract::{ConnectInfo, Extension},
     http::{Method, Request, StatusCode},
-    routing::get,
+    routing::{get, post},
     Router,
 };
 use isis_sdk::{testing::TYPE_ACCESS_TOKEN, IssuerOptions};
@@ -50,15 +51,8 @@ async fn bearer_requires_a_valid_signed_access_token_for_vox() {
         .issuer
         .access_token_for("https://elsewhere.test", &caller, None)
         .unwrap();
-    let mut claims = isis
-        .issuer
-        .standard_claims(AUDIENCE, Duration::from_secs(300));
-    claims.extend([
-        ("iss".into(), "https://elsewhere.test".into()),
-        ("sub".into(), caller.subject.clone().into()),
-        ("subject_type".into(), "service".into()),
-        ("scope".into(), "vox:speak".into()),
-    ]);
+    let mut claims = oauth_claims(&isis);
+    claims.insert("iss".into(), "https://elsewhere.test".into());
     let wrong_issuer = isis.issuer.sign(TYPE_ACCESS_TOKEN, claims).unwrap();
     let assertion = isis.bound(&caller, "POST", SPEECH);
     for (case, value) in [
@@ -139,4 +133,78 @@ async fn direct_requests_require_exactly_one_bearer() {
         let (status, _) = send(&isis.access, Method::POST, SPEECH, &headers).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
+}
+
+fn oauth_claims(isis: &FakeIsis) -> serde_json::Map<String, serde_json::Value> {
+    let mut claims = isis
+        .issuer
+        .standard_claims(AUDIENCE, Duration::from_secs(300));
+    claims.extend([
+        ("sub".into(), "svc_voice".into()),
+        ("client_id".into(), "svc_voice".into()),
+        ("subject_type".into(), "service".into()),
+        ("scope".into(), "vox:speak".into()),
+        ("groups".into(), serde_json::json!([])),
+    ]);
+    claims
+}
+
+#[tokio::test]
+async fn issuer_access_tokens_without_a_credential_claim_work_outside_the_gateway() {
+    let isis = FakeIsis::trusting(vec!["10.244.0.0/24".parse().unwrap()]).await;
+    let token = isis
+        .issuer
+        .sign(TYPE_ACCESS_TOKEN, oauth_claims(&isis))
+        .unwrap();
+    let router = Router::new().route(
+        SPEECH,
+        post(|Extension(p): Extension<Principal>| async move { p.caller.subject }),
+    );
+    let peer: SocketAddr = "192.0.2.1:1234".parse().unwrap();
+    let request = Request::post(SPEECH)
+        .extension(ConnectInfo(peer))
+        .header(AUTH, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = guard(router, isis.access.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(response.into_body(), 64).await.unwrap(),
+        "svc_voice"
+    );
+    let headers = [(AUTH, format!("Bearer {token}"))];
+    let (status, _) = send(&isis.access, Method::POST, "/v1/rtc/sessions", &headers).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn identity_claims_and_sender_bound_access_tokens_are_not_bearers() {
+    let isis = FakeIsis::new().await;
+    for field in ["nonce", "at_hash"] {
+        let mut claims = oauth_claims(&isis);
+        claims.insert(field.to_owned(), "identity".into());
+        let token = isis.issuer.sign(TYPE_ACCESS_TOKEN, claims).unwrap();
+        let headers = [(AUTH, format!("Bearer {token}"))];
+        let (status, _) = send(&isis.access, Method::POST, SPEECH, &headers).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{field}");
+    }
+    let caller = FakeIsis::service_caller("bound", &["vox:speak"]);
+    let token = isis
+        .issuer
+        .access_token_for(AUDIENCE, &caller, Some("thumbprint"))
+        .unwrap();
+    let headers = [(AUTH, format!("Bearer {token}"))];
+    let (status, _) = send(&isis.access, Method::POST, SPEECH, &headers).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn bearer_with_an_explicit_interactive_credential_is_forbidden() {
+    let isis = FakeIsis::new().await;
+    let headers = [(AUTH, isis.session_bearer(&["vox:speak"]))];
+    let (status, _) = send(&isis.access, Method::POST, SPEECH, &headers).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }

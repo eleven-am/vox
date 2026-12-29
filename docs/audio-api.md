@@ -74,7 +74,14 @@ or the WebSocket upgrade. Vox verifies the access token type, signature,
 issuer, expiry and audience. Obtain a signed access token for
 `VOX_ISIS_AUDIENCE` (for example `https://vox.horus.maix.ovh`) even when
 dialing `vox-service.vox.svc.cluster.local:9090`. Personal keys and browser
-socket tokens still require the gateway. Both paths use the same scope table.
+socket tokens still require the gateway. Vox accepts OAuth access tokens for
+both services and users (authorization-code grants). Both paths use the same
+scope table.
+
+Direct verification uses neither introspection nor a replay store. A copied
+or revoked Bearer token remains usable until expiry, including clock leeway.
+Issue short-lived tokens and restrict direct access with network policy or
+mutual TLS.
 
 If `x-isis-assertion` is present, Vox ignores `Authorization` completely.
 Only the assertion can identify the caller or grant permissions. An invalid
