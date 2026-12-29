@@ -122,7 +122,8 @@ impl Bundle {
     /// Verifies the image bundle is complete. Unlike `serve`, the image
     /// requires every entry, including the speech-context directory and the
     /// default voice: each model and worker must exist as the right kind of
-    /// entry, and Smart Turn must load on the CPU with its digest checked.
+    /// entry. The runtime user must be able to execute each worker, and
+    /// Smart Turn must load on the CPU with its digest checked.
     /// Fails naming the first missing or invalid path.
     pub fn check(&self) -> Result<(), Box<dyn Error>> {
         let Self {
@@ -144,16 +145,24 @@ impl Bundle {
             (chatterbox_default_voice, Kind::File),
             (speech_context, Kind::Directory),
             (silero, Kind::File),
-            (Path::new(STT_WORKER), Kind::File),
-            (Path::new(KOKORO_WORKER), Kind::File),
-            (Path::new(CHATTERBOX_WORKER), Kind::File),
         ];
         for (path, kind) in required {
             check_entry(path, kind)?;
         }
+        for worker in [STT_WORKER, KOKORO_WORKER, CHATTERBOX_WORKER] {
+            check_worker(Path::new(worker))?;
+        }
         vox_stt::SmartTurn::load(smart_turn)?;
         Ok(())
     }
+}
+
+fn check_worker(path: &Path) -> Result<(), String> {
+    use rustix::fs::{accessat, Access, AtFlags, CWD};
+
+    check_entry(path, Kind::File)?;
+    accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS)
+        .map_err(|error| format!("{} is not executable: {error}", path.display()))
 }
 
 fn check_entry(path: &Path, kind: Kind) -> Result<(), String> {
