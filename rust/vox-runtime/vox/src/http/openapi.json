@@ -192,7 +192,7 @@
   },
   "components": {
     "securitySchemes": {
-      "isis": {"type": "http", "scheme": "bearer", "description": "An ISIS user key or OAuth access token, checked by the ISIS proxy in front of Vox."}
+      "isis": {"type": "http", "scheme": "bearer", "description": "Use a signed ISIS OAuth access token directly. The ISIS gateway also accepts personal keys. When a gateway assertion is present Vox ignores Authorization."}
     },
     "parameters": {
       "ModelName": {"in": "path", "name": "name", "required": true, "schema": {"type": "string"}},

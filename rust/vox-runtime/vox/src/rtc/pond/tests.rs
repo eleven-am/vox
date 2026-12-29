@@ -222,3 +222,22 @@ async fn a_loopback_browser_cannot_use_an_untrusted_host() {
         client.close(None).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn bearer_can_upgrade_control_only_with_converse_and_an_allowed_origin() {
+    let isis = FakeIsis::new().await;
+    let url = control_socket(isis.access.clone()).await;
+    let direct = |scope, origin| {
+        let mut request = upgrade(&url, Some("vox.v1"), origin);
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            isis.bearer(&[scope]).parse().unwrap(),
+        );
+        request
+    };
+    refused(direct("vox:speak", None), StatusCode::FORBIDDEN).await;
+    refused(direct("vox:converse", Some("null")), StatusCode::FORBIDDEN).await;
+    let (mut client, response) = connect_async(direct("vox:converse", None)).await.unwrap();
+    assert_eq!(response.headers()[header::SEC_WEBSOCKET_PROTOCOL], "vox.v1");
+    client.close(None).await.unwrap();
+}

@@ -1,3 +1,4 @@
+mod bearer;
 mod credentials;
 
 use std::{

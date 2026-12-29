@@ -1,10 +1,11 @@
-//! Configuring and building the ISIS gate.
+//! Configuring and building ISIS verifiers.
 
 use std::{fmt, sync::Arc};
 
 use axum::http::Uri;
 use isis_sdk::{
     canonical_origin, tower::GateLayer, Error, IpPrefix, Issuer, IssuerMetadata, IssuerOptions,
+    ResourceConfig,
 };
 
 use super::{Access, Mode};
@@ -25,10 +26,10 @@ pub struct Settings {
 #[derive(Clone, Debug)]
 pub struct Admission {
     /// The public origin Vox is registered under at ISIS, which every
-    /// assertion names as its audience.
+    /// assertion and direct access token must name as audience.
     pub audience: String,
-    /// The networks the proxy in front of Vox connects from; empty accepts
-    /// any peer.
+    /// Allowed assertion peers. Empty trusts any peer. Direct Bearer
+    /// authentication is independent of these networks.
     pub trusted_proxies: Vec<IpPrefix>,
 }
 
@@ -102,8 +103,7 @@ impl Access {
     }
 
     /// Access that requires an identity from `issuer` addressed to
-    /// `admission.audience`, from peers inside `admission.trusted_proxies`
-    /// when any are given.
+    /// `admission.audience`, with proxy restrictions on assertions only.
     pub fn with_issuer(issuer: Issuer, admission: &Admission) -> Result<Self, SettingsError> {
         let audience = &admission.audience;
         let is_http_origin = audience.parse::<Uri>().is_ok_and(|uri| {
@@ -118,6 +118,9 @@ impl Access {
                 "expected the public origin exactly as registered".into(),
             ));
         }
+        let resource = issuer
+            .resource(ResourceConfig::new(audience).audience(audience))
+            .map_err(|error| SettingsError::Audience(error.to_string()))?;
         let mut gate = issuer
             .gate(audience)
             .map_err(|error| SettingsError::Audience(error.to_string()))?;
@@ -129,6 +132,7 @@ impl Access {
         Ok(Self::new(Mode::Isis {
             issuer,
             gate: GateLayer::new(gate),
+            resource: Box::new(resource),
             audience: audience.clone(),
         }))
     }

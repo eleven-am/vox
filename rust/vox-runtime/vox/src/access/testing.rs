@@ -143,6 +143,16 @@ impl FakeIsis {
         caller
     }
 
+    /// A signed service access token in an Authorization header.
+    pub(crate) fn bearer(&self, scopes: &[&str]) -> String {
+        let caller = Self::service_caller("direct", scopes);
+        let token = self
+            .issuer
+            .access_token_for(AUDIENCE, &caller, None)
+            .unwrap();
+        format!("Bearer {token}")
+    }
+
     /// An assertion for `caller` bound to this method and path.
     pub(crate) fn bound(&self, caller: &Caller, method: &str, path: &str) -> String {
         self.issuer

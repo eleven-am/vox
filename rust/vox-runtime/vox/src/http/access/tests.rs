@@ -1,5 +1,6 @@
 //! Route dispatch tests and the request fixture shared by HTTP access tests.
 
+mod bearer;
 mod capabilities;
 mod credentials;
 mod websocket;
