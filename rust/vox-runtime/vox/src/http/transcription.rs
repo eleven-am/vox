@@ -1,8 +1,9 @@
 //! The `/v1/audio/transcriptions` endpoint: an OpenAI-style multipart
-//! upload transcribed into JSON, text or verbose JSON.
+//! upload transcribed into JSON, text, verbose JSON or WebVTT.
 
 mod form;
 mod response;
+mod subtitles;
 mod verbose;
 
 use std::{sync::Arc, time::Duration};
@@ -67,7 +68,7 @@ pub(super) async fn transcribe(
         .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "Audio upload timed out"))??;
     let transcript = app
         .vox
-        .transcribe(upload.recording, upload.format.includes_segments())
+        .transcribe(upload.recording, upload.format.timings().segments)
         .await?;
     drop(slot);
     Ok(upload.format.respond(transcript))

@@ -3,45 +3,30 @@
 
 use std::{io, sync::Arc, time::Duration};
 
-use tokio::{task::JoinHandle, time::timeout};
-use vox_runtime::cuda::{
-    recovery::{Failure, RestartBudget},
-    Worker,
-};
+use tokio::time::timeout;
+use vox_runtime::cuda::recovery::{Failure, Submission, Unavailable};
 
 use super::{
     phonemes::pieces,
     presets::{speaker, DEFAULT, VOICES},
-    start_worker, Kokoro, KokoroConfig, KokoroPiece, KOKORO_MODEL, MAX_PCM_SAMPLES, SAMPLE_RATE,
+    start_worker, Kokoro, KokoroPiece, KOKORO_MODEL, MAX_PCM_SAMPLES, SAMPLE_RATE,
 };
 use crate::{Capabilities, Error, Pcm, Request, Result, Synthesizer};
 
 const SYNTHESIS_DEADLINE: Duration = Duration::from_secs(10);
 
-/// The resident worker, its restart budget and any restart in progress.
-pub(super) struct KokoroWorker {
-    config: KokoroConfig,
-    process: Option<Worker>,
-    recovery: RestartBudget,
-    restart: Option<JoinHandle<Result<Worker>>>,
-}
-
-impl KokoroWorker {
-    pub(super) fn new(config: KokoroConfig, process: Worker) -> Self {
-        Self {
-            config,
-            process: Some(process),
-            recovery: RestartBudget::default(),
-            restart: None,
+fn unavailable(error: Unavailable) -> Error {
+    match error {
+        Unavailable::Restarting => {
+            Error::WorkerInterrupted("Kokoro is restarting; retry after recovery".into())
         }
-    }
-}
-
-impl Drop for KokoroWorker {
-    fn drop(&mut self) {
-        if let Some(restart) = self.restart.take() {
-            restart.abort();
+        Unavailable::Startup(reason) => {
+            Error::WorkerUnavailable(format!("Kokoro could not restart: {reason}"))
         }
+        Unavailable::Stopped(reason) => {
+            Error::WorkerUnavailable(format!("Kokoro restart stopped: {reason}"))
+        }
+        Unavailable::Closed => Error::Closed,
     }
 }
 
@@ -68,48 +53,27 @@ impl Synthesizer for Kokoro {
     }
 
     async fn prepare(&self, text: String, request: Arc<Request>) -> Result<Vec<Self::Prepared>> {
-        {
-            let mut state = self.worker.lock().await;
-            if let Some(restart) = state
-                .restart
-                .take_if(|restart| restart.is_finished() || *self.ready.borrow())
-            {
-                let process = restart
-                    .await
-                    .map_err(|error| {
-                        Error::WorkerUnavailable(format!("Kokoro restart stopped: {error}"))
-                    })?
-                    .map_err(|error| {
-                        Error::WorkerUnavailable(format!("Kokoro could not restart: {error}"))
-                    })?;
-                state.process = Some(process);
-            }
-            if state.restart.is_some() {
-                return Err(Error::WorkerInterrupted(
-                    "Kokoro is restarting; retry after recovery".into(),
-                ));
-            }
-            if state.process.is_none() {
-                return Err(Error::Closed);
-            }
-        }
+        let mut state = self.worker.lock().await;
+        state.serving_worker().await.map_err(unavailable)?;
+        drop(state);
         let (speaker, language) = speaker(&request)?;
         pieces(&text, speaker, language, request.speed).await
     }
 
     async fn synthesize(&self, chunk: Self::Prepared) -> Result<Pcm> {
+        self.render_piece(Submission::new(chunk)).await
+    }
+}
+
+impl Kokoro {
+    pub(crate) async fn render_piece(&self, submission: Submission<KokoroPiece>) -> Result<Pcm> {
+        let chunk = submission.input;
         let piece = SynthesisPiece::from(&chunk);
         let mut payload =
             serde_json::to_vec(&chunk).map_err(|error| Error::Model(error.to_string()))?;
         payload.push(b'\n');
         let mut state = self.worker.lock().await;
-        let Some(worker) = state.process.as_mut() else {
-            return Err(if state.restart.is_some() {
-                Error::WorkerInterrupted("Kokoro recovery is pending".into())
-            } else {
-                Error::Closed
-            });
-        };
+        let worker = state.serving_worker().await.map_err(unavailable)?;
         let output = timeout(
             SYNTHESIS_DEADLINE,
             worker.request_audio(&payload, MAX_PCM_SAMPLES),
@@ -117,7 +81,7 @@ impl Synthesizer for Kokoro {
         .await;
         let failure = match output {
             Ok(Ok(samples)) if Pcm::valid_samples(&samples, MAX_PCM_SAMPLES) => {
-                state.recovery.succeeded();
+                state.succeeded();
                 return Ok(Pcm {
                     samples: samples
                         .into_iter()
@@ -137,26 +101,18 @@ impl Synthesizer for Kokoro {
             Failure::Rejected(reason) => return Err(Error::Rejected(reason.clone())),
             Failure::Interrupted(error) | Failure::Broken(error) => error.to_string(),
         };
-        self.ready.send_replace(false);
-        let reaped = match state.process.take() {
-            Some(mut worker) => worker.stop_and_reap().await,
-            None => false,
-        };
         let reason = format!("{piece}: {error}");
-        if state.recovery.allows_restart(&failure, reaped) {
-            let config = state.config.clone();
-            let ready = self.ready.clone();
-            let presence = self.presence.clone();
-            state.restart = Some(tokio::spawn(async move {
-                let worker = start_worker(&config, &presence).await?;
-                ready.send_replace(true);
-                Ok(worker)
-            }));
+        let config = self.config.clone();
+        let presence = self.presence.clone();
+        let restarting = submission
+            .replacement
+            .start(&mut state, &failure, async move {
+                start_worker(&config, &presence).await
+            })
+            .await
+            .map_err(|cause| Error::Model(format!("{reason}; {cause}")))?;
+        if restarting {
             Err(Error::WorkerInterrupted(reason))
-        } else if !reaped {
-            Err(Error::Model(format!(
-                "{reason}; worker termination was not confirmed"
-            )))
         } else {
             Err(Error::Model(reason))
         }

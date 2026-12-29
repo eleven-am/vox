@@ -3,18 +3,16 @@
 use std::{io, sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
-use tokio::{
-    sync::{watch, Mutex},
-    task::JoinHandle,
-    time::timeout,
-};
+use tokio::{sync::Mutex, time::timeout};
 use vox_runtime::cuda::{
-    recovery::{Failure, RestartBudget},
+    recovery::{Failure, Recovery, Replacement, Submission, Unavailable},
     Worker, WorkerPresence,
 };
 
-use crate::{Config, Error, Result};
+use crate::{Config, Error, Result, MAX_WINDOW_SAMPLES, SAMPLE_RATE};
 
+/// One Parakeet timing step, in 16 kHz samples.
+pub(crate) const PARAKEET_STEP: u64 = SAMPLE_RATE as u64 * 80 / 1000;
 const DECODE_DEADLINE: Duration = Duration::from_secs(20);
 
 /// Parakeet's transcript of one window, with token offsets and durations in
@@ -33,16 +31,16 @@ pub(crate) struct Recognition {
 }
 
 impl Recognition {
-    /// Drops the token durations unless every token ends inside the window.
-    fn validate_token_durations(&mut self, samples: usize) {
-        if self.durations.len() != self.offsets.len()
-            || self
-                .offsets
-                .iter()
-                .zip(&self.durations)
-                .any(|(start, duration)| u64::from(*start) + u64::from(*duration) > samples as u64)
-        {
+    /// Clips each token to the window and discards durations only when their count is wrong.
+    fn clip_token_durations(&mut self, samples: usize) {
+        if self.durations.len() != self.offsets.len() {
             self.durations.clear();
+            return;
+        }
+        const { assert!(MAX_WINDOW_SAMPLES <= u32::MAX as usize) };
+        let end = u32::try_from(samples).expect("recognition window length fits in a u32");
+        for (&start, duration) in self.offsets.iter().zip(&mut self.durations) {
+            *duration = (*duration).min(end.saturating_sub(start));
         }
     }
 }
@@ -50,15 +48,13 @@ impl Recognition {
 /// The resident Parakeet worker, restarted once after an interruption.
 pub(crate) struct CudaWorker {
     connection: Arc<Mutex<Connection>>,
-    ready: watch::Sender<bool>,
+    ready: DecoderReadiness,
     presence: WorkerPresence,
 }
 
 struct Connection {
     config: Config,
-    worker: Option<Worker>,
-    restart: Option<JoinHandle<Result<Worker>>>,
-    recovery: RestartBudget,
+    recovery: Recovery,
     presence: WorkerPresence,
 }
 
@@ -67,22 +63,21 @@ impl CudaWorker {
     pub async fn start(config: &Config) -> Result<Self> {
         let presence = WorkerPresence::default();
         let worker = start_worker(config, &presence).await?;
+        let (recovery, ready) = Recovery::running(worker);
         Ok(Self {
             connection: Arc::new(Mutex::new(Connection {
                 config: config.clone(),
-                worker: Some(worker),
-                restart: None,
-                recovery: RestartBudget::default(),
+                recovery,
                 presence: presence.clone(),
             })),
-            ready: watch::channel(true).0,
+            ready,
             presence,
         })
     }
 
     /// A view of whether the worker is ready, false while it restarts.
     pub fn readiness(&self) -> DecoderReadiness {
-        DecoderReadiness(self.ready.subscribe())
+        self.ready.clone()
     }
 
     /// The worker process's residency report.
@@ -94,40 +89,24 @@ impl CudaWorker {
     /// it was interrupted.
     pub fn recognize(
         &self,
-        audio: Arc<Vec<f32>>,
+        submission: Submission<Arc<Vec<f32>>>,
     ) -> impl std::future::Future<Output = Result<Recognition>> + Send + 'static {
         let connection = Arc::clone(&self.connection);
-        let ready = self.ready.clone();
         async move {
+            let audio = submission.input;
             let samples = audio.len();
             let mut payload = Vec::with_capacity(4 + samples * 4);
             payload.extend((samples as u32).to_le_bytes());
             payload.extend(audio.iter().copied().flat_map(f32::to_le_bytes));
             let mut state = connection.lock().await;
-            state.recognize(&payload, samples, &ready).await
+            state
+                .recognize(&payload, samples, submission.replacement)
+                .await
         }
     }
 }
 
-/// Whether the Parakeet worker is ready to decode.
-#[derive(Clone)]
-pub(crate) struct DecoderReadiness(watch::Receiver<bool>);
-
-impl DecoderReadiness {
-    /// Whether the worker is ready now.
-    pub fn is_ready(&self) -> bool {
-        *self.0.borrow()
-    }
-
-    /// Waits until the worker is ready; fails if it never will be.
-    pub async fn wait_until_ready(mut self) -> Result<()> {
-        self.0
-            .wait_for(|ready| *ready)
-            .await
-            .map_err(|_| Error::Closed)?;
-        Ok(())
-    }
-}
+pub(crate) use vox_runtime::cuda::recovery::Readiness as DecoderReadiness;
 
 async fn start_worker(config: &Config, presence: &WorkerPresence) -> Result<Worker> {
     Worker::start_tracked(
@@ -148,30 +127,25 @@ impl Connection {
         &mut self,
         payload: &[u8],
         samples: usize,
-        ready: &watch::Sender<bool>,
+        replacement: Replacement,
     ) -> Result<Recognition> {
-        if self
-            .restart
-            .as_ref()
-            .is_some_and(|restart| restart.is_finished() || *ready.borrow())
-        {
-            let restart = self.restart.take().unwrap();
-            self.worker = Some(
-                restart
-                    .await
-                    .map_err(|error| Error::Model(error.to_string()))??,
-            );
-        }
-        if self.restart.is_some() {
-            return Err(Error::WorkerInterrupted("Parakeet is recovering".into()));
-        }
-        let Some(worker) = self.worker.as_mut() else {
-            return Err(Error::Closed);
-        };
+        let worker = self
+            .recovery
+            .serving_worker()
+            .await
+            .map_err(|error| match error {
+                Unavailable::Restarting => {
+                    Error::WorkerInterrupted("Parakeet is recovering".into())
+                }
+                Unavailable::Startup(reason) => Error::Model(reason),
+                Unavailable::Stopped(reason) => {
+                    Error::Model(format!("Parakeet restart stopped: {reason}"))
+                }
+                Unavailable::Closed => Error::Closed,
+            })?;
         let failure = match timeout(DECODE_DEADLINE, worker.request::<Recognition>(payload)).await {
             Ok(Ok(result)) if valid_result(&result, samples) => {
                 self.recovery.succeeded();
-                ready.send_replace(true);
                 return Ok(result);
             }
             Ok(Ok(_)) => Failure::Broken(io::Error::other(
@@ -187,33 +161,18 @@ impl Connection {
             Failure::Rejected(reason) => return Err(Error::Rejected(reason.clone())),
             Failure::Interrupted(error) | Failure::Broken(error) => error.to_string(),
         };
-        ready.send_replace(false);
-        let reaped = worker.stop_and_reap().await;
-        self.worker.take();
-        if self.recovery.allows_restart(&failure, reaped) {
-            let config = self.config.clone();
-            let ready = ready.clone();
-            let presence = self.presence.clone();
-            self.restart = Some(tokio::spawn(async move {
-                let worker = start_worker(&config, &presence).await?;
-                ready.send_replace(true);
-                Ok(worker)
-            }));
-            return Err(Error::WorkerInterrupted(error));
-        }
-        if !reaped {
-            return Err(Error::Model(format!(
-                "{error}; Parakeet worker termination was not confirmed"
-            )));
-        }
-        Err(Error::Model(error))
-    }
-}
-
-impl Drop for Connection {
-    fn drop(&mut self) {
-        if let Some(restart) = self.restart.take() {
-            restart.abort();
+        let config = self.config.clone();
+        let presence = self.presence.clone();
+        let restarting = replacement
+            .start(&mut self.recovery, &failure, async move {
+                start_worker(&config, &presence).await
+            })
+            .await
+            .map_err(|cause| Error::Model(format!("{error}; Parakeet {cause}")))?;
+        if restarting {
+            Err(Error::WorkerInterrupted(error))
+        } else {
+            Err(Error::Model(error))
         }
     }
 }

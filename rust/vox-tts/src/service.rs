@@ -12,12 +12,14 @@ mod validation;
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, watch, OwnedRwLockWriteGuard, RwLock, Semaphore, TryAcquireError};
+use tracing::Instrument;
 use unicode_segmentation::UnicodeSegmentation;
 use vox_runtime::{Engine, Gpu, QueueLoad};
 
 use crate::{text::valid_input, Capabilities, Error, Request, Result, Synthesizer, Usage};
 
 pub use self::stream::{Synthesis, TextInput};
+pub(crate) use pipeline::{PieceJob, Renderer};
 
 const INPUT_PACKETS: usize = 4;
 const OUTPUT_PACKETS: usize = 4;
@@ -131,10 +133,14 @@ impl<A: Synthesizer> Tts<A> {
     ///
     /// Fails with [`Error::Busy`] when the request's usage is at capacity.
     pub fn open(&self, request: Request) -> Result<(TextInput, Synthesis)> {
-        self.open_shared(Arc::new(request))
+        self.open_shared(Arc::new(request), pipeline::Direct)
     }
 
-    fn open_shared(&self, request: Arc<Request>) -> Result<(TextInput, Synthesis)> {
+    fn open_shared(
+        &self,
+        request: Arc<Request>,
+        renderer: impl pipeline::Renderer<A>,
+    ) -> Result<(TextInput, Synthesis)> {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| Error::Invalid("synthesis needs a Tokio runtime"))?;
         self.validate(&request)?;
@@ -162,29 +168,39 @@ impl<A: Synthesizer> Tts<A> {
             let _admission = admission;
             tokio::select! {
                 biased;
-                result = pipeline::synthesize(state, Arc::new(permit), request, packets, output) => result,
+                result = pipeline::synthesize(pipeline::Pipeline {state, slot: Arc::new(permit), request}, packets, output, renderer) => result,
                 _ = closed.wait_for(|closed| *closed) => Err(Error::Closed),
             }
-        });
+        }.in_current_span());
         Ok((
             TextInput::new(text, worker.abort_handle()),
             Synthesis::new(events, worker),
         ))
     }
 
-    /// Synthesizes `text` in one request of up to 1 MiB.
+    /// Renders up to 1 MiB directly. Interruptions propagate without replay.
     pub fn synthesize_text(&self, request: Request, text: String) -> Result<Synthesis> {
-        self.synthesize_shared_text(Arc::new(request), text)
+        self.inline(Arc::new(request), text, pipeline::Direct)
     }
 
-    /// Synthesizes shared-request `text` in one request of up to 1 MiB.
-    pub fn synthesize_shared_text(&self, request: Arc<Request>, text: String) -> Result<Synthesis> {
+    /// Renders a narration chunk without replay. Live listeners need a prompt
+    /// failure when a worker restart would stall playback.
+    pub fn synthesize_narration(&self, request: Arc<Request>, text: String) -> Result<Synthesis> {
+        self.inline(request, text, pipeline::Direct)
+    }
+
+    pub(crate) fn inline(
+        &self,
+        request: Arc<Request>,
+        text: String,
+        renderer: impl pipeline::Renderer<A>,
+    ) -> Result<Synthesis> {
         if text.len() > MAX_INLINE_BYTES || !text.graphemes(true).all(valid_input) {
             return Err(Error::Invalid(
                 "invalid or oversized inline text; use streaming for long inputs",
             ));
         }
-        let (input, mut output) = self.open_shared(request)?;
+        let (input, mut output) = self.open_shared(request, renderer)?;
         output.feed(input, text);
         Ok(output)
     }

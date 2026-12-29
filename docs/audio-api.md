@@ -294,11 +294,25 @@ only that model's voices.
 
 `POST /v1/audio/transcriptions` takes multipart `file` plus an optional
 `model` (defaults to `parakeet-stt:tdt-0.6b-v3`) and `response_format`
-(`json`, `text`, or `verbose_json`). The default response is `{"text":"…"}`. Use the whole
+(`json`, `text`, `verbose_json`, or `vtt`). The default response is `{"text":"…"}`. Use the whole
 recording, including M4A or MP4 with a supported audio track. Vox stages the
 compressed upload into a private, seekable temporary file; the recording
 engine decodes and stitches it in bounded windows. It does not wait for live
 turn detection.
+
+The last window of a file uses up to 15 seconds of real audio ending at EOF.
+Recording streams use the same rule within their configured window size,
+including at chunk checkpoints. Each checkpoint commits a seam before
+Vox knows whether more audio will arrive. Restoring full context there
+can increase decoding work for streams requesting more than one second
+of overlap. Vox reconciles words on the recording clock.
+
+At EOF Silero checks the last window for a trailing pause. Vox omits words
+starting in that pause and clips a stretched final word only if it ends
+more than 112 ms past the detected boundary (one Parakeet timing step plus
+one Silero frame). The recording duration stays unchanged. Without a
+detected speech boundary, Vox retains the transcript. A faint or very short
+final word after a pause of 400 ms or longer may be lost if Silero misses it.
 
 Set `VOX_MAX_UPLOAD_BYTES` for the file-size limit (default 512 MiB; maximum
 16 GiB). There are two concurrent upload/transcription slots and a five-minute
@@ -328,8 +342,34 @@ No extra inference runs for timestamps. As in Python's Parakeet adapter,
 recording requests accept finite `temperature` values without changing the
 decode. gRPC accepts an optional `format_hint` for the supported file containers;
 an empty hint and HTTP uploads use automatic detection. Prompts, diarization,
-subtitle formats, and SSE transcription are not supported.
-`stream=false` is the HTTP default.
+and SSE transcription are not supported. `stream=false` is the HTTP default.
+
+Use `response_format=vtt` for WebVTT subtitles. The response has content type
+`text/vtt; charset=utf-8` and starts with `WEBVTT` followed by a blank line.
+Cues have no identifiers and always use `HH:MM:SS.mmm` timestamps. The header
+is the entire response for an empty transcript. Vox collapses blank lines in
+cue text. A `>` immediately after one or more hyphens stays literal and the
+whole sequence becomes `->`. Vox escapes every other `>`, plus `<` and `&`, as
+`&gt;`, `&lt;` and `&amp;`. Each escaped character counts as one displayed
+Unicode scalar value toward the 42-character line limit.
+
+Vox uses both segment and word timings for WebVTT regardless of
+`timestamp_granularities[]`. Vox wraps whole words across recognition window boundaries into
+cues of up to seven seconds with up to two lines of 42 Unicode scalar values
+per line. An oversized word stays unbroken on its own line. A word lasting
+more than seven seconds gets its own cue. A gap strictly greater than 1,000 ms
+between words forces a new cue, measured in samples. Each cue starts at
+its first word's start and ends at its last word's end. As in `verbose_json`,
+file-relative timestamps round down to whole milliseconds. Leading silence
+and gaps between cues stay clear.
+
+If a retained word lacks its end time, Vox omits word timings for that
+segment. WebVTT requires timings for every nonempty segment and returns
+HTTP 500 if any are missing. A word with zero duration may share a cue
+with other words. A cue that still has no positive duration in milliseconds
+returns HTTP 500. Vox never pads a cue.
+`speech_context=true` with `vtt` returns HTTP 400, as do `srt` and unknown
+transcription formats.
 
 Entity and topic extraction has been retired. Verbose HTTP responses,
 final streaming and RTC transcripts, and gRPC transcription retain the
@@ -455,6 +495,14 @@ five-minute deadlines. After streaming starts, a 30-second wait for the next
 audio packet ends the stream. If synthesis fails after audio has started, the stream fails;
 the preceding audio is partial. `stream_format=audio` is supported; SSE,
 and voice instructions are not.
+
+HTTP speech and gRPC Synthesize buffer each Kokoro phoneme sequence until
+its PCM is complete. If the worker exits mid-piece, Vox discards incomplete
+samples, waits up to eight seconds for the restart and queues that piece
+once more. Previously delivered audio is never replayed. A listener may
+hear a gap covering the restart, queue and synthesis time. If recovery fails,
+check the HTTP transfer error or the final gRPC status before using the file.
+This recovery does not apply to WebSocket narration, Converse or RTC.
 
 ### gRPC speech formats
 

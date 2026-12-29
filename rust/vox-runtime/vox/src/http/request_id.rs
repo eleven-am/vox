@@ -14,26 +14,26 @@ use std::{thread, time::Instant};
 
 use axum::{
     extract::Request,
-    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
+    http::{Method, StatusCode},
     middleware::Next,
     response::Response,
 };
 use tracing::{Instrument, Span};
 
-/// The request ID header, accepted from callers and set on every response.
-pub(super) const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+use crate::logging::request::request_span;
+pub(super) use crate::logging::request::REQUEST_ID;
 
 const QUIET_PATHS: [&str; 5] = ["/", "/health", "/healthz", "/readyz", "/v1/health"];
 
 /// Middleware that assigns the request ID, runs the request inside its span,
 /// echoes the ID on the response and logs how the request ended.
 pub(super) async fn request_id(mut request: Request, next: Next) -> Response {
-    let id = incoming(request.headers()).unwrap_or_else(generated);
+    let (id, span) = request_span(request.headers());
     request.headers_mut().insert(REQUEST_ID, id.clone());
     let mut access = AccessLog {
         method: request.method().clone(),
         path: request.uri().path().to_owned(),
-        span: tracing::info_span!("request", rid = %String::from_utf8_lossy(id.as_bytes())),
+        span,
         started: Instant::now(),
         status: None,
     };
@@ -75,22 +75,14 @@ impl Drop for AccessLog {
     }
 }
 
-fn incoming(headers: &HeaderMap) -> Option<HeaderValue> {
-    let value = headers.get(&REQUEST_ID)?.to_str().ok()?.trim();
-    if value.is_empty() {
-        return None;
-    }
-    HeaderValue::from_str(value).ok()
-}
-
-fn generated() -> HeaderValue {
-    let id = uuid::Uuid::new_v4().simple().to_string();
-    HeaderValue::from_str(&id[..12]).expect("generated request ID is ASCII hex")
-}
-
 #[cfg(test)]
 mod tests {
-    use axum::{body::Body, http::StatusCode, routing::get, Router};
+    use axum::{
+        body::Body,
+        http::{HeaderValue, StatusCode},
+        routing::get,
+        Router,
+    };
     use tower::ServiceExt;
 
     use super::*;

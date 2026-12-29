@@ -3,17 +3,18 @@
 //! (`windows`).
 
 mod ffmpeg;
+mod tail;
 mod windows;
 
-use std::fs::File;
+use std::{fs::File, sync::Arc};
 
 use crate::{
-    context_audio::RecordingContextAudio, scheduler::Admission, stitch::OVERLAP_SAMPLES,
-    RecordingOptions, Result, TranscriptSegment, MAX_WINDOW_SAMPLES,
+    context_audio::RecordingContextAudio, live::Silero, scheduler::Admission,
+    stitch::OVERLAP_SAMPLES, RecordingOptions, Result, TranscriptSegment, MAX_WINDOW_SAMPLES,
 };
 
 pub use self::ffmpeg::decode_audio_chunk;
-pub(crate) use self::{ffmpeg::normalize_encoded, windows::RecordingWindows};
+pub(crate) use self::{ffmpeg::normalize_encoded, tail::END_TOLERANCE, windows::RecordingWindows};
 
 use self::ffmpeg::RecordingDecoder;
 
@@ -56,28 +57,53 @@ pub struct RecordingSummary {
     pub context_audio: Option<RecordingContextAudio>,
 }
 
+/// One admitted file or recording stream and its shared recognition settings.
+pub(crate) struct RecordingJob {
+    pub(crate) admission: Admission,
+    pub(crate) silero: Arc<Silero>,
+    pub(crate) byte_limit: u64,
+    pub(crate) options: RecordingOptions,
+}
+
+#[cfg(test)]
+impl RecordingJob {
+    pub(crate) fn for_test(
+        admission: Admission,
+        byte_limit: u64,
+        options: RecordingOptions,
+    ) -> Self {
+        Self {
+            admission,
+            byte_limit,
+            options,
+            silero: Arc::new(crate::live::test_silero()),
+        }
+    }
+}
+
 /// Transcribes `file`, calling `emit` for each segment in order.
 ///
 /// Fails with [`crate::Error::InvalidAudio`] for an empty, oversized or
 /// silent-to-the-decoder file, and with [`crate::Error::RecordingDecode`]
 /// when FFmpeg fails.
 pub(crate) async fn transcribe(
-    admission: Admission,
+    job: RecordingJob,
     file: File,
-    byte_limit: u64,
-    options: RecordingOptions,
     mut emit: impl FnMut(TranscriptSegment) -> Result<()>,
 ) -> Result<RecordingSummary> {
-    let mut decoder =
-        RecordingDecoder::start(file, byte_limit, admission.hold_slot(), options.format)?;
-    let mut windows =
-        RecordingWindows::new(admission, options, MAX_WINDOW_SAMPLES, OVERLAP_SAMPLES);
+    let mut decoder = RecordingDecoder::start(
+        file,
+        job.byte_limit,
+        job.admission.hold_slot(),
+        job.options.format,
+    )?;
+    let mut windows = RecordingWindows::new(job, MAX_WINDOW_SAMPLES, OVERLAP_SAMPLES);
     loop {
         let target = windows.window_samples;
         if decoder.fill(&mut windows.audio, target).await? {
             return windows.finish(emit).await;
         }
-        windows.commit(&mut emit).await?;
+        windows.commit_pending(&mut emit).await?;
     }
 }
 

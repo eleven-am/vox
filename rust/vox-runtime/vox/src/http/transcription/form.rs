@@ -77,15 +77,16 @@ pub(super) async fn read_upload(
     let format = match format.as_deref() {
         None | Some("json") => AudioFormat::Json,
         Some("text") => AudioFormat::Text,
+        Some("vtt") => AudioFormat::Vtt,
         Some("verbose_json") => AudioFormat::Verbose(timestamps.with_default()),
         _ => {
             return Err(ApiError::invalid(
-                "Supported transcription formats are json, text, and verbose_json",
+                "Supported transcription formats are json, text, verbose_json, and vtt",
             ))
         }
     };
     let speech_context = speech_context.unwrap_or(false);
-    if matches!(format, AudioFormat::Text) && speech_context {
+    if matches!(format, AudioFormat::Text | AudioFormat::Vtt) && speech_context {
         return Err(ApiError::invalid(
             "speech_context requires a structured JSON response format",
         ));
@@ -95,7 +96,7 @@ pub(super) async fn read_upload(
             file,
             model: model.unwrap_or_default(),
             speech_context,
-            word_timestamps: matches!(&format, AudioFormat::Verbose(timestamps) if timestamps.words),
+            word_timestamps: format.timings().words,
             language: language.filter(|value| !value.is_empty()),
             temperature: temperature.unwrap_or_default(),
             format: None,

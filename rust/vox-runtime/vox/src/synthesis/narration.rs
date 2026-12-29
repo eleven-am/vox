@@ -20,8 +20,7 @@ pub(crate) struct NarrationVoice<'a> {
 impl NarrationVoice<'_> {
     /// Synthesizes one chunk of the article.
     pub(crate) fn synthesize(&self, text: String) -> vox_tts::Result<Synthesis> {
-        self.engine
-            .synthesize_shared_text(self.request.clone(), text)
+        self.engine.synthesize_narration(self.request.clone(), text)
     }
 }
 
@@ -91,7 +90,7 @@ impl SynthesisModels {
             Usage::Article,
             speed,
             generation,
-            |engine, request| engine.synthesize_text(request, text),
+            |engine, request| engine.synthesize_article(request, text),
         )
         .await
     }

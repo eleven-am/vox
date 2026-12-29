@@ -70,7 +70,7 @@ async fn verbose_transcription_accepts_repeated_and_array_timestamp_options() {
     );
     let upload = read_upload(multipart(&parts).await, 5).await.unwrap();
     assert!(upload.recording.word_timestamps);
-    assert!(upload.format.includes_segments());
+    assert!(upload.format.timings().segments);
     assert_eq!(upload.recording.temperature, 0.3);
 }
 
@@ -80,14 +80,14 @@ async fn verbose_defaults_to_segments_but_plain_json_does_not_request_timings() 
         "{FILE}--vox\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json\r\n"
     );
     let upload = read_upload(multipart(&verbose).await, 5).await.unwrap();
-    assert!(upload.format.includes_segments());
+    assert!(upload.format.timings().segments);
     assert!(!upload.recording.word_timestamps);
     let json = format!(
         "{FILE}--vox\r\nContent-Disposition: form-data; name=\"timestamp_granularities[]\"\r\n\r\nword\r\n"
     );
     let upload = read_upload(multipart(&json).await, 5).await.unwrap();
     assert!(matches!(upload.format, AudioFormat::Json));
-    assert!(!upload.format.includes_segments());
+    assert!(!upload.format.timings().segments);
     assert!(!upload.recording.word_timestamps);
 }
 
@@ -136,4 +136,56 @@ async fn an_invalid_temperature_is_reported_before_a_later_duplicate_field() {
     .err()
     .unwrap();
     assert!(format!("{error:?}").contains("Invalid transcription temperature"));
+}
+
+fn subtitle_form(format: &str) -> String {
+    format!("{FILE}--vox\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\n{format}\r\n")
+}
+
+#[tokio::test]
+async fn vtt_always_requests_both_segments_and_words() {
+    for name in ["", "segment", "word"] {
+        let parts = format!("{}--vox\r\nContent-Disposition: form-data; name=\"timestamp_granularities[]\"\r\n\r\n{name}\r\n", subtitle_form("vtt"));
+        let upload = read_upload(multipart(&parts).await, 5).await.unwrap();
+        assert!(
+            upload.format.timings().segments,
+            "granularity {name:?} lost segments"
+        );
+        assert!(
+            upload.recording.word_timestamps,
+            "granularity {name:?} lost words"
+        );
+    }
+}
+
+#[tokio::test]
+async fn vtt_refuses_speech_context() {
+    let parts = format!(
+        "{}--vox\r\nContent-Disposition: form-data; name=\"speech_context\"\r\n\r\ntrue\r\n",
+        subtitle_form("vtt")
+    );
+    let error = read_upload(multipart(&parts).await, 5).await.err().unwrap();
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    assert!(
+        format!("{error:?}").contains("speech_context requires"),
+        "unexpected VTT refusal: {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn srt_refusal_lists_the_supported_formats() {
+    use axum::response::IntoResponse;
+    let error = read_upload(multipart(&subtitle_form("srt")).await, 5)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    let bytes = axum::body::to_bytes(error.into_response().into_body(), 1024)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        body["detail"],
+        "Supported transcription formats are json, text, verbose_json, and vtt"
+    );
 }

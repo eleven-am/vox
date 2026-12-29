@@ -5,6 +5,7 @@
 //! (`worker`) that the adapter restarts once after an interruption
 //! (`synthesis`).
 
+mod article;
 mod phonemes;
 mod presets;
 mod synthesis;
@@ -13,15 +14,18 @@ mod worker;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::Mutex;
 use vox_runtime::{
-    cuda::{ResidentWorker, Worker, WorkerPresence, MAX_SYNTHESIS_SECONDS},
+    cuda::{
+        recovery::{Readiness, Recovery},
+        ResidentWorker, Worker, WorkerPresence, MAX_SYNTHESIS_SECONDS,
+    },
     Engine, Gpu,
 };
 
 use crate::{Error, Result, Tts};
 
-use self::{phonemes::validate_frontend, synthesis::KokoroWorker};
+use self::phonemes::validate_frontend;
 
 #[doc(hidden)]
 pub use self::worker::run_kokoro_worker;
@@ -45,13 +49,14 @@ pub struct KokoroConfig {
 
 /// The Kokoro adapter: one resident worker shared by every request.
 pub struct Kokoro {
-    worker: Mutex<KokoroWorker>,
-    ready: watch::Sender<bool>,
+    config: KokoroConfig,
+    worker: Mutex<Recovery>,
+    ready: Readiness,
     presence: WorkerPresence,
 }
 
 /// One phonemized piece of at most 220 IPA codepoints, as sent to the worker.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct KokoroPiece {
     speaker: i32,
     speed: f32,
@@ -74,7 +79,7 @@ impl Tts<Kokoro> {
         self.load().gpu.available
             && self
                 .adapter()
-                .is_some_and(|adapter| *adapter.ready.borrow())
+                .is_some_and(|adapter| adapter.readiness().is_ready())
     }
 
     /// A snapshot of the resident worker, with its RSS when `include_rss`.
@@ -84,14 +89,20 @@ impl Tts<Kokoro> {
 }
 
 impl Kokoro {
+    pub(crate) fn readiness(&self) -> Readiness {
+        self.ready.clone()
+    }
+
     async fn load(config: KokoroConfig) -> Result<Self> {
         validate_frontend().await?;
         let presence = WorkerPresence::default();
         let process = start_worker(&config, &presence).await?;
+        let (recovery, ready) = Recovery::running(process);
         Ok(Self {
-            ready: watch::channel(true).0,
+            ready,
             presence,
-            worker: Mutex::new(KokoroWorker::new(config, process)),
+            config,
+            worker: Mutex::new(recovery),
         })
     }
 }

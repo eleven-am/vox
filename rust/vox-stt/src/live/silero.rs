@@ -1,11 +1,15 @@
-//! The verified Silero voice activity model shared by every live session.
+//! The verified Silero voice activity model shared by live sessions and recordings.
 
 use std::path::Path;
 
 use sherpa_onnx::{SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
 use vox_runtime::cuda::checked_asset;
 
-use super::{mode::LiveMode, segmenter::Segmenter, MIN_SPEECH_SECONDS, VAD_FRAME, VAD_PAUSE_MS};
+use super::{
+    mode::LiveMode,
+    segmenter::{Segmenter, SegmenterEvent},
+    MIN_SPEECH_SECONDS, VAD_PAUSE_MS,
+};
 use crate::{Error, Result, MAX_WINDOW_SAMPLES, SAMPLE_RATE};
 
 const SILERO_SHA256: &str = "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3";
@@ -15,6 +19,9 @@ const SILERO_SHA256: &str = "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174
 pub(crate) struct Silero(VadModelConfig);
 
 impl Silero {
+    /// Samples per detector frame at the recognition rate.
+    pub(crate) const FRAME_SAMPLES: usize = 512;
+
     /// Loads the model after checking its SHA-256, and proves a detector can be built.
     ///
     /// `ort` retains the shared runtime environment until process exit, so
@@ -33,7 +40,7 @@ impl Silero {
                 threshold: 0.5,
                 min_silence_duration: VAD_PAUSE_MS as f32 / 1_000.0,
                 min_speech_duration: MIN_SPEECH_SECONDS,
-                window_size: VAD_FRAME as i32,
+                window_size: Self::FRAME_SAMPLES as i32,
                 max_speech_duration: MAX_WINDOW_SAMPLES as f32 / SAMPLE_RATE as f32 + 1.0,
             },
             sample_rate: SAMPLE_RATE as i32,
@@ -43,6 +50,18 @@ impl Silero {
         });
         silero.segmenter(LiveMode::default())?;
         Ok(silero)
+    }
+
+    /// Returns the last detected speech end relative to this recording window.
+    /// No detection gives no reliable boundary for trimming its transcript.
+    pub(crate) fn last_speech_end(&self, audio: Vec<f32>) -> Result<Option<u64>> {
+        let events = self.segmenter(LiveMode::default())?.accept(audio, true)?;
+        Ok(events.into_iter().rev().find_map(|event| match event {
+            SegmenterEvent::Candidate(window) | SegmenterEvent::Rollover(window) => {
+                Some(window.end_sample)
+            }
+            _ => None,
+        }))
     }
 
     /// Builds a fresh segmenter with its own detector for a session in `mode`.

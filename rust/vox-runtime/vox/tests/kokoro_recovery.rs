@@ -1,5 +1,8 @@
 #![cfg(target_os = "linux")]
 
+#[path = "kokoro_recovery/article.rs"]
+mod article;
+
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
 
 use tokio::time::{sleep, timeout};

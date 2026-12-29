@@ -75,9 +75,13 @@ async fn a_streaming_wav_upload_is_transcribed_in_full() {
     let mut file = tempfile::tempfile().unwrap();
     file.write_all(&streaming_wav(2, &[])).unwrap();
     let admission = scheduler.admit(Work::Recording).unwrap();
-    let summary = transcribe(admission, file, 10_000_000, Default::default(), |_| Ok(()))
-        .await
-        .unwrap();
+    let summary = transcribe(
+        RecordingJob::for_test(admission, 10_000_000, Default::default()),
+        file,
+        |_| Ok(()),
+    )
+    .await
+    .unwrap();
     assert_eq!(summary.duration_samples, 2 * u64::from(SAMPLE_RATE));
 }
 
@@ -123,7 +127,7 @@ async fn a_long_file_is_decoded_in_bounded_windows_and_reports_the_full_duration
                 text: "one".into(),
                 tokens: vec!["one".into()],
                 offsets: vec![0],
-                durations: Vec::new(),
+                durations: vec![1],
             })
         })
     })
@@ -135,10 +139,14 @@ async fn a_long_file_is_decoded_in_bounded_windows_and_reports_the_full_duration
         word_timestamps: true,
         ..Default::default()
     };
-    let summary = transcribe(admission, wav(45), 10_000_000, options, |segment| {
-        texts.push(segment);
-        Ok(())
-    })
+    let summary = transcribe(
+        RecordingJob::for_test(admission, 10_000_000, options),
+        wav(45),
+        |segment| {
+            texts.push(segment);
+            Ok(())
+        },
+    )
     .await
     .unwrap();
     assert_eq!(summary.duration_samples, 45 * u64::from(SAMPLE_RATE));
@@ -192,14 +200,16 @@ async fn a_seekable_m4a_with_metadata_at_the_end_decodes_without_client_conversi
     let mut transcript = None;
     let admission = scheduler.admit(Work::Recording).unwrap();
     let summary = transcribe(
-        admission,
+        RecordingJob::for_test(
+            admission,
+            10_000_000,
+            RecordingOptions {
+                capture_context: true,
+                format: RecordingFormat::from_hint("m4a"),
+                ..Default::default()
+            },
+        ),
         File::open(destination).unwrap(),
-        10_000_000,
-        RecordingOptions {
-            capture_context: true,
-            format: RecordingFormat::from_hint("m4a"),
-            ..Default::default()
-        },
         |segment| {
             transcript = Some(segment);
             Ok(())
@@ -243,13 +253,15 @@ async fn a_wrong_explicit_container_fails_before_recognition() {
     .unwrap();
     let admission = scheduler.admit(Work::Recording).unwrap();
     let result = transcribe(
-        admission,
+        RecordingJob::for_test(
+            admission,
+            100_000,
+            RecordingOptions {
+                format: RecordingFormat::from_hint("flac"),
+                ..Default::default()
+            },
+        ),
         wav(1),
-        100_000,
-        RecordingOptions {
-            format: RecordingFormat::from_hint("flac"),
-            ..Default::default()
-        },
         |_| panic!("a malformed recording must not emit a transcript"),
     )
     .await;
@@ -258,3 +270,9 @@ async fn a_wrong_explicit_container_fails_before_recognition() {
         Err(Error::RecordingDecode(_)) | Err(Error::InvalidAudio(_))
     ));
 }
+
+#[path = "recording_tail_tests.rs"]
+mod tail;
+
+#[path = "recording_silence_tests.rs"]
+mod silence;

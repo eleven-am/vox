@@ -10,7 +10,7 @@ mod admission;
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use tokio::sync::{watch, Semaphore, TryAcquireError};
-use vox_runtime::{Class, Engine, Gpu};
+use vox_runtime::{cuda::recovery::Submission, Class, Engine, Gpu};
 
 use crate::{
     parakeet::{DecoderReadiness, Recognition},
@@ -55,7 +55,7 @@ pub struct Load {
     pub available: bool,
 }
 
-type Decode = dyn Fn(Arc<Vec<f32>>) -> Pin<Box<dyn Future<Output = Result<Recognition>> + Send>>
+type Decode = dyn Fn(Submission<Arc<Vec<f32>>>) -> Pin<Box<dyn Future<Output = Result<Recognition>> + Send>>
     + Send
     + Sync;
 
@@ -78,7 +78,7 @@ impl Scheduler {
         F: Future<Output = Result<Recognition>> + Send + 'static,
         D: Fn(Arc<Vec<f32>>) -> F + Send + Sync + 'static,
     {
-        Self::start_with_readiness(gpu, limits, None, decode)
+        Self::start_with_readiness(gpu, limits, None, move |job| decode(job.input))
     }
 
     /// Starts a scheduler that decodes with `decode` and, when a worker
@@ -91,9 +91,9 @@ impl Scheduler {
     ) -> Arc<Self>
     where
         F: Future<Output = Result<Recognition>> + Send + 'static,
-        D: Fn(Arc<Vec<f32>>) -> F + Send + Sync + 'static,
+        D: Fn(Submission<Arc<Vec<f32>>>) -> F + Send + Sync + 'static,
     {
-        let decode: Arc<Decode> = Arc::new(move |audio| Box::pin(decode(audio)));
+        let decode: Arc<Decode> = Arc::new(move |job| Box::pin(decode(job)));
         Arc::new(Self {
             gpu,
             closed: watch::channel(false).0,

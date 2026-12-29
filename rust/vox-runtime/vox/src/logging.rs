@@ -13,6 +13,7 @@
 pub(crate) mod capture;
 mod line;
 mod redact;
+pub(crate) mod request;
 
 use std::io::{self, Write};
 

@@ -1,7 +1,7 @@
 //! One synthesis worker: buffering text into speakable spans, preparing and
 //! rendering each span on the GPU queue, and publishing its audio.
 
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 use tokio::sync::{mpsc, OwnedSemaphorePermit};
 use vox_runtime::{cuda::MAX_SYNTHESIS_SECONDS, Class, Engine, Outcome};
@@ -11,17 +11,27 @@ use crate::{text::TextBuffer, Error, Event, Pcm, Request, Result, Synthesizer, U
 
 const OUTPUT_BLOCK_SAMPLES: usize = 2048;
 
+pub(super) struct Pipeline<A> {
+    pub(super) state: Arc<State<A>>,
+    pub(super) slot: Arc<OwnedSemaphorePermit>,
+    pub(super) request: Arc<Request>,
+}
+
 /// Renders the text arriving on `packets` and publishes events to `output`.
 ///
 /// Fails with [`Error::Invalid`] when the text overflows its buffer or holds
 /// nothing speakable, and with [`Error::Cancelled`] when either side closes.
 pub(super) async fn synthesize<A: Synthesizer>(
-    state: Arc<State<A>>,
-    slot: Arc<OwnedSemaphorePermit>,
-    request: Arc<Request>,
+    pipeline: Pipeline<A>,
     mut packets: mpsc::Receiver<Packet>,
     output: mpsc::Sender<Event>,
+    renderer: impl Renderer<A>,
 ) -> Result<()> {
+    let Pipeline {
+        state,
+        slot,
+        request,
+    } = pipeline;
     let mut buffer = TextBuffer::default();
     let reply = request.usage == Usage::Reply;
     let mut produced = 0;
@@ -51,7 +61,13 @@ pub(super) async fn synthesize<A: Synthesizer>(
                 } else {
                     Class::Background
                 };
-                let pcm = synthesize_chunk(&state, &slot, class, units, piece).await?;
+                let job = PieceJob {
+                    state: &state,
+                    slot: &slot,
+                    class,
+                    units,
+                };
+                let pcm = renderer.render(job, piece).await?;
                 if reply && pieces.peek().is_none() {
                     output
                         .send(Event::SpanSized {
@@ -97,37 +113,68 @@ async fn prepare_chunk<A: Synthesizer>(
     result
 }
 
-async fn synthesize_chunk<A: Synthesizer>(
-    state: &Arc<State<A>>,
-    slot: &Arc<OwnedSemaphorePermit>,
+pub(crate) struct PieceJob<'a, A> {
+    state: &'a Arc<State<A>>,
+    slot: &'a Arc<OwnedSemaphorePermit>,
     class: Class,
     units: usize,
-    prepared: A::Prepared,
-) -> Result<Pcm> {
-    let weak = Arc::downgrade(state);
-    let slot = Arc::clone(slot);
-    state
-        .gpu
-        .run_with_outcome(Engine::Synthesis, class, units, async move {
-            let _slot = slot;
-            let Some(state) = weak.upgrade() else {
-                return Outcome::success(Err(Error::Closed));
-            };
-            let adapter = state.adapter.lock().unwrap().clone();
-            let Some(adapter) = adapter else {
-                return Outcome::success(Err(Error::Closed));
-            };
-            let result = adapter
-                .synthesize(prepared)
-                .await
-                .and_then(|pcm| validate_pcm(pcm, state.capabilities.sample_rate));
-            if matches!(&result, Err(Error::Model(_))) {
-                Outcome::then(result, move || state.close())
-            } else {
-                Outcome::success(result)
-            }
-        })
-        .await?
+}
+
+pub(crate) trait Renderer<A: Synthesizer>: Send + Sync + 'static {
+    fn render(
+        &self,
+        job: PieceJob<'_, A>,
+        piece: A::Prepared,
+    ) -> impl Future<Output = Result<Pcm>> + Send;
+}
+
+pub(super) struct Direct;
+
+impl<A: Synthesizer> Renderer<A> for Direct {
+    async fn render(&self, job: PieceJob<'_, A>, piece: A::Prepared) -> Result<Pcm> {
+        job.run(move |adapter| async move { adapter.synthesize(piece).await })
+            .await
+    }
+}
+
+impl<A: Synthesizer> PieceJob<'_, A> {
+    pub(crate) async fn run<F>(
+        &self,
+        render: impl FnOnce(Arc<A>) -> F + Send + 'static,
+    ) -> Result<Pcm>
+    where
+        F: Future<Output = Result<Pcm>> + Send + 'static,
+    {
+        let Self {
+            state,
+            slot,
+            class,
+            units,
+        } = *self;
+        let weak = Arc::downgrade(state);
+        let slot = Arc::clone(slot);
+        state
+            .gpu
+            .run_with_outcome(Engine::Synthesis, class, units, async move {
+                let _slot = slot;
+                let Some(state) = weak.upgrade() else {
+                    return Outcome::success(Err(Error::Closed));
+                };
+                let adapter = state.adapter.lock().unwrap().clone();
+                let Some(adapter) = adapter else {
+                    return Outcome::success(Err(Error::Closed));
+                };
+                let result = render(adapter)
+                    .await
+                    .and_then(|pcm| validate_pcm(pcm, state.capabilities.sample_rate));
+                if matches!(&result, Err(Error::Model(_))) {
+                    Outcome::then(result, move || state.close())
+                } else {
+                    Outcome::success(result)
+                }
+            })
+            .await?
+    }
 }
 
 async fn publish_audio(output: &mpsc::Sender<Event>, pcm: Pcm, rate: u32) -> Result<u64> {

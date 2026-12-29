@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     parakeet::Recognition,
     scheduler::{Scheduler, Work},
-    Limits,
+    Limits, RecordingOptions,
 };
 
 #[tokio::test]
@@ -19,23 +19,25 @@ async fn recording_reports_progress_before_end_and_releases_admission() {
                     text: "one".into(),
                     tokens: vec!["one".into()],
                     offsets: vec![0],
-                    durations: vec![],
+                    durations: vec![1],
                 })
             })
         },
     )
     .unwrap();
     let mut stream = RecordingStream::new(
-        scheduler.admit(Work::Recording).unwrap(),
-        256_000,
+        RecordingJob::for_test(
+            scheduler.admit(Work::Recording).unwrap(),
+            256_000,
+            RecordingOptions {
+                word_timestamps: true,
+                capture_context: true,
+                ..Default::default()
+            },
+        ),
         RecordingStreamFormat::Pcm16(SAMPLE_RATE),
         1_000,
         250,
-        RecordingOptions {
-            word_timestamps: true,
-            capture_context: true,
-            ..Default::default()
-        },
     )
     .unwrap();
     assert!(matches!(scheduler.admit(Work::Recording), Err(Error::Busy)));
@@ -93,12 +95,14 @@ async fn a_checkpoint_just_after_internal_decode_emits_progress_before_end() {
     })
     .unwrap();
     let mut stream = RecordingStream::new(
-        scheduler.admit(Work::Recording).unwrap(),
-        1_000_000,
+        RecordingJob::for_test(
+            scheduler.admit(Work::Recording).unwrap(),
+            1_000_000,
+            RecordingOptions::default(),
+        ),
         RecordingStreamFormat::Pcm16(SAMPLE_RATE),
         29_100,
         1_000,
-        RecordingOptions::default(),
     )
     .unwrap();
     let samples = 29_100 * SAMPLE_RATE as usize / 1000;
@@ -134,12 +138,14 @@ async fn recording_decode_boundaries_do_not_depend_on_websocket_frame_boundaries
         })
         .unwrap();
         let mut stream = RecordingStream::new(
-            scheduler.admit(Work::Recording).unwrap(),
-            2_000_000,
+            RecordingJob::for_test(
+                scheduler.admit(Work::Recording).unwrap(),
+                2_000_000,
+                RecordingOptions::default(),
+            ),
             RecordingStreamFormat::Pcm16(SAMPLE_RATE),
             1_000,
             800,
-            RecordingOptions::default(),
         )
         .unwrap();
         let mut segments = Vec::new();
@@ -184,6 +190,9 @@ async fn recording_decode_boundaries_do_not_depend_on_websocket_frame_boundaries
     let together = record(&[2_000]).await;
     let staggered = record(&[1_100, 370, 530]).await;
     assert_eq!(together, staggered);
-    assert_eq!(together.0, [16_000, 11_200, 11_200, 11_200, 11_200, 11_200]);
+    assert_eq!(
+        together.0, [SAMPLE_RATE as usize; 6],
+        "full windows at six stream checkpoints"
+    );
     assert!(!together.1.is_empty());
 }

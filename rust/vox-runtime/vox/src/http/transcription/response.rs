@@ -1,11 +1,15 @@
 //! The transcription response formats and their timing options.
 
+#[cfg(test)]
+mod tests;
+
 use axum::{
+    http::header,
     response::{IntoResponse, Response},
     Json,
 };
 
-use super::verbose::VerboseTranscript;
+use super::{subtitles, verbose::VerboseTranscript};
 use crate::speech::DetailedTranscript;
 
 /// The `response_format` of a transcription.
@@ -14,14 +18,24 @@ pub(super) enum AudioFormat {
     Json,
     /// The bare transcript text.
     Text,
+    /// WebVTT cues derived from word timings.
+    Vtt,
     /// OpenAI's `verbose_json` with the requested timings.
     Verbose(TimestampGranularities),
 }
 
 impl AudioFormat {
-    /// Whether the response lists segments.
-    pub(super) fn includes_segments(&self) -> bool {
-        matches!(self, Self::Verbose(timestamps) if timestamps.segments)
+    /// The recognition timings required to produce this response.
+    pub(super) fn timings(&self) -> TimestampGranularities {
+        match self {
+            Self::Text | Self::Json => TimestampGranularities::default(),
+            Self::Verbose(timings) => *timings,
+            Self::Vtt => TimestampGranularities {
+                specified: true,
+                segments: true,
+                words: true,
+            },
+        }
     }
 
     /// The response for `transcript` in this format.
@@ -29,6 +43,9 @@ impl AudioFormat {
         match self {
             Self::Json => Json(transcript.into_plain_json()).into_response(),
             Self::Text => transcript.text.into_response(),
+            Self::Vtt => subtitles::render_transcript(&transcript.segments)
+                .map(|body| ([(header::CONTENT_TYPE, "text/vtt; charset=utf-8")], body))
+                .into_response(),
             Self::Verbose(timestamps) => {
                 let mut transcript = transcript;
                 let speech_context = transcript.take_speech_context_json();
@@ -43,8 +60,8 @@ impl AudioFormat {
     }
 }
 
-/// The `timestamp_granularities` a verbose response includes.
-#[derive(Default)]
+/// The segment and word timings needed by verbose JSON or WebVTT.
+#[derive(Clone, Copy, Default)]
 pub(super) struct TimestampGranularities {
     /// Whether any granularity was named.
     pub(super) specified: bool,
