@@ -302,12 +302,17 @@ turn detection.
 
 The last window of a file uses up to 15 seconds of real audio ending at EOF.
 Recording streams use the same rule within their configured window size,
-including at chunk checkpoints. Vox reconciles overlapping words on the
-recording clock. At EOF it runs Silero on the last window. When Silero
-detects a trailing pause after speech, Vox omits words starting in that
-pause and bounds the last word by the detected speech end. The recording
-duration stays unchanged. Without a detected speech boundary, Vox retains
-the transcript.
+including at chunk checkpoints. Each checkpoint commits a seam before
+Vox knows whether more audio will arrive. Restoring full context there
+can increase decoding work for streams requesting more than one second
+of overlap. Vox reconciles words on the recording clock.
+
+At EOF Silero checks the last window for a trailing pause. Vox omits words
+starting in that pause and clips a stretched final word only if it ends
+more than 112 ms past the detected boundary (one Parakeet timing step plus
+one Silero frame). The recording duration stays unchanged. Without a
+detected speech boundary, Vox retains the transcript. A faint or very short
+final word after a pause of 400 ms or longer may be lost if Silero misses it.
 
 Set `VOX_MAX_UPLOAD_BYTES` for the file-size limit (default 512 MiB; maximum
 16 GiB). There are two concurrent upload/transcription slots and a five-minute

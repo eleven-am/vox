@@ -6,6 +6,7 @@ use crate::{
     RecordingStream, RecordingStreamFormat,
 };
 
+const PCM_SCALE: f32 = 32768.0;
 const SECOND: usize = SAMPLE_RATE as usize;
 const WINDOW: usize = MAX_WINDOW_SAMPLES;
 const BYTE_LIMIT: u64 = 2_000_000;
@@ -167,13 +168,11 @@ async fn streamed_tail_uses_full_context_and_omits_a_positive_duration_guess() {
     );
 }
 
-#[tokio::test]
-async fn quiet_speech_preceding_a_zero_duration_guess_survives_the_tail_filter() {
-    let duration = 10 * SECOND;
+async fn quiet_speech_end(duration: usize) -> usize {
     let original = tail_samples(duration);
     let mut samples: Vec<_> = original
         .iter()
-        .map(|sample| f32::from(*sample) / 32768.)
+        .map(|sample| f32::from(*sample) / PCM_SCALE)
         .collect();
     let ending = &mut samples[duration - 3 * SECOND..duration - SECOND];
     let rms = (ending.iter().map(|x| x * x).sum::<f32>() / ending.len() as f32).sqrt();
@@ -184,11 +183,23 @@ async fn quiet_speech_preceding_a_zero_duration_guess_survives_the_tail_filter()
     let end = crate::recording::tail::speech_end(Arc::new(crate::live::test_silero()), samples, 0)
         .await
         .expect("run Silero");
-    let end = end.expect("detect the final pause") as usize;
+    end.expect("detect the final pause") as usize
+}
+
+#[tokio::test]
+async fn silero_detects_the_pause_after_quiet_speech() {
+    let duration = 10 * SECOND;
+    let end = quiet_speech_end(duration).await;
     assert!(
         (duration - REAL_WORD..duration - GUESSED_WORD).contains(&end),
         "for -50 dBFS speech at EOF got {end}, want a boundary between the real word and the guess"
     );
+}
+
+#[tokio::test]
+async fn quiet_speech_preceding_a_zero_duration_guess_survives_the_tail_filter() {
+    let duration = 10 * SECOND;
+    let end = quiet_speech_end(duration).await;
     let decoded = Recognition {
         text: "quiet guess".into(),
         tokens: vec!["quiet".into(), " guess".into()],

@@ -79,7 +79,10 @@ impl RecordingWindows {
         self.summary.duration_samples
     }
 
-    /// Checkpoints can be the last decode when the stream ends at a chunk boundary.
+    /// Decodes pending audio, emits the segment before the new seam, and
+    /// retains the overlap for the next window. Any stream checkpoint can
+    /// be the final decode, so it gets full context before progress is sent.
+    /// Fails if decoding, stitching or the caller's segment handler fails.
     pub(crate) async fn commit_pending(
         &mut self,
         mut emit: impl FnMut(TranscriptSegment) -> Result<()>,

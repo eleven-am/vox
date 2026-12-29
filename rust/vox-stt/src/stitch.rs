@@ -11,6 +11,10 @@ use std::ops::Range;
 
 use crate::{parakeet::Recognition, Error, Result, TranscriptSegment, TranscriptWord, SAMPLE_RATE};
 
+/// One Parakeet timing step, in 16 kHz samples.
+const PARAKEET_STEP: u64 = SAMPLE_RATE as u64 * 80 / 1000;
+/// Word offsets can differ by one encoder step and one Silero frame.
+const END_TOLERANCE: u64 = PARAKEET_STEP + crate::live::VAD_FRAME as u64;
 /// How far apart two recognitions of the same word may be placed.
 const ANCHOR_TOLERANCE: u64 = SAMPLE_RATE as u64 / 4;
 /// How much consecutive recognition windows overlap.
@@ -212,7 +216,17 @@ impl Stitcher {
         let previous_words = previous.words()?;
         let next_words = next.words()?;
         let overlap = next.start.max(self.committed_through)..previous.end;
-        let seam = seam::choose(overlap, (&previous, &previous_words), (&next, &next_words));
+        let seam = seam::choose(
+            overlap,
+            seam::AlignedWindow {
+                window: &previous,
+                words: &previous_words,
+            },
+            seam::AlignedWindow {
+                window: &next,
+                words: &next_words,
+            },
+        );
         let committed = previous.segment(
             seam.previous_until,
             self.committed_through,
@@ -229,8 +243,8 @@ impl Stitcher {
         Ok(committed)
     }
 
-    /// Excludes the suffix starting after the last detected speech. Preserve
-    /// the file clock while clipping the last retained word to that boundary.
+    /// Excludes words starting in the final pause. Only clip a word that
+    /// extends past the detected boundary by more than the timing tolerance.
     pub(crate) fn finish_recording(
         self,
         speech_end: Option<u64>,
@@ -246,8 +260,17 @@ impl Stitcher {
             .iter()
             .find(|word| word.position >= signal_end)
             .map_or(window.recognition.text.len(), |word| word.range.start);
-        for word in &mut words {
-            word.end = word.end.map(|end| end.min(signal_end));
+        if let Some(last) = words
+            .iter_mut()
+            .rev()
+            .find(|word| word.range.end <= keep_until)
+        {
+            if last
+                .end
+                .is_some_and(|end| end.saturating_sub(signal_end) > END_TOLERANCE)
+            {
+                last.end = Some(signal_end);
+            }
         }
         Ok(window.segment(
             keep_until,

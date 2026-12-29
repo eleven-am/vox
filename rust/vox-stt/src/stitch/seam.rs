@@ -2,11 +2,13 @@
 
 use std::ops::Range;
 
-use super::{Window, Word, ANCHOR_TOLERANCE, OVERLAP_SAMPLES};
-use crate::SAMPLE_RATE;
+use super::{Window, Word, ANCHOR_TOLERANCE, PARAKEET_STEP};
 
-/// Parakeet can move a word by one encoder step in a wider final overlap.
-const TIMING_STEP: u64 = SAMPLE_RATE as u64 * 80 / 1000;
+/// A window paired with the words aligned to its original token text.
+pub(super) struct AlignedWindow<'a> {
+    pub(super) window: &'a Window,
+    pub(super) words: &'a [Word<'a>],
+}
 
 /// Where the previous window's text ends, where the next window's begins,
 /// and the sample they meet at.
@@ -20,12 +22,15 @@ pub(super) struct Seam {
 /// or at the overlap midpoint if they share no eligible word.
 pub(super) fn choose(
     overlap: Range<u64>,
-    (previous, left): (&Window, &[Word<'_>]),
-    (next, right): (&Window, &[Word<'_>]),
+    previous: AlignedWindow<'_>,
+    next: AlignedWindow<'_>,
 ) -> Seam {
     let middle = overlap.start + overlap.end.saturating_sub(overlap.start) / 2;
-    let keep_from = left.partition_point(|word| word.range.start < previous.keep_from);
-    let left = &left[keep_from..];
+    let keep_from = previous
+        .words
+        .partition_point(|word| word.range.start < previous.window.keep_from);
+    let left = &previous.words[keep_from..];
+    let right = next.words;
     if let Some((left_anchor, right_anchor)) = shared_anchor(left, right, overlap, middle) {
         return Seam {
             previous_until: left_anchor.range.start,
@@ -34,8 +39,8 @@ pub(super) fn choose(
         };
     }
     Seam {
-        previous_until: boundary(left, middle, previous.recognition.text.len()),
-        next_from: boundary(right, middle, next.recognition.text.len()),
+        previous_until: boundary(left, middle, previous.window.recognition.text.len()),
+        next_from: boundary(right, middle, next.window.recognition.text.len()),
         position: middle,
     }
 }
@@ -55,11 +60,6 @@ fn shared_anchor<'a, 'b>(
 ) -> Option<(&'a Word<'a>, &'b Word<'b>)> {
     let mut best = None;
     let mut best_score = (u64::MAX, u64::MAX, u64::MAX);
-    let tolerance = if overlap.end.saturating_sub(overlap.start) > OVERLAP_SAMPLES as u64 {
-        TIMING_STEP
-    } else {
-        0
-    };
     for (index, word) in left
         .iter()
         .enumerate()
@@ -77,7 +77,7 @@ fn shared_anchor<'a, 'b>(
             }
             let distance = word.position.abs_diff(other.position);
             let score = (
-                distance.saturating_sub(tolerance),
+                distance.saturating_sub(PARAKEET_STEP),
                 other.position.abs_diff(middle),
                 distance,
             );
@@ -126,7 +126,7 @@ fn equivalent(left: &Word<'_>, right: &Word<'_>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::{parakeet::Recognition, stitch::Stitcher};
+    use crate::{parakeet::Recognition, stitch::Stitcher, SAMPLE_RATE};
 
     use super::*;
 
@@ -215,6 +215,29 @@ mod tests {
             first.as_ref().map(|segment| segment.end_sample),
             Some(center + shift),
             "seam for 12 seconds of overlap and 40 ms jitter"
+        );
+    }
+
+    #[test]
+    fn one_second_overlaps_prefer_the_midpoint_within_one_timing_step() {
+        let start = 14 * SECOND;
+        let edge = start + SECOND / 20;
+        let center = start + SECOND / 2;
+        let shifted = center + SECOND / 25;
+        let mut stitcher = Stitcher::recording(true);
+        stitcher
+            .push(recognized_window(
+                0,
+                15 * SECOND,
+                &[("edge", edge), ("center", center)],
+            ))
+            .expect("first window");
+        let next = recognized_window(start, 29 * SECOND, &[("edge", edge), ("center", shifted)]);
+        let first = stitcher.push(next).expect("next window");
+        assert_eq!(
+            first.map(|segment| segment.end_sample),
+            Some(shifted),
+            "seam for 1 second overlap and 40 ms jitter"
         );
     }
 }

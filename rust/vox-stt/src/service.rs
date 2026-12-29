@@ -19,7 +19,7 @@ use crate::{
 #[derive(Clone)]
 pub struct Stt {
     scheduler: Arc<Scheduler>,
-    live: Arc<live::Silero>,
+    silero: Arc<live::Silero>,
     recording_byte_limit: u64,
     decoder_ready: DecoderReadiness,
     worker_presence: WorkerPresence,
@@ -44,7 +44,7 @@ impl Stt {
                 "limits are outside their supported ranges",
             ));
         }
-        let live = Arc::new(live::Silero::load(&config.silero_model)?);
+        let silero = Arc::new(live::Silero::load(&config.silero_model)?);
         let recording_byte_limit = config.limits.recording_bytes;
         let limits = config.limits;
         let engine = gpu.prepare(vox_runtime::Engine::Recognition, async move {
@@ -59,7 +59,7 @@ impl Stt {
                 Some(decoder_ready.clone()),
                 move |audio, attempt| engine.recognize(audio, attempt),
             ),
-            live,
+            silero,
             recording_byte_limit,
             decoder_ready,
             worker_presence,
@@ -90,7 +90,7 @@ impl Stt {
     /// Opens a live session that reports each utterance after a silence.
     pub fn open_live(&self, format: LiveFormat) -> Result<LiveSession> {
         let admission = self.scheduler.admit(scheduler::Work::Live)?;
-        LiveSession::new(admission, &self.live, format)
+        LiveSession::new(admission, &self.silero, format)
     }
 
     /// Opens a streaming session with optional partial transcripts.
@@ -100,7 +100,7 @@ impl Stt {
         options: StreamingOptions,
     ) -> Result<LiveSession> {
         let admission = self.scheduler.admit(scheduler::Work::Live)?;
-        LiveSession::streaming(admission, &self.live, format, options)
+        LiveSession::streaming(admission, &self.silero, format, options)
     }
 
     /// Opens a conversation session that ends turns with `model`.
@@ -111,7 +111,7 @@ impl Stt {
         options: ConversationOptions,
     ) -> Result<LiveSession> {
         let admission = self.scheduler.admit(scheduler::Work::Live)?;
-        LiveSession::conversation(admission, &self.live, format, model, options)
+        LiveSession::conversation(admission, &self.silero, format, model, options)
     }
 
     /// Opens a conversation session whose pauses are recorded in `trace`, for
@@ -124,7 +124,7 @@ impl Stt {
         trace: crate::turn_replay::Trace,
     ) -> Result<LiveSession> {
         let admission = self.scheduler.admit(scheduler::Work::Live)?;
-        LiveSession::with_replay(admission, &self.live, format, model, trace, false)
+        LiveSession::with_replay(admission, &self.silero, format, model, trace, false)
     }
 
     /// Transcribes at most three seconds of 16 kHz audio at spoken-prefix
@@ -204,7 +204,7 @@ impl Stt {
     ) -> Result<recording::RecordingJob> {
         Ok(recording::RecordingJob {
             admission: self.scheduler.admit(scheduler::Work::Recording)?,
-            silero: Arc::clone(&self.live),
+            silero: Arc::clone(&self.silero),
             byte_limit: self.recording_byte_limit.min(byte_limit),
             options,
         })

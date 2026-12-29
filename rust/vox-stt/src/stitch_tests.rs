@@ -174,3 +174,42 @@ fn the_final_word_is_capped_and_the_suffix_removed_regardless_of_duration() {
         }
     }
 }
+
+fn final_word_end(start_ms: u32, end_ms: u32, speech_end_ms: u32) -> u64 {
+    let samples = |ms| ms * SAMPLE_RATE / 1000;
+    let mut last = window(
+        &[("away,", samples(start_ms))],
+        0,
+        u64::from(15 * SAMPLE_RATE),
+    );
+    last.recognition.durations = vec![samples(end_ms - start_ms)];
+    let mut stitcher = Stitcher::recording(true);
+    stitcher.push(last).expect("push final word");
+    let kept = stitcher
+        .finish_recording(Some(u64::from(samples(speech_end_ms))))
+        .expect("finish")
+        .expect("retain final word");
+    kept.words[0].end_sample
+}
+
+#[test]
+fn a_plausible_word_end_survives_silero_timing_jitter() {
+    for end in [14_160, 14_176] {
+        assert_eq!(
+            final_word_end(13_840, end, 14_064),
+            u64::from(end * SAMPLE_RATE / 1000),
+            "away at 13840–{end} ms and detected end 14064 ms"
+        );
+    }
+}
+
+#[test]
+fn a_word_stretched_into_silence_is_capped_at_the_speech_end() {
+    for end in [12_161, 14_720] {
+        assert_eq!(
+            final_word_end(11_760, end, 12_048),
+            u64::from(12_048 * SAMPLE_RATE / 1000),
+            "away at 11760–{end} ms and detected end 12048 ms"
+        );
+    }
+}

@@ -1,4 +1,4 @@
-//! The verified Silero voice activity model shared by every live session.
+//! The verified Silero voice activity model shared by live sessions and recordings.
 
 use std::path::Path;
 
