@@ -9,7 +9,7 @@ use tokio::{
     time::timeout,
 };
 use vox_runtime::cuda::{
-    recovery::{Failure, RestartBudget},
+    recovery::{Failure, RestartBudget, WorkerState},
     Worker, WorkerPresence,
 };
 
@@ -50,7 +50,7 @@ impl Recognition {
 /// The resident Parakeet worker, restarted once after an interruption.
 pub(crate) struct CudaWorker {
     connection: Arc<Mutex<Connection>>,
-    ready: watch::Sender<bool>,
+    ready: watch::Sender<WorkerState>,
     presence: WorkerPresence,
 }
 
@@ -75,14 +75,14 @@ impl CudaWorker {
                 recovery: RestartBudget::default(),
                 presence: presence.clone(),
             })),
-            ready: watch::channel(true).0,
+            ready: watch::channel(WorkerState::Ready).0,
             presence,
         })
     }
 
     /// A view of whether the worker is ready, false while it restarts.
     pub fn readiness(&self) -> DecoderReadiness {
-        DecoderReadiness(self.ready.subscribe())
+        DecoderReadiness::observe(&self.ready)
     }
 
     /// The worker process's residency report.
@@ -109,25 +109,7 @@ impl CudaWorker {
     }
 }
 
-/// Whether the Parakeet worker is ready to decode.
-#[derive(Clone)]
-pub(crate) struct DecoderReadiness(watch::Receiver<bool>);
-
-impl DecoderReadiness {
-    /// Whether the worker is ready now.
-    pub fn is_ready(&self) -> bool {
-        *self.0.borrow()
-    }
-
-    /// Waits until the worker is ready; fails if it never will be.
-    pub async fn wait_until_ready(mut self) -> Result<()> {
-        self.0
-            .wait_for(|ready| *ready)
-            .await
-            .map_err(|_| Error::Closed)?;
-        Ok(())
-    }
-}
+pub(crate) use vox_runtime::cuda::recovery::Readiness as DecoderReadiness;
 
 async fn start_worker(config: &Config, presence: &WorkerPresence) -> Result<Worker> {
     Worker::start_tracked(
@@ -148,12 +130,12 @@ impl Connection {
         &mut self,
         payload: &[u8],
         samples: usize,
-        ready: &watch::Sender<bool>,
+        ready: &watch::Sender<WorkerState>,
     ) -> Result<Recognition> {
         if self
             .restart
             .as_ref()
-            .is_some_and(|restart| restart.is_finished() || *ready.borrow())
+            .is_some_and(|restart| restart.is_finished() || *ready.borrow() == WorkerState::Ready)
         {
             let restart = self.restart.take().unwrap();
             self.worker = Some(
@@ -171,7 +153,7 @@ impl Connection {
         let failure = match timeout(DECODE_DEADLINE, worker.request::<Recognition>(payload)).await {
             Ok(Ok(result)) if valid_result(&result, samples) => {
                 self.recovery.succeeded();
-                ready.send_replace(true);
+                ready.send_replace(WorkerState::Ready);
                 return Ok(result);
             }
             Ok(Ok(_)) => Failure::Broken(io::Error::other(
@@ -187,7 +169,7 @@ impl Connection {
             Failure::Rejected(reason) => return Err(Error::Rejected(reason.clone())),
             Failure::Interrupted(error) | Failure::Broken(error) => error.to_string(),
         };
-        ready.send_replace(false);
+        ready.send_replace(WorkerState::Restarting);
         let reaped = worker.stop_and_reap().await;
         self.worker.take();
         if self.recovery.allows_restart(&failure, reaped) {
@@ -195,9 +177,7 @@ impl Connection {
             let ready = ready.clone();
             let presence = self.presence.clone();
             self.restart = Some(tokio::spawn(async move {
-                let worker = start_worker(&config, &presence).await?;
-                ready.send_replace(true);
-                Ok(worker)
+                WorkerState::report(&ready, start_worker(&config, &presence).await)
             }));
             return Err(Error::WorkerInterrupted(error));
         }

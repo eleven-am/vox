@@ -12,6 +12,7 @@ use std::{
 use axum::http::{Extensions, Request, Response};
 use tonic::{body::Body, transport::server::TcpConnectInfo, Status};
 use tower::{Layer, Service};
+use tracing::Instrument;
 
 use crate::access::{grpc_rule, Access, Owner, Principal, Refusal, RefusalKind, Rule};
 
@@ -69,12 +70,16 @@ where
         let ready = self.inner.clone();
         let mut inner = mem::replace(&mut self.inner, ready);
         let access = self.access.clone();
-        Box::pin(async move {
-            match admit(&access, request).await {
-                Ok(request) => inner.call(request).await,
-                Err(status) => Ok(status.into_http()),
+        let (_, span) = crate::logging::request::request_span(request.headers());
+        Box::pin(
+            async move {
+                match admit(&access, request).await {
+                    Ok(request) => inner.call(request).await,
+                    Err(status) => Ok(status.into_http()),
+                }
             }
-        })
+            .instrument(span),
+        )
     }
 }
 

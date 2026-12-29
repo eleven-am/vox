@@ -6,7 +6,80 @@
 //! [`RestartBudget::allows_restart`] decides whether a stopped worker is
 //! restarted.
 
-use std::{error, fmt, io};
+use std::{error, fmt, io, time::Duration};
+use tokio::sync::watch;
+
+const RECOVERY_WAIT: Duration = Duration::from_secs(8);
+
+/// The lifecycle of a worker during replacement.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WorkerState {
+    /// Ready to serve inference requests.
+    Ready,
+    /// Reaping or starting the process.
+    Restarting,
+    /// No replacement could be started.
+    Failed,
+}
+
+impl WorkerState {
+    /// Publishes startup success or failure as soon as the restart completes.
+    pub fn report<T, E>(sender: &watch::Sender<Self>, result: Result<T, E>) -> Result<T, E> {
+        sender.send_replace(if result.is_ok() {
+            Self::Ready
+        } else {
+            Self::Failed
+        });
+        result
+    }
+}
+
+/// Observes a worker restart without occupying the GPU lane.
+#[derive(Clone)]
+pub struct Readiness(watch::Receiver<WorkerState>);
+
+/// One original submission or its sole replay.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Attempt {
+    /// The normal request, subject to the worker restart budget.
+    Initial,
+    /// An interrupted unit resubmitted after the replacement became ready.
+    Replay,
+}
+
+impl Readiness {
+    /// Watches the state reported by the worker owner.
+    pub fn observe(state: &watch::Sender<WorkerState>) -> Self {
+        Self(state.subscribe())
+    }
+
+    /// Whether a worker is serving now.
+    pub fn is_ready(&self) -> bool {
+        *self.0.borrow() == WorkerState::Ready
+    }
+
+    /// Replays an interrupted unit once after restart. A failed restart,
+    /// disconnect or eight-second timeout preserves the first error.
+    pub async fn retry_once<I: Clone, T, E, F: std::future::Future<Output = Result<T, E>>>(
+        mut self,
+        input: I,
+        mut run: impl FnMut(I, Attempt) -> F,
+        interrupted: impl Fn(&E) -> bool,
+    ) -> Result<T, E> {
+        let first = run(input.clone(), Attempt::Initial).await;
+        if !first.as_ref().is_err_and(interrupted) {
+            return first;
+        }
+        let restart = self.0.wait_for(|state| *state != WorkerState::Restarting);
+        if matches!(tokio::time::timeout(RECOVERY_WAIT, restart).await,
+            Ok(Ok(state)) if *state == WorkerState::Ready)
+        {
+            run(input, Attempt::Replay).await
+        } else {
+            first
+        }
+    }
+}
 
 /// A worker's reply refusing one request, carried inside the [`io::Error`]
 /// returned by a worker request.
@@ -65,7 +138,7 @@ impl Failure {
     }
 }
 
-/// Allows one worker restart until the worker serves a request successfully again.
+/// Charges one strike per interrupted request until the worker succeeds again.
 #[derive(Debug, Default)]
 pub struct RestartBudget {
     spent: bool,
@@ -81,6 +154,17 @@ impl RestartBudget {
         matches!(failure, Failure::Interrupted(_))
             && reaped
             && !std::mem::replace(&mut self.spent, true)
+    }
+
+    /// Replaces a reaped worker lost to the same unpublished piece without
+    /// charging that piece a second strike. The next fresh request still has
+    /// to succeed before the normal restart budget is rearmed.
+    pub fn after_replay(&mut self, failure: &Failure, reaped: bool) -> bool {
+        if !matches!(failure, Failure::Interrupted(_)) || !reaped {
+            return false;
+        }
+        self.spent = true;
+        true
     }
 
     /// Re-arms the budget after a successful request.
@@ -119,6 +203,19 @@ mod tests {
         ] {
             assert!(matches!(Failure::classify(broken), Failure::Broken(_)));
         }
+    }
+
+    #[test]
+    fn replay_does_not_spend_a_second_strike_or_rearm_the_budget() {
+        let failure = Failure::Interrupted(io::Error::other("exited"));
+        let mut budget = RestartBudget::default();
+        assert!(budget.allows_restart(&failure, true));
+        assert!(!budget.after_replay(&failure, false));
+        assert!(!budget.after_replay(&Failure::Broken(io::Error::other("invalid PCM")), true));
+        assert!(budget.after_replay(&failure, true));
+        assert!(!budget.allows_restart(&failure, true));
+        budget.succeeded();
+        assert!(budget.allows_restart(&failure, true));
     }
 
     #[test]

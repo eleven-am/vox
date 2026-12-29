@@ -15,7 +15,10 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex};
 use vox_runtime::{
-    cuda::{ResidentWorker, Worker, WorkerPresence, MAX_SYNTHESIS_SECONDS},
+    cuda::{
+        recovery::{Readiness, WorkerState},
+        ResidentWorker, Worker, WorkerPresence, MAX_SYNTHESIS_SECONDS,
+    },
     Engine, Gpu,
 };
 
@@ -46,7 +49,7 @@ pub struct KokoroConfig {
 /// The Kokoro adapter: one resident worker shared by every request.
 pub struct Kokoro {
     worker: Mutex<KokoroWorker>,
-    ready: watch::Sender<bool>,
+    ready: watch::Sender<WorkerState>,
     presence: WorkerPresence,
 }
 
@@ -74,7 +77,7 @@ impl Tts<Kokoro> {
         self.load().gpu.available
             && self
                 .adapter()
-                .is_some_and(|adapter| *adapter.ready.borrow())
+                .is_some_and(|adapter| adapter.readiness().is_ready())
     }
 
     /// A snapshot of the resident worker, with its RSS when `include_rss`.
@@ -84,12 +87,16 @@ impl Tts<Kokoro> {
 }
 
 impl Kokoro {
+    pub(crate) fn readiness(&self) -> Readiness {
+        Readiness::observe(&self.ready)
+    }
+
     async fn load(config: KokoroConfig) -> Result<Self> {
         validate_frontend().await?;
         let presence = WorkerPresence::default();
         let process = start_worker(&config, &presence).await?;
         Ok(Self {
-            ready: watch::channel(true).0,
+            ready: watch::channel(WorkerState::Ready).0,
             presence,
             worker: Mutex::new(KokoroWorker::new(config, process)),
         })

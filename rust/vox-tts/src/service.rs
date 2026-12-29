@@ -16,9 +16,7 @@ use tracing::Instrument;
 use unicode_segmentation::UnicodeSegmentation;
 use vox_runtime::{Engine, Gpu, QueueLoad};
 
-use crate::{
-    text::valid_input, ArticleRecovery, Capabilities, Error, Request, Result, Synthesizer, Usage,
-};
+use crate::{text::valid_input, Capabilities, Error, Kokoro, Request, Result, Synthesizer, Usage};
 
 pub use self::stream::{Synthesis, TextInput};
 
@@ -134,13 +132,13 @@ impl<A: Synthesizer> Tts<A> {
     ///
     /// Fails with [`Error::Busy`] when the request's usage is at capacity.
     pub fn open(&self, request: Request) -> Result<(TextInput, Synthesis)> {
-        self.open_shared(Arc::new(request), None)
+        self.open_shared(Arc::new(request), pipeline::Direct)
     }
 
     fn open_shared(
         &self,
         request: Arc<Request>,
-        recovery: Option<ArticleRecovery<A::Prepared>>,
+        renderer: impl pipeline::Renderer<A>,
     ) -> Result<(TextInput, Synthesis)> {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| Error::Invalid("synthesis needs a Tokio runtime"))?;
@@ -169,7 +167,7 @@ impl<A: Synthesizer> Tts<A> {
             let _admission = admission;
             tokio::select! {
                 biased;
-                result = pipeline::synthesize(state, Arc::new(permit), request, packets, output, recovery) => result,
+                result = pipeline::synthesize(pipeline::Pipeline {state, slot: Arc::new(permit), request}, packets, output, renderer) => result,
                 _ = closed.wait_for(|closed| *closed) => Err(Error::Closed),
             }
         }.in_current_span());
@@ -179,35 +177,42 @@ impl<A: Synthesizer> Tts<A> {
         ))
     }
 
-    /// Synthesizes `text` in one request of up to 1 MiB.
+    /// Renders up to 1 MiB directly. Interruptions propagate without replay.
     pub fn synthesize_text(&self, request: Request, text: String) -> Result<Synthesis> {
-        let recovery = match request.usage {
-            Usage::Article => self
-                .adapter()
-                .and_then(|adapter| adapter.article_recovery()),
-            Usage::Reply => None,
-        };
-        self.inline(Arc::new(request), text, recovery)
+        self.inline(Arc::new(request), text, pipeline::Direct)
     }
 
-    /// Synthesizes shared-request `text` in one request of up to 1 MiB.
-    pub fn synthesize_shared_text(&self, request: Arc<Request>, text: String) -> Result<Synthesis> {
-        self.inline(request, text, None)
+    /// Renders a WebSocket narration chunk without replay, even though narration
+    /// shares article capacity. Converse and RTC also use direct rendering.
+    pub fn synthesize_narration(&self, request: Arc<Request>, text: String) -> Result<Synthesis> {
+        self.inline(request, text, pipeline::Direct)
     }
 
     fn inline(
         &self,
         request: Arc<Request>,
         text: String,
-        recovery: Option<ArticleRecovery<A::Prepared>>,
+        renderer: impl pipeline::Renderer<A>,
     ) -> Result<Synthesis> {
         if text.len() > MAX_INLINE_BYTES || !text.graphemes(true).all(valid_input) {
             return Err(Error::Invalid(
                 "invalid or oversized inline text; use streaming for long inputs",
             ));
         }
-        let (input, mut output) = self.open_shared(request, recovery)?;
+        let (input, mut output) = self.open_shared(request, renderer)?;
         output.feed(input, text);
         Ok(output)
+    }
+}
+
+impl Tts<Kokoro> {
+    /// Recovers each unpublished HTTP or gRPC article piece once after worker
+    /// interruption. WebSocket narration and interactive replies never replay.
+    pub fn synthesize_article(&self, request: Request, text: String) -> Result<Synthesis> {
+        if request.usage != Usage::Article {
+            return Err(Error::Invalid("article synthesis requires article usage"));
+        }
+        let ready = self.adapter().ok_or(Error::Closed)?.readiness();
+        self.inline(Arc::new(request), text, pipeline::Article(ready))
     }
 }

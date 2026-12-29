@@ -234,12 +234,6 @@ pub enum Event {
     },
 }
 
-/// Retains an unpublished article piece until the adapter returns complete audio.
-pub struct ArticleRecovery<T> {
-    ready: tokio::sync::watch::Receiver<bool>,
-    retain: fn(&T) -> T,
-}
-
 /// An engine adapter the [`Tts`] service drives.
 pub trait Synthesizer: Send + Sync + 'static {
     /// One piece of text made ready for the engine.
@@ -258,11 +252,6 @@ pub trait Synthesizer: Send + Sync + 'static {
         text: String,
         request: Arc<Request>,
     ) -> impl Future<Output = Result<Vec<Self::Prepared>>> + Send;
-
-    /// Supplies a restart signal for adapters that can replay an interrupted article piece.
-    fn article_recovery(&self) -> Option<ArticleRecovery<Self::Prepared>> {
-        None
-    }
 
     /// Renders one prepared piece on the GPU lane.
     fn synthesize(&self, chunk: Self::Prepared) -> impl Future<Output = Result<Pcm>> + Send;

@@ -1,7 +1,7 @@
 //! One admitted request's decodes: queued on the GPU at its priority, holding
 //! the request's slot, and retried once across a worker restart when allowed.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use tokio::sync::{watch, OwnedSemaphorePermit};
 use vox_runtime::{Class, Engine, Outcome};
@@ -10,8 +10,6 @@ use super::{Scheduler, Work};
 #[cfg(feature = "turn-replay")]
 use crate::turn_replay::PauseTrace;
 use crate::{parakeet::Recognition, Error, Result, MAX_WINDOW_SAMPLES};
-
-const DECODER_RECOVERY_WAIT: Duration = Duration::from_secs(8);
 
 /// An admitted request; it holds its slot until every clone is dropped.
 #[derive(Clone)]
@@ -53,32 +51,30 @@ impl Admission {
         #[cfg(feature = "turn-replay")] trace: Option<PauseTrace>,
     ) -> Result<Recognition> {
         let audio = Arc::new(audio);
-        let result = self
-            .decode_inner(
-                Arc::clone(&audio),
-                class,
-                #[cfg(feature = "turn-replay")]
-                trace.clone(),
-            )
-            .await;
-        if !matches!(&result, Err(Error::WorkerInterrupted(_))) {
-            return result;
-        }
         let Some(readiness) = self.scheduler.readiness.clone() else {
-            return result;
-        };
-        match tokio::time::timeout(DECODER_RECOVERY_WAIT, readiness.wait_until_ready()).await {
-            Ok(Ok(())) => {
-                self.decode_inner(
+            return self
+                .decode_inner(
                     audio,
                     class,
                     #[cfg(feature = "turn-replay")]
                     trace,
                 )
-                .await
-            }
-            _ => result,
-        }
+                .await;
+        };
+        readiness
+            .retry_once(
+                audio,
+                |samples, _| {
+                    self.decode_inner(
+                        samples,
+                        class,
+                        #[cfg(feature = "turn-replay")]
+                        trace.clone(),
+                    )
+                },
+                |error| matches!(error, Error::WorkerInterrupted(_)),
+            )
+            .await
     }
 
     /// Signals `true` once the scheduler closes.
@@ -125,7 +121,7 @@ impl Admission {
     }
 
     async fn decode_inner(
-        &mut self,
+        &self,
         audio: Arc<Vec<f32>>,
         class: Class,
         #[cfg(feature = "turn-replay")] trace: Option<PauseTrace>,

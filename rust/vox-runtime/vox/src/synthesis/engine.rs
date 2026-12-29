@@ -14,14 +14,14 @@ pub(super) enum SynthesisEngine<'a> {
 
 impl SynthesisEngine<'_> {
     /// Synthesizes `text` with a request shared across chunks.
-    pub(super) fn synthesize_shared_text(
+    pub(super) fn synthesize_narration(
         &self,
         request: Arc<Request>,
         text: String,
     ) -> vox_tts::Result<Synthesis> {
         match self {
-            Self::Kokoro(tts) => tts.synthesize_shared_text(request, text),
-            Self::Chatterbox(tts) => tts.synthesize_shared_text(request, text),
+            Self::Kokoro(tts) => tts.synthesize_narration(request, text),
+            Self::Chatterbox(tts) => tts.synthesize_narration(request, text),
         }
     }
 
@@ -42,13 +42,13 @@ impl SynthesisEngine<'_> {
     }
 
     /// Synthesizes the whole of `text`.
-    pub(super) fn synthesize_text(
+    pub(super) fn synthesize_article(
         &self,
         request: Request,
         text: String,
     ) -> vox_tts::Result<Synthesis> {
         match self {
-            Self::Kokoro(tts) => tts.synthesize_text(request, text),
+            Self::Kokoro(tts) => tts.synthesize_article(request, text),
             Self::Chatterbox(tts) => tts.synthesize_text(request, text),
         }
     }

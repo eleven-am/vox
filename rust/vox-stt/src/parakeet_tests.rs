@@ -80,7 +80,7 @@ exit 1
         .unwrap();
     let ready = worker.readiness();
     let directory_path = directory.path();
-    let mut readiness = ready.0.clone();
+
     let scheduler = Scheduler::start_with_readiness(
         gpu,
         Limits::default(),
@@ -96,7 +96,9 @@ exit 1
                 None
             ),
             async {
-                readiness.wait_for(|ready| !*ready).await.unwrap();
+                while ready.is_ready() {
+                    tokio::task::yield_now().await;
+                }
                 assert!(scheduler.load().available);
                 fs::write(directory_path.join("allow-recovery"), []).unwrap();
             }

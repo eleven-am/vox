@@ -1,31 +1,43 @@
 //! One synthesis worker: buffering text into speakable spans, preparing and
 //! rendering each span on the GPU queue, and publishing its audio.
 
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc};
 
 use tokio::sync::{mpsc, OwnedSemaphorePermit};
-use vox_runtime::{cuda::MAX_SYNTHESIS_SECONDS, Class, Engine, Outcome};
-
-use super::{stream::Packet, State};
-use crate::{
-    text::TextBuffer, ArticleRecovery, Error, Event, Pcm, Request, Result, Synthesizer, Usage,
+use vox_runtime::{
+    cuda::{
+        recovery::{Attempt, Readiness},
+        MAX_SYNTHESIS_SECONDS,
+    },
+    Class, Engine, Outcome,
 };
 
-const ARTICLE_RECOVERY_WAIT: Duration = Duration::from_secs(8);
+use super::{stream::Packet, State};
+use crate::{text::TextBuffer, Error, Event, Kokoro, Pcm, Request, Result, Synthesizer, Usage};
+
 const OUTPUT_BLOCK_SAMPLES: usize = 2048;
+
+pub(super) struct Pipeline<A> {
+    pub(super) state: Arc<State<A>>,
+    pub(super) slot: Arc<OwnedSemaphorePermit>,
+    pub(super) request: Arc<Request>,
+}
 
 /// Renders the text arriving on `packets` and publishes events to `output`.
 ///
 /// Fails with [`Error::Invalid`] when the text overflows its buffer or holds
 /// nothing speakable, and with [`Error::Cancelled`] when either side closes.
 pub(super) async fn synthesize<A: Synthesizer>(
-    state: Arc<State<A>>,
-    slot: Arc<OwnedSemaphorePermit>,
-    request: Arc<Request>,
+    pipeline: Pipeline<A>,
     mut packets: mpsc::Receiver<Packet>,
     output: mpsc::Sender<Event>,
-    mut recovery: Option<ArticleRecovery<A::Prepared>>,
+    renderer: impl Renderer<A>,
 ) -> Result<()> {
+    let Pipeline {
+        state,
+        slot,
+        request,
+    } = pipeline;
     let mut buffer = TextBuffer::default();
     let reply = request.usage == Usage::Reply;
     let mut produced = 0;
@@ -55,7 +67,13 @@ pub(super) async fn synthesize<A: Synthesizer>(
                 } else {
                     Class::Background
                 };
-                let pcm = render(&state, &slot, class, units, piece, recovery.as_mut()).await?;
+                let job = PieceJob {
+                    state: &state,
+                    slot: &slot,
+                    class,
+                    units,
+                };
+                let pcm = renderer.render(job, piece).await?;
                 if reply && pieces.peek().is_none() {
                     output
                         .send(Event::SpanSized {
@@ -101,67 +119,100 @@ async fn prepare_chunk<A: Synthesizer>(
     result
 }
 
-/// Retries only before publication. A worker may die midway through its PCM
-/// payload, but the GPU job returns all validated samples or an error.
-async fn render<A: Synthesizer>(
-    state: &Arc<State<A>>,
-    slot: &Arc<OwnedSemaphorePermit>,
+pub(super) struct PieceJob<'a, A> {
+    state: &'a Arc<State<A>>,
+    slot: &'a Arc<OwnedSemaphorePermit>,
     class: Class,
     units: usize,
-    piece: A::Prepared,
-    recovery: Option<&mut ArticleRecovery<A::Prepared>>,
-) -> Result<Pcm> {
-    let Some(recovery) = recovery else {
-        return synthesize_chunk(state, slot, class, units, piece).await;
-    };
-    let retained = (recovery.retain)(&piece);
-    let result = synthesize_chunk(state, slot, class, units, piece).await;
-    let Err(Error::WorkerInterrupted(_)) = &result else {
-        return result;
-    };
-    let restarted = recovery.ready.wait_for(|ready| *ready);
-    if !matches!(
-        tokio::time::timeout(ARTICLE_RECOVERY_WAIT, restarted).await,
-        Ok(Ok(_))
-    ) {
-        return result;
-    }
-    let audio = synthesize_chunk(state, slot, class, units, retained).await?;
-    tracing::info!("Recovered an interrupted article piece after worker restart");
-    Ok(audio)
 }
 
-async fn synthesize_chunk<A: Synthesizer>(
-    state: &Arc<State<A>>,
-    slot: &Arc<OwnedSemaphorePermit>,
-    class: Class,
-    units: usize,
-    prepared: A::Prepared,
-) -> Result<Pcm> {
-    let weak = Arc::downgrade(state);
-    let slot = Arc::clone(slot);
-    state
-        .gpu
-        .run_with_outcome(Engine::Synthesis, class, units, async move {
-            let _slot = slot;
-            let Some(state) = weak.upgrade() else {
-                return Outcome::success(Err(Error::Closed));
-            };
-            let adapter = state.adapter.lock().unwrap().clone();
-            let Some(adapter) = adapter else {
-                return Outcome::success(Err(Error::Closed));
-            };
-            let result = adapter
-                .synthesize(prepared)
-                .await
-                .and_then(|pcm| validate_pcm(pcm, state.capabilities.sample_rate));
-            if matches!(&result, Err(Error::Model(_))) {
-                Outcome::then(result, move || state.close())
-            } else {
-                Outcome::success(result)
-            }
-        })
-        .await?
+pub(super) trait Renderer<A: Synthesizer>: Send + Sync + 'static {
+    fn render(
+        &self,
+        job: PieceJob<'_, A>,
+        piece: A::Prepared,
+    ) -> impl Future<Output = Result<Pcm>> + Send;
+}
+
+pub(super) struct Direct;
+
+impl<A: Synthesizer> Renderer<A> for Direct {
+    async fn render(&self, job: PieceJob<'_, A>, piece: A::Prepared) -> Result<Pcm> {
+        job.run(move |adapter| async move { adapter.synthesize(piece).await })
+            .await
+    }
+}
+
+pub(super) struct Article(pub(super) Readiness);
+
+impl Renderer<Kokoro> for Article {
+    /// Waits outside the GPU lane. Only a complete, validated piece reaches publication.
+    async fn render(
+        &self,
+        job: PieceJob<'_, Kokoro>,
+        piece: <Kokoro as Synthesizer>::Prepared,
+    ) -> Result<Pcm> {
+        self.0
+            .clone()
+            .retry_once(
+                piece,
+                |input, attempt| {
+                    let job = &job;
+                    async move {
+                        let pcm = job
+                            .run(move |adapter| async move {
+                                adapter.render_piece(input, attempt).await
+                            })
+                            .await?;
+                        if attempt == Attempt::Replay {
+                            tracing::info!(
+                                "Recovered an interrupted article piece after worker restart"
+                            );
+                        }
+                        Ok(pcm)
+                    }
+                },
+                |error| matches!(error, Error::WorkerInterrupted(_)),
+            )
+            .await
+    }
+}
+
+impl<A: Synthesizer> PieceJob<'_, A> {
+    async fn run<F>(&self, render: impl FnOnce(Arc<A>) -> F + Send + 'static) -> Result<Pcm>
+    where
+        F: Future<Output = Result<Pcm>> + Send + 'static,
+    {
+        let Self {
+            state,
+            slot,
+            class,
+            units,
+        } = *self;
+        let weak = Arc::downgrade(state);
+        let slot = Arc::clone(slot);
+        state
+            .gpu
+            .run_with_outcome(Engine::Synthesis, class, units, async move {
+                let _slot = slot;
+                let Some(state) = weak.upgrade() else {
+                    return Outcome::success(Err(Error::Closed));
+                };
+                let adapter = state.adapter.lock().unwrap().clone();
+                let Some(adapter) = adapter else {
+                    return Outcome::success(Err(Error::Closed));
+                };
+                let result = render(adapter)
+                    .await
+                    .and_then(|pcm| validate_pcm(pcm, state.capabilities.sample_rate));
+                if matches!(&result, Err(Error::Model(_))) {
+                    Outcome::then(result, move || state.close())
+                } else {
+                    Outcome::success(result)
+                }
+            })
+            .await?
+    }
 }
 
 async fn publish_audio(output: &mpsc::Sender<Event>, pcm: Pcm, rate: u32) -> Result<u64> {

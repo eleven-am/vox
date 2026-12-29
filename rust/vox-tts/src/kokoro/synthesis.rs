@@ -5,7 +5,7 @@ use std::{io, sync::Arc, time::Duration};
 
 use tokio::{task::JoinHandle, time::timeout};
 use vox_runtime::cuda::{
-    recovery::{Failure, RestartBudget},
+    recovery::{Attempt, Failure, RestartBudget, WorkerState},
     Worker,
 };
 
@@ -95,27 +95,26 @@ impl Synthesizer for Kokoro {
 
     async fn prepare(&self, text: String, request: Arc<Request>) -> Result<Vec<Self::Prepared>> {
         let mut state = self.worker.lock().await;
-        let ready = *self.ready.borrow();
+        let ready = *self.ready.borrow() == WorkerState::Ready;
         state.install_restart(ready).await?;
         drop(state);
         let (speaker, language) = speaker(&request)?;
         pieces(&text, speaker, language, request.speed).await
     }
 
-    fn article_recovery(&self) -> Option<crate::ArticleRecovery<Self::Prepared>> {
-        Some(crate::ArticleRecovery {
-            ready: self.ready.subscribe(),
-            retain: Clone::clone,
-        })
-    }
-
     async fn synthesize(&self, chunk: Self::Prepared) -> Result<Pcm> {
+        self.render_piece(chunk, Attempt::Initial).await
+    }
+}
+
+impl Kokoro {
+    pub(crate) async fn render_piece(&self, chunk: KokoroPiece, attempt: Attempt) -> Result<Pcm> {
         let piece = SynthesisPiece::from(&chunk);
         let mut payload =
             serde_json::to_vec(&chunk).map_err(|error| Error::Model(error.to_string()))?;
         payload.push(b'\n');
         let mut state = self.worker.lock().await;
-        let ready = *self.ready.borrow();
+        let ready = *self.ready.borrow() == WorkerState::Ready;
         state.install_restart(ready).await?;
         let worker = state.process.as_mut().ok_or(Error::Closed)?;
         let output = timeout(
@@ -145,29 +144,32 @@ impl Synthesizer for Kokoro {
             Failure::Rejected(reason) => return Err(Error::Rejected(reason.clone())),
             Failure::Interrupted(error) | Failure::Broken(error) => error.to_string(),
         };
-        self.ready.send_replace(false);
+        self.ready.send_replace(WorkerState::Restarting);
         let reaped = match state.process.take() {
             Some(mut worker) => worker.stop_and_reap().await,
             None => false,
         };
         let reason = format!("{piece}: {error}");
-        if state.recovery.allows_restart(&failure, reaped) {
+        let restart = match attempt {
+            Attempt::Initial => state.recovery.allows_restart(&failure, reaped),
+            Attempt::Replay => state.recovery.after_replay(&failure, reaped),
+        };
+        if restart {
             let config = state.config.clone();
             let ready = self.ready.clone();
             let presence = self.presence.clone();
             state.restart = Some(tokio::spawn(async move {
-                let worker = start_worker(&config, &presence).await?;
-                ready.send_replace(true);
-                Ok(worker)
+                WorkerState::report(&ready, start_worker(&config, &presence).await)
             }));
-            Err(Error::WorkerInterrupted(reason))
-        } else if !reaped {
-            Err(Error::Model(format!(
-                "{reason}; worker termination was not confirmed"
-            )))
-        } else {
-            Err(Error::Model(reason))
+            return Err(Error::WorkerInterrupted(reason));
         }
+        self.ready.send_replace(WorkerState::Failed);
+        if !reaped {
+            return Err(Error::Model(format!(
+                "{reason}; worker termination was not confirmed"
+            )));
+        }
+        Err(Error::Model(reason))
     }
 }
 
