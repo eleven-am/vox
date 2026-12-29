@@ -18,8 +18,6 @@ pub(crate) struct DetailedTranscript {
     pub duration_samples: u64,
     /// Milliseconds spent transcribing.
     pub processing_ms: i32,
-    /// Whether token durations were missing during recognition.
-    pub missing_word_durations: bool,
     /// The recognized segments, when kept.
     pub segments: Vec<vox_stt::TranscriptSegment>,
     /// The speech context, when it was requested.

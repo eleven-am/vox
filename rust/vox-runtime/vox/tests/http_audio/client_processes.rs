@@ -68,8 +68,8 @@ for cue in vtt[8:-2].split("\n\n"):
     words = " ".join(lines).split()
     expected = verbose.words[position:position + len(words)]
     assert words == [w.word for w in expected], cue
-    assert abs(start - round(expected[0].start * 1000)) <= 1, cue
-    assert abs(end - round(expected[-1].end * 1000)) <= 1, cue
+    assert start == round(expected[0].start * 1000), cue
+    assert end == round(expected[-1].end * 1000), cue
     position += len(words)
 assert position == len(verbose.words), vtt
 extras = verbose.model_extra or {}

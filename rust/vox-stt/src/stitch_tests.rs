@@ -11,7 +11,7 @@ fn window(tokens: &[(&str, u32)], start: u64, end: u64) -> Window {
                 .into(),
             tokens: tokens.iter().map(|(token, _)| token.to_string()).collect(),
             offsets: tokens.iter().map(|(_, time)| *time).collect(),
-            durations: Vec::new(),
+            durations: vec![1; tokens.len()],
         },
         start,
         end,
@@ -85,6 +85,32 @@ fn two_deliberate_occurrences_survive_an_overlap() {
             ("after", 36_000)
         ]
     );
+}
+
+#[test]
+fn a_retained_word_without_a_duration_withholds_segment_timings() {
+    let mut last = window(&[("only", 100), (" offsets", 200)], 0, 400);
+    last.recognition.durations.clear();
+    let segment = last.into_segment(true).unwrap().unwrap();
+    assert_eq!(segment.text, "only offsets");
+    assert!(
+        segment.words.is_empty(),
+        "offset-only input gave {:?}, expected no timings",
+        segment.words
+    );
+}
+
+#[test]
+fn discarded_words_without_durations_do_not_suppress_kept_word_times() {
+    let mut stitcher = Stitcher::recording(true);
+    let mut first = window(&[("again", 300)], 0, 400);
+    first.recognition.durations.clear();
+    assert!(stitcher.push(first).unwrap().is_none());
+    let last = window(&[("again", 100), (" now", 200)], 200, 600);
+    assert!(stitcher.push(last).unwrap().is_none());
+    let segment = stitcher.finish().unwrap().unwrap();
+    assert_eq!(segment.text, "again now");
+    assert_eq!(segment.words.len(), 2);
 }
 
 #[test]

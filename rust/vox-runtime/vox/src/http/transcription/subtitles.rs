@@ -9,66 +9,76 @@ use axum::http::StatusCode;
 use vox_stt::{TranscriptSegment, TranscriptWord, SAMPLE_RATE};
 
 use super::ApiError;
+use crate::speech::sample_milliseconds;
 
 const MAX_CUE_SECONDS: u64 = 7;
 const MAX_LINE_CHARS: usize = 42;
 const MAX_CUE_LINES: usize = 2;
 const MAX_SILENT_GAP_MS: u64 = 1000;
 const SAMPLES_PER_MS: u64 = SAMPLE_RATE as u64 / 1000;
+const MAX_CUE_SAMPLES: u64 = MAX_CUE_SECONDS * SAMPLE_RATE as u64;
+const MAX_SILENT_GAP_SAMPLES: u64 = MAX_SILENT_GAP_MS * SAMPLES_PER_MS;
 
-/// Rejects unavailable token durations even if stitching produced word offsets.
-pub(super) fn render_transcript(
-    transcript: &crate::speech::DetailedTranscript,
-) -> Result<String, ApiError> {
-    if transcript.missing_word_durations {
-        return Err(missing_timings());
-    }
-    render(&transcript.segments)
-}
-
-fn missing_timings() -> ApiError {
-    ApiError::new(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "WebVTT requires word timings",
-    )
-}
-
-fn render(segments: &[TranscriptSegment]) -> Result<String, ApiError> {
-    let spoken = segments
-        .iter()
-        .filter(|segment| !segment.text.trim().is_empty());
+/// Renders retained recording words as WebVTT across recognition seams.
+/// Returns HTTP 500 for a nonempty segment without word timings or a cue
+/// whose bounds cannot express a positive duration in whole milliseconds.
+pub(super) fn render_transcript(segments: &[TranscriptSegment]) -> Result<String, ApiError> {
+    let spoken = segments.iter().filter(|s| !s.text.trim().is_empty());
     if spoken
         .clone()
         .any(|segment| segment.words.iter().all(|word| word.text.trim().is_empty()))
     {
-        return Err(missing_timings());
+        return Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "WebVTT requires word timings",
+        ));
     }
     let mut output = String::from("WEBVTT\n\n");
-    let mut cue = Cue::default();
+    let mut cue: Option<Cue> = None;
     for word in spoken.flat_map(|segment| &segment.words) {
-        let text = word
-            .text
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .replace("-->", "->");
+        let text = cue_text(&word.text);
         if text.is_empty() {
             continue;
         }
         let width = text.chars().count();
-        if cue.needs_break(word, width) {
-            cue.write_to(&mut output)?;
-            cue = Cue::default();
+        if let Some(current) = &mut cue {
+            if !current.needs_break(word, width) {
+                current.append(word, &text, width);
+                continue;
+            }
+            current.write_to(&mut output)?;
         }
-        cue.append(word, &text, width);
+        cue = Some(Cue::new(word, text, width));
     }
-    if !cue.text.is_empty() {
-        cue.write_to(&mut output)?;
+    if let Some(last) = cue {
+        last.write_to(&mut output)?;
     }
     Ok(output)
 }
 
-#[derive(Default)]
+/// Normalizes whitespace and timing arrows before measuring escaped cue text.
+fn cue_text(input: &str) -> String {
+    let mut text = String::new();
+    for token in input.split_whitespace() {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        for ch in token.chars() {
+            match ch {
+                '&' => text.push_str("&amp;"),
+                '<' => text.push_str("&lt;"),
+                '>' if text.ends_with("--") => {
+                    text.truncate(text.trim_end_matches('-').len());
+                    text.push_str("->");
+                }
+                '>' => text.push_str("&gt;"),
+                _ => text.push(ch),
+            }
+        }
+    }
+    text
+}
+
 struct Cue {
     start: u64,
     end: u64,
@@ -78,26 +88,30 @@ struct Cue {
 }
 
 impl Cue {
+    fn new(word: &TranscriptWord, text: String, width: usize) -> Self {
+        Self {
+            start: word.start_sample,
+            end: word.end_sample,
+            lines: 1,
+            line_chars: width,
+            text,
+        }
+    }
+
     fn wraps(&self, width: usize) -> bool {
         self.line_chars + 1 + width > MAX_LINE_CHARS
     }
 
     fn needs_break(&self, word: &TranscriptWord, width: usize) -> bool {
-        if self.text.is_empty() {
-            return false;
-        }
         let gap = word.start_sample.saturating_sub(self.end);
         let duration = word.end_sample.saturating_sub(self.start);
-        gap > MAX_SILENT_GAP_MS * SAMPLES_PER_MS
-            || duration > MAX_CUE_SECONDS * u64::from(SAMPLE_RATE)
+        gap > MAX_SILENT_GAP_SAMPLES
+            || duration > MAX_CUE_SAMPLES
             || (self.lines == MAX_CUE_LINES && self.wraps(width))
     }
 
     fn append(&mut self, word: &TranscriptWord, text: &str, width: usize) {
-        if self.text.is_empty() {
-            self.start = word.start_sample;
-            self.lines = 1;
-        } else if self.wraps(width) {
+        if self.wraps(width) {
             self.lines += 1;
             self.line_chars = 0;
             self.text.push('\n');
@@ -111,37 +125,27 @@ impl Cue {
     }
 
     fn write_to(&self, output: &mut String) -> Result<(), ApiError> {
-        let start = milliseconds(self.start);
-        let end = milliseconds(self.end);
+        let start = sample_milliseconds(self.start);
+        let end = sample_milliseconds(self.end);
         if end <= start {
             return Err(ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "WebVTT requires a positive cue duration",
             ));
         }
-        let text = self
-            .text
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace("-&gt;", "->")
-            .replace("-->", "-&gt;");
         writeln!(
             output,
-            "{} --> {}\n{text}\n",
+            "{} --> {}\n{}\n",
             timestamp(start),
-            timestamp(end)
+            timestamp(end),
+            self.text
         )
         .expect("writing to a String cannot fail");
         Ok(())
     }
 }
 
-fn milliseconds(samples: u64) -> u64 {
-    samples.saturating_add(SAMPLES_PER_MS / 2) / SAMPLES_PER_MS
-}
-
-fn timestamp(ms: u64) -> String {
+fn timestamp(ms: i32) -> String {
     let seconds = ms / 1000;
     format!(
         "{:02}:{:02}:{:02}.{:03}",

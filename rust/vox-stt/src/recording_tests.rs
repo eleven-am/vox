@@ -123,7 +123,7 @@ async fn a_long_file_is_decoded_in_bounded_windows_and_reports_the_full_duration
                 text: "one".into(),
                 tokens: vec!["one".into()],
                 offsets: vec![0],
-                durations: Vec::new(),
+                durations: vec![1],
             })
         })
     })

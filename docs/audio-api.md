@@ -342,19 +342,25 @@ Use `response_format=vtt` for WebVTT subtitles. The response has content type
 `text/vtt; charset=utf-8` and starts with `WEBVTT` followed by a blank line.
 Cues have no identifiers and always use `HH:MM:SS.mmm` timestamps. The header
 is the entire response for an empty transcript. Vox collapses blank lines in
-cue text and replaces `-->` with `->`.
+cue text and turns any run of two or more hyphens before `>` into a single
+`->` arrow. Other `>` characters, `<` and `&` are escaped as `&gt;`, `&lt;`
+and `&amp;` before Vox counts characters for line wrapping.
 
 Vox uses both segment and word timings for WebVTT regardless of
 `timestamp_granularities[]`. Vox wraps whole words across recognition window boundaries into
 cues of up to seven seconds with up to two lines of 42 Unicode scalar values
 per line. An oversized word stays unbroken on its own line. A word lasting
 more than seven seconds gets its own cue. A gap strictly greater than 1,000 ms
-between words forces a new cue, measured before rounding. Each cue starts at
-its first word's start and ends at its last word's end, rounded to milliseconds
-from the beginning of the file. Leading silence and gaps between cues stay clear.
+between words forces a new cue, measured in samples. Each cue starts at
+its first word's start and ends at its last word's end. As in `verbose_json`,
+file-relative timestamps round down to whole milliseconds. Leading silence
+and gaps between cues stay clear.
 
-A VTT request returns HTTP 500 if a nonempty segment lacks word timings or
-if a cue has no positive duration after rounding. Vox never pads a cue.
+If a retained word lacks its end time, Vox omits word timings for that
+segment. WebVTT requires timings for every nonempty segment and returns
+HTTP 500 if any are missing. A word with zero duration may share a cue
+with other words. A cue that still has no positive duration in milliseconds
+returns HTTP 500. Vox never pads a cue.
 `speech_context=true` with `vtt` returns HTTP 400, as do `srt` and unknown
 transcription formats.
 

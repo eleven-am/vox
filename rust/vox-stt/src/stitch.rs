@@ -49,7 +49,7 @@ impl Window {
         let mut cursor = 0;
         let mut start = 0;
         let mut position = 0;
-        let mut word_end = 0;
+        let mut word_end = None;
         let text = &self.recognition.text;
         for (index, (token, offset)) in self
             .recognition
@@ -78,13 +78,9 @@ impl Window {
                     "recording token text does not align with the transcript".into(),
                 ));
             }
-            let duration = self
-                .recognition
-                .durations
-                .get(index)
-                .copied()
-                .unwrap_or_default();
-            word_end = (self.start + u64::from(*offset) + u64::from(duration)).min(self.end);
+            word_end = self.recognition.durations.get(index).map(|duration| {
+                (self.start + u64::from(*offset) + u64::from(*duration)).min(self.end)
+            });
             cursor = after_space + token_text.len();
         }
         if cursor != text.len() {
@@ -126,6 +122,7 @@ impl Window {
         })
     }
 
+    /// Emits all retained word timings or none if any retained end is unknown.
     fn committed_words(
         &self,
         words: &[Word<'_>],
@@ -140,7 +137,10 @@ impl Window {
         let mut timestamps = Vec::new();
         while let Some(word) = selected.next() {
             let next_start = selected.peek().map_or(end, |next| next.position.min(end));
-            timestamps.push(word.timestamp(start, next_start));
+            let Some(timestamp) = word.timestamp(start, next_start) else {
+                return Vec::new();
+            };
+            timestamps.push(timestamp);
         }
         timestamps
     }
@@ -149,20 +149,20 @@ impl Window {
 struct Word<'a> {
     range: Range<usize>,
     position: u64,
-    end: u64,
+    end: Option<u64>,
     text: &'a str,
 }
 
 impl Word<'_> {
-    fn timestamp(&self, segment_start: u64, segment_end: u64) -> TranscriptWord {
+    fn timestamp(&self, segment_start: u64, segment_end: u64) -> Option<TranscriptWord> {
         let start_sample = self
             .position
             .clamp(segment_start.min(segment_end), segment_end);
-        TranscriptWord {
+        Some(TranscriptWord {
             text: self.text[self.range.clone()].into(),
             start_sample,
-            end_sample: self.end.clamp(start_sample, segment_end),
-        }
+            end_sample: self.end?.clamp(start_sample, segment_end),
+        })
     }
 
     fn key(&self) -> String {
@@ -257,8 +257,9 @@ impl Stitcher {
         };
         let signal_end = window.end.saturating_sub(quiet as u64);
         let mut words = window.words()?;
-        let terminal_guess = !window.recognition.durations.is_empty()
-            && words.last().is_some_and(|word| word.end == word.position);
+        let terminal_guess = words
+            .last()
+            .is_some_and(|word| word.end == Some(word.position));
         if !terminal_guess && words.last().is_some_and(|word| word.position >= signal_end) {
             return self.finish();
         }
@@ -267,7 +268,7 @@ impl Stitcher {
             .find(|word| word.position >= signal_end)
             .map_or(window.recognition.text.len(), |word| word.range.start);
         for word in &mut words {
-            word.end = word.end.min(signal_end);
+            word.end = word.end.map(|end| end.min(signal_end));
         }
         Ok(window.segment(
             keep_until,

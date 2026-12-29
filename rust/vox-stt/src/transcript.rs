@@ -10,8 +10,7 @@ pub struct TranscriptSegment {
     pub start_sample: u64,
     /// The sample just past the segment.
     pub end_sample: u64,
-    /// The segment's words with their timing, when word timestamps were
-    /// requested.
+    /// Word timings when requested and available for every retained word.
     pub words: Vec<TranscriptWord>,
 }
 

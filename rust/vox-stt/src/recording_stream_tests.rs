@@ -19,7 +19,7 @@ async fn recording_reports_progress_before_end_and_releases_admission() {
                     text: "one".into(),
                     tokens: vec!["one".into()],
                     offsets: vec![0],
-                    durations: vec![],
+                    durations: vec![1],
                 })
             })
         },

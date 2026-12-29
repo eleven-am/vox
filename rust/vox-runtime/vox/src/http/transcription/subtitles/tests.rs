@@ -1,13 +1,13 @@
 use axum::http::StatusCode;
 use vox_stt::{TranscriptSegment, TranscriptWord};
 
-use super::render;
+use super::{render_transcript as render, SAMPLES_PER_MS};
 
 fn word(text: &str, start_ms: u64, end_ms: u64) -> TranscriptWord {
     TranscriptWord {
         text: text.into(),
-        start_sample: start_ms * 16,
-        end_sample: end_ms * 16,
+        start_sample: start_ms * SAMPLES_PER_MS,
+        end_sample: end_ms * SAMPLES_PER_MS,
     }
 }
 
@@ -39,20 +39,23 @@ fn missing_word_timings_fail_even_after_a_timed_segment() {
     let timed = segment(vec![word("First.", 0, 500)]);
     let untimed = TranscriptSegment {
         text: "Second.".into(),
-        start_sample: 16_000,
-        end_sample: 24_000,
+        start_sample: 1000 * SAMPLES_PER_MS,
+        end_sample: 1500 * SAMPLES_PER_MS,
         words: vec![],
     };
     let error = render(&[timed, untimed]).unwrap_err();
     assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(format!("{error:?}").to_lowercase().contains("word tim"));
+    assert!(
+        format!("{error:?}").contains("WebVTT requires word timings"),
+        "input: untimed second segment, got {error:?}, want a missing word timings error"
+    );
 }
 
 #[test]
 fn uses_file_relative_word_bounds_across_window_seams() {
     let mut first = segment(vec![word("First.", 1_250, 1_725)]);
     first.start_sample = 0;
-    first.end_sample = 2_000 * 16;
+    first.end_sample = 2_000 * SAMPLES_PER_MS;
     let second = segment(vec![word("Second.", 2_050, 2_375)]);
     assert_eq!(
         render(&[first, second]).unwrap(),
@@ -64,23 +67,29 @@ fn uses_file_relative_word_bounds_across_window_seams() {
 }
 
 #[test]
-fn uses_hours_and_rounds_half_up_before_formatting() {
-    let mut first = segment(vec![word("Zero.", 0, 1)]);
-    first.words[0].start_sample = 7;
-    let mut minute = segment(vec![word("Minute.", 59_999, 60_000)]);
-    minute.words[0].start_sample += 7;
-    minute.words[0].end_sample -= 8;
-    let mut hour = segment(vec![word("Hour.", 3_600_000, 3_600_001)]);
-    hour.words[0].start_sample -= 8;
-    hour.words[0].end_sample += 8;
+fn timestamps_always_show_hours_including_at_minute_rollover() {
+    let first = segment(vec![word("Zero.", 0, 1)]);
+    let minute = segment(vec![word("Minute.", 59_999, 60_000)]);
+    let hour = segment(vec![word("Hour.", 3_600_000, 3_600_001)]);
     assert_eq!(
         render(&[first, minute, hour]).unwrap(),
         concat!(
             "WEBVTT\n\n",
             "00:00:00.000 --> 00:00:00.001\nZero.\n\n",
             "00:00:59.999 --> 00:01:00.000\nMinute.\n\n",
-            "01:00:00.000 --> 01:00:00.002\nHour.\n\n",
+            "01:00:00.000 --> 01:00:00.001\nHour.\n\n",
         ),
+    );
+}
+
+#[test]
+fn fractional_milliseconds_floor_like_verbose_json() {
+    let mut tiny = word("One.", 0, 2);
+    tiny.start_sample = SAMPLES_PER_MS / 2;
+    tiny.end_sample -= 1;
+    assert_eq!(
+        render(&[segment(vec![tiny])]).unwrap(),
+        "WEBVTT\n\n00:00:00.000 --> 00:00:00.001\nOne.\n\n"
     );
 }
 
@@ -101,7 +110,7 @@ fn splits_only_when_the_silent_gap_exceeds_one_second() {
     );
 
     let mut fractional_gap = words;
-    fractional_gap[2].start_sample = 3_750 * 16 + 1;
+    fractional_gap[2].start_sample = 3_750 * SAMPLES_PER_MS + 1;
     assert_eq!(
         render(&[segment(fractional_gap.to_vec())]).unwrap(),
         concat!(
@@ -212,5 +221,36 @@ fn a_long_pause_across_a_seam_is_left_clear() {
             "00:00:00.100 --> 00:00:00.250\nFirst.\n\n",
             "00:00:01.500 --> 00:00:01.700\nSecond.\n\n"
         )
+    );
+}
+
+#[test]
+fn long_dash_runs_become_a_single_safe_arrow() {
+    for input in ["--->", "---->", "----->"] {
+        let utterance = segment(vec![word(input, 0, 100)]);
+        assert_eq!(
+            render(&[utterance]).unwrap(),
+            "WEBVTT\n\n00:00:00.000 --> 00:00:00.100\n->\n\n",
+            "input {input:?}"
+        );
+    }
+}
+
+#[test]
+fn line_budget_counts_escaped_scalars() {
+    let prefix = "A".repeat(37);
+    let utterance = segment(vec![word(&prefix, 0, 100), word("&", 100, 200)]);
+    assert_eq!(
+        render(&[utterance]).unwrap(),
+        format!("WEBVTT\n\n00:00:00.000 --> 00:00:00.200\n{prefix}\n&amp;\n\n")
+    );
+}
+
+#[test]
+fn a_zero_duration_word_can_share_a_positive_cue() {
+    let utterance = segment(vec![word("Two", 100, 100), word("words", 100, 500)]);
+    assert_eq!(
+        render(&[utterance]).unwrap(),
+        "WEBVTT\n\n00:00:00.100 --> 00:00:00.500\nTwo words\n\n"
     );
 }

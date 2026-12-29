@@ -1,5 +1,8 @@
 //! The transcription response formats and their timing options.
 
+#[cfg(test)]
+mod tests;
+
 use axum::{
     http::header,
     response::{IntoResponse, Response},
@@ -40,7 +43,7 @@ impl AudioFormat {
         match self {
             Self::Json => Json(transcript.into_plain_json()).into_response(),
             Self::Text => transcript.text.into_response(),
-            Self::Vtt => subtitles::render_transcript(&transcript)
+            Self::Vtt => subtitles::render_transcript(&transcript.segments)
                 .map(|body| ([(header::CONTENT_TYPE, "text/vtt; charset=utf-8")], body))
                 .into_response(),
             Self::Verbose(timestamps) => {
@@ -57,7 +60,7 @@ impl AudioFormat {
     }
 }
 
-/// The `timestamp_granularities` a verbose response includes.
+/// The segment and word timings needed by verbose JSON or WebVTT.
 #[derive(Clone, Copy, Default)]
 pub(super) struct TimestampGranularities {
     /// Whether any granularity was named.
