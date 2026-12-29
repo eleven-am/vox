@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use super::{Window, Word, ANCHOR_TOLERANCE};
+use super::{Stitcher, Window, Word, ANCHOR_TOLERANCE};
 
 /// Where the previous window's text ends, where the next window's begins,
 /// and the sample they meet at.
@@ -12,27 +12,32 @@ pub(super) struct Seam {
     pub(super) position: u64,
 }
 
-/// Seams at a word both windows recognized in the overlap, else at its midpoint.
-pub(super) fn choose_seam(
-    previous: &Window,
-    next: &Window,
-    left: &[Word<'_>],
-    right: &[Word<'_>],
-) -> Seam {
-    let middle = next.start + (previous.end - next.start) / 2;
-    if let Some((left_anchor, right_anchor)) =
-        shared_anchor(left, right, next.start..previous.end, middle)
-    {
-        return Seam {
-            previous_until: left_anchor.range.start,
-            next_from: right_anchor.range.start,
-            position: right_anchor.position,
-        };
-    }
-    Seam {
-        previous_until: boundary(left, middle, previous.recognition.text.len()),
-        next_from: boundary(right, middle, next.recognition.text.len()),
-        position: middle,
+impl Stitcher {
+    /// Seams at a word both windows recognized in the uncommitted overlap,
+    /// or at the overlap's midpoint if they share no eligible word.
+    pub(super) fn choose_seam(
+        &self,
+        previous: &Window,
+        next: &Window,
+        left: &[Word<'_>],
+        right: &[Word<'_>],
+    ) -> Seam {
+        let overlap = next.start.max(self.committed_through)..previous.end;
+        let middle = overlap.start + overlap.end.saturating_sub(overlap.start) / 2;
+        let keep_from = left.partition_point(|word| word.range.start < previous.keep_from);
+        let left = &left[keep_from..];
+        if let Some((left_anchor, right_anchor)) = shared_anchor(left, right, overlap, middle) {
+            return Seam {
+                previous_until: left_anchor.range.start,
+                next_from: right_anchor.range.start,
+                position: right_anchor.position,
+            };
+        }
+        Seam {
+            previous_until: boundary(left, middle, previous.recognition.text.len()),
+            next_from: boundary(right, middle, next.recognition.text.len()),
+            position: middle,
+        }
     }
 }
 
@@ -106,4 +111,66 @@ fn equivalent(left: &Word<'_>, right: &Word<'_>) -> bool {
     left.position.abs_diff(right.position) <= ANCHOR_TOLERANCE
         && !left.key().is_empty()
         && left.key() == right.key()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{parakeet::Recognition, SAMPLE_RATE};
+
+    use super::*;
+
+    const SECOND: u64 = SAMPLE_RATE as u64;
+    const EARLY: u64 = 14 * SECOND + SECOND / 8;
+    const LATE: u64 = 15 * SECOND - SECOND / 8;
+    const TAIL: u64 = 29 * SECOND + SECOND / 100;
+
+    fn recognized_window(start: u64, end: u64, words: &[(&str, u64)]) -> Window {
+        let tokens: Vec<_> = words
+            .iter()
+            .enumerate()
+            .map(|(index, (text, _))| {
+                if index == 0 {
+                    text.to_string()
+                } else {
+                    format!(" {text}")
+                }
+            })
+            .collect();
+        let recognition = Recognition {
+            text: tokens.concat(),
+            tokens,
+            offsets: words
+                .iter()
+                .map(|(_, position)| (position - start) as u32)
+                .collect(),
+            durations: vec![1; words.len()],
+        };
+        Window::from_recognition(recognition, start, end)
+    }
+
+    #[test]
+    fn an_eof_anchor_cannot_reopen_previously_committed_text() {
+        let mut stitcher = Stitcher::recording(true);
+        assert!(stitcher
+            .push(recognized_window(0, 15 * SECOND, &[("late", LATE)]))
+            .unwrap()
+            .is_none());
+        assert!(stitcher
+            .push(recognized_window(
+                14 * SECOND,
+                29 * SECOND,
+                &[("early", EARLY), ("late", LATE)],
+            ))
+            .unwrap()
+            .is_none());
+        let final_window = recognized_window(
+            TAIL - 15 * SECOND + 1,
+            TAIL + 1,
+            &[("early", EARLY), ("late", LATE + 1), ("tail", TAIL)],
+        );
+        assert!(stitcher.push(final_window).unwrap().is_none());
+        let final_segment = stitcher.finish().unwrap().unwrap();
+        assert_eq!(final_segment.text, "late tail");
+        assert_eq!(final_segment.words[0].start_sample, LATE + 1);
+    }
 }

@@ -258,3 +258,6 @@ async fn a_wrong_explicit_container_fails_before_recognition() {
         Err(Error::RecordingDecode(_)) | Err(Error::InvalidAudio(_))
     ));
 }
+
+#[path = "recording_tail_tests.rs"]
+mod tail;

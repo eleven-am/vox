@@ -300,6 +300,14 @@ compressed upload into a private, seekable temporary file; the recording
 engine decodes and stitches it in bounded windows. It does not wait for live
 turn detection.
 
+For files longer than 15 seconds, the last window ends at EOF and uses
+15 seconds of real audio. Vox reconciles overlapping words on the file clock.
+To avoid spurious words in trailing silence, it checks for at least 250 ms
+of quiet in 20 ms frames, at or below both −48 dBFS and 30 dB below the
+window peak RMS. If the last word has zero duration, Vox drops the suffix
+starting in that quiet interval. It clips a stretched final word to the
+last active frame without shortening the recording.
+
 Set `VOX_MAX_UPLOAD_BYTES` for the file-size limit (default 512 MiB; maximum
 16 GiB). There are two concurrent upload/transcription slots and a five-minute
 upload deadline. Place the process temporary directory on a volume with

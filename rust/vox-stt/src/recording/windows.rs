@@ -25,6 +25,7 @@ pub(crate) struct RecordingWindows {
     pub(super) audio: Vec<f32>,
     pub(super) window_samples: usize,
     overlap_samples: usize,
+    file_history: Option<Vec<f32>>,
     offset: u64,
 }
 
@@ -57,6 +58,7 @@ impl RecordingWindows {
             audio: Vec::with_capacity(window_samples),
             window_samples,
             overlap_samples,
+            file_history: None,
             offset: 0,
         }
     }
@@ -71,21 +73,49 @@ impl RecordingWindows {
             self.audio.extend_from_slice(&samples[..take]);
             samples = &samples[take..];
             if self.audio.len() == self.window_samples {
-                self.commit(&mut emit).await?;
+                self.advance(&mut emit).await?;
             }
         }
         Ok(())
     }
 
+    /// Commits a full file window and retains samples that EOF may need.
     pub(super) async fn commit(
+        &mut self,
+        emit: &mut impl FnMut(TranscriptSegment) -> Result<()>,
+    ) -> Result<()> {
+        self.file_history.get_or_insert_with(Vec::new);
+        self.advance(emit).await
+    }
+
+    async fn advance(
         &mut self,
         emit: &mut impl FnMut(TranscriptSegment) -> Result<()>,
     ) -> Result<()> {
         self.decode(emit).await?;
         let step = self.audio.len() - self.overlap_samples;
-        self.audio.drain(..step);
+        let passed = self.audio.drain(..step);
+        if let Some(history) = &mut self.file_history {
+            history.clear();
+            history.extend(passed);
+        }
         self.offset += step as u64;
         Ok(())
+    }
+
+    fn anchor_at_eof(&mut self) {
+        let Some(history) = self.file_history.take() else {
+            return;
+        };
+        let pending = self.audio.len();
+        if self.offset + pending as u64 <= self.summary.duration_samples {
+            return;
+        }
+        let needed = self.window_samples - pending;
+        self.audio.resize(self.window_samples, 0.0);
+        self.audio.copy_within(..pending, needed);
+        self.audio[..needed].copy_from_slice(&history[history.len() - needed..]);
+        self.offset -= needed as u64;
     }
 
     pub(crate) fn decoded_samples(&self) -> u64 {
@@ -96,7 +126,7 @@ impl RecordingWindows {
         &mut self,
         mut emit: impl FnMut(TranscriptSegment) -> Result<()>,
     ) -> Result<()> {
-        self.commit(&mut emit).await
+        self.advance(&mut emit).await
     }
 
     async fn decode(
@@ -137,11 +167,18 @@ impl RecordingWindows {
         mut self,
         mut emit: impl FnMut(TranscriptSegment) -> Result<()>,
     ) -> Result<RecordingSummary> {
+        let multi_window_file = self.file_history.is_some();
+        self.anchor_at_eof();
         self.decode(&mut emit).await?;
         if self.summary.duration_samples == 0 {
             return Err(Error::InvalidAudio("recording contains no decoded audio"));
         }
-        if let Some(segment) = self.stitcher.finish()? {
+        let last = if multi_window_file {
+            self.stitcher.finish_file(&self.audio)?
+        } else {
+            self.stitcher.finish()?
+        };
+        if let Some(segment) = last {
             emit(segment)?;
             self.summary.segments += 1;
         }
