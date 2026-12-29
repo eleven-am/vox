@@ -9,8 +9,10 @@ use vox_runtime::cuda::{
     Worker, WorkerPresence,
 };
 
-use crate::{Config, Error, Result};
+use crate::{Config, Error, Result, MAX_WINDOW_SAMPLES, SAMPLE_RATE};
 
+/// One Parakeet timing step, in 16 kHz samples.
+pub(crate) const PARAKEET_STEP: u64 = SAMPLE_RATE as u64 * 80 / 1000;
 const DECODE_DEADLINE: Duration = Duration::from_secs(20);
 
 /// Parakeet's transcript of one window, with token offsets and durations in
@@ -35,7 +37,8 @@ impl Recognition {
             self.durations.clear();
             return;
         }
-        let end = u32::try_from(samples).expect("MAX_WINDOW_SAMPLES fits in a u32");
+        const { assert!(MAX_WINDOW_SAMPLES <= u32::MAX as usize) };
+        let end = u32::try_from(samples).expect("recognition window length fits in a u32");
         for (&start, duration) in self.offsets.iter().zip(&mut self.durations) {
             *duration = (*duration).min(end.saturating_sub(start));
         }
@@ -126,11 +129,20 @@ impl Connection {
         samples: usize,
         replacement: Replacement,
     ) -> Result<Recognition> {
-        let worker = self.recovery.worker().await.map_err(|error| match error {
-            Unavailable::Restarting => Error::WorkerInterrupted("Parakeet is recovering".into()),
-            Unavailable::Startup(reason) => Error::Model(reason),
-            Unavailable::Closed => Error::Closed,
-        })?;
+        let worker = self
+            .recovery
+            .serving_worker()
+            .await
+            .map_err(|error| match error {
+                Unavailable::Restarting => {
+                    Error::WorkerInterrupted("Parakeet is recovering".into())
+                }
+                Unavailable::Startup(reason) => Error::Model(reason),
+                Unavailable::Stopped(reason) => {
+                    Error::Model(format!("Parakeet restart stopped: {reason}"))
+                }
+                Unavailable::Closed => Error::Closed,
+            })?;
         let failure = match timeout(DECODE_DEADLINE, worker.request::<Recognition>(payload)).await {
             Ok(Ok(result)) if valid_result(&result, samples) => {
                 self.recovery.succeeded();

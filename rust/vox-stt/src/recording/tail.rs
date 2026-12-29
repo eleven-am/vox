@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::Silero;
-use crate::{stitch::PARAKEET_STEP, Error, Result};
+use crate::{parakeet::PARAKEET_STEP, Error, Result};
 
 /// Word offsets can differ by one encoder step and one Silero frame.
 pub(crate) const END_TOLERANCE: u64 = PARAKEET_STEP + Silero::FRAME_SAMPLES as u64;

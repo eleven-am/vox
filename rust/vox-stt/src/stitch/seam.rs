@@ -2,7 +2,8 @@
 
 use std::ops::Range;
 
-use super::{Window, Word, ANCHOR_TOLERANCE, PARAKEET_STEP};
+use super::{Window, Word, ANCHOR_TOLERANCE};
+use crate::parakeet::PARAKEET_STEP;
 
 /// A window paired with the words aligned to its original token text.
 pub(super) struct AlignedWindow<'a> {

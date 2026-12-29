@@ -11,8 +11,6 @@ use std::ops::Range;
 
 use crate::{parakeet::Recognition, Error, Result, TranscriptSegment, TranscriptWord, SAMPLE_RATE};
 
-/// One Parakeet timing step, in 16 kHz samples.
-pub(crate) const PARAKEET_STEP: u64 = SAMPLE_RATE as u64 * 80 / 1000;
 /// How far apart two recognitions of the same word may be placed.
 const ANCHOR_TOLERANCE: u64 = SAMPLE_RATE as u64 / 4;
 /// How much consecutive recognition windows overlap.

@@ -61,24 +61,18 @@ impl Replacement {
         failure: &Failure,
         startup: impl std::future::Future<Output = Result<Worker, E>> + Send + 'static,
     ) -> io::Result<bool> {
-        recovery.state.send_replace(WorkerState::Restarting);
-        if !recovery.worker.stop_and_reap().await {
-            recovery.state.send_replace(WorkerState::Failed);
+        let mut worker = recovery.take_serving()?;
+        let notice = RestartNotice::begin(&recovery.state);
+        if !worker.stop_and_reap().await {
             return Err(io::Error::other("worker termination was not confirmed"));
         }
         if !(self.authorize)(&mut recovery.budget, failure, true) {
-            recovery.state.send_replace(WorkerState::Failed);
             return Ok(false);
         }
-        let state = recovery.state.clone();
-        recovery.pending = Some(tokio::spawn(async move {
-            let result = startup.await.map_err(|error| error.to_string());
-            state.send_replace(if result.is_ok() {
-                WorkerState::Ready
-            } else {
-                WorkerState::Failed
-            });
-            result
+        recovery.resident = Resident::Restarting(tokio::spawn(async move {
+            let worker = startup.await.map_err(|error| error.to_string())?;
+            notice.ready();
+            Ok(worker)
         }));
         Ok(true)
     }
@@ -91,21 +85,54 @@ enum WorkerState {
     Failed,
 }
 
+enum Resident {
+    Serving(Box<Worker>),
+    Restarting(JoinHandle<Result<Worker, String>>),
+    Failed,
+}
+
+/// Publishes failure on any early return, cancellation or panic during restart.
+struct RestartNotice {
+    state: watch::Sender<WorkerState>,
+    outcome: WorkerState,
+}
+
+impl RestartNotice {
+    fn begin(state: &watch::Sender<WorkerState>) -> Self {
+        state.send_replace(WorkerState::Restarting);
+        Self {
+            state: state.clone(),
+            outcome: WorkerState::Failed,
+        }
+    }
+
+    fn ready(mut self) {
+        self.outcome = WorkerState::Ready;
+    }
+}
+
+impl Drop for RestartNotice {
+    fn drop(&mut self) {
+        self.state.send_replace(self.outcome);
+    }
+}
+
 /// Why the resident worker cannot serve a request.
 #[derive(Debug)]
 pub enum Unavailable {
     /// A replacement is still starting.
     Restarting,
-    /// Startup failed or its task stopped unexpectedly.
+    /// The replacement worker failed to start.
     Startup(String),
+    /// The restart task stopped without a result.
+    Stopped(String),
     /// No replacement is available.
     Closed,
 }
 
 /// Owns the worker, its restart task and the status observed by queued requests.
 pub struct Recovery {
-    worker: Worker,
-    pending: Option<JoinHandle<Result<Worker, String>>>,
+    resident: Resident,
     state: watch::Sender<WorkerState>,
     budget: RestartBudget,
 }
@@ -116,8 +143,7 @@ impl Recovery {
         let (state, ready) = watch::channel(WorkerState::Ready);
         (
             Self {
-                worker,
-                pending: None,
+                resident: Resident::Serving(Box::new(worker)),
                 state,
                 budget: RestartBudget::default(),
             },
@@ -125,26 +151,34 @@ impl Recovery {
         )
     }
 
+    fn take_serving(&mut self) -> io::Result<Box<Worker>> {
+        match std::mem::replace(&mut self.resident, Resident::Failed) {
+            Resident::Serving(worker) => Ok(worker),
+            other => {
+                self.resident = other;
+                Err(io::Error::other("no serving worker to replace"))
+            }
+        }
+    }
+
     /// Returns the current worker, installing a completed restart first.
     /// Reports an in-progress restart without waiting on the GPU lane.
-    pub async fn worker(&mut self) -> Result<&mut Worker, Unavailable> {
-        if let Some(task) = &mut self.pending {
-            if !task.is_finished() && *self.state.borrow() == WorkerState::Restarting {
+    pub async fn serving_worker(&mut self) -> Result<&mut Worker, Unavailable> {
+        if let Resident::Restarting(task) = &mut self.resident {
+            if *self.state.borrow() == WorkerState::Restarting {
                 return Err(Unavailable::Restarting);
             }
             let result = task.await;
-            self.pending = None;
-            self.worker = result
-                .map_err(|error| {
-                    self.state.send_replace(WorkerState::Failed);
-                    Unavailable::Startup(error.to_string())
-                })?
+            self.resident = Resident::Failed;
+            let worker = result
+                .map_err(|error| Unavailable::Stopped(error.to_string()))?
                 .map_err(Unavailable::Startup)?;
+            self.resident = Resident::Serving(Box::new(worker));
         }
-        match *self.state.borrow() {
-            WorkerState::Ready => Ok(&mut self.worker),
-            WorkerState::Restarting => Err(Unavailable::Restarting),
-            WorkerState::Failed => Err(Unavailable::Closed),
+        match &mut self.resident {
+            Resident::Serving(worker) => Ok(worker),
+            Resident::Restarting(_) => Err(Unavailable::Restarting),
+            Resident::Failed => Err(Unavailable::Closed),
         }
     }
 
@@ -156,7 +190,7 @@ impl Recovery {
 
 impl Drop for Recovery {
     fn drop(&mut self) {
-        if let Some(task) = &self.pending {
+        if let Resident::Restarting(task) = &self.resident {
             task.abort();
         }
     }
@@ -287,59 +321,4 @@ impl RestartBudget {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn failures_are_classified_by_what_they_mean_for_the_worker() {
-        let rejected = io::Error::other(Refusal::Rejected("silent audio".into()));
-        assert!(
-            matches!(Failure::classify(rejected), Failure::Rejected(reason) if reason == "silent audio")
-        );
-        assert!(matches!(
-            Failure::classify(io::Error::other(Refusal::Failed("no audio".into()))),
-            Failure::Interrupted(_)
-        ));
-        for kind in [
-            io::ErrorKind::UnexpectedEof,
-            io::ErrorKind::BrokenPipe,
-            io::ErrorKind::TimedOut,
-        ] {
-            assert!(matches!(
-                Failure::classify(io::Error::new(kind, "ended")),
-                Failure::Interrupted(_)
-            ));
-        }
-        for broken in [
-            io::Error::other("unexpected reply"),
-            io::Error::new(io::ErrorKind::InvalidInput, "invalid length"),
-        ] {
-            assert!(matches!(Failure::classify(broken), Failure::Broken(_)));
-        }
-    }
-
-    #[test]
-    fn replay_does_not_spend_a_second_strike_or_rearm_the_budget() {
-        let failure = Failure::Interrupted(io::Error::other("exited"));
-        let mut budget = RestartBudget::default();
-        assert!(budget.allows_restart(&failure, true));
-        assert!(!budget.after_replay(&failure, false));
-        assert!(!budget.after_replay(&Failure::Broken(io::Error::other("invalid PCM")), true));
-        assert!(budget.after_replay(&failure, true));
-        assert!(!budget.allows_restart(&failure, true));
-        budget.succeeded();
-        assert!(budget.allows_restart(&failure, true));
-    }
-
-    #[test]
-    fn only_a_reaped_interrupted_worker_is_restarted_once_per_success() {
-        let interrupted = || Failure::Interrupted(io::Error::other("exited"));
-        let mut budget = RestartBudget::default();
-        assert!(!budget.allows_restart(&Failure::Broken(io::Error::other("bad")), true));
-        assert!(!budget.allows_restart(&interrupted(), false));
-        assert!(budget.allows_restart(&interrupted(), true));
-        assert!(!budget.allows_restart(&interrupted(), true));
-        budget.succeeded();
-        assert!(budget.allows_restart(&interrupted(), true));
-    }
-}
+mod tests;

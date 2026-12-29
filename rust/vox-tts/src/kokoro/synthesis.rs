@@ -23,6 +23,9 @@ fn unavailable(error: Unavailable) -> Error {
         Unavailable::Startup(reason) => {
             Error::WorkerUnavailable(format!("Kokoro could not restart: {reason}"))
         }
+        Unavailable::Stopped(reason) => {
+            Error::WorkerUnavailable(format!("Kokoro restart stopped: {reason}"))
+        }
         Unavailable::Closed => Error::Closed,
     }
 }
@@ -51,7 +54,7 @@ impl Synthesizer for Kokoro {
 
     async fn prepare(&self, text: String, request: Arc<Request>) -> Result<Vec<Self::Prepared>> {
         let mut state = self.worker.lock().await;
-        state.worker().await.map_err(unavailable)?;
+        state.serving_worker().await.map_err(unavailable)?;
         drop(state);
         let (speaker, language) = speaker(&request)?;
         pieces(&text, speaker, language, request.speed).await
@@ -70,7 +73,7 @@ impl Kokoro {
             serde_json::to_vec(&chunk).map_err(|error| Error::Model(error.to_string()))?;
         payload.push(b'\n');
         let mut state = self.worker.lock().await;
-        let worker = state.worker().await.map_err(unavailable)?;
+        let worker = state.serving_worker().await.map_err(unavailable)?;
         let output = timeout(
             SYNTHESIS_DEADLINE,
             worker.request_audio(&payload, MAX_PCM_SAMPLES),

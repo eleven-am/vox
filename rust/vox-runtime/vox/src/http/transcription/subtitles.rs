@@ -36,7 +36,7 @@ pub(super) fn render_transcript(segments: &[TranscriptSegment]) -> Result<String
     let mut output = String::from("WEBVTT\n\n");
     let mut cue: Option<Cue> = None;
     for word in spoken.flat_map(|segment| &segment.words) {
-        let (text, width) = write_cue_text(&word.text);
+        let (text, width) = cue_text(&word.text);
         if text.is_empty() {
             continue;
         }
@@ -56,7 +56,7 @@ pub(super) fn render_transcript(segments: &[TranscriptSegment]) -> Result<String
 }
 
 /// Returns safe WebVTT text and its displayed width in Unicode scalars.
-fn write_cue_text(input: &str) -> (String, usize) {
+fn cue_text(input: &str) -> (String, usize) {
     let text = input.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut output = String::with_capacity(text.len());
     let mut width = 0;
