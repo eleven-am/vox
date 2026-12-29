@@ -50,6 +50,7 @@ impl RecordingWindows {
             start_capture: options.capture_context,
             summary: RecordingSummary {
                 duration_samples: 0,
+                missing_word_durations: false,
                 segments: 0,
                 context_audio: None,
             },
@@ -121,6 +122,8 @@ impl RecordingWindows {
         }
         samples.resize(samples.len().max(MIN_DECODE_SAMPLES), 0.0);
         let decoded = self.admission.decode_recording(samples).await?;
+        self.summary.missing_word_durations |=
+            !decoded.text.trim().is_empty() && decoded.durations.is_empty();
         let window = Window::from_recognition(decoded, self.offset, end);
         if let Some(segment) = self.stitcher.push(window)? {
             emit(segment)?;

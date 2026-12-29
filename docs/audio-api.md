@@ -294,7 +294,7 @@ only that model's voices.
 
 `POST /v1/audio/transcriptions` takes multipart `file` plus an optional
 `model` (defaults to `parakeet-stt:tdt-0.6b-v3`) and `response_format`
-(`json`, `text`, or `verbose_json`). The default response is `{"text":"…"}`. Use the whole
+(`json`, `text`, `verbose_json`, or `vtt`). The default response is `{"text":"…"}`. Use the whole
 recording, including M4A or MP4 with a supported audio track. Vox stages the
 compressed upload into a private, seekable temporary file; the recording
 engine decodes and stitches it in bounded windows. It does not wait for live
@@ -328,8 +328,27 @@ No extra inference runs for timestamps. As in Python's Parakeet adapter,
 recording requests accept finite `temperature` values without changing the
 decode. gRPC accepts an optional `format_hint` for the supported file containers;
 an empty hint and HTTP uploads use automatic detection. Prompts, diarization,
-subtitle formats, and SSE transcription are not supported.
-`stream=false` is the HTTP default.
+and SSE transcription are not supported. `stream=false` is the HTTP default.
+
+Use `response_format=vtt` for WebVTT subtitles. The response has content type
+`text/vtt; charset=utf-8` and starts with `WEBVTT` followed by a blank line.
+Cues have no identifiers and always use `HH:MM:SS.mmm` timestamps. The header
+is the entire response for an empty transcript. Vox collapses blank lines in
+cue text and replaces `-->` with `->`.
+
+Vox uses both segment and word timings for WebVTT regardless of
+`timestamp_granularities[]`. Vox wraps whole words across recognition window boundaries into
+cues of up to seven seconds with up to two lines of 42 Unicode scalar values
+per line. An oversized word stays unbroken on its own line. A word lasting
+more than seven seconds gets its own cue. A gap strictly greater than 1,000 ms
+between words forces a new cue, measured before rounding. Each cue starts at
+its first word's start and ends at its last word's end, rounded to milliseconds
+from the beginning of the file. Leading silence and gaps between cues stay clear.
+
+A VTT request returns HTTP 500 if a nonempty segment lacks word timings or
+if a cue has no positive duration after rounding. Vox never pads a cue.
+`speech_context=true` with `vtt` returns HTTP 400, as do `srt` and unknown
+transcription formats.
 
 Entity and topic extraction has been retired. Verbose HTTP responses,
 final streaming and RTC transcripts, and gRPC transcription retain the

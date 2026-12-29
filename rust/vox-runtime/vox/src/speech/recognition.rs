@@ -93,6 +93,7 @@ impl Vox {
             language,
             duration_samples: summary.duration_samples,
             processing_ms: i32::try_from(elapsed.as_millis()).unwrap_or(i32::MAX),
+            missing_word_durations: summary.missing_word_durations,
             segments: parts.segments,
             speech_context: context,
         }

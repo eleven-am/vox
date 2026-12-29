@@ -113,6 +113,7 @@ mod tests {
             language: None,
             duration_samples: 40_000,
             processing_ms: 41,
+            missing_word_durations: false,
             segments: vec![vox_stt::TranscriptSegment {
                 text: "hello".into(),
                 start_sample: 16_000,

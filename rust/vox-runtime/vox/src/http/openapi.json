@@ -35,9 +35,12 @@
       "responses": {
         "200": {"description": "Transcript in the requested format", "content": {
           "application/json": {"schema": {"anyOf": [{"$ref": "#/components/schemas/VerboseTranscript"}, {"$ref": "#/components/schemas/Transcript"}]}},
-          "text/plain": {"schema": {"type": "string"}}
+          "text/plain": {"schema": {"type": "string"}},
+          "text/vtt": {"schema": {"type": "string", "description": "UTF-8 WebVTT cues use file-relative word timings. An empty transcript returns the WebVTT header alone."}}
         }},
+        "400": {"$ref": "#/components/responses/Error", "description": "Invalid transcription request, including an unsupported format or speech_context=true with vtt."},
         "404": {"$ref": "#/components/responses/Error"},
+        "500": {"$ref": "#/components/responses/Error", "description": "Transcription failed, including when a nonempty segment lacks word timings required for vtt."},
         "default": {"$ref": "#/components/responses/Error"}
       }
     }},
@@ -217,11 +220,11 @@
           "file": {"$ref": "#/components/schemas/Binary", "description": "Audio recording. The server applies its configured upload limit."},
           "model": {"type": "string", "default": ""},
           "language": {"type": "string", "description": "Optional language hint, not a detected language."},
-          "response_format": {"enum": ["json", "text", "verbose_json"], "default": "json"},
-          "speech_context": {"type": "boolean", "default": false, "description": "Requires a JSON response. Analysis is bounded to five minutes of audio and 50 seconds of processing; an unavailable analysis does not discard the transcript."},
+          "response_format": {"enum": ["json", "text", "verbose_json", "vtt"], "default": "json", "description": "WebVTT (vtt) always uses segment and word timings."},
+          "speech_context": {"type": "boolean", "default": false, "description": "Requires a JSON response. With vtt, true returns HTTP 400. Analysis is bounded to five minutes of audio and 50 seconds of processing; an unavailable analysis does not discard the transcript."},
           "temperature": {"type": "number", "default": 0, "description": "Accepted without changing the Parakeet decode."},
           "stream": {"type": "boolean", "const": false},
-          "timestamp_granularities[]": {"type": "array", "items": {"enum": ["segment", "word"]}, "description": "Applies only to verbose_json. If omitted, returns segment timestamps."},
+          "timestamp_granularities[]": {"type": "array", "items": {"enum": ["segment", "word"]}, "description": "Selects timings for verbose_json, which defaults to segment timestamps. VTT always uses both segment and word timings."},
           "timestamp_granularities": {"type": "string", "description": "Also accepts the timestamp choices as a comma-separated scalar or JSON array string."}
         }
       },

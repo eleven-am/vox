@@ -50,6 +50,8 @@ impl RecordingFormat {
 pub struct RecordingSummary {
     /// Samples decoded, at 16 kHz.
     pub duration_samples: u64,
+    /// Whether a nonempty recognition lacked token durations.
+    pub missing_word_durations: bool,
     /// Transcript segments emitted.
     pub segments: u64,
     /// The captured context audio, when capture was requested.
