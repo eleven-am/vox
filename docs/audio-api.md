@@ -348,9 +348,9 @@ Use `response_format=vtt` for WebVTT subtitles. The response has content type
 `text/vtt; charset=utf-8` and starts with `WEBVTT` followed by a blank line.
 Cues have no identifiers and always use `HH:MM:SS.mmm` timestamps. The header
 is the entire response for an empty transcript. Vox collapses blank lines in
-cue text and turns any run of two or more hyphens before `>` into a single
-`->` arrow. Other `>` characters, `<` and `&` are escaped as `&gt;`, `&lt;`
-and `&amp;` after line wrapping. Each escaped character counts as one displayed
+cue text. A `>` immediately after one or more hyphens stays literal and the
+whole sequence becomes `->`. Vox escapes every other `>`, plus `<` and `&`, as
+`&gt;`, `&lt;` and `&amp;`. Each escaped character counts as one displayed
 Unicode scalar value toward the 42-character line limit.
 
 Vox uses both segment and word timings for WebVTT regardless of

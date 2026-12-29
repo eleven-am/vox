@@ -14,7 +14,7 @@ fn an_overrunning_token_is_clipped_without_losing_other_durations() {
         offsets: vec![0, 320],
         durations: vec![240, 640],
     };
-    result.validate_token_durations(800);
+    result.clip_token_durations(800);
     assert_eq!(
         result.durations,
         [240, 480],
@@ -30,7 +30,7 @@ fn a_mismatched_duration_count_preserves_the_transcript_without_word_ends() {
         offsets: vec![320],
         durations: vec![240, 240],
     };
-    result.validate_token_durations(800);
+    result.clip_token_durations(800);
     assert_eq!(
         result.durations,
         Vec::<u32>::new(),

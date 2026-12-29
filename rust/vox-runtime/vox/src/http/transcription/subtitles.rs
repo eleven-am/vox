@@ -36,11 +36,10 @@ pub(super) fn render_transcript(segments: &[TranscriptSegment]) -> Result<String
     let mut output = String::from("WEBVTT\n\n");
     let mut cue: Option<Cue> = None;
     for word in spoken.flat_map(|segment| &segment.words) {
-        let text = cue_text(&word.text);
+        let (text, width) = write_cue_text(&word.text);
         if text.is_empty() {
             continue;
         }
-        let width = text.chars().count();
         if let Some(current) = &mut cue {
             if !current.needs_break(word, width) {
                 current.append(word, &text, width);
@@ -56,34 +55,27 @@ pub(super) fn render_transcript(segments: &[TranscriptSegment]) -> Result<String
     Ok(output)
 }
 
-/// Normalizes whitespace and timing arrows before measuring displayed cue text.
-fn cue_text(input: &str) -> String {
-    let mut text = String::new();
-    for token in input.split_whitespace() {
-        if !text.is_empty() {
-            text.push(' ');
-        }
-        for ch in token.chars() {
-            if ch == '>' && text.ends_with("--") {
-                text.truncate(text.trim_end_matches('-').len());
-                text.push('-');
-            }
-            text.push(ch);
-        }
-    }
-    text
-}
-
-/// Escapes WebVTT markup at output so each entity occupies one displayed scalar.
-fn write_cue_text(output: &mut String, text: &str) {
+/// Returns safe WebVTT text and its displayed width in Unicode scalars.
+fn write_cue_text(input: &str) -> (String, usize) {
+    let text = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut output = String::with_capacity(text.len());
+    let mut width = 0;
     for ch in text.chars() {
+        width += 1;
         match ch {
             '&' => output.push_str("&amp;"),
             '<' => output.push_str("&lt;"),
-            '>' if !output.ends_with('-') => output.push_str("&gt;"),
+            '>' if output.ends_with('-') => {
+                let keep = output.trim_end_matches('-').len() + 1;
+                width -= output.len() - keep;
+                output.truncate(keep);
+                output.push('>');
+            }
+            '>' => output.push_str("&gt;"),
             _ => output.push(ch),
         }
     }
+    (output, width)
 }
 
 struct Cue {
@@ -142,7 +134,7 @@ impl Cue {
         }
         writeln!(output, "{} --> {}", timestamp(start), timestamp(end))
             .expect("writing to a String cannot fail");
-        write_cue_text(output, &self.text);
+        output.push_str(&self.text);
         output.push_str("\n\n");
         Ok(())
     }

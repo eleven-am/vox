@@ -151,7 +151,7 @@ pub(super) fn recognize(recognizer: &OfflineRecognizer, audio: &[f32]) -> Result
             "Parakeet returned inconsistent token timestamps".into(),
         ));
     }
-    result.validate_token_durations(audio.len());
+    result.clip_token_durations(audio.len());
     Ok(result)
 }
 

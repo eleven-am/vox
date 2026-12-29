@@ -225,8 +225,8 @@ fn a_long_pause_across_a_seam_is_left_clear() {
 }
 
 #[test]
-fn long_dash_runs_become_a_single_safe_arrow() {
-    for input in ["--->", "---->", "----->"] {
+fn any_hyphen_run_before_a_greater_than_sign_yields_one_safe_arrow() {
+    for input in ["->", "-->", "--->", "---->", "----->"] {
         let utterance = segment(vec![word(input, 0, 100)]);
         assert_eq!(
             render(&[utterance]).unwrap(),
@@ -234,6 +234,17 @@ fn long_dash_runs_become_a_single_safe_arrow() {
             "input {input:?}"
         );
     }
+}
+
+#[test]
+fn only_arrows_keep_a_literal_greater_than_sign() {
+    let input = "->> ----> & > - >";
+    let utterance = segment(vec![word(input, 0, 100)]);
+    assert_eq!(
+        render(&[utterance]).unwrap(),
+        "WEBVTT\n\n00:00:00.000 --> 00:00:00.100\n->&gt; -> &amp; &gt; - &gt;\n\n",
+        "input {input:?}"
+    );
 }
 
 #[test]

@@ -30,12 +30,12 @@ pub(crate) struct Recognition {
 
 impl Recognition {
     /// Clips each token to the window and discards durations only when their count is wrong.
-    fn validate_token_durations(&mut self, samples: usize) {
+    fn clip_token_durations(&mut self, samples: usize) {
         if self.durations.len() != self.offsets.len() {
             self.durations.clear();
             return;
         }
-        let end = u32::try_from(samples).unwrap_or(u32::MAX);
+        let end = u32::try_from(samples).expect("MAX_WINDOW_SAMPLES fits in a u32");
         for (&start, duration) in self.offsets.iter().zip(&mut self.durations) {
             *duration = (*duration).min(end.saturating_sub(start));
         }
