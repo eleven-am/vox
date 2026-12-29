@@ -107,25 +107,59 @@ fn serve_treats_the_speech_context_directory_and_default_voice_as_optional() {
     assert!(bundle.default_voice_if_present().is_none());
 }
 
-#[test]
-fn workers_must_be_executable_regular_files() {
+fn worker_file(dir: &Path, mode: u32) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
+    let path = dir.join("vox-chatterbox-cuda-worker");
+    fs::write(&path, b"#!/bin/sh\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    path
+}
+
+#[test]
+fn non_executable_worker_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
-    let worker = dir.path().join("vox-chatterbox-cuda-worker");
-    fs::write(&worker, b"#!/bin/sh\n").unwrap();
     for mode in [0o644, 0o664] {
-        fs::set_permissions(&worker, fs::Permissions::from_mode(mode)).unwrap();
-        let got = check_worker(&worker);
+        let path = worker_file(dir.path(), mode);
+        let got = check_worker(&path);
         assert!(
-            matches!(&got, Err(message) if message.contains(&worker.display().to_string()) && message.contains("not executable")),
-            "worker mode {mode:o}, got {got:?}, want a named executable error"
+            matches!(&got, Err(message) if message.contains(&path.display().to_string()) && message.contains("not executable")),
+            "input worker mode {mode:o}, got {got:?}, want an error naming the non-executable worker"
         );
     }
-    fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(check_worker(&worker), Ok(()), "worker mode 755");
+}
+
+#[test]
+fn directory_is_rejected_as_a_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let got = check_worker(path);
+    let want = Err(format!("{} is not a file", path.display()));
+    assert_eq!(
+        got, want,
+        "input directory {path:?}, got {got:?}, want {want:?}"
+    );
+}
+
+#[test]
+fn executable_worker_is_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = worker_file(dir.path(), 0o755);
+    let got = check_worker(&path);
+    assert_eq!(
+        got,
+        Ok(()),
+        "input worker mode 755, got {got:?}, want Ok(())"
+    );
+}
+
+#[test]
+fn missing_worker_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing-worker");
+    let got = check_worker(&path);
     assert!(
-        check_worker(dir.path()).is_err(),
-        "directory accepted as worker"
+        matches!(&got, Err(message) if message.contains(&path.display().to_string())),
+        "input missing worker {path:?}, got {got:?}, want an error naming the missing worker"
     );
 }
