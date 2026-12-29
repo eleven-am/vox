@@ -68,14 +68,33 @@ apply ISIS’s request header replacements and removals. Redact the protocol
 header from logs at every hop before the gate. Disable retries of the
 authorization check and upgrade. See the [ISIS v0.0.30 socket setup](https://github.com/eleven-am/isis/blob/v0.0.30/README.md#one-time-websocket-tokens).
 
+Services may call Vox directly over a protected connection using
+`Authorization: Bearer <ISIS access token>` in HTTP headers, gRPC metadata
+or the WebSocket upgrade. Vox verifies the access token type, signature,
+issuer, expiry and audience. Obtain a signed access token for
+`VOX_ISIS_AUDIENCE` (for example `https://vox.horus.maix.ovh`) even when
+dialing `vox-service.vox.svc.cluster.local:9090`. Personal keys and browser
+socket tokens still require the gateway. Vox accepts OAuth access tokens for
+both services and users (authorization-code grants). Both paths use the same
+scope table.
+
+Direct verification uses neither introspection nor a replay store. A copied
+or revoked Bearer token remains usable until expiry, including clock leeway.
+Issue short-lived tokens and restrict direct access with network policy or
+mutual TLS.
+
+If `x-isis-assertion` is present, Vox ignores `Authorization` completely.
+Only the assertion can identify the caller or grant permissions. An invalid
+assertion or untrusted assertion peer fails without a Bearer fallback.
+
 ISIS forwards a signed `x-isis-assertion` for service OAuth credentials
 and personal keys. Interactive sessions receive HTTP 403 (gRPC
 `PERMISSION_DENIED`). Each assertion needs a replay ID and must match the
-request method and public URL. Serve both HTTP and gRPC at the same scheme,
+request method and public URL. Route gateway HTTP and gRPC at the same scheme,
 host, and port configured as `VOX_ISIS_AUDIENCE`. Preserve the original
 method and path, including the gRPC service and method path. HTTP `HEAD`
-uses the corresponding `GET` route's capability and requires an assertion
-bound to `HEAD`.
+uses the corresponding `GET` route's capability. A gateway assertion
+for that request must bind to `HEAD`.
 
 The SDK uses a 30-second clock leeway. Run one Vox replica because the
 replay store is local to the process and shared by HTTP and gRPC.
@@ -90,8 +109,10 @@ replay store is local to the process and shared by HTTP and gRPC.
 
 `VOX_ISIS_TRUSTED_PROXIES` must list the Envoy Gateway peer networks
 as comma-separated CIDRs when a listener binds off loopback. Use the
-gateway pod or service addresses Vox actually sees. Terminate TLS at the
-gateway.
+gateway pod or service addresses Vox actually sees. This setting restricts
+only peers presenting assertions. Direct Bearer requests can come from any
+peer. Terminate public TLS at the gateway and protect internal connections
+carrying credentials.
 
 Vox fetches signing keys from `/.well-known/jwks.json` at the configured
 issuer. When signing keys or replay protection are unavailable, gated calls

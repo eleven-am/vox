@@ -1,6 +1,6 @@
 //! ISIS identities and operation capabilities.
 //!
-//! Every transport asks [`Access`] to verify the signed `x-isis-assertion`
+//! Every transport asks [`Access`] to verify a gateway assertion or direct Bearer token
 //! and require its operation's capability. A loopback server without ISIS
 //! admits everyone as an anonymous caller.
 
@@ -14,7 +14,7 @@ mod voices;
 
 use std::sync::Arc;
 
-use isis_sdk::{tower::GateLayer, Issuer};
+use isis_sdk::{tower::GateLayer, Issuer, Resource};
 
 pub use caller::{Owner, Principal, Refusal, RefusalKind};
 pub use gate::{Admission, Settings, SettingsError, DEFAULT_ISSUER};
@@ -58,6 +58,7 @@ enum Mode {
     Isis {
         issuer: Issuer,
         gate: GateLayer,
+        resource: Box<Resource>,
         audience: String,
     },
 }

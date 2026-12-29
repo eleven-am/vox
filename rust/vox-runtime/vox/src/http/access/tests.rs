@@ -1,12 +1,13 @@
 //! Route dispatch tests and the request fixture shared by HTTP access tests.
 
+mod bearer;
 mod capabilities;
 mod credentials;
 mod websocket;
 
 use axum::{
     body::{to_bytes, Body},
-    extract::Extension,
+    extract::{ConnectInfo, Extension},
     http::{Method, Request as HttpRequest, StatusCode},
     routing::{get, post},
     Router,
@@ -16,6 +17,7 @@ use tower::Service;
 use super::{guard, Access};
 use crate::access::{testing::FakeIsis, Principal};
 
+const DIRECT_PEER: &str = "192.0.2.1:1234";
 const UNLISTED: &str = "/unlisted";
 
 fn routes() -> Router {
@@ -56,7 +58,11 @@ async fn send(
         .route("/v1/models", get(accepted))
         .route("/health", get(accepted));
     let mut service = guard(router, access.clone()).into_service::<Body>();
-    let mut request = HttpRequest::builder().method(method).uri(path);
+    let peer = DIRECT_PEER.parse::<std::net::SocketAddr>().unwrap();
+    let mut request = HttpRequest::builder()
+        .method(method)
+        .uri(path)
+        .extension(ConnectInfo(peer));
     for (name, value) in headers {
         request = request.header(*name, value);
     }
