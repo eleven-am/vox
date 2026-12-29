@@ -16,9 +16,10 @@ use tracing::Instrument;
 use unicode_segmentation::UnicodeSegmentation;
 use vox_runtime::{Engine, Gpu, QueueLoad};
 
-use crate::{text::valid_input, Capabilities, Error, Kokoro, Request, Result, Synthesizer, Usage};
+use crate::{text::valid_input, Capabilities, Error, Request, Result, Synthesizer, Usage};
 
 pub use self::stream::{Synthesis, TextInput};
+pub(crate) use pipeline::{PieceJob, Renderer};
 
 const INPUT_PACKETS: usize = 4;
 const OUTPUT_PACKETS: usize = 4;
@@ -182,13 +183,13 @@ impl<A: Synthesizer> Tts<A> {
         self.inline(Arc::new(request), text, pipeline::Direct)
     }
 
-    /// Renders a WebSocket narration chunk without replay, even though narration
-    /// shares article capacity. Converse and RTC also use direct rendering.
+    /// Renders a narration chunk without replay. Live listeners need a prompt
+    /// failure when a worker restart would stall playback.
     pub fn synthesize_narration(&self, request: Arc<Request>, text: String) -> Result<Synthesis> {
         self.inline(request, text, pipeline::Direct)
     }
 
-    fn inline(
+    pub(crate) fn inline(
         &self,
         request: Arc<Request>,
         text: String,
@@ -202,17 +203,5 @@ impl<A: Synthesizer> Tts<A> {
         let (input, mut output) = self.open_shared(request, renderer)?;
         output.feed(input, text);
         Ok(output)
-    }
-}
-
-impl Tts<Kokoro> {
-    /// Recovers each unpublished HTTP or gRPC article piece once after worker
-    /// interruption. WebSocket narration and interactive replies never replay.
-    pub fn synthesize_article(&self, request: Request, text: String) -> Result<Synthesis> {
-        if request.usage != Usage::Article {
-            return Err(Error::Invalid("article synthesis requires article usage"));
-        }
-        let ready = self.adapter().ok_or(Error::Closed)?.readiness();
-        self.inline(Arc::new(request), text, pipeline::Article(ready))
     }
 }

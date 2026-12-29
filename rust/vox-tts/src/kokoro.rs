@@ -5,6 +5,7 @@
 //! (`worker`) that the adapter restarts once after an interruption
 //! (`synthesis`).
 
+mod article;
 mod phonemes;
 mod presets;
 mod synthesis;
@@ -13,10 +14,10 @@ mod worker;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::Mutex;
 use vox_runtime::{
     cuda::{
-        recovery::{Readiness, WorkerState},
+        recovery::{Readiness, Recovery},
         ResidentWorker, Worker, WorkerPresence, MAX_SYNTHESIS_SECONDS,
     },
     Engine, Gpu,
@@ -49,7 +50,7 @@ pub struct KokoroConfig {
 /// The Kokoro adapter: one resident worker shared by every request.
 pub struct Kokoro {
     worker: Mutex<KokoroWorker>,
-    ready: watch::Sender<WorkerState>,
+    ready: Readiness,
     presence: WorkerPresence,
 }
 
@@ -88,17 +89,18 @@ impl Tts<Kokoro> {
 
 impl Kokoro {
     pub(crate) fn readiness(&self) -> Readiness {
-        Readiness::observe(&self.ready)
+        self.ready.clone()
     }
 
     async fn load(config: KokoroConfig) -> Result<Self> {
         validate_frontend().await?;
         let presence = WorkerPresence::default();
         let process = start_worker(&config, &presence).await?;
+        let (recovery, ready) = Recovery::running();
         Ok(Self {
-            ready: watch::channel(WorkerState::Ready).0,
+            ready,
             presence,
-            worker: Mutex::new(KokoroWorker::new(config, process)),
+            worker: Mutex::new(KokoroWorker::new(config, process, recovery)),
         })
     }
 }

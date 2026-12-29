@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tokio::sync::{watch, OwnedSemaphorePermit};
 use vox_runtime::{Class, Engine, Outcome};
 
-use super::{Scheduler, Work};
+use super::{Attempt, Scheduler, Work};
 #[cfg(feature = "turn-replay")]
 use crate::turn_replay::PauseTrace;
 use crate::{parakeet::Recognition, Error, Result, MAX_WINDOW_SAMPLES};
@@ -54,7 +54,7 @@ impl Admission {
         let Some(readiness) = self.scheduler.readiness.clone() else {
             return self
                 .decode_inner(
-                    audio,
+                    (audio, Attempt::Initial),
                     class,
                     #[cfg(feature = "turn-replay")]
                     trace,
@@ -64,9 +64,9 @@ impl Admission {
         readiness
             .retry_once(
                 audio,
-                |samples, _| {
+                |samples, attempt| {
                     self.decode_inner(
-                        samples,
+                        (samples, attempt),
                         class,
                         #[cfg(feature = "turn-replay")]
                         trace.clone(),
@@ -90,7 +90,7 @@ impl Admission {
     /// Decodes `audio` at the priority of the admitted work.
     pub async fn decode(&mut self, audio: Vec<f32>) -> Result<Recognition> {
         self.decode_inner(
-            Arc::new(audio),
+            (Arc::new(audio), Attempt::Initial),
             self.work.class(),
             #[cfg(feature = "turn-replay")]
             None,
@@ -112,7 +112,7 @@ impl Admission {
     /// Decodes optional audio (evidence or a partial) in the background, without retry.
     pub(crate) async fn decode_evidence(&mut self, audio: Vec<f32>) -> Result<Recognition> {
         self.decode_inner(
-            Arc::new(audio),
+            (Arc::new(audio), Attempt::Initial),
             Class::Background,
             #[cfg(feature = "turn-replay")]
             None,
@@ -122,7 +122,7 @@ impl Admission {
 
     async fn decode_inner(
         &self,
-        audio: Arc<Vec<f32>>,
+        (audio, attempt): (Arc<Vec<f32>>, Attempt),
         class: Class,
         #[cfg(feature = "turn-replay")] trace: Option<PauseTrace>,
     ) -> Result<Recognition> {
@@ -151,7 +151,7 @@ impl Admission {
                 if let Some(trace) = &trace {
                     trace.parakeet_started();
                 }
-                let result = decode(audio).await;
+                let result = decode(audio, attempt).await;
                 #[cfg(feature = "turn-replay")]
                 if let Some(trace) = &trace {
                     trace.parakeet_finished();

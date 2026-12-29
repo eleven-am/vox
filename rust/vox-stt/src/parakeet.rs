@@ -3,13 +3,9 @@
 use std::{io, sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
-use tokio::{
-    sync::{watch, Mutex},
-    task::JoinHandle,
-    time::timeout,
-};
+use tokio::{sync::Mutex, task::JoinHandle, time::timeout};
 use vox_runtime::cuda::{
-    recovery::{Failure, RestartBudget, WorkerState},
+    recovery::{Attempt, Failure, Recovery},
     Worker, WorkerPresence,
 };
 
@@ -49,7 +45,7 @@ impl Recognition {
 /// The resident Parakeet worker, restarted once after an interruption.
 pub(crate) struct CudaWorker {
     connection: Arc<Mutex<Connection>>,
-    ready: watch::Sender<WorkerState>,
+    ready: DecoderReadiness,
     presence: WorkerPresence,
 }
 
@@ -57,7 +53,7 @@ struct Connection {
     config: Config,
     worker: Option<Worker>,
     restart: Option<JoinHandle<Result<Worker>>>,
-    recovery: RestartBudget,
+    recovery: Recovery,
     presence: WorkerPresence,
 }
 
@@ -66,22 +62,23 @@ impl CudaWorker {
     pub async fn start(config: &Config) -> Result<Self> {
         let presence = WorkerPresence::default();
         let worker = start_worker(config, &presence).await?;
+        let (recovery, ready) = Recovery::running();
         Ok(Self {
             connection: Arc::new(Mutex::new(Connection {
                 config: config.clone(),
                 worker: Some(worker),
                 restart: None,
-                recovery: RestartBudget::default(),
+                recovery,
                 presence: presence.clone(),
             })),
-            ready: watch::channel(WorkerState::Ready).0,
+            ready,
             presence,
         })
     }
 
     /// A view of whether the worker is ready, false while it restarts.
     pub fn readiness(&self) -> DecoderReadiness {
-        DecoderReadiness::observe(&self.ready)
+        self.ready.clone()
     }
 
     /// The worker process's residency report.
@@ -94,16 +91,16 @@ impl CudaWorker {
     pub fn recognize(
         &self,
         audio: Arc<Vec<f32>>,
+        attempt: Attempt,
     ) -> impl std::future::Future<Output = Result<Recognition>> + Send + 'static {
         let connection = Arc::clone(&self.connection);
-        let ready = self.ready.clone();
         async move {
             let samples = audio.len();
             let mut payload = Vec::with_capacity(4 + samples * 4);
             payload.extend((samples as u32).to_le_bytes());
             payload.extend(audio.iter().copied().flat_map(f32::to_le_bytes));
             let mut state = connection.lock().await;
-            state.recognize(&payload, samples, &ready).await
+            state.recognize(&payload, samples, attempt).await
         }
     }
 }
@@ -129,12 +126,12 @@ impl Connection {
         &mut self,
         payload: &[u8],
         samples: usize,
-        ready: &watch::Sender<WorkerState>,
+        attempt: Attempt,
     ) -> Result<Recognition> {
         if self
             .restart
             .as_ref()
-            .is_some_and(|restart| restart.is_finished() || *ready.borrow() == WorkerState::Ready)
+            .is_some_and(|restart| restart.is_finished() || self.recovery.is_ready())
         {
             let restart = self.restart.take().unwrap();
             self.worker = Some(
@@ -152,7 +149,6 @@ impl Connection {
         let failure = match timeout(DECODE_DEADLINE, worker.request::<Recognition>(payload)).await {
             Ok(Ok(result)) if valid_result(&result, samples) => {
                 self.recovery.succeeded();
-                ready.send_replace(WorkerState::Ready);
                 return Ok(result);
             }
             Ok(Ok(_)) => Failure::Broken(io::Error::other(
@@ -168,24 +164,20 @@ impl Connection {
             Failure::Rejected(reason) => return Err(Error::Rejected(reason.clone())),
             Failure::Interrupted(error) | Failure::Broken(error) => error.to_string(),
         };
-        ready.send_replace(WorkerState::Restarting);
-        let reaped = worker.stop_and_reap().await;
-        self.worker.take();
-        if self.recovery.allows_restart(&failure, reaped) {
-            let config = self.config.clone();
-            let ready = ready.clone();
-            let presence = self.presence.clone();
-            self.restart = Some(tokio::spawn(async move {
-                WorkerState::report(&ready, start_worker(&config, &presence).await)
-            }));
-            return Err(Error::WorkerInterrupted(error));
-        }
-        if !reaped {
-            return Err(Error::Model(format!(
-                "{error}; Parakeet worker termination was not confirmed"
-            )));
-        }
-        Err(Error::Model(error))
+        let worker = self.worker.take().ok_or(Error::Closed)?;
+        let replacement = self
+            .recovery
+            .replacement(worker, &failure, attempt)
+            .await
+            .map_err(|cause| Error::Model(format!("{error}; Parakeet {cause}")))?;
+        let Some(replacement) = replacement else {
+            return Err(Error::Model(error));
+        };
+        let config = self.config.clone();
+        let presence = self.presence.clone();
+        self.restart =
+            Some(replacement.start(async move { start_worker(&config, &presence).await }));
+        Err(Error::WorkerInterrupted(error))
     }
 }
 

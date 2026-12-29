@@ -5,7 +5,7 @@ use std::{io, sync::Arc, time::Duration};
 
 use tokio::{task::JoinHandle, time::timeout};
 use vox_runtime::cuda::{
-    recovery::{Attempt, Failure, RestartBudget, WorkerState},
+    recovery::{Attempt, Failure, Recovery},
     Worker,
 };
 
@@ -22,15 +22,15 @@ const SYNTHESIS_DEADLINE: Duration = Duration::from_secs(10);
 pub(super) struct KokoroWorker {
     config: KokoroConfig,
     process: Option<Worker>,
-    recovery: RestartBudget,
+    recovery: Recovery,
     restart: Option<JoinHandle<Result<Worker>>>,
 }
 
 impl KokoroWorker {
-    async fn install_restart(&mut self, ready: bool) -> Result<()> {
+    async fn install_restart(&mut self) -> Result<()> {
         if let Some(restart) = self
             .restart
-            .take_if(|restart| restart.is_finished() || ready)
+            .take_if(|restart| restart.is_finished() || self.recovery.is_ready())
         {
             let process = restart
                 .await
@@ -53,11 +53,11 @@ impl KokoroWorker {
         Ok(())
     }
 
-    pub(super) fn new(config: KokoroConfig, process: Worker) -> Self {
+    pub(super) fn new(config: KokoroConfig, process: Worker, recovery: Recovery) -> Self {
         Self {
             config,
             process: Some(process),
-            recovery: RestartBudget::default(),
+            recovery,
             restart: None,
         }
     }
@@ -95,8 +95,7 @@ impl Synthesizer for Kokoro {
 
     async fn prepare(&self, text: String, request: Arc<Request>) -> Result<Vec<Self::Prepared>> {
         let mut state = self.worker.lock().await;
-        let ready = *self.ready.borrow() == WorkerState::Ready;
-        state.install_restart(ready).await?;
+        state.install_restart().await?;
         drop(state);
         let (speaker, language) = speaker(&request)?;
         pieces(&text, speaker, language, request.speed).await
@@ -114,8 +113,7 @@ impl Kokoro {
             serde_json::to_vec(&chunk).map_err(|error| Error::Model(error.to_string()))?;
         payload.push(b'\n');
         let mut state = self.worker.lock().await;
-        let ready = *self.ready.borrow() == WorkerState::Ready;
-        state.install_restart(ready).await?;
+        state.install_restart().await?;
         let worker = state.process.as_mut().ok_or(Error::Closed)?;
         let output = timeout(
             SYNTHESIS_DEADLINE,
@@ -144,32 +142,21 @@ impl Kokoro {
             Failure::Rejected(reason) => return Err(Error::Rejected(reason.clone())),
             Failure::Interrupted(error) | Failure::Broken(error) => error.to_string(),
         };
-        self.ready.send_replace(WorkerState::Restarting);
-        let reaped = match state.process.take() {
-            Some(mut worker) => worker.stop_and_reap().await,
-            None => false,
-        };
         let reason = format!("{piece}: {error}");
-        let restart = match attempt {
-            Attempt::Initial => state.recovery.allows_restart(&failure, reaped),
-            Attempt::Replay => state.recovery.after_replay(&failure, reaped),
+        let worker = state.process.take().ok_or(Error::Closed)?;
+        let replacement = state
+            .recovery
+            .replacement(worker, &failure, attempt)
+            .await
+            .map_err(|cause| Error::Model(format!("{reason}; {cause}")))?;
+        let Some(replacement) = replacement else {
+            return Err(Error::Model(reason));
         };
-        if restart {
-            let config = state.config.clone();
-            let ready = self.ready.clone();
-            let presence = self.presence.clone();
-            state.restart = Some(tokio::spawn(async move {
-                WorkerState::report(&ready, start_worker(&config, &presence).await)
-            }));
-            return Err(Error::WorkerInterrupted(reason));
-        }
-        self.ready.send_replace(WorkerState::Failed);
-        if !reaped {
-            return Err(Error::Model(format!(
-                "{reason}; worker termination was not confirmed"
-            )));
-        }
-        Err(Error::Model(reason))
+        let config = state.config.clone();
+        let presence = self.presence.clone();
+        state.restart =
+            Some(replacement.start(async move { start_worker(&config, &presence).await }));
+        Err(Error::WorkerInterrupted(reason))
     }
 }
 

@@ -13,7 +13,7 @@ pub(super) enum SynthesisEngine<'a> {
 }
 
 impl SynthesisEngine<'_> {
-    /// Synthesizes `text` with a request shared across chunks.
+    /// WebSocket narration shares a request across chunks and fails promptly on interruption.
     pub(super) fn synthesize_narration(
         &self,
         request: Arc<Request>,
@@ -33,7 +33,7 @@ impl SynthesisEngine<'_> {
         }
     }
 
-    /// Opens a synthesis fed with streamed text.
+    /// Converse and RTC feed text directly and never replay interrupted speech.
     pub(super) fn open(self, request: Request) -> vox_tts::Result<(TextInput, Synthesis)> {
         match self {
             Self::Kokoro(tts) => tts.open(request),
@@ -41,7 +41,7 @@ impl SynthesisEngine<'_> {
         }
     }
 
-    /// Synthesizes the whole of `text`.
+    /// HTTP speech and gRPC Synthesize recover unpublished Kokoro article pieces.
     pub(super) fn synthesize_article(
         &self,
         request: Request,

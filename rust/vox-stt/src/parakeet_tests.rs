@@ -40,9 +40,7 @@ fn a_mismatched_duration_count_preserves_the_transcript_without_word_ends() {
     assert_eq!(result.text, "hello");
 }
 
-#[tokio::test]
-async fn successful_decode_rearms_restart_without_allowing_a_crash_loop() {
-    let directory = tempfile::tempdir().unwrap();
+fn restarting_decoder(directory: &tempfile::TempDir) -> Config {
     let script = directory.path().join("decoder");
     fs::write(
         &script,
@@ -83,14 +81,20 @@ exit 1
 "#,
     )
     .unwrap();
-    let config = Config {
+    Config {
         cuda_worker: "/bin/sh".into(),
         cuda_device: 0,
         parakeet_directory: script,
         silero_model: directory.path().into(),
         cuda_warmup_wav: directory.path().into(),
         limits: Limits::default(),
-    };
+    }
+}
+
+#[tokio::test]
+async fn successful_decode_rearms_restart_without_allowing_a_crash_loop() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = restarting_decoder(&directory);
     let gpu = vox_runtime::Gpu::start().unwrap();
     let worker = gpu
         .prepare(vox_runtime::Engine::Recognition, async move {
@@ -105,7 +109,7 @@ exit 1
         gpu,
         Limits::default(),
         Some(ready.clone()),
-        move |audio| worker.recognize(audio),
+        move |audio, attempt| worker.recognize(audio, attempt),
     );
     let mut admission = scheduler.admit(Work::Live).unwrap();
     let (first, ()) = timeout(Duration::from_secs(5), async {
@@ -159,11 +163,21 @@ exit 1
     )
     .await
     .unwrap();
-    assert!(matches!(third, Err(Error::Model(_))));
-    assert!(!ready.is_ready());
+    assert!(
+        matches!(third, Err(Error::WorkerInterrupted(_))),
+        "second failure of the same window: got {third:?}, want interruption"
+    );
+    timeout(Duration::from_secs(3), async {
+        while !ready.is_ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("replacement after interrupted replay");
     assert_eq!(
         fs::read_to_string(directory_path.join("starts")).unwrap(),
-        "4\n"
+        "5\n",
+        "replay failure should replace the worker once"
     );
 }
 
@@ -204,7 +218,7 @@ done
         gpu,
         Limits::default(),
         Some(ready.clone()),
-        move |audio| worker.recognize(audio),
+        move |audio, attempt| worker.recognize(audio, attempt),
     );
 
     for _ in 0..2 {
@@ -222,5 +236,62 @@ done
     assert_eq!(
         fs::read_to_string(directory.path().join("starts")).unwrap(),
         "start\n"
+    );
+}
+
+#[tokio::test]
+async fn exhausted_parakeet_budget_wakes_waiters_without_the_restart_timeout() {
+    let directory = tempfile::tempdir().expect("create Parakeet fixture");
+    let script = directory.path().join("decoder");
+    fs::write(
+        &script,
+        r#"
+printf '%s\n' 'vox: cuda startup complete' >&2
+printf '%s\n' '{"status":"ready"}'
+dd bs=1 count=8 of=/dev/null 2>/dev/null
+exit 1
+"#,
+    )
+    .expect("write crashing worker");
+    let config = Config {
+        cuda_worker: "/bin/sh".into(),
+        cuda_device: 0,
+        parakeet_directory: script,
+        silero_model: directory.path().into(),
+        cuda_warmup_wav: directory.path().into(),
+        limits: Limits::default(),
+    };
+    let worker = CudaWorker::start(&config)
+        .await
+        .expect("start crashing worker");
+    let ready = worker.readiness();
+    let decode = || worker.recognize(Arc::new(vec![0.1]), Attempt::Initial);
+    let first = decode().await;
+    assert!(
+        matches!(first, Err(Error::WorkerInterrupted(_))),
+        "first exit: got {first:?}, want restart"
+    );
+    timeout(Duration::from_secs(3), async {
+        while !ready.is_ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first replacement");
+    let second = decode().await;
+    assert!(
+        matches!(second, Err(Error::Model(_))),
+        "second independent exit: got {second:?}, want exhausted budget"
+    );
+    let outcome = timeout(
+        Duration::from_secs(1),
+        ready.retry_once((), |(), _| async { Err::<(), _>("interrupted") }, |_| true),
+    )
+    .await
+    .expect("denied restart left Parakeet waiters blocked");
+    assert_eq!(
+        outcome,
+        Err("interrupted"),
+        "denied restart should preserve the error"
     );
 }

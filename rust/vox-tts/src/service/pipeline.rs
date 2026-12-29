@@ -4,16 +4,10 @@
 use std::{future::Future, sync::Arc};
 
 use tokio::sync::{mpsc, OwnedSemaphorePermit};
-use vox_runtime::{
-    cuda::{
-        recovery::{Attempt, Readiness},
-        MAX_SYNTHESIS_SECONDS,
-    },
-    Class, Engine, Outcome,
-};
+use vox_runtime::{cuda::MAX_SYNTHESIS_SECONDS, Class, Engine, Outcome};
 
 use super::{stream::Packet, State};
-use crate::{text::TextBuffer, Error, Event, Kokoro, Pcm, Request, Result, Synthesizer, Usage};
+use crate::{text::TextBuffer, Error, Event, Pcm, Request, Result, Synthesizer, Usage};
 
 const OUTPUT_BLOCK_SAMPLES: usize = 2048;
 
@@ -119,14 +113,14 @@ async fn prepare_chunk<A: Synthesizer>(
     result
 }
 
-pub(super) struct PieceJob<'a, A> {
+pub(crate) struct PieceJob<'a, A> {
     state: &'a Arc<State<A>>,
     slot: &'a Arc<OwnedSemaphorePermit>,
     class: Class,
     units: usize,
 }
 
-pub(super) trait Renderer<A: Synthesizer>: Send + Sync + 'static {
+pub(crate) trait Renderer<A: Synthesizer>: Send + Sync + 'static {
     fn render(
         &self,
         job: PieceJob<'_, A>,
@@ -143,43 +137,11 @@ impl<A: Synthesizer> Renderer<A> for Direct {
     }
 }
 
-pub(super) struct Article(pub(super) Readiness);
-
-impl Renderer<Kokoro> for Article {
-    /// Waits outside the GPU lane. Only a complete, validated piece reaches publication.
-    async fn render(
-        &self,
-        job: PieceJob<'_, Kokoro>,
-        piece: <Kokoro as Synthesizer>::Prepared,
-    ) -> Result<Pcm> {
-        self.0
-            .clone()
-            .retry_once(
-                piece,
-                |input, attempt| {
-                    let job = &job;
-                    async move {
-                        let pcm = job
-                            .run(move |adapter| async move {
-                                adapter.render_piece(input, attempt).await
-                            })
-                            .await?;
-                        if attempt == Attempt::Replay {
-                            tracing::info!(
-                                "Recovered an interrupted article piece after worker restart"
-                            );
-                        }
-                        Ok(pcm)
-                    }
-                },
-                |error| matches!(error, Error::WorkerInterrupted(_)),
-            )
-            .await
-    }
-}
-
 impl<A: Synthesizer> PieceJob<'_, A> {
-    async fn run<F>(&self, render: impl FnOnce(Arc<A>) -> F + Send + 'static) -> Result<Pcm>
+    pub(crate) async fn run<F>(
+        &self,
+        render: impl FnOnce(Arc<A>) -> F + Send + 'static,
+    ) -> Result<Pcm>
     where
         F: Future<Output = Result<Pcm>> + Send + 'static,
     {

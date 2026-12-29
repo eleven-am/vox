@@ -57,7 +57,7 @@ impl Stt {
                 gpu,
                 limits,
                 Some(decoder_ready.clone()),
-                move |audio| engine.recognize(audio),
+                move |audio, attempt| engine.recognize(audio, attempt),
             ),
             live,
             recording_byte_limit,
