@@ -57,7 +57,7 @@ impl Stt {
                 gpu,
                 limits,
                 Some(decoder_ready.clone()),
-                move |audio, attempt| engine.recognize(audio, attempt),
+                move |job| engine.recognize(job),
             ),
             silero,
             recording_byte_limit,

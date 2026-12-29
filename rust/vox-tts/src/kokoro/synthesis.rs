@@ -3,71 +3,27 @@
 
 use std::{io, sync::Arc, time::Duration};
 
-use tokio::{task::JoinHandle, time::timeout};
-use vox_runtime::cuda::{
-    recovery::{Attempt, Failure, Recovery},
-    Worker,
-};
+use tokio::time::timeout;
+use vox_runtime::cuda::recovery::{Failure, Submission, Unavailable};
 
 use super::{
     phonemes::pieces,
     presets::{speaker, DEFAULT, VOICES},
-    start_worker, Kokoro, KokoroConfig, KokoroPiece, KOKORO_MODEL, MAX_PCM_SAMPLES, SAMPLE_RATE,
+    start_worker, Kokoro, KokoroPiece, KOKORO_MODEL, MAX_PCM_SAMPLES, SAMPLE_RATE,
 };
 use crate::{Capabilities, Error, Pcm, Request, Result, Synthesizer};
 
 const SYNTHESIS_DEADLINE: Duration = Duration::from_secs(10);
 
-/// The resident worker, its restart budget and any restart in progress.
-pub(super) struct KokoroWorker {
-    config: KokoroConfig,
-    process: Option<Worker>,
-    recovery: Recovery,
-    restart: Option<JoinHandle<Result<Worker>>>,
-}
-
-impl KokoroWorker {
-    async fn install_restart(&mut self) -> Result<()> {
-        if let Some(restart) = self
-            .restart
-            .take_if(|restart| restart.is_finished() || self.recovery.is_ready())
-        {
-            let process = restart
-                .await
-                .map_err(|error| {
-                    Error::WorkerUnavailable(format!("Kokoro restart stopped: {error}"))
-                })?
-                .map_err(|error| {
-                    Error::WorkerUnavailable(format!("Kokoro could not restart: {error}"))
-                })?;
-            self.process = Some(process);
+fn unavailable(error: Unavailable) -> Error {
+    match error {
+        Unavailable::Restarting => {
+            Error::WorkerInterrupted("Kokoro is restarting; retry after recovery".into())
         }
-        if self.restart.is_some() {
-            return Err(Error::WorkerInterrupted(
-                "Kokoro is restarting; retry after recovery".into(),
-            ));
+        Unavailable::Startup(reason) => {
+            Error::WorkerUnavailable(format!("Kokoro could not restart: {reason}"))
         }
-        if self.process.is_none() {
-            return Err(Error::Closed);
-        }
-        Ok(())
-    }
-
-    pub(super) fn new(config: KokoroConfig, process: Worker, recovery: Recovery) -> Self {
-        Self {
-            config,
-            process: Some(process),
-            recovery,
-            restart: None,
-        }
-    }
-}
-
-impl Drop for KokoroWorker {
-    fn drop(&mut self) {
-        if let Some(restart) = self.restart.take() {
-            restart.abort();
-        }
+        Unavailable::Closed => Error::Closed,
     }
 }
 
@@ -95,26 +51,26 @@ impl Synthesizer for Kokoro {
 
     async fn prepare(&self, text: String, request: Arc<Request>) -> Result<Vec<Self::Prepared>> {
         let mut state = self.worker.lock().await;
-        state.install_restart().await?;
+        state.worker().await.map_err(unavailable)?;
         drop(state);
         let (speaker, language) = speaker(&request)?;
         pieces(&text, speaker, language, request.speed).await
     }
 
     async fn synthesize(&self, chunk: Self::Prepared) -> Result<Pcm> {
-        self.render_piece(chunk, Attempt::Initial).await
+        self.render_piece(Submission::new(chunk)).await
     }
 }
 
 impl Kokoro {
-    pub(crate) async fn render_piece(&self, chunk: KokoroPiece, attempt: Attempt) -> Result<Pcm> {
+    pub(crate) async fn render_piece(&self, submission: Submission<KokoroPiece>) -> Result<Pcm> {
+        let chunk = submission.input;
         let piece = SynthesisPiece::from(&chunk);
         let mut payload =
             serde_json::to_vec(&chunk).map_err(|error| Error::Model(error.to_string()))?;
         payload.push(b'\n');
         let mut state = self.worker.lock().await;
-        state.install_restart().await?;
-        let worker = state.process.as_mut().ok_or(Error::Closed)?;
+        let worker = state.worker().await.map_err(unavailable)?;
         let output = timeout(
             SYNTHESIS_DEADLINE,
             worker.request_audio(&payload, MAX_PCM_SAMPLES),
@@ -122,7 +78,7 @@ impl Kokoro {
         .await;
         let failure = match output {
             Ok(Ok(samples)) if Pcm::valid_samples(&samples, MAX_PCM_SAMPLES) => {
-                state.recovery.succeeded();
+                state.succeeded();
                 return Ok(Pcm {
                     samples: samples
                         .into_iter()
@@ -143,20 +99,20 @@ impl Kokoro {
             Failure::Interrupted(error) | Failure::Broken(error) => error.to_string(),
         };
         let reason = format!("{piece}: {error}");
-        let worker = state.process.take().ok_or(Error::Closed)?;
-        let replacement = state
-            .recovery
-            .replacement(worker, &failure, attempt)
+        let config = self.config.clone();
+        let presence = self.presence.clone();
+        let restarting = submission
+            .replacement
+            .start(&mut state, &failure, async move {
+                start_worker(&config, &presence).await
+            })
             .await
             .map_err(|cause| Error::Model(format!("{reason}; {cause}")))?;
-        let Some(replacement) = replacement else {
-            return Err(Error::Model(reason));
-        };
-        let config = state.config.clone();
-        let presence = self.presence.clone();
-        state.restart =
-            Some(replacement.start(async move { start_worker(&config, &presence).await }));
-        Err(Error::WorkerInterrupted(reason))
+        if restarting {
+            Err(Error::WorkerInterrupted(reason))
+        } else {
+            Err(Error::Model(reason))
+        }
     }
 }
 

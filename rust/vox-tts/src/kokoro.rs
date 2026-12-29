@@ -25,7 +25,7 @@ use vox_runtime::{
 
 use crate::{Error, Result, Tts};
 
-use self::{phonemes::validate_frontend, synthesis::KokoroWorker};
+use self::phonemes::validate_frontend;
 
 #[doc(hidden)]
 pub use self::worker::run_kokoro_worker;
@@ -49,7 +49,8 @@ pub struct KokoroConfig {
 
 /// The Kokoro adapter: one resident worker shared by every request.
 pub struct Kokoro {
-    worker: Mutex<KokoroWorker>,
+    config: KokoroConfig,
+    worker: Mutex<Recovery>,
     ready: Readiness,
     presence: WorkerPresence,
 }
@@ -96,11 +97,12 @@ impl Kokoro {
         validate_frontend().await?;
         let presence = WorkerPresence::default();
         let process = start_worker(&config, &presence).await?;
-        let (recovery, ready) = Recovery::running();
+        let (recovery, ready) = Recovery::running(process);
         Ok(Self {
             ready,
             presence,
-            worker: Mutex::new(KokoroWorker::new(config, process, recovery)),
+            config,
+            worker: Mutex::new(recovery),
         })
     }
 }

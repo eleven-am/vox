@@ -1,23 +1,87 @@
-//! Recovery policy shared by every client of a CUDA worker process.
+//! CUDA worker lifecycle and one bounded replay for unpublished work.
 //!
-//! A worker answers each request with output, a [`Refusal`], or nothing at all.
-//! [`Failure::classify`] tells a client whether the worker that served a failed
-//! request is still usable, may be restarted, or is broken, and
-//! [`RestartBudget::allows_restart`] decides whether a stopped worker is
-//! restarted.
+//! [`Recovery`] owns the resident worker and its pending restart. [`Replacement`]
+//! charges the restart budget once per interrupted request. [`Readiness`]
+//! lets [`Readiness::retry_once`] await a replacement outside the GPU lane.
+//! Workers without replay can use [`Failure`] and [`RestartBudget`] directly.
 
+use super::Worker;
 use std::{error, fmt, io, time::Duration};
-use tokio::sync::watch;
+use tokio::{sync::watch, task::JoinHandle};
 
 const RECOVERY_WAIT: Duration = Duration::from_secs(8);
 
-/// One original submission or its sole replay.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Attempt {
-    /// The normal request, subject to the worker restart budget.
-    Initial,
-    /// An interrupted unit resubmitted after the replacement became ready.
-    Replay,
+/// One queued input with the right to account for its worker failure.
+pub struct Submission<T> {
+    /// Input consumed on the GPU lane.
+    pub input: T,
+    /// Single-use restart authorization for this submission.
+    pub replacement: Replacement,
+}
+
+impl<T> Submission<T> {
+    /// Submits new work against the normal restart budget.
+    pub fn new(input: T) -> Self {
+        Replacement::fresh().submit(input)
+    }
+}
+
+/// A restart operation bound to a single submission. Only retry_once
+/// issues a replacement for work that was already charged.
+pub struct Replacement {
+    authorize: fn(&mut RestartBudget, &Failure, bool) -> bool,
+}
+
+impl Replacement {
+    fn fresh() -> Self {
+        Self {
+            authorize: RestartBudget::allows_restart,
+        }
+    }
+
+    fn replay() -> Self {
+        Self {
+            authorize: RestartBudget::after_replay,
+        }
+    }
+
+    /// Binds the operation to the input queued for this worker.
+    pub fn submit<T>(self, input: T) -> Submission<T> {
+        Submission {
+            input,
+            replacement: self,
+        }
+    }
+
+    /// Reaps the worker before starting a replacement off the GPU lane.
+    /// Returns false on denial, or an error if termination is unconfirmed.
+    pub async fn start<E: fmt::Display>(
+        self,
+        recovery: &mut Recovery,
+        failure: &Failure,
+        startup: impl std::future::Future<Output = Result<Worker, E>> + Send + 'static,
+    ) -> io::Result<bool> {
+        recovery.state.send_replace(WorkerState::Restarting);
+        if !recovery.worker.stop_and_reap().await {
+            recovery.state.send_replace(WorkerState::Failed);
+            return Err(io::Error::other("worker termination was not confirmed"));
+        }
+        if !(self.authorize)(&mut recovery.budget, failure, true) {
+            recovery.state.send_replace(WorkerState::Failed);
+            return Ok(false);
+        }
+        let state = recovery.state.clone();
+        recovery.pending = Some(tokio::spawn(async move {
+            let result = startup.await.map_err(|error| error.to_string());
+            state.send_replace(if result.is_ok() {
+                WorkerState::Ready
+            } else {
+                WorkerState::Failed
+            });
+            result
+        }));
+        Ok(true)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,18 +91,33 @@ enum WorkerState {
     Failed,
 }
 
-/// Owns restart admission and the status observed by queued requests.
+/// Why the resident worker cannot serve a request.
+#[derive(Debug)]
+pub enum Unavailable {
+    /// A replacement is still starting.
+    Restarting,
+    /// Startup failed or its task stopped unexpectedly.
+    Startup(String),
+    /// No replacement is available.
+    Closed,
+}
+
+/// Owns the worker, its restart task and the status observed by queued requests.
 pub struct Recovery {
+    worker: Worker,
+    pending: Option<JoinHandle<Result<Worker, String>>>,
     state: watch::Sender<WorkerState>,
     budget: RestartBudget,
 }
 
 impl Recovery {
     /// Tracks an initially running worker and returns its readiness observer.
-    pub fn running() -> (Self, Readiness) {
+    pub fn running(worker: Worker) -> (Self, Readiness) {
         let (state, ready) = watch::channel(WorkerState::Ready);
         (
             Self {
+                worker,
+                pending: None,
                 state,
                 budget: RestartBudget::default(),
             },
@@ -46,59 +125,40 @@ impl Recovery {
         )
     }
 
-    /// Whether a replacement has finished starting and can be installed.
-    pub fn is_ready(&self) -> bool {
-        *self.state.borrow() == WorkerState::Ready
+    /// Returns the current worker, installing a completed restart first.
+    /// Reports an in-progress restart without waiting on the GPU lane.
+    pub async fn worker(&mut self) -> Result<&mut Worker, Unavailable> {
+        if let Some(task) = &mut self.pending {
+            if !task.is_finished() && *self.state.borrow() == WorkerState::Restarting {
+                return Err(Unavailable::Restarting);
+            }
+            let result = task.await;
+            self.pending = None;
+            self.worker = result
+                .map_err(|error| {
+                    self.state.send_replace(WorkerState::Failed);
+                    Unavailable::Startup(error.to_string())
+                })?
+                .map_err(Unavailable::Startup)?;
+        }
+        match *self.state.borrow() {
+            WorkerState::Ready => Ok(&mut self.worker),
+            WorkerState::Restarting => Err(Unavailable::Restarting),
+            WorkerState::Failed => Err(Unavailable::Closed),
+        }
     }
 
     /// Re-arms the restart budget after a valid response.
     pub fn succeeded(&mut self) {
         self.budget.succeeded();
     }
-
-    /// Reaps the stopped process before authorizing a replacement. A denied
-    /// restart wakes waiters immediately. Unconfirmed termination is an error.
-    pub async fn replacement(
-        &mut self,
-        mut worker: super::Worker,
-        failure: &Failure,
-        attempt: Attempt,
-    ) -> io::Result<Option<Replacement>> {
-        self.state.send_replace(WorkerState::Restarting);
-        if !worker.stop_and_reap().await {
-            self.state.send_replace(WorkerState::Failed);
-            return Err(io::Error::other("worker termination was not confirmed"));
-        }
-        let allowed = match attempt {
-            Attempt::Initial => self.budget.allows_restart(failure, true),
-            Attempt::Replay => self.budget.after_replay(failure, true),
-        };
-        if !allowed {
-            self.state.send_replace(WorkerState::Failed);
-            return Ok(None);
-        }
-        Ok(Some(Replacement(self.state.clone())))
-    }
 }
 
-/// Permission to start one replacement after a confirmed worker exit.
-pub struct Replacement(watch::Sender<WorkerState>);
-
-impl Replacement {
-    /// Starts the replacement off the GPU lane and publishes its outcome.
-    pub fn start<T: Send + 'static, E: Send + 'static>(
-        self,
-        startup: impl std::future::Future<Output = Result<T, E>> + Send + 'static,
-    ) -> tokio::task::JoinHandle<Result<T, E>> {
-        tokio::spawn(async move {
-            let result = startup.await;
-            self.0.send_replace(if result.is_ok() {
-                WorkerState::Ready
-            } else {
-                WorkerState::Failed
-            });
-            result
-        })
+impl Drop for Recovery {
+    fn drop(&mut self) {
+        if let Some(task) = &self.pending {
+            task.abort();
+        }
     }
 }
 
@@ -107,20 +167,19 @@ impl Replacement {
 pub struct Readiness(watch::Receiver<WorkerState>);
 
 impl Readiness {
-    /// Whether a worker is serving now.
+    /// Whether the original worker or its replacement is ready to serve.
     pub fn is_ready(&self) -> bool {
         *self.0.borrow() == WorkerState::Ready
     }
 
     /// Replays an interrupted unit once after restart. A failed restart,
     /// disconnect or eight-second timeout preserves the first error.
-    pub async fn retry_once<I: Clone, T, E, F: std::future::Future<Output = Result<T, E>>>(
+    pub async fn retry_once<T, E, F: std::future::Future<Output = Result<T, E>>>(
         mut self,
-        input: I,
-        mut run: impl FnMut(I, Attempt) -> F,
+        first: Result<T, E>,
         interrupted: impl Fn(&E) -> bool,
+        replay: impl FnOnce(Replacement) -> F,
     ) -> Result<T, E> {
-        let first = run(input.clone(), Attempt::Initial).await;
         if !first.as_ref().is_err_and(interrupted) {
             return first;
         }
@@ -128,7 +187,7 @@ impl Readiness {
         if matches!(tokio::time::timeout(RECOVERY_WAIT, restart).await,
             Ok(Ok(state)) if *state == WorkerState::Ready)
         {
-            run(input, Attempt::Replay).await
+            replay(Replacement::replay()).await
         } else {
             first
         }

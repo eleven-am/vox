@@ -19,6 +19,7 @@ pub(super) struct ChatterboxWorker {
     process: Option<Worker>,
     pub(super) phrase_leases: Arc<()>,
     retry_at: Option<Instant>,
+    /// Chatterbox has no replay and loads on demand under its own memory limits.
     recovery: RestartBudget,
     unreaped: bool,
     presence: WorkerPresence,

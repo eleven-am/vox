@@ -1,6 +1,6 @@
 //! Article synthesis with one replay per interrupted, unpublished piece.
 use std::sync::Arc;
-use vox_runtime::cuda::recovery::{Attempt, Readiness};
+use vox_runtime::cuda::recovery::{Readiness, Submission};
 
 use super::{Kokoro, KokoroPiece};
 use crate::{
@@ -25,27 +25,19 @@ struct Article(Readiness);
 impl Renderer<Kokoro> for Article {
     /// Waits outside the GPU lane. Only a complete, validated piece reaches publication.
     async fn render(&self, job: PieceJob<'_, Kokoro>, piece: KokoroPiece) -> Result<Pcm> {
+        let render =
+            |input| job.run(move |adapter| async move { adapter.render_piece(input).await });
+        let first = render(Submission::new(piece.clone())).await;
         self.0
             .clone()
             .retry_once(
-                piece,
-                |input, attempt| {
-                    let job = &job;
-                    async move {
-                        let pcm = job
-                            .run(move |adapter| async move {
-                                adapter.render_piece(input, attempt).await
-                            })
-                            .await?;
-                        if attempt == Attempt::Replay {
-                            tracing::info!(
-                                "Recovered an interrupted article piece after worker restart"
-                            );
-                        }
-                        Ok(pcm)
-                    }
-                },
+                first,
                 |error| matches!(error, Error::WorkerInterrupted(_)),
+                |replacement| async {
+                    let pcm = render(replacement.submit(piece)).await?;
+                    tracing::info!("Recovered an interrupted article piece after worker restart");
+                    Ok(pcm)
+                },
             )
             .await
     }

@@ -3,9 +3,9 @@
 use std::{io, sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
-use tokio::{sync::Mutex, task::JoinHandle, time::timeout};
+use tokio::{sync::Mutex, time::timeout};
 use vox_runtime::cuda::{
-    recovery::{Attempt, Failure, Recovery},
+    recovery::{Failure, Recovery, Replacement, Submission, Unavailable},
     Worker, WorkerPresence,
 };
 
@@ -51,8 +51,6 @@ pub(crate) struct CudaWorker {
 
 struct Connection {
     config: Config,
-    worker: Option<Worker>,
-    restart: Option<JoinHandle<Result<Worker>>>,
     recovery: Recovery,
     presence: WorkerPresence,
 }
@@ -62,12 +60,10 @@ impl CudaWorker {
     pub async fn start(config: &Config) -> Result<Self> {
         let presence = WorkerPresence::default();
         let worker = start_worker(config, &presence).await?;
-        let (recovery, ready) = Recovery::running();
+        let (recovery, ready) = Recovery::running(worker);
         Ok(Self {
             connection: Arc::new(Mutex::new(Connection {
                 config: config.clone(),
-                worker: Some(worker),
-                restart: None,
                 recovery,
                 presence: presence.clone(),
             })),
@@ -90,17 +86,19 @@ impl CudaWorker {
     /// it was interrupted.
     pub fn recognize(
         &self,
-        audio: Arc<Vec<f32>>,
-        attempt: Attempt,
+        submission: Submission<Arc<Vec<f32>>>,
     ) -> impl std::future::Future<Output = Result<Recognition>> + Send + 'static {
         let connection = Arc::clone(&self.connection);
         async move {
+            let audio = submission.input;
             let samples = audio.len();
             let mut payload = Vec::with_capacity(4 + samples * 4);
             payload.extend((samples as u32).to_le_bytes());
             payload.extend(audio.iter().copied().flat_map(f32::to_le_bytes));
             let mut state = connection.lock().await;
-            state.recognize(&payload, samples, attempt).await
+            state
+                .recognize(&payload, samples, submission.replacement)
+                .await
         }
     }
 }
@@ -126,26 +124,13 @@ impl Connection {
         &mut self,
         payload: &[u8],
         samples: usize,
-        attempt: Attempt,
+        replacement: Replacement,
     ) -> Result<Recognition> {
-        if self
-            .restart
-            .as_ref()
-            .is_some_and(|restart| restart.is_finished() || self.recovery.is_ready())
-        {
-            let restart = self.restart.take().unwrap();
-            self.worker = Some(
-                restart
-                    .await
-                    .map_err(|error| Error::Model(error.to_string()))??,
-            );
-        }
-        if self.restart.is_some() {
-            return Err(Error::WorkerInterrupted("Parakeet is recovering".into()));
-        }
-        let Some(worker) = self.worker.as_mut() else {
-            return Err(Error::Closed);
-        };
+        let worker = self.recovery.worker().await.map_err(|error| match error {
+            Unavailable::Restarting => Error::WorkerInterrupted("Parakeet is recovering".into()),
+            Unavailable::Startup(reason) => Error::Model(reason),
+            Unavailable::Closed => Error::Closed,
+        })?;
         let failure = match timeout(DECODE_DEADLINE, worker.request::<Recognition>(payload)).await {
             Ok(Ok(result)) if valid_result(&result, samples) => {
                 self.recovery.succeeded();
@@ -164,27 +149,18 @@ impl Connection {
             Failure::Rejected(reason) => return Err(Error::Rejected(reason.clone())),
             Failure::Interrupted(error) | Failure::Broken(error) => error.to_string(),
         };
-        let worker = self.worker.take().ok_or(Error::Closed)?;
-        let replacement = self
-            .recovery
-            .replacement(worker, &failure, attempt)
-            .await
-            .map_err(|cause| Error::Model(format!("{error}; Parakeet {cause}")))?;
-        let Some(replacement) = replacement else {
-            return Err(Error::Model(error));
-        };
         let config = self.config.clone();
         let presence = self.presence.clone();
-        self.restart =
-            Some(replacement.start(async move { start_worker(&config, &presence).await }));
-        Err(Error::WorkerInterrupted(error))
-    }
-}
-
-impl Drop for Connection {
-    fn drop(&mut self) {
-        if let Some(restart) = self.restart.take() {
-            restart.abort();
+        let restarting = replacement
+            .start(&mut self.recovery, &failure, async move {
+                start_worker(&config, &presence).await
+            })
+            .await
+            .map_err(|cause| Error::Model(format!("{error}; Parakeet {cause}")))?;
+        if restarting {
+            Err(Error::WorkerInterrupted(error))
+        } else {
+            Err(Error::Model(error))
         }
     }
 }

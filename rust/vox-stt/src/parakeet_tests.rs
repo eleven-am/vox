@@ -105,12 +105,10 @@ async fn successful_decode_rearms_restart_without_allowing_a_crash_loop() {
     let ready = worker.readiness();
     let directory_path = directory.path();
 
-    let scheduler = Scheduler::start_with_readiness(
-        gpu,
-        Limits::default(),
-        Some(ready.clone()),
-        move |audio, attempt| worker.recognize(audio, attempt),
-    );
+    let scheduler =
+        Scheduler::start_with_readiness(gpu, Limits::default(), Some(ready.clone()), move |job| {
+            worker.recognize(job)
+        });
     let mut admission = scheduler.admit(Work::Live).unwrap();
     let (first, ()) = timeout(Duration::from_secs(5), async {
         tokio::join!(
@@ -214,12 +212,10 @@ done
         .unwrap()
         .unwrap();
     let ready = worker.readiness();
-    let scheduler = Scheduler::start_with_readiness(
-        gpu,
-        Limits::default(),
-        Some(ready.clone()),
-        move |audio, attempt| worker.recognize(audio, attempt),
-    );
+    let scheduler =
+        Scheduler::start_with_readiness(gpu, Limits::default(), Some(ready.clone()), move |job| {
+            worker.recognize(job)
+        });
 
     for _ in 0..2 {
         let mut recording = scheduler.admit(Work::Recording).unwrap();
@@ -265,7 +261,7 @@ exit 1
         .await
         .expect("start crashing worker");
     let ready = worker.readiness();
-    let decode = || worker.recognize(Arc::new(vec![0.1]), Attempt::Initial);
+    let decode = || worker.recognize(Submission::new(Arc::new(vec![0.1])));
     let first = decode().await;
     assert!(
         matches!(first, Err(Error::WorkerInterrupted(_))),
@@ -285,7 +281,7 @@ exit 1
     );
     let outcome = timeout(
         Duration::from_secs(1),
-        ready.retry_once((), |(), _| async { Err::<(), _>("interrupted") }, |_| true),
+        ready.retry_once(Err::<(), _>("interrupted"), |_| true, |_| async { Ok(()) }),
     )
     .await
     .expect("denied restart left Parakeet waiters blocked");
