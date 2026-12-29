@@ -475,6 +475,14 @@ audio packet ends the stream. If synthesis fails after audio has started, the st
 the preceding audio is partial. `stream_format=audio` is supported; SSE,
 and voice instructions are not.
 
+HTTP speech and gRPC Synthesize buffer each Kokoro phoneme sequence until
+its PCM is complete. If the worker exits mid-piece, Vox discards incomplete
+samples, waits up to eight seconds for the restart and queues that piece
+once more. Previously delivered audio is never replayed. A listener may
+hear a gap covering the restart, queue and synthesis time. If recovery fails,
+check the HTTP transfer error or the final gRPC status before using the file.
+This recovery does not apply to WebSocket narration, Converse or RTC.
+
 ### gRPC speech formats
 
 `vox.SynthesisService/Synthesize` accepts a `format` on the request. Omit

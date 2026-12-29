@@ -27,6 +27,32 @@ pub(super) struct KokoroWorker {
 }
 
 impl KokoroWorker {
+    async fn install_restart(&mut self, ready: bool) -> Result<()> {
+        if let Some(restart) = self
+            .restart
+            .take_if(|restart| restart.is_finished() || ready)
+        {
+            let process = restart
+                .await
+                .map_err(|error| {
+                    Error::WorkerUnavailable(format!("Kokoro restart stopped: {error}"))
+                })?
+                .map_err(|error| {
+                    Error::WorkerUnavailable(format!("Kokoro could not restart: {error}"))
+                })?;
+            self.process = Some(process);
+        }
+        if self.restart.is_some() {
+            return Err(Error::WorkerInterrupted(
+                "Kokoro is restarting; retry after recovery".into(),
+            ));
+        }
+        if self.process.is_none() {
+            return Err(Error::Closed);
+        }
+        Ok(())
+    }
+
     pub(super) fn new(config: KokoroConfig, process: Worker) -> Self {
         Self {
             config,
@@ -68,33 +94,19 @@ impl Synthesizer for Kokoro {
     }
 
     async fn prepare(&self, text: String, request: Arc<Request>) -> Result<Vec<Self::Prepared>> {
-        {
-            let mut state = self.worker.lock().await;
-            if let Some(restart) = state
-                .restart
-                .take_if(|restart| restart.is_finished() || *self.ready.borrow())
-            {
-                let process = restart
-                    .await
-                    .map_err(|error| {
-                        Error::WorkerUnavailable(format!("Kokoro restart stopped: {error}"))
-                    })?
-                    .map_err(|error| {
-                        Error::WorkerUnavailable(format!("Kokoro could not restart: {error}"))
-                    })?;
-                state.process = Some(process);
-            }
-            if state.restart.is_some() {
-                return Err(Error::WorkerInterrupted(
-                    "Kokoro is restarting; retry after recovery".into(),
-                ));
-            }
-            if state.process.is_none() {
-                return Err(Error::Closed);
-            }
-        }
+        let mut state = self.worker.lock().await;
+        let ready = *self.ready.borrow();
+        state.install_restart(ready).await?;
+        drop(state);
         let (speaker, language) = speaker(&request)?;
         pieces(&text, speaker, language, request.speed).await
+    }
+
+    fn article_recovery(&self) -> Option<crate::ArticleRecovery<Self::Prepared>> {
+        Some(crate::ArticleRecovery {
+            ready: self.ready.subscribe(),
+            retain: Clone::clone,
+        })
     }
 
     async fn synthesize(&self, chunk: Self::Prepared) -> Result<Pcm> {
@@ -103,13 +115,9 @@ impl Synthesizer for Kokoro {
             serde_json::to_vec(&chunk).map_err(|error| Error::Model(error.to_string()))?;
         payload.push(b'\n');
         let mut state = self.worker.lock().await;
-        let Some(worker) = state.process.as_mut() else {
-            return Err(if state.restart.is_some() {
-                Error::WorkerInterrupted("Kokoro recovery is pending".into())
-            } else {
-                Error::Closed
-            });
-        };
+        let ready = *self.ready.borrow();
+        state.install_restart(ready).await?;
+        let worker = state.process.as_mut().ok_or(Error::Closed)?;
         let output = timeout(
             SYNTHESIS_DEADLINE,
             worker.request_audio(&payload, MAX_PCM_SAMPLES),

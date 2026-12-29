@@ -12,10 +12,13 @@ mod validation;
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, watch, OwnedRwLockWriteGuard, RwLock, Semaphore, TryAcquireError};
+use tracing::Instrument;
 use unicode_segmentation::UnicodeSegmentation;
 use vox_runtime::{Engine, Gpu, QueueLoad};
 
-use crate::{text::valid_input, Capabilities, Error, Request, Result, Synthesizer, Usage};
+use crate::{
+    text::valid_input, ArticleRecovery, Capabilities, Error, Request, Result, Synthesizer, Usage,
+};
 
 pub use self::stream::{Synthesis, TextInput};
 
@@ -131,10 +134,14 @@ impl<A: Synthesizer> Tts<A> {
     ///
     /// Fails with [`Error::Busy`] when the request's usage is at capacity.
     pub fn open(&self, request: Request) -> Result<(TextInput, Synthesis)> {
-        self.open_shared(Arc::new(request))
+        self.open_shared(Arc::new(request), None)
     }
 
-    fn open_shared(&self, request: Arc<Request>) -> Result<(TextInput, Synthesis)> {
+    fn open_shared(
+        &self,
+        request: Arc<Request>,
+        recovery: Option<ArticleRecovery<A::Prepared>>,
+    ) -> Result<(TextInput, Synthesis)> {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| Error::Invalid("synthesis needs a Tokio runtime"))?;
         self.validate(&request)?;
@@ -162,10 +169,10 @@ impl<A: Synthesizer> Tts<A> {
             let _admission = admission;
             tokio::select! {
                 biased;
-                result = pipeline::synthesize(state, Arc::new(permit), request, packets, output) => result,
+                result = pipeline::synthesize(state, Arc::new(permit), request, packets, output, recovery) => result,
                 _ = closed.wait_for(|closed| *closed) => Err(Error::Closed),
             }
-        });
+        }.in_current_span());
         Ok((
             TextInput::new(text, worker.abort_handle()),
             Synthesis::new(events, worker),
@@ -174,17 +181,32 @@ impl<A: Synthesizer> Tts<A> {
 
     /// Synthesizes `text` in one request of up to 1 MiB.
     pub fn synthesize_text(&self, request: Request, text: String) -> Result<Synthesis> {
-        self.synthesize_shared_text(Arc::new(request), text)
+        let recovery = match request.usage {
+            Usage::Article => self
+                .adapter()
+                .and_then(|adapter| adapter.article_recovery()),
+            Usage::Reply => None,
+        };
+        self.inline(Arc::new(request), text, recovery)
     }
 
     /// Synthesizes shared-request `text` in one request of up to 1 MiB.
     pub fn synthesize_shared_text(&self, request: Arc<Request>, text: String) -> Result<Synthesis> {
+        self.inline(request, text, None)
+    }
+
+    fn inline(
+        &self,
+        request: Arc<Request>,
+        text: String,
+        recovery: Option<ArticleRecovery<A::Prepared>>,
+    ) -> Result<Synthesis> {
         if text.len() > MAX_INLINE_BYTES || !text.graphemes(true).all(valid_input) {
             return Err(Error::Invalid(
                 "invalid or oversized inline text; use streaming for long inputs",
             ));
         }
-        let (input, mut output) = self.open_shared(request)?;
+        let (input, mut output) = self.open_shared(request, recovery)?;
         output.feed(input, text);
         Ok(output)
     }

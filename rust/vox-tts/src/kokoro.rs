@@ -51,7 +51,7 @@ pub struct Kokoro {
 }
 
 /// One phonemized piece of at most 220 IPA codepoints, as sent to the worker.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct KokoroPiece {
     speaker: i32,
     speed: f32,

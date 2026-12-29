@@ -8,6 +8,7 @@ use std::{pin::Pin, sync::Arc};
 
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status};
+use tracing::Instrument;
 use vox_tts::Event;
 
 use crate::{
@@ -67,7 +68,17 @@ impl SynthesisService for Synthesis {
         &self,
         request: Request<wire::SynthesizeRequest>,
     ) -> Result<Response<Self::SynthesizeStream>, Status> {
-        synthesize(request, |input| self.vox.generate_speech(input)).await
+        let id = request
+            .metadata()
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+        synthesize(request, |input| self.vox.generate_speech(input))
+            .instrument(tracing::info_span!("request", rid = %id))
+            .await
     }
 
     async fn list_voices(

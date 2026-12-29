@@ -1,14 +1,17 @@
 //! One synthesis worker: buffering text into speakable spans, preparing and
 //! rendering each span on the GPU queue, and publishing its audio.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use tokio::sync::{mpsc, OwnedSemaphorePermit};
 use vox_runtime::{cuda::MAX_SYNTHESIS_SECONDS, Class, Engine, Outcome};
 
 use super::{stream::Packet, State};
-use crate::{text::TextBuffer, Error, Event, Pcm, Request, Result, Synthesizer, Usage};
+use crate::{
+    text::TextBuffer, ArticleRecovery, Error, Event, Pcm, Request, Result, Synthesizer, Usage,
+};
 
+const ARTICLE_RECOVERY_WAIT: Duration = Duration::from_secs(8);
 const OUTPUT_BLOCK_SAMPLES: usize = 2048;
 
 /// Renders the text arriving on `packets` and publishes events to `output`.
@@ -21,6 +24,7 @@ pub(super) async fn synthesize<A: Synthesizer>(
     request: Arc<Request>,
     mut packets: mpsc::Receiver<Packet>,
     output: mpsc::Sender<Event>,
+    mut recovery: Option<ArticleRecovery<A::Prepared>>,
 ) -> Result<()> {
     let mut buffer = TextBuffer::default();
     let reply = request.usage == Usage::Reply;
@@ -51,7 +55,7 @@ pub(super) async fn synthesize<A: Synthesizer>(
                 } else {
                     Class::Background
                 };
-                let pcm = synthesize_chunk(&state, &slot, class, units, piece).await?;
+                let pcm = render(&state, &slot, class, units, piece, recovery.as_mut()).await?;
                 if reply && pieces.peek().is_none() {
                     output
                         .send(Event::SpanSized {
@@ -95,6 +99,36 @@ async fn prepare_chunk<A: Synthesizer>(
         state.close();
     }
     result
+}
+
+/// Retries only before publication. A worker may die midway through its PCM
+/// payload, but the GPU job returns all validated samples or an error.
+async fn render<A: Synthesizer>(
+    state: &Arc<State<A>>,
+    slot: &Arc<OwnedSemaphorePermit>,
+    class: Class,
+    units: usize,
+    piece: A::Prepared,
+    recovery: Option<&mut ArticleRecovery<A::Prepared>>,
+) -> Result<Pcm> {
+    let Some(recovery) = recovery else {
+        return synthesize_chunk(state, slot, class, units, piece).await;
+    };
+    let retained = (recovery.retain)(&piece);
+    let result = synthesize_chunk(state, slot, class, units, piece).await;
+    let Err(Error::WorkerInterrupted(_)) = &result else {
+        return result;
+    };
+    let restarted = recovery.ready.wait_for(|ready| *ready);
+    if !matches!(
+        tokio::time::timeout(ARTICLE_RECOVERY_WAIT, restarted).await,
+        Ok(Ok(_))
+    ) {
+        return result;
+    }
+    let audio = synthesize_chunk(state, slot, class, units, retained).await?;
+    tracing::info!("Recovered an interrupted article piece after worker restart");
+    Ok(audio)
 }
 
 async fn synthesize_chunk<A: Synthesizer>(
