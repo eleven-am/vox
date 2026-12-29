@@ -14,7 +14,7 @@ use crate::{
 };
 
 pub use self::ffmpeg::decode_audio_chunk;
-pub(crate) use self::{ffmpeg::normalize_encoded, windows::RecordingWindows};
+pub(crate) use self::{ffmpeg::normalize_encoded, tail::END_TOLERANCE, windows::RecordingWindows};
 
 use self::ffmpeg::RecordingDecoder;
 

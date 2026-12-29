@@ -8,7 +8,7 @@ use vox_runtime::cuda::checked_asset;
 use super::{
     mode::LiveMode,
     segmenter::{Segmenter, SegmenterEvent},
-    MIN_SPEECH_SECONDS, VAD_FRAME, VAD_PAUSE_MS,
+    MIN_SPEECH_SECONDS, VAD_PAUSE_MS,
 };
 use crate::{Error, Result, MAX_WINDOW_SAMPLES, SAMPLE_RATE};
 
@@ -19,6 +19,9 @@ const SILERO_SHA256: &str = "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174
 pub(crate) struct Silero(VadModelConfig);
 
 impl Silero {
+    /// Samples per detector frame at the recognition rate.
+    pub(crate) const FRAME_SAMPLES: usize = 512;
+
     /// Loads the model after checking its SHA-256, and proves a detector can be built.
     ///
     /// `ort` retains the shared runtime environment until process exit, so
@@ -37,7 +40,7 @@ impl Silero {
                 threshold: 0.5,
                 min_silence_duration: VAD_PAUSE_MS as f32 / 1_000.0,
                 min_speech_duration: MIN_SPEECH_SECONDS,
-                window_size: VAD_FRAME as i32,
+                window_size: Self::FRAME_SAMPLES as i32,
                 max_speech_duration: MAX_WINDOW_SAMPLES as f32 / SAMPLE_RATE as f32 + 1.0,
             },
             sample_rate: SAMPLE_RATE as i32,

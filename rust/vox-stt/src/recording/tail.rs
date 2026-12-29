@@ -3,7 +3,10 @@
 use std::sync::Arc;
 
 use super::Silero;
-use crate::{Error, Result};
+use crate::{stitch::PARAKEET_STEP, Error, Result};
+
+/// Word offsets can differ by one encoder step and one Silero frame.
+pub(crate) const END_TOLERANCE: u64 = PARAKEET_STEP + Silero::FRAME_SAMPLES as u64;
 
 /// Returns the file-relative end of speech if Silero detects a trailing pause.
 /// Running the CPU detector once at EOF keeps it off the GPU and async workers.

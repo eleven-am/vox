@@ -1,4 +1,5 @@
 use super::*;
+use crate::recording::END_TOLERANCE;
 
 fn window(tokens: &[(&str, u32)], start: u64, end: u64) -> Window {
     Window::from_recognition(
@@ -155,7 +156,7 @@ fn the_final_word_is_capped_and_the_suffix_removed_regardless_of_duration() {
         let mut stitcher = Stitcher::recording(timed);
         stitcher.push(last).expect("add final window");
         let segment = stitcher
-            .finish_recording(Some(speech_end))
+            .finish_recording(Some(speech_end), END_TOLERANCE)
             .expect("finish")
             .expect("kept word");
         assert_eq!(segment.text, "away,", "kept words with timed={timed}");
@@ -186,7 +187,7 @@ fn final_word_end(start_ms: u32, end_ms: u32, speech_end_ms: u32) -> u64 {
     let mut stitcher = Stitcher::recording(true);
     stitcher.push(last).expect("push final word");
     let kept = stitcher
-        .finish_recording(Some(u64::from(samples(speech_end_ms))))
+        .finish_recording(Some(u64::from(samples(speech_end_ms))), END_TOLERANCE)
         .expect("finish")
         .expect("retain final word");
     kept.words[0].end_sample

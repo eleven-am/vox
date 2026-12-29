@@ -214,7 +214,7 @@ async fn quiet_speech_preceding_a_zero_duration_guess_survives_the_tail_filter()
         .push(Window::from_recognition(decoded, 0, duration as u64))
         .expect("accept quiet speech");
     let kept = stitcher
-        .finish_recording(Some(end as u64))
+        .finish_recording(Some(end as u64), END_TOLERANCE)
         .expect("finish")
         .expect("quiet speech");
     assert_eq!(

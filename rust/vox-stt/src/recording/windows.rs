@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tokio::sync::{watch, OwnedSemaphorePermit};
 
-use super::{tail, RecordingJob, RecordingSummary, Silero};
+use super::{tail, RecordingJob, RecordingSummary, Silero, END_TOLERANCE};
 use crate::{
     context_audio::RecordingCapture,
     scheduler::Admission,
@@ -149,7 +149,7 @@ impl RecordingWindows {
             return Err(Error::InvalidAudio("recording contains no decoded audio"));
         }
         let end = tail::speech_end(self.silero, self.audio, self.offset).await?;
-        if let Some(segment) = self.stitcher.finish_recording(end)? {
+        if let Some(segment) = self.stitcher.finish_recording(end, END_TOLERANCE)? {
             emit(segment)?;
             self.summary.segments += 1;
         }

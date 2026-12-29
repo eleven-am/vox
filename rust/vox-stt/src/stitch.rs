@@ -12,9 +12,7 @@ use std::ops::Range;
 use crate::{parakeet::Recognition, Error, Result, TranscriptSegment, TranscriptWord, SAMPLE_RATE};
 
 /// One Parakeet timing step, in 16 kHz samples.
-const PARAKEET_STEP: u64 = SAMPLE_RATE as u64 * 80 / 1000;
-/// Word offsets can differ by one encoder step and one Silero frame.
-const END_TOLERANCE: u64 = PARAKEET_STEP + crate::live::VAD_FRAME as u64;
+pub(crate) const PARAKEET_STEP: u64 = SAMPLE_RATE as u64 * 80 / 1000;
 /// How far apart two recognitions of the same word may be placed.
 const ANCHOR_TOLERANCE: u64 = SAMPLE_RATE as u64 / 4;
 /// How much consecutive recognition windows overlap.
@@ -243,11 +241,14 @@ impl Stitcher {
         Ok(committed)
     }
 
-    /// Excludes words starting in the final pause. Only clip a word that
-    /// extends past the detected boundary by more than the timing tolerance.
+    /// Returns the segment after the last seam, or None if no text remains.
+    /// Without a speech end the transcript is unchanged. Otherwise words
+    /// starting in the final pause are omitted and the last retained word
+    /// is clipped only if it overruns the boundary by more than the tolerance.
     pub(crate) fn finish_recording(
         self,
         speech_end: Option<u64>,
+        end_tolerance: u64,
     ) -> Result<Option<TranscriptSegment>> {
         let Some(signal_end) = speech_end else {
             return self.finish();
@@ -267,7 +268,7 @@ impl Stitcher {
         {
             if last
                 .end
-                .is_some_and(|end| end.saturating_sub(signal_end) > END_TOLERANCE)
+                .is_some_and(|end| end.saturating_sub(signal_end) > end_tolerance)
             {
                 last.end = Some(signal_end);
             }

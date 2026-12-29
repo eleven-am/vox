@@ -37,7 +37,7 @@ pub(crate) use silero::Silero;
 #[cfg(test)]
 pub(crate) use test_support::silero as test_silero;
 
-pub(crate) const VAD_FRAME: usize = 512;
+const VAD_FRAME: usize = Silero::FRAME_SAMPLES;
 const VAD_PAUSE_MS: u64 = 400;
 const VAD_PAUSE_SAMPLES: u64 = SAMPLE_RATE as u64 * VAD_PAUSE_MS / 1_000;
 const TURN_SILENCE_SAMPLES: u64 = SAMPLE_RATE as u64 * crate::DEFAULT_LIVE_SILENCE_MS as u64 / 1000;
