@@ -143,6 +143,24 @@ impl FakeIsis {
         caller
     }
 
+    /// A signed service access token in an Authorization header.
+    pub(crate) fn bearer(&self, scopes: &[&str]) -> String {
+        self.access_header(&Self::service_caller("direct", scopes))
+    }
+
+    /// A signed access token explicitly identifying an interactive session.
+    pub(crate) fn session_bearer(&self, scopes: &[&str]) -> String {
+        self.access_header(&Self::session("interactive", scopes))
+    }
+
+    fn access_header(&self, caller: &Caller) -> String {
+        let token = self
+            .issuer
+            .access_token_for(AUDIENCE, caller, None)
+            .unwrap();
+        format!("Bearer {token}")
+    }
+
     /// An assertion for `caller` bound to this method and path.
     pub(crate) fn bound(&self, caller: &Caller, method: &str, path: &str) -> String {
         self.issuer

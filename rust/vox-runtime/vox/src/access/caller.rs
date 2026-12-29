@@ -2,10 +2,10 @@
 
 use std::{convert::Infallible, fmt};
 
-use axum::http::{Request, Response, StatusCode};
+use axum::http::{header::AUTHORIZATION, Request, Response, StatusCode};
 use isis_sdk::{
     tower::{GateLayer, PeerExtractor},
-    Caller, Credential, SubjectKind,
+    Caller, Credential, Resource, SubjectKind,
 };
 use tower::{service_fn, Layer, ServiceExt};
 
@@ -19,7 +19,7 @@ const OPEN_SUBJECT: &str = "anonymous";
 pub enum Refusal {
     /// The credential is missing, expired or invalid.
     Unauthenticated,
-    /// The connection did not come from a trusted proxy.
+    /// An assertion arrived from a peer outside the trusted proxies.
     UntrustedSource,
     /// An interactive ISIS session is not permitted to call Vox.
     InteractiveSession,
@@ -105,7 +105,35 @@ impl<B> From<String> for AdmissionResponse<B> {
     }
 }
 
-async fn verify<B: Send + 'static>(
+/// Must match the private assertion header of the ISIS SDK gate profile.
+const ASSERTION: &str = "x-isis-assertion";
+
+/// Require exactly one Bearer header before SDK verification. The resource
+/// role also accepts DPoP and otherwise reads only the first header.
+async fn verify_bearer<B>(
+    resource: &Resource,
+    request: Request<B>,
+) -> Result<(Request<B>, Caller), Refusal> {
+    let (parts, body) = request.into_parts();
+    let mut values = parts.headers.get_all(AUTHORIZATION).iter();
+    let scheme = values
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|line| line.trim().split_once(' '))
+        .map(|(scheme, _)| scheme);
+    if values.next().is_some() || !scheme.is_some_and(|s| s.eq_ignore_ascii_case("Bearer")) {
+        tracing::info!("Missing or ambiguous ISIS Bearer credential");
+        return Err(Refusal::Unauthenticated);
+    }
+    let caller = resource.verify(&parts).await.map_err(|error| {
+        let status = resource.refusal(&error, &parts).status;
+        tracing::info!(%status, "ISIS resource refused request");
+        refusal_for(status)
+    })?;
+    Ok((Request::from_parts(parts, body), caller))
+}
+
+async fn verify_assertion<B: Send + 'static>(
     gate: &GateLayer,
     request: Request<B>,
     peer_of: PeerExtractor,
@@ -143,8 +171,11 @@ fn refusal_for(status: StatusCode) -> Refusal {
 impl Access {
     /// Verifies and attaches the caller, then checks the operation's capability.
     ///
+    /// An assertion always selects the gateway, even when invalid. Only
+    /// requests without one can authenticate directly with a Bearer token.
+    ///
     /// Fails with [`Refusal::Unauthenticated`] for a missing or invalid
-    /// assertion, [`Refusal::UntrustedSource`] for an untrusted peer,
+    /// credential, [`Refusal::UntrustedSource`] for an untrusted peer,
     /// [`Refusal::InteractiveSession`] for an interactive session,
     /// [`Refusal::Unavailable`] if verification is unavailable, or
     /// [`Refusal::MissingCapability`] if the caller lacks the operation's capability.
@@ -159,18 +190,18 @@ impl Access {
                 request,
                 Caller::new(OPEN_SUBJECT, SubjectKind::User, Credential::Session),
             ),
-            Mode::Isis { gate, .. } => verify(gate, request, peer_of).await?,
+            Mode::Isis { gate, .. } if request.headers().contains_key(ASSERTION) => {
+                verify_assertion(gate, request, peer_of).await?
+            }
+            Mode::Isis { resource, .. } => verify_bearer(resource, request).await?,
         };
         let enforced = self.is_enforced();
         if enforced && !matches!(caller.credential, Credential::UserKey | Credential::Oauth) {
-            tracing::info!("ISIS gate caller used an interactive session");
+            tracing::info!("ISIS caller used an interactive session");
             return Err(Refusal::InteractiveSession);
         }
         if enforced && !capability.granted_by(&caller) {
-            tracing::info!(
-                ?capability,
-                "ISIS gate caller lacks the operation capability"
-            );
+            tracing::info!(?capability, "ISIS caller lacks the operation capability");
             return Err(Refusal::MissingCapability(capability));
         }
         request.extensions_mut().insert(Principal { caller });
