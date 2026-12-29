@@ -66,6 +66,7 @@ impl Codec {
     }
 }
 
+/// Accept explicit output arguments so tests can force a real FFmpeg failure.
 fn encode_with<E: From<io::Error> + Send>(
     arguments: &[&str],
     pcm: impl Stream<Item = Result<Bytes, E>> + Send,
@@ -128,8 +129,9 @@ fn encode_with<E: From<io::Error> + Send>(
 /// Prefer the encoder's exit status to the broken pipe caused by its exit.
 fn check_exit(status: std::process::ExitStatus, written: io::Result<()>) -> io::Result<()> {
     if !status.success() {
-        tracing::warn!(%status, "speech encoder failed");
-        return Err(io::Error::other("Speech encoding failed"));
+        return Err(io::Error::other(format!(
+            "Speech encoding failed: {status}"
+        )));
     }
     written
 }
@@ -158,7 +160,8 @@ mod tests {
         let packets = encode_with(&["-f", "unknown-vox-format"], pcm).unwrap();
         tokio::pin!(packets);
         let error = packets.next().await.unwrap().unwrap_err();
-        assert_eq!(error.to_string(), "Speech encoding failed");
+        let message = error.to_string();
+        assert!(message.starts_with("Speech encoding failed: "), "{message}");
         assert!(packets.next().await.is_none());
     }
 }
