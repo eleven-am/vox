@@ -106,3 +106,26 @@ fn serve_treats_the_speech_context_directory_and_default_voice_as_optional() {
     assert!(bundle.speech_context_if_present().unwrap().is_none());
     assert!(bundle.default_voice_if_present().is_none());
 }
+
+#[test]
+fn workers_must_be_executable_regular_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let worker = dir.path().join("vox-chatterbox-cuda-worker");
+    fs::write(&worker, b"#!/bin/sh\n").unwrap();
+    for mode in [0o644, 0o664] {
+        fs::set_permissions(&worker, fs::Permissions::from_mode(mode)).unwrap();
+        let got = check_worker(&worker);
+        assert!(
+            matches!(&got, Err(message) if message.contains(&worker.display().to_string()) && message.contains("not executable")),
+            "worker mode {mode:o}, got {got:?}, want a named executable error"
+        );
+    }
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(check_worker(&worker), Ok(()), "worker mode 755");
+    assert!(
+        check_worker(dir.path()).is_err(),
+        "directory accepted as worker"
+    );
+}
