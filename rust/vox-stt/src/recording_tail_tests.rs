@@ -42,10 +42,19 @@ fn recognize(
 ) -> crate::Result<Recognition> {
     let start = (samples[0] * PCM_SCALE).round() as u64 * WAVE_STEP;
     let end = start + samples.len() as u64;
-    assert!(end - start <= WINDOW);
-    assert!(samples.iter().enumerate().all(|(offset, sample)| {
-        *sample == f32::from(pcm_sample(start + offset as u64)) / PCM_SCALE
-    }));
+    assert!(
+        end - start <= WINDOW,
+        "window {start}..{end} got {} samples, want at most {WINDOW}",
+        samples.len()
+    );
+    for (offset, sample) in samples.iter().enumerate() {
+        let position = start + offset as u64;
+        assert_eq!(
+            *sample,
+            f32::from(pcm_sample(position)) / PCM_SCALE,
+            "window sample at {position}"
+        );
+    }
     windows.lock().unwrap().push(start..end);
     let mut recognition = Recognition {
         text: String::new(),
@@ -92,14 +101,16 @@ async fn assert_tail(duration: u64, speech: Vec<u64>, expected_windows: Vec<Rang
     .unwrap();
     let mut segments = Vec::new();
     let summary = transcribe(
-        scheduler.admit(Work::Recording).unwrap(),
+        RecordingJob::for_test(
+            scheduler.admit(Work::Recording).unwrap(),
+            10_000_000,
+            RecordingOptions {
+                capture_context: true,
+                word_timestamps: true,
+                ..Default::default()
+            },
+        ),
         ramp_wav(duration),
-        10_000_000,
-        RecordingOptions {
-            capture_context: true,
-            word_timestamps: true,
-            ..Default::default()
-        },
         |segment| {
             segments.push(segment);
             Ok(())
@@ -108,6 +119,20 @@ async fn assert_tail(duration: u64, speech: Vec<u64>, expected_windows: Vec<Rang
     .await
     .unwrap();
 
+    assert_transcript(duration, &segments, expected_words);
+    assert_eq!(
+        *recognizer_windows.lock().unwrap(),
+        expected_windows,
+        "decoded windows for {duration} samples"
+    );
+    assert_recording(duration, summary);
+}
+
+fn assert_transcript(
+    duration: u64,
+    segments: &[TranscriptSegment],
+    expected_words: Vec<(String, u64, u64)>,
+) {
     let words: Vec<_> = segments
         .iter()
         .flat_map(|segment| &segment.words)
@@ -128,20 +153,33 @@ async fn assert_tail(duration: u64, speech: Vec<u64>, expected_windows: Vec<Rang
         .collect::<Vec<_>>()
         .join(" ");
     assert_eq!(text, expected_text, "transcript for {duration} samples");
+}
+
+fn assert_recording(duration: u64, summary: RecordingSummary) {
     assert_eq!(
-        *recognizer_windows.lock().unwrap(),
-        expected_windows,
-        "decoded windows for {duration} samples"
+        summary.duration_samples, duration,
+        "recording summary for {duration} samples"
     );
-    assert_eq!(summary.duration_samples, duration);
     let captured = summary.context_audio.unwrap();
-    assert_eq!(captured.samples(), duration);
+    assert_eq!(
+        captured.samples(),
+        duration,
+        "context samples for {duration} samples"
+    );
     let mut reader = hound::WavReader::open(captured.path()).unwrap();
-    assert_eq!(u64::from(reader.duration()), duration);
-    assert!(reader
-        .samples::<i16>()
-        .enumerate()
-        .all(|(index, sample)| { (sample.unwrap() - pcm_sample(index as u64)).abs() <= 1 }));
+    assert_eq!(
+        u64::from(reader.duration()),
+        duration,
+        "captured WAV length for {duration} samples"
+    );
+    for (index, sample) in reader.samples::<i16>().enumerate() {
+        let got = sample.expect("captured sample");
+        let want = pcm_sample(index as u64);
+        assert!(
+            got.abs_diff(want) <= 1,
+            "captured sample {index} got {got}, want {want} ±1"
+        );
+    }
 }
 
 fn full_windows(duration: u64) -> Vec<Range<u64>> {

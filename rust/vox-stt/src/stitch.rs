@@ -172,24 +172,6 @@ impl Word<'_> {
     }
 }
 
-/// Requires both low absolute energy and a drop from the loudest 20 ms frame.
-/// A uniformly quiet recording supplies no evidence for cutting off its tail.
-fn trailing_quiet_samples(audio: &[f32]) -> Option<usize> {
-    const FRAME_SAMPLES: usize = SAMPLE_RATE as usize / 50;
-    const MIN_QUIET_SAMPLES: usize = SAMPLE_RATE as usize / 4;
-    const QUIET_DBFS: f32 = -48.0;
-    const DROP_DB: f32 = 30.0;
-    let power = |frame: &[f32]| frame.iter().map(|x| x * x).sum::<f32>() / frame.len() as f32;
-    let frames = audio.rchunks(FRAME_SAMPLES);
-    let peak = frames.clone().map(power).fold(0.0, f32::max);
-    let limit = (peak * 10_f32.powf(-DROP_DB / 10.0)).min(10_f32.powf(QUIET_DBFS / 10.0));
-    let quiet: usize = frames
-        .take_while(|frame| power(frame) <= limit)
-        .map(<[f32]>::len)
-        .sum();
-    (quiet >= MIN_QUIET_SAMPLES).then_some(quiet)
-}
-
 /// Joins consecutive windows, committing each segment once its successor fixes the seam.
 #[derive(Default)]
 pub(crate) struct Stitcher {
@@ -229,7 +211,8 @@ impl Stitcher {
         };
         let previous_words = previous.words()?;
         let next_words = next.words()?;
-        let seam = self.choose_seam(&previous, &next, &previous_words, &next_words);
+        let overlap = next.start.max(self.committed_through)..previous.end;
+        let seam = seam::choose(overlap, (&previous, &previous_words), (&next, &next_words));
         let committed = previous.segment(
             seam.previous_until,
             self.committed_through,
@@ -246,23 +229,19 @@ impl Stitcher {
         Ok(committed)
     }
 
-    /// Excludes terminal decoder guesses in sustained quiet after speech.
-    /// The file clock includes silence, but the last word cannot extend into it.
-    pub(crate) fn finish_file(self, audio: &[f32]) -> Result<Option<TranscriptSegment>> {
-        let Some(quiet) = trailing_quiet_samples(audio) else {
+    /// Excludes the suffix starting after the last detected speech. Preserve
+    /// the file clock while clipping the last retained word to that boundary.
+    pub(crate) fn finish_recording(
+        self,
+        speech_end: Option<u64>,
+    ) -> Result<Option<TranscriptSegment>> {
+        let Some(signal_end) = speech_end else {
             return self.finish();
         };
-        let Some(window) = &self.previous else {
+        let Some(window) = self.previous else {
             return Ok(None);
         };
-        let signal_end = window.end.saturating_sub(quiet as u64);
         let mut words = window.words()?;
-        let terminal_guess = words
-            .last()
-            .is_some_and(|word| word.end == Some(word.position));
-        if !terminal_guess && words.last().is_some_and(|word| word.position >= signal_end) {
-            return self.finish();
-        }
         let keep_until = words
             .iter()
             .find(|word| word.position >= signal_end)

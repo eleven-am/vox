@@ -169,11 +169,11 @@ impl Stt {
         options: RecordingOptions,
         emit: impl FnMut(TranscriptSegment) -> Result<()>,
     ) -> Result<RecordingSummary> {
-        let admission = self.scheduler.admit(scheduler::Work::Recording)?;
-        let mut closed = admission.closed();
+        let job = self.recording_job(self.recording_byte_limit, options)?;
+        let mut closed = job.admission.closed();
         tokio::select! {
             biased;
-            result = recording::transcribe(admission, file, self.recording_byte_limit, options, emit) => result,
+            result = recording::transcribe(job, file, emit) => result,
             _ = closed.wait_for(|closed| *closed) => Err(Error::Closed),
         }
     }
@@ -190,12 +190,23 @@ impl Stt {
         options: RecordingOptions,
     ) -> Result<RecordingStream> {
         RecordingStream::new(
-            self.scheduler.admit(scheduler::Work::Recording)?,
-            self.recording_byte_limit.min(byte_limit),
+            self.recording_job(byte_limit, options)?,
             format,
             chunk_ms,
             overlap_ms,
-            options,
         )
+    }
+
+    fn recording_job(
+        &self,
+        byte_limit: u64,
+        options: RecordingOptions,
+    ) -> Result<recording::RecordingJob> {
+        Ok(recording::RecordingJob {
+            admission: self.scheduler.admit(scheduler::Work::Recording)?,
+            silero: Arc::clone(&self.live),
+            byte_limit: self.recording_byte_limit.min(byte_limit),
+            options,
+        })
     }
 }

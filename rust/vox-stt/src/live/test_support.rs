@@ -14,7 +14,7 @@ pub(super) fn segmenter(mode: LiveMode) -> Segmenter {
     silero().segmenter(mode).unwrap()
 }
 
-pub(super) fn silero() -> Silero {
+pub(crate) fn silero() -> Silero {
     let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/silero_vad.onnx");
     Silero::load(&model).unwrap()
 }

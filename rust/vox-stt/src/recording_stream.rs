@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 use tokio::time::timeout;
 
 use crate::{
-    recording::RecordingWindows, scheduler::Admission, stitch::OVERLAP_SAMPLES, Error,
-    RecordingFormat, RecordingOptions, RecordingSummary, Result, TranscriptSegment,
-    MAX_WINDOW_SAMPLES, SAMPLE_RATE,
+    recording::{RecordingJob, RecordingWindows},
+    stitch::OVERLAP_SAMPLES,
+    Error, RecordingFormat, RecordingSummary, Result, TranscriptSegment, MAX_WINDOW_SAMPLES,
+    SAMPLE_RATE,
 };
 
 mod input;
@@ -59,12 +60,10 @@ pub struct RecordingStream {
 
 impl RecordingStream {
     pub(crate) fn new(
-        admission: Admission,
-        byte_limit: u64,
+        job: RecordingJob,
         format: RecordingStreamFormat,
         chunk_ms: u32,
         overlap_ms: u32,
-        options: RecordingOptions,
     ) -> Result<Self> {
         if !(1000..=120_000).contains(&chunk_ms) || overlap_ms > 10_000 || overlap_ms >= chunk_ms {
             return Err(Error::InvalidAudio(
@@ -78,8 +77,8 @@ impl RecordingStream {
         let window_overlap = overlap.min(OVERLAP_SAMPLES).min(window / 2);
         Ok(Self {
             input,
-            windows: RecordingWindows::new(admission, options, window, window_overlap),
-            bytes_left: byte_limit,
+            bytes_left: job.byte_limit,
+            windows: RecordingWindows::new(job, window, window_overlap),
             uploaded: 0,
             next_boundary: chunk as u64,
             stride: (chunk - overlap) as u64,

@@ -300,13 +300,14 @@ compressed upload into a private, seekable temporary file; the recording
 engine decodes and stitches it in bounded windows. It does not wait for live
 turn detection.
 
-For files longer than 15 seconds, the last window ends at EOF and uses
-15 seconds of real audio. Vox reconciles overlapping words on the file clock.
-To avoid spurious words in trailing silence, it checks for at least 250 ms
-of quiet in 20 ms frames, at or below both −48 dBFS and 30 dB below the
-window peak RMS. If the last word has zero duration, Vox drops the suffix
-starting in that quiet interval. It clips a stretched final word to the
-last active frame without shortening the recording.
+The last window of a file uses up to 15 seconds of real audio ending at EOF.
+Recording streams use the same rule within their configured window size,
+including at chunk checkpoints. Vox reconciles overlapping words on the
+recording clock. At EOF it runs Silero on the last window. When Silero
+detects a trailing pause after speech, Vox omits words starting in that
+pause and bounds the last word by the detected speech end. The recording
+duration stays unchanged. Without a detected speech boundary, Vox retains
+the transcript.
 
 Set `VOX_MAX_UPLOAD_BYTES` for the file-size limit (default 512 MiB; maximum
 16 GiB). There are two concurrent upload/transcription slots and a five-minute
