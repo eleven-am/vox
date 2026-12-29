@@ -1,7 +1,7 @@
 //! The response body for encoded speech: streamed as produced for
 //! incremental formats, otherwise spooled to a file and sent complete.
 
-use std::{io, time::Duration};
+use std::io;
 
 use axum::body::{Body, Bytes};
 use tokio::{
@@ -14,12 +14,14 @@ use tokio_stream::{Stream, StreamExt};
 use super::Format;
 use crate::{
     http::ApiError,
-    speech::{pcm::SAMPLE_RATE, Error},
+    speech::{
+        encoder::{PACKET_BYTES, PACKET_IDLE_TIMEOUT},
+        pcm::SAMPLE_RATE,
+        Error,
+    },
 };
 
 const MAX_FILE_BYTES: u32 = 256 * 1024 * 1024;
-const PACKET_BYTES: usize = 8192;
-const PACKET_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The body sending `packets` in `format`, holding `permit` until the body
 /// is dropped.

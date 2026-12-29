@@ -451,7 +451,10 @@ each `AudioChunk` before decoding. Older servers return PCM even if the
 request asks for compression. Feed the bytes in order to one decoder.
 Chunks can split frames or Ogg pages. Both encoders stream while synthesis
 runs. Only the last chunk sets `is_final`. Treat a failed RPC as partial
-audio, even if earlier chunks played.
+audio, even if earlier chunks played. An error discards the chunk held back
+to mark the end (up to 8 KiB for compressed audio). An encoded stream that
+cannot produce or deliver another chunk within 30 seconds stops with
+`DEADLINE_EXCEEDED`. A stalled client sees that status when it resumes reading.
 
 ## Chatterbox voice cloning
 

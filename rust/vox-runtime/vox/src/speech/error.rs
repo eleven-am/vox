@@ -70,3 +70,9 @@ impl From<vox_tts::Error> for Error {
         }
     }
 }
+
+impl From<std::io::Error> for Error {
+    fn from(_: std::io::Error) -> Self {
+        Self::Internal
+    }
+}

@@ -1,6 +1,7 @@
 //! Exercise the wire service with a deterministic CPU synthesizer.
 
 use super::*;
+use crate::speech::encoder::{OGG_OPUS_RATE, PACKET_IDLE_TIMEOUT};
 use std::process::Command;
 use tokio::{
     net::TcpListener,
@@ -20,12 +21,18 @@ const STREAM_DEADLINE: Duration = Duration::from_secs(10);
 /// Keep the final block pending until the client receives audio over gRPC.
 struct Tone(Arc<Notify>);
 
+enum Block {
+    Audio,
+    Last,
+    Failure,
+}
+
 fn samples() -> Vec<f32> {
     (0..RATE).map(|i| (i as f32 * 0.1).sin()).collect()
 }
 
 impl Synthesizer for Tone {
-    type Prepared = usize;
+    type Prepared = Block;
 
     fn capabilities(&self) -> vox_tts::Capabilities {
         vox_tts::Capabilities {
@@ -41,13 +48,24 @@ impl Synthesizer for Tone {
         Ok(())
     }
 
-    async fn prepare(&self, _: String, _: Arc<vox_tts::Request>) -> vox_tts::Result<Vec<usize>> {
-        Ok((0..BLOCKS).collect())
+    async fn prepare(&self, text: String, _: Arc<vox_tts::Request>) -> vox_tts::Result<Vec<Block>> {
+        let mut blocks: Vec<_> = (1..BLOCKS).map(|_| Block::Audio).collect();
+        blocks.push(if text.contains("Fail") {
+            Block::Failure
+        } else {
+            Block::Last
+        });
+        Ok(blocks)
     }
 
-    async fn synthesize(&self, index: usize) -> vox_tts::Result<Pcm> {
-        if index == BLOCKS - 1 {
-            self.0.notified().await;
+    async fn synthesize(&self, block: Block) -> vox_tts::Result<Pcm> {
+        match block {
+            Block::Audio => (),
+            Block::Last => self.0.notified().await,
+            Block::Failure => {
+                self.0.notified().await;
+                return Err(vox_tts::Error::Closed);
+            }
         }
         Ok(Pcm {
             samples: samples(),
@@ -190,7 +208,7 @@ async fn mp3_is_mono_at_the_synthesis_rate() {
 
 #[tokio::test]
 async fn ogg_opus_is_mono_at_the_opus_clock_rate() {
-    probe(SpeechFormat::Opus, "opus", 48_000).await;
+    probe(SpeechFormat::Opus, "opus", OGG_OPUS_RATE as i32).await;
 }
 
 async fn probe(format: SpeechFormat, codec: &str, rate: i32) {
@@ -240,4 +258,68 @@ async fn late_failure_preserves_the_error_without_a_final_chunk() {
     let status = stream.next().await.unwrap().unwrap_err();
     assert_eq!(status.code(), tonic::Code::Unavailable);
     assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn mp3_reports_mid_synthesis_failure_in_trailers() {
+    timeout(STREAM_DEADLINE, interrupted_mp3()).await.unwrap();
+}
+
+async fn interrupted_mp3() {
+    let release = Arc::new(Notify::new());
+    let req = wire::SynthesizeRequest {
+        format: SpeechFormat::Mp3 as i32,
+        input: "Fail.".into(),
+        ..request()
+    };
+    let mut stream = client(release.clone())
+        .await
+        .synthesize(req)
+        .await
+        .unwrap()
+        .into_inner();
+    let first = stream.message().await.unwrap().unwrap();
+    assert!(!first.is_final);
+    release.notify_one();
+    loop {
+        match stream.message().await {
+            Ok(Some(chunk)) => assert!(!chunk.is_final),
+            Ok(None) => panic!("missing failure trailers"),
+            Err(status) => {
+                assert_eq!(status.code(), tonic::Code::Unavailable);
+                break;
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_client_releases_the_producer_without_polling_the_response() {
+    let (sender, source) = tokio::sync::mpsc::channel(4);
+    for _ in 0..4 {
+        sender.try_send(Ok(wire::AudioChunk::default())).unwrap();
+    }
+    let mut stream = encoded_stream(tokio_stream::wrappers::ReceiverStream::new(source));
+    timeout(
+        PACKET_IDLE_TIMEOUT + Duration::from_secs(1),
+        sender.closed(),
+    )
+    .await
+    .expect("producer still held");
+    assert!(!stream.next().await.unwrap().unwrap().is_final);
+    assert_eq!(
+        stream.next().await.unwrap().unwrap_err().code(),
+        tonic::Code::DeadlineExceeded
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_encoder_ends_with_deadline_exceeded() {
+    let mut stream = encoded_stream(tokio_stream::pending());
+    let error = timeout(PACKET_IDLE_TIMEOUT + Duration::from_secs(1), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
 }

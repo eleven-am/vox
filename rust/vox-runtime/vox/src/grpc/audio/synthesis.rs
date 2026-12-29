@@ -1,6 +1,9 @@
 //! The gRPC `SynthesisService`: streamed speech synthesis and the saved
 //! voices it can speak with.
 
+mod encoded;
+
+use encoded::encoded_stream;
 use std::{pin::Pin, sync::Arc};
 
 use tokio_stream::{Stream, StreamExt};
@@ -143,22 +146,22 @@ where
         wire::SpeechFormat::Mp3 => Codec::Mp3,
         wire::SpeechFormat::Opus => Codec::OggOpus,
     };
-    let pcm = pcm::packets(synthesis).map(|packet| packet.map_err(speech_status));
+    let pcm = pcm::packets(synthesis);
     let packets = codec.encode(pcm).map_err(speech_status)?;
     let chunks = packets.map(move |packet| {
-        packet.map(|bytes| wire::AudioChunk {
+        packet.map_err(speech_status).map(|bytes| wire::AudioChunk {
             audio: bytes.to_vec(),
             sample_rate: codec.sample_rate() as i32,
             is_final: false,
             format: format as i32,
         })
     });
-    Ok(Response::new(finalize(chunks)))
+    Ok(Response::new(encoded_stream(chunks)))
 }
 
-/// Ogg pages and MP3 frames can travel as soon as FFmpeg writes them. HTTP
-/// preserves its complete-file contract for Opus. gRPC can signal a later
-/// error in trailers, so only one chunk waits for the encoder to finish.
+/// Hold back one chunk to mark only the last successful chunk `is_final`.
+/// An upstream error ends the stream without a final chunk. An empty stream
+/// fails with `INTERNAL`.
 fn finalize(
     chunks: impl Stream<Item = Result<wire::AudioChunk, Status>> + Send + 'static,
 ) -> AudioStream {
@@ -190,9 +193,6 @@ fn raw_chunks(
         }
     }
 }
-
-#[cfg(test)]
-mod formats;
 
 fn raw_chunk(audio: vox_tts::Pcm) -> wire::AudioChunk {
     wire::AudioChunk {
@@ -234,6 +234,9 @@ fn voice_info(voice: voices::Metadata, include_model: bool) -> wire::VoiceInfo {
         is_cloned: voice.is_cloned,
     }
 }
+
+#[cfg(test)]
+mod stream_tests;
 
 #[cfg(test)]
 mod tests {
