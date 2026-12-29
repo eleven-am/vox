@@ -435,6 +435,24 @@ audio packet ends the stream. If synthesis fails after audio has started, the st
 the preceding audio is partial. `stream_format=audio` is supported; SSE,
 and voice instructions are not.
 
+### gRPC speech formats
+
+`vox.SynthesisService/Synthesize` accepts a `format` on the request. Omit
+it for the original mono float32 little-endian PCM stream at 24 kHz.
+
+| SpeechFormat | Audio bytes | sample_rate |
+| --- | --- | --- |
+| `SPEECH_FORMAT_PCM` (0) | Float32 PCM | 24000 |
+| `SPEECH_FORMAT_MP3` (1) | MP3 at 128 kb/s | 24000 |
+| `SPEECH_FORMAT_OPUS` (2) | Ogg Opus | 48000 |
+
+Unknown values return `INVALID_ARGUMENT`. Check the echoed `format` on
+each `AudioChunk` before decoding. Older servers return PCM even if the
+request asks for compression. Feed the bytes in order to one decoder.
+Chunks can split frames or Ogg pages. Both encoders stream while synthesis
+runs. Only the last chunk sets `is_final`. Treat a failed RPC as partial
+audio, even if earlier chunks played.
+
 ## Chatterbox voice cloning
 
 `POST /v1/audio/voices` accepts multipart `name`, `audio_sample` and optional

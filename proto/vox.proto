@@ -156,6 +156,13 @@ message WordTimestamp {
   optional float confidence = 4;
 }
 
+// Mono synthesis output. PCM is little-endian float32. Opus uses an Ogg container.
+enum SpeechFormat {
+  SPEECH_FORMAT_PCM = 0;
+  SPEECH_FORMAT_MP3 = 1;
+  SPEECH_FORMAT_OPUS = 2;
+}
+
 message SynthesizeRequest {
   reserved 6;
   reserved "response_format";
@@ -166,12 +173,17 @@ message SynthesizeRequest {
   float speed = 4;
   string language = 5;
   google.protobuf.Struct params = 7;
+  // Omit for the original PCM stream.
+  SpeechFormat format = 8;
 }
 
+// Append bytes in order. Only the last chunk of a successful stream is final.
 message AudioChunk {
   bytes audio = 1;
   int32 sample_rate = 2;
   bool is_final = 3;
+  // Actual encoding. Older servers always return PCM.
+  SpeechFormat format = 4;
 }
 
 service StreamingService {

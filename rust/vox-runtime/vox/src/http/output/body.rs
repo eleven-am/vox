@@ -11,8 +11,11 @@ use tokio::{
 };
 use tokio_stream::{Stream, StreamExt};
 
-use super::{pcm::SAMPLE_RATE, Format};
-use crate::{http::ApiError, speech::Error};
+use super::Format;
+use crate::{
+    http::ApiError,
+    speech::{pcm::SAMPLE_RATE, Error},
+};
 
 const MAX_FILE_BYTES: u32 = 256 * 1024 * 1024;
 const PACKET_BYTES: usize = 8192;

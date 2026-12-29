@@ -12,7 +12,7 @@ The old server source is available at `1a1d78a` in Git. The shared
 | --- | --- |
 | HTTP, gRPC, and RTC authorization | Clients present service credentials through ISIS. Browser WebRTC and PCM WebSockets use one-time ISIS socket tokens. Service clients send ISIS Bearer credentials on upgrade. Update older SDKs to send ISIS credentials. |
 | Transcription | Parakeet provides plain JSON, text, verbose JSON with word and segment timings, streaming, and gRPC. A supplied language hint is echoed. Automatic language labeling and exact Python segment boundaries are not guaranteed. |
-| Synthesis | The bundle provides Kokoro and Chatterbox Turbo, HTTP WAV, MP3, PCM, FLAC and Opus, and gRPC float32 PCM. Validate configured presets and pronunciation in the languages your clients use. |
+| Synthesis | The bundle provides Kokoro and Chatterbox Turbo, HTTP WAV, MP3, PCM, FLAC and Opus, and gRPC float32 PCM (default), MP3 and Ogg Opus. Validate configured presets and pronunciation in the languages your clients use. |
 | Entity and topic extraction | The legacy text analyzer is retired. Verbose HTTP, streaming and RTC, and gRPC keep their entity and topic fields empty. The gRPC `Annotate` RPC returns an empty response. Speech context remains available independently. |
 | Model catalog and residency | The Vox catalog is bundled and immutable. Model IDs and versions outside the bundle, adapter installation, deletion, and resident-worker cache trimming differ from the retired Python Vox. Idle Chatterbox can unload and reload. |
 | Saved voices | Use `vox import-python-voices` with a read-only snapshot and a separate Vox voice store. Verify each selected voice through synthesis. |
